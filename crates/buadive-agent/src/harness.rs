@@ -160,6 +160,7 @@ impl AgentHarness {
         let mut steps_taken = 0usize;
 
         let mut needs_session = true;
+        let mut used_provider = false;
         for round in 1..=cfg.max_steps {
             let step = offset + round;
             if self.hub.is_cancelled() {
@@ -189,14 +190,14 @@ impl AgentHarness {
                 self.apply_steer_event(&run_id, step, &ev, &mut goal, &mut steer_notes);
             }
 
-            if round == 1 && pinned_hwnd.is_none() {
+            if last_action_report.is_empty() && pinned_hwnd.is_none() {
                 let direct = crate::local::launch(&goal).or_else(|| {
                     crate::local::playback(&goal, last_snap.as_ref()?)
                 });
                 if let Some((tool, args)) = direct {
                     self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::ToolCall,
                         format!("Local · {tool}"), "").with_tool(tool, args.clone()));
-                    match self.executor.execute(tool, &args, last_snap.as_ref(), &cfg).await {
+                    match self.executor.execute_observed(tool, &args, last_snap.as_ref(), &cfg, tool == "click").await {
                         Ok(action) => {
                             self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::ToolResult,
                                 &action.summary, &action.output).with_duration(action.duration_ms));
@@ -213,7 +214,10 @@ impl AgentHarness {
                                     redirected = true;
                                 }
                             }
-                            if redirected { continue; }
+                            if redirected {
+                                if last_snap.is_none() { last_snap = self.executor.uia.snapshot_foreground(90).await.ok(); }
+                                continue;
+                            }
                             final_success = true;
                             final_summary = last_action_report;
                             self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::RunCompleted,
@@ -265,6 +269,7 @@ impl AgentHarness {
             };
 
             needs_session = false;
+            used_provider = true;
             let (delta_tx, mut delta_rx) = mpsc::unbounded_channel::<TurnDelta>();
             let status_arc = Arc::clone(&self.live_status);
             let stream_watcher = tokio::spawn(async move {
@@ -426,6 +431,14 @@ impl AgentHarness {
                     let batch_len = batch_steps.len();
 
                     for (idx, mut planned) in batch_steps.into_iter().enumerate() {
+                        let mut redirected = false;
+                        while let Ok(ev) = steer_rx.try_recv() {
+                            if ev.is_user_intent() {
+                                redirected = true;
+                                self.apply_steer_event(&run_id, step, &ev, &mut goal, &mut steer_notes);
+                            }
+                        }
+                        if redirected { break; }
                         if self.hub.is_cancelled() {
                             aborted = true;
                             break;
@@ -557,6 +570,9 @@ impl AgentHarness {
             }
         }
 
+        if self.hub.is_cancelled() && final_summary.is_empty() {
+            final_summary = "Cancelled by user.".into();
+        }
         if final_summary.is_empty() {
             final_summary = format!("Reached max steps ({}).", cfg.max_steps);
         }
@@ -580,16 +596,18 @@ impl AgentHarness {
             };
         }
 
-        // Pre-warm the NEXT standby ACP session in the background so the next command has 0ms setup!
-        let bg_providers = self.providers.clone();
-        let bg_provider = cfg.provider.clone();
-        let bg_model = cfg.model.clone();
-        let bg_effort = cfg.reasoning_effort;
-        tokio::spawn(async move {
-            let _ = bg_providers
-                .warm_up_session(bg_provider, &bg_model, bg_effort, SYSTEM_PROMPT)
-                .await;
-        });
+        if used_provider {
+            // Pre-warm the NEXT standby ACP session in the background so the next command has 0ms setup!
+            let bg_providers = self.providers.clone();
+            let bg_provider = cfg.provider.clone();
+            let bg_model = cfg.model.clone();
+            let bg_effort = cfg.reasoning_effort;
+            tokio::spawn(async move {
+                let _ = bg_providers
+                    .warm_up_session(bg_provider, &bg_model, bg_effort, SYSTEM_PROMPT)
+                    .await;
+            });
+        }
 
         Ok(AgentRunOutcome {
             run_id,

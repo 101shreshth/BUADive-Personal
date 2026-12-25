@@ -40,6 +40,13 @@ impl ToolExecutor {
         last_snap: Option<&UiSnapshot>,
         cfg: &AppConfig,
     ) -> Result<ExecutedAction> {
+        self.execute_observed(tool, args, last_snap, cfg, true).await
+    }
+
+    pub(crate) async fn execute_observed(
+        &self, tool: &str, args: &Value, last_snap: Option<&UiSnapshot>, cfg: &AppConfig,
+        observe_after: bool,
+    ) -> Result<ExecutedAction> {
         let started = Instant::now();
         let mut attached_image: Option<ChatImage> = None;
         let mut need_dom_refresh = false;
@@ -527,7 +534,7 @@ impl ToolExecutor {
             }
         }
 
-        let new_snapshot = if need_dom_refresh {
+        let new_snapshot = if need_dom_refresh && observe_after {
             if settle_ms > 0 {
                 tokio::time::sleep(Duration::from_millis(settle_ms)).await;
             }
