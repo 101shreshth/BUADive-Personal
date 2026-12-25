@@ -1,6 +1,6 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::broadcast;
 
@@ -113,6 +113,7 @@ impl SteerEvent {
 pub struct SteeringHub {
     tx: broadcast::Sender<SteerEvent>,
     cancel_flag: Arc<AtomicBool>,
+    cancel_epoch: Arc<AtomicU64>,
     paused_flag: Arc<AtomicBool>,
 }
 
@@ -128,6 +129,7 @@ impl SteeringHub {
         Self {
             tx,
             cancel_flag: Arc::new(AtomicBool::new(false)),
+            cancel_epoch: Arc::new(AtomicU64::new(0)),
             paused_flag: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -145,7 +147,12 @@ impl SteeringHub {
         self.paused_flag.store(false, Ordering::SeqCst);
     }
 
+    pub fn cancel_epoch(&self) -> u64 {
+        self.cancel_epoch.load(Ordering::SeqCst)
+    }
+
     pub fn request_cancel(&self) {
+        self.cancel_epoch.fetch_add(1, Ordering::SeqCst);
         if !self.cancel_flag.swap(true, Ordering::SeqCst) {
             // Wake model and tool waits immediately, even without a new transcript.
             let mut wake = SteerEvent::dom_change("");
@@ -169,4 +176,16 @@ impl SteeringHub {
     pub fn cancel_handle(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.cancel_flag)
     }
+}
+
+#[test]
+fn stop_wakes_waiters_and_invalidates_older_speech() {
+    let hub = SteeringHub::new();
+    let mut rx = hub.subscribe();
+    let before = hub.cancel_epoch();
+    hub.request_cancel();
+    assert!(!rx.try_recv().unwrap().is_user_intent());
+    hub.reset_for_run();
+    assert!(!hub.is_cancelled());
+    assert_ne!(before, hub.cancel_epoch());
 }

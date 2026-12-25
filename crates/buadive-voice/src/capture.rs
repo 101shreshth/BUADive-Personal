@@ -424,6 +424,7 @@ fn run_continuous_listening(
     let mut pre_speech: VecDeque<Vec<f32>> = VecDeque::with_capacity(14);
     let session = crate::steerer::next_session();
     let mut sent_partial = String::new();
+    let mut speech_epoch = hub.cancel_epoch();
     let mut stream_active = false;
     let mut last_partial = String::new();
     let mut last_text_change = Instant::now();
@@ -480,6 +481,7 @@ fn run_continuous_listening(
                     stt.begin_stream()?;
                     stream_active = true;
                     sent_partial.clear();
+                    speech_epoch = hub.cancel_epoch();
                     steerer.reset();
                     last_partial.clear();
                     last_text_change = Instant::now();
@@ -520,6 +522,8 @@ fn run_continuous_listening(
                     if is_cancel_command(&last_partial) {
                         tracing::info!("Voice cancel keyword detected: {:?}", last_partial);
                         hub.request_cancel();
+                    } else if speech_epoch != hub.cancel_epoch() {
+                        // Discard the rest of an utterance interrupted by Stop.
                     } else if let SteerDecision::EmitPartial {
                         full,
                         delta,
@@ -568,8 +572,7 @@ fn run_continuous_listening(
                     }
                     if is_cancel_command(&chosen) {
                         hub.request_cancel();
-                    } else if !sent_partial.is_empty() && (hub.is_cancelled()
-                        || same_transcript(&chosen, &sent_partial)) {
+                    } else if speech_epoch != hub.cancel_epoch() || same_transcript(&chosen, &sent_partial) {
                         // Stop must also suppress a late confirmation after cancellation.
                     } else if let SteerDecision::Finalize {
                         full, word_count, ..
