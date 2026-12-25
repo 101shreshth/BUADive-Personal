@@ -436,8 +436,12 @@ fn capture_window_snapshot(
     element_cache.clear();
 
     if let Ok(arr) = all_elements {
-        let len = unsafe { arr.Length().unwrap_or(0) }.min(1800);
+        let len = unsafe { arr.Length().unwrap_or(0) }.min(2400);
         let mut idx = 1usize;
+        let mut item_count = 0usize;
+        let max_list_items = (max_nodes / 4).max(16);
+        let reserve_for_controls = (max_nodes / 4).min(24);
+        let general_cap = max_nodes.saturating_sub(reserve_for_controls);
 
         for i in 0..len {
             if nodes.len() >= max_nodes {
@@ -447,6 +451,38 @@ fn capture_window_snapshot(
                 continue;
             };
             if let Some((node, rect)) = extract_node(&elem, idx, &win_info.rect) {
+                let is_high_priority = node.has_focus
+                    || matches!(
+                        node.role.as_str(),
+                        "edit" | "combo" | "btn" | "chk" | "rad" | "slider" | "doc"
+                    );
+
+                // Once general slots are full, keep scanning ONLY for high-priority inputs/buttons
+                // so a long left sidebar (e.g. WhatsApp chat list) never crowds out "Type a message" or "Send"!
+                if nodes.len() >= general_cap && !is_high_priority {
+                    continue;
+                }
+
+                // Cap repetitive list/grid `item` rows so sidebars leave room for the active conversation/page
+                if node.role == "item" && !node.has_focus {
+                    if node.name.is_empty() || item_count >= max_list_items {
+                        continue;
+                    }
+                    // Deduplicate WhatsApp/Web stacked duplicate items sharing the same name within 28px
+                    let (cx, cy) = rect.center();
+                    let is_dup_item = nodes.iter().rev().take(6).any(|prev| {
+                        let (px, py) = prev.center();
+                        prev.role == "item"
+                            && (prev.name == node.name || prev.name.starts_with(&node.name))
+                            && (cx - px).abs() < 80
+                            && (cy - py).abs() < 32
+                    });
+                    if is_dup_item {
+                        continue;
+                    }
+                    item_count += 1;
+                }
+
                 // Skip redundant static `text` node that duplicates the exact name of an immediately preceding btn/link
                 if node.role == "text" && !node.name.is_empty() {
                     if let Some(prev) = nodes.last() {
