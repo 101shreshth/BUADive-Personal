@@ -461,6 +461,7 @@ impl CompanionState {
                         if let Some(d) = &s.deps {
                             d.voice.reload(s.cfg_snapshot.voice.clone());
                             s.voice_ui.last_error = None;
+                            s.voice_ui.backend_label = "Loading voice".into();
                         }
                     }
                     Err(e) => s.setup_error = Some(format!("{e:#}")),
@@ -620,7 +621,7 @@ fn welcome(s: &CompanionState, page: usize, k: &Kit) -> El {
     let heading = |title: &str| text(title.to_owned()).font(TextStyle::new(34., 600.).lh(46.)).color(text_primary());
     let note = |line: &str| text(line.to_owned()).font(TextStyle::new(14., 420.).lh(21.)).color(text_muted());
     let next = |label: &'static str, id: &'static str, page| Button::new(label)
-        .control_size(ControlSize::Large).variant(ButtonVariant::Contrast)
+        .control_size(ControlSize::Large).variant(if page == 2 && !s.voice_ui.ready { ButtonVariant::GhostMuted } else { ButtonVariant::Contrast })
         .on_press(move |s: &mut CompanionState| s.setup_page = Some(page)).build(k).key(id);
     match page {
         0 => {
@@ -638,7 +639,7 @@ fn welcome(s: &CompanionState, page: usize, k: &Kit) -> El {
         1 => {
             center = center.child(crate::art::light(470., 1.))
                 .child(heading("Give your computer a voice command."))
-                .child(note("Speech is transcribed on this PC. Your microphone stays off until you turn it on."))
+                .child(note("Speech is transcribed on this PC. Use the shortcut to toggle your microphone."))
                 .child(note("Commands and screen context go to your chosen model for planning."))
                 .child(el().h(12.))
                 .child(voice_setup(s, k))
@@ -1086,6 +1087,10 @@ fn voice_setup(s: &CompanionState, k: &Kit) -> El {
         return panel.child(field_label(&format!("Installing voice  ·  {p}%")))
             .child(row().w(280.).h(5.).radius(2.5).fill(bg_hover())
                 .child(el().w(2.8 * p as f32).h(5.).radius(2.5).fill(text_primary())));
+    }
+    if s.voice_ui.last_error.is_none() && (s.voice_ui.backend_label.starts_with("Initializing")
+        || s.voice_ui.backend_label == "Loading voice") {
+        return panel.child(field_label("Checking speech files…"));
     }
     if let Some(error) = &s.setup_error {
         panel = panel.child(text(error.clone()).w(440.).wrap().color(text_muted()));
@@ -1987,6 +1992,8 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
             let pulse_rt = pulse_deps.runtime.clone();
             pulse_rt.spawn(async move {
                 let mut was_active = false;
+                let mut was_running = false;
+                let mut voice_state = None;
                 loop {
                     tokio::time::sleep(Duration::from_millis(120)).await;
                     let running = pulse_deps.harness.status().running;
@@ -1996,19 +2003,23 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
                         .swap(false, Ordering::SeqCst);
 
                     if (running || listening) && !was_active { crate::notch::wake(); }
-                    if running || listening || was_active || open_req {
+                    let pulse_voice = pulse_deps.voice.ui_state();
+                    let next = (pulse_voice.ready, pulse_voice.last_error.clone());
+                    let voice_changed = voice_state.as_ref() != Some(&next);
+                    voice_state = Some(next);
+                    if running || listening || was_active || open_req || voice_changed {
                         let pulse_deps_status = pulse_deps.harness.status();
-                        let pulse_voice = pulse_deps.voice.ui_state();
                         pulse_handle.update(move |s, tx: &mut Tx| {
                             s.live_status = pulse_deps_status;
                             s.voice_ui = pulse_voice;
-                            if !running && was_active { s.sync_from_live(); }
+                            if !running && was_running { s.sync_from_live(); }
                             if open_req {
                                 tx.instant();
                             }
                         });
                     }
                     was_active = running || listening;
+                    was_running = running;
                 }
             });
         })
@@ -2023,7 +2034,7 @@ pub fn render_headless_snap(out_path: &str, tab: ActiveTab, screen: &str) -> any
     state.tab = tab;
     match screen {
         "welcome" => state.setup_page = Some(0),
-        "setup" => {state.setup_page = Some(1); state.voice_ui.ready = false;}
+        "setup" => {state.setup_page = Some(1); state.voice_ui.ready = false; state.voice_ui.listening = false;}
         "ready" => state.setup_page = Some(2),
         "home" => state.runs.clear(),
         "details" => state.details = true,
