@@ -274,6 +274,7 @@ fn run_gui(rt: tokio::runtime::Runtime) -> Result<()> {
 
     companion::run_rune_companion(deps);
 
+    notch::release_shortcut();
     voice.shutdown();
     rt.block_on(providers.shutdown_all());
     let result = updates::finish();

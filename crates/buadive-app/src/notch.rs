@@ -41,6 +41,16 @@ const IDLE_W: i32 = 248;
 const IDLE_H: i32 = 36;
 const EXP_W: i32 = 760;
 const EXP_H: i32 = 112;
+const RELEASE_HOTKEY: u32 = WM_APP + 20;
+
+pub fn release_shortcut() {
+    let raw = NOTCH_HWND.load(Ordering::Acquire);
+    if raw != 0 {
+        unsafe { windows::Win32::UI::WindowsAndMessaging::SendMessageW(
+            HWND(raw as *mut _), RELEASE_HOTKEY, WPARAM(0), LPARAM(0)); }
+    }
+}
+
 const REBIND: u32 = WM_APP + 19;
 static ACTIVE_KEY: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 const WAKE: u32 = WM_APP + 18;
@@ -233,6 +243,12 @@ unsafe extern "system" fn notch_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        RELEASE_HOTKEY => {
+            let old = ACTIVE_KEY.swap(0, Ordering::AcqRel);
+            if old != 0 { let _ = unsafe { UnregisterHotKey(hwnd, old) }; }
+            remove_tray_icon(hwnd);
+            LRESULT(0)
+        }
         REBIND => {
             let previous = ACTIVE_KEY.load(Ordering::Acquire);
             let new = if previous == HOTKEY_TOGGLE_ID { HOTKEY_TOGGLE_ID + 1 } else { HOTKEY_TOGGLE_ID };
