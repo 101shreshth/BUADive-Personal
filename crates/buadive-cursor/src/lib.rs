@@ -1,10 +1,14 @@
 pub mod apps;
+pub mod clipboard;
 pub mod cv_watch;
 pub mod input;
 pub mod overlay;
 pub mod screenshot;
 
 pub use apps::{AppCatalog, FileEntry, InstalledApp};
+pub use clipboard::{
+    clipboard_read, clipboard_write_image_rgba, clipboard_write_text, ClipboardContent,
+};
 pub use cv_watch::{
     capture_cv_frame, wait_for_visual_transition, CvTransitionReport, FrameDelta, LumaFrame,
 };
@@ -15,4 +19,7 @@ pub use input::{
     type_unicode_text, BatchCursorScope, WindowAction,
 };
 pub use overlay::{CursorAnimator, CursorState};
-pub use screenshot::{capture_screenshot, ScreenResolution, ScreenshotResult, ScreenshotScope};
+pub use screenshot::{
+    capture_screenshot, capture_snippet, ScreenResolution, ScreenshotResult, ScreenshotScope,
+    SnippetResult,
+};

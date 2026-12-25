@@ -1,8 +1,9 @@
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use base64::Engine;
-use image::{ImageBuffer, Rgb};
+use image::{ImageBuffer, Rgb, Rgba};
 use serde::{Deserialize, Serialize};
 use std::io::Cursor;
+use std::path::PathBuf;
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
@@ -102,6 +103,19 @@ impl ScreenResolution {
 pub enum ScreenshotScope {
     Screen,
     Window,
+    Region {
+        left: i32,
+        top: i32,
+        width: i32,
+        height: i32,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SnippetResult {
+    pub screenshot: ScreenshotResult,
+    pub copied_to_clipboard: bool,
+    pub saved_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -131,15 +145,8 @@ fn fit_dimensions(orig_w: u32, orig_h: u32, max_w: u32, max_h: u32) -> (u32, u32
     (out_w, out_h)
 }
 
-/// Ultra-fast pure-Rust GDI screenshot (96p / 144p / 240p / 360p / 480p / 720p JPEG).
-/// Downscales directly inside GDI `StretchBlt` into a tiny target-sized DIB before `GetDIBits`,
-/// avoiding 32 MB 4K CPU copies and cutting capture time from ~190ms down to ~12-30ms!
-pub fn capture_screenshot(
-    resolution: ScreenResolution,
-    scope: ScreenshotScope,
-    annotate_rects: &[(i32, i32, i32, i32)],
-) -> Result<ScreenshotResult> {
-    let (target_hwnd, left, top, width, height) = unsafe {
+fn resolve_scope_bounds(scope: ScreenshotScope) -> (Option<HWND>, i32, i32, i32, i32) {
+    unsafe {
         match scope {
             ScreenshotScope::Window => {
                 let fg = GetForegroundWindow();
@@ -182,8 +189,25 @@ pub fn capture_screenshot(
                     )
                 }
             }
+            ScreenshotScope::Region {
+                left,
+                top,
+                width,
+                height,
+            } => (None, left, top, width.max(1), height.max(1)),
         }
-    };
+    }
+}
+
+/// Ultra-fast pure-Rust GDI screenshot (96p / 144p / 240p / 360p / 480p / 720p JPEG).
+/// Downscales directly inside GDI `StretchBlt` into a tiny target-sized DIB before `GetDIBits`,
+/// avoiding 32 MB 4K CPU copies and cutting capture time from ~190ms down to ~12-30ms!
+pub fn capture_screenshot(
+    resolution: ScreenResolution,
+    scope: ScreenshotScope,
+    annotate_rects: &[(i32, i32, i32, i32)],
+) -> Result<ScreenshotResult> {
+    let (target_hwnd, left, top, width, height) = resolve_scope_bounds(scope);
 
     if width <= 0 || height <= 0 {
         return Err(anyhow!("invalid capture dimensions {}x{}", width, height));
@@ -256,6 +280,79 @@ pub fn capture_screenshot(
         orig_width: width,
         orig_height: height,
         size_bytes,
+    })
+}
+
+/// Captures a cropped region / window / screen snippet: returns a compact JPEG `ScreenshotResult`
+/// for the LLM AND optionally copies a crisp native-res (up to 1920x1080) RGBA image straight to
+/// the Windows clipboard and/or saves a PNG file to disk.
+pub fn capture_snippet(
+    resolution: ScreenResolution,
+    scope: ScreenshotScope,
+    copy_to_clipboard: bool,
+    save_path: Option<&str>,
+) -> Result<SnippetResult> {
+    let screenshot = capture_screenshot(resolution, scope, &[])?;
+    let mut copied_to_clipboard = false;
+    let mut saved_path: Option<String> = None;
+
+    if copy_to_clipboard || save_path.is_some() {
+        let (target_hwnd, left, top, width, height) = resolve_scope_bounds(scope);
+        let (hi_w, hi_h) = fit_dimensions(width as u32, height as u32, 1920, 1080);
+        let bgra = capture_scaled_bgra(
+            target_hwnd,
+            left,
+            top,
+            width,
+            height,
+            hi_w as i32,
+            hi_h as i32,
+        )?;
+        let mut rgba = vec![0u8; (hi_w * hi_h * 4) as usize];
+        for (src, dst) in bgra.chunks_exact(4).zip(rgba.chunks_exact_mut(4)) {
+            dst[0] = src[2];
+            dst[1] = src[1];
+            dst[2] = src[0];
+            dst[3] = 255;
+        }
+
+        if let Some(raw_path) = save_path.map(str::trim).filter(|s| !s.is_empty()) {
+            let path: PathBuf = if raw_path.eq_ignore_ascii_case("auto") {
+                let base = std::env::var("APPDATA")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|_| std::env::temp_dir());
+                let dir = base.join("BUADive-Computer").join("snippets");
+                let _ = std::fs::create_dir_all(&dir);
+                let ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0);
+                dir.join(format!("snippet-{ts}.png"))
+            } else {
+                let p = PathBuf::from(raw_path);
+                if let Some(parent) = p.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                p
+            };
+            let img: ImageBuffer<Rgba<u8>, Vec<u8>> =
+                ImageBuffer::from_raw(hi_w, hi_h, rgba.clone())
+                    .ok_or_else(|| anyhow!("failed to build snippet PNG buffer"))?;
+            img.save(&path)
+                .with_context(|| format!("failed to save snippet PNG to {}", path.display()))?;
+            saved_path = Some(path.to_string_lossy().to_string());
+        }
+
+        if copy_to_clipboard {
+            crate::clipboard::clipboard_write_image_rgba(hi_w as usize, hi_h as usize, rgba)?;
+            copied_to_clipboard = true;
+        }
+    }
+
+    Ok(SnippetResult {
+        screenshot,
+        copied_to_clipboard,
+        saved_path,
     })
 }
 
