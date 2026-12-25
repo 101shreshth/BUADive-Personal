@@ -212,6 +212,25 @@ pub(crate) fn has_actionable_content(words: &[String]) -> bool {
                     | "for"
                     | "with"
                     | "without"
+                    | "put"
+                    | "go"
+                    | "get"
+                    | "make"
+                    | "take"
+                    | "one"
+                    | "no"
+                    | "now"
+                    | "let"
+                    | "me"
+                    | "us"
+                    | "we"
+                    | "do"
+                    | "does"
+                    | "did"
+                    | "some"
+                    | "then"
+                    | "its"
+                    | "im"
             )
     })
 }
@@ -225,6 +244,9 @@ mod tests {
         let mut s = IncrementalWordSteerer::new(3);
         assert_eq!(s.on_partial("Uh, can you", false), SteerDecision::None);
         assert_eq!(s.on_partial("And you know", false), SteerDecision::None);
+        assert_eq!(s.on_partial("And put this ", false), SteerDecision::None);
+        assert_eq!(s.on_partial("Can you go ", false), SteerDecision::None);
+        assert_eq!(s.on_partial("No one or ", false), SteerDecision::None);
         // Subword "Do" is held until the next word starts ("Docs and")!
         assert_eq!(s.on_partial("Open Google Do", false), SteerDecision::None);
         let d = s.on_partial("Uh, can you open YouTube and", false);
@@ -233,6 +255,19 @@ mod tests {
             SteerDecision::EmitPartial {
                 is_initial: true,
                 word_count: 5,
+                ..
+            }
+        ));
+
+        // Drawing command fires immediately once real shape word appears!
+        let mut s2 = IncrementalWordSteerer::new(3);
+        assert_eq!(s2.on_partial("And put this ", false), SteerDecision::None);
+        let d2 = s2.on_partial("And put this inside a circle ", false);
+        assert!(matches!(
+            d2,
+            SteerDecision::EmitPartial {
+                is_initial: true,
+                word_count: 6,
                 ..
             }
         ));
