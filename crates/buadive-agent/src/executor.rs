@@ -558,7 +558,13 @@ impl ToolExecutor {
             let mut fresh = self.uia.snapshot_foreground(90).await.ok();
             // Browser navigation and sorting can briefly expose the old results.
             // Recheck locally instead of paying for another model turn just to wait.
+            let is_new_google_doc = tool == "open_url"
+                && args
+                    .get("url")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|u| u.contains("docs.new") || u.contains("sheets.new") || u.contains("slides.new"));
             let budget = match tool {
+                "open_url" if is_new_google_doc => 3200,
                 "open_url" | "open_app" | "open_path" => 1400,
                 "click" | "select" => 650,
                 _ => refresh_budget,
@@ -567,7 +573,16 @@ impl ToolExecutor {
                 let Some(now) = fresh.as_ref() else { break; };
                 let still_self = matches!(tool, "open_url" | "open_app" | "open_path")
                     && now.window.process_name.eq_ignore_ascii_case("buadive.exe");
-                let pending = if still_self {
+                let doc_still_loading = is_new_google_doc
+                    && !now.nodes.iter().any(|n| {
+                        n.role == "doc"
+                            && n.value.as_deref().is_some_and(|v| {
+                                v.contains("docs.google.com/document/d/")
+                                    || v.contains("docs.google.com/spreadsheets/d/")
+                                    || v.contains("docs.google.com/presentation/d/")
+                            })
+                    });
+                let pending = if still_self || doc_still_loading {
                     true
                 } else if let Some(prev) = last_snap {
                     match tool {

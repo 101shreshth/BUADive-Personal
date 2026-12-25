@@ -40,6 +40,7 @@ RULES:
 - Prefer UIA element IDs (e1, e2, ...) or exact names from the latest UIA DOM snapshot.
 - INSTANT ACTION TIPS:
   - In Calculator, Notepad, or search boxes, prefer a single `type_text` (e.g. `{"text":"12+34","press_enter":true}`).
+  - In Google Docs: open `https://docs.new` for a new blank document. To type into the page, click the document canvas below the toolbar (center of `doc` element or `y = doc_top + 420`, NOT the Styles dropdown), press `hotkey` `ctrl+alt+1` for Heading 1 (`ctrl+alt+2` for Heading 2, `ctrl+alt+0` for Normal), then `type_text` — batch those in ONE turn!
   - On X/Twitter posts, click the `Like`/`Repost`/`Bookmark` UIA button directly (or press hotkey `l` to like); on YouTube, press `k`/`space` to pause/play or `f` for fullscreen.
 - NEVER take a screenshot if the target button/link is ALREADY visible in the UIA DOM or solvable via a direct hotkey/URL!
 - Do NOT waste turns inspecting when the current DOM already shows the target or the task is already verified complete.

@@ -211,13 +211,25 @@ impl AgentHarness {
             if last_action_report.is_empty() && pinned_hwnd.is_none() {
                 let prefix = pending_launch.filter(|(first, _)| input.extends(first));
                 let has_more = prefix.is_some();
-                let direct = prefix.map(|(_, action)| action).or_else(|| crate::local::early_launch(&input)).or_else(|| {
-                    crate::local::playback(&input.text, last_snap.as_ref()?)
-                });
-                if let Some((tool, args)) = direct {
+                let direct = prefix
+                    .map(|(_, action)| action)
+                    .or_else(|| crate::local::early_launch(&input))
+                    .or_else(|| {
+                        crate::local::playback(&input.text, last_snap.as_ref()?).map(|(tool, args)| {
+                            crate::local::LocalLaunch {
+                                tool,
+                                args,
+                                has_trailing_clause: false,
+                            }
+                        })
+                    });
+                if let Some(launch) = direct {
+                    let tool = launch.tool;
+                    let args = launch.args;
+                    let has_trailing = has_more || launch.has_trailing_clause;
                     self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::ToolCall,
                         format!("Local · {tool}"), "").with_tool(tool, args.clone()));
-                    match self.executor.execute_observed(tool, &args, last_snap.as_ref(), &cfg, tool == "click").await {
+                    match self.executor.execute_observed(tool, &args, last_snap.as_ref(), &cfg, tool == "click" || has_trailing).await {
                         Ok(action) => {
                             self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::ToolResult,
                                 &action.summary, &action.output).with_duration(action.duration_ms));
@@ -227,7 +239,7 @@ impl AgentHarness {
                                 final_summary = "Cancelled by user.".into();
                                 break;
                             }
-                            let mut redirected = has_more;
+                            let mut redirected = has_trailing;
                             while let Ok(ev) = steer_rx.try_recv() {
                                 if ev.is_user_intent() {
                                     self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes);
