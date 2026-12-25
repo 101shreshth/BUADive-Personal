@@ -285,12 +285,26 @@ impl ToolExecutor {
                         if clear && node.role == "edit" && !press_enter {
                             value_set = self.uia.set_value(&node.id, text).await?.used_pattern;
                         }
-                        if !value_set { self.uia.focus(&node.id).await?; }
+                        if !value_set {
+                            if window != 0 {
+                                let _ = focus_window_by_hwnd(window);
+                            }
+                            let _ = self.uia.focus(&node.id).await;
+                            // Also dispatch an independent (zero-physical-mouse) click so Chromium/WhatsApp
+                            // Lexical contenteditable boxes activate their caret cleanly!
+                            let _ = mouse_click(window, cx, cy, false, false);
+                            tokio::time::sleep(Duration::from_millis(25)).await;
+                        }
                     }
                 } else if id.is_some() || name.is_some() {
                     return Err(anyhow!("Typing target missing from the observed window"));
-                } else if let Some(ref animator) = self.cursor {
-                    animator.set_label(&summary);
+                } else {
+                    if window != 0 {
+                        let _ = focus_window_by_hwnd(window);
+                    }
+                    if let Some(ref animator) = self.cursor {
+                        animator.set_label(&summary);
+                    }
                 }
 
                 if aborted_by_user {
@@ -395,6 +409,9 @@ impl ToolExecutor {
                 summary = format!("Pressing {}", keys);
                 if let Some(ref c) = self.cursor {
                     c.set_label(&summary);
+                }
+                if window != 0 {
+                    let _ = focus_window_by_hwnd(window);
                 }
                 send_hotkey(keys)?;
                 output = format!("Sent hotkey '{}'", keys);
