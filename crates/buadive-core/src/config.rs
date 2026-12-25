@@ -204,6 +204,11 @@ impl Default for VoiceConfig {
     fn default() -> Self {
         let local_app_data = std::env::var("LOCALAPPDATA")
             .unwrap_or_else(|_| r"C:\Users\alish\AppData\Local".to_string());
+        let pack = PathBuf::from(&local_app_data).join(r"BUADive-Computer\voice-0.6");
+        let model = pack.join("nemotron-3.5-asr-streaming-0.6b-Q5_K_M.gguf");
+        let vad = pack.join("silero_vad.onnx");
+        let dll = pack.join("transcribe.dll");
+        let installed = dll.is_file() && model.is_file() && vad.is_file() && pack.join("onnxruntime.dll").is_file();
         let candidates = [
             r"C:\AppsNew\LocalJarvis\.venv\Lib\site-packages\transcribe_cpp_native\_native\transcribe.dll".to_string(),
             r"C:\AppsNew\LocalJarvis\.runtime\verify\Lib\site-packages\transcribe_cpp_native\_native\transcribe.dll".to_string(),
@@ -218,10 +223,10 @@ impl Default for VoiceConfig {
             enabled: true,
             always_listening: false,
             input_device: None,
-            transcribe_dll_path,
-            stt_model_path: r"C:\AppsNew\LocalJarvis\models\nemotron-3.5-asr-streaming-0.6b-Q5_K_M.gguf"
-                .to_string(),
-            vad_model_path: r"C:\AppsNew\LocalJarvis\models\silero_vad.onnx".to_string(),
+            transcribe_dll_path: if installed { dll.to_string_lossy().into_owned() } else { transcribe_dll_path },
+            stt_model_path: if installed { model.to_string_lossy().into_owned() } else { r"C:\AppsNew\LocalJarvis\models\nemotron-3.5-asr-streaming-0.6b-Q5_K_M.gguf"
+                .to_string() },
+            vad_model_path: if installed { vad.to_string_lossy().into_owned() } else { r"C:\AppsNew\LocalJarvis\models\silero_vad.onnx".to_string() },
             steer_word_stride: 3,
             vad_silence_ms: 512,
             n_threads: 4,
