@@ -216,7 +216,7 @@ dependencies = [
 
 [[package]]
 name = "buadive-agent"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "buadive-core",
@@ -236,7 +236,7 @@ dependencies = [
 
 [[package]]
 name = "buadive-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "arboard",
@@ -255,6 +255,7 @@ dependencies = [
  "rune",
  "rune-kit",
  "rune-theme-opencode",
+ "semver",
  "serde",
  "serde_json",
  "sha2",
@@ -269,7 +270,7 @@ dependencies = [
 
 [[package]]
 name = "buadive-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -284,7 +285,7 @@ dependencies = [
 
 [[package]]
 name = "buadive-cursor"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -302,7 +303,7 @@ dependencies = [
 
 [[package]]
 name = "buadive-providers"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -319,7 +320,7 @@ dependencies = [
 
 [[package]]
 name = "buadive-uia"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "buadive-core",
@@ -335,7 +336,7 @@ dependencies = [
 
 [[package]]
 name = "buadive-voice"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "buadive-core",
@@ -2846,6 +2847,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
+name = "semver"
+version = "1.0.28"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
+
+[[package]]
 name = "serde"
 version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3226,9 +3233,9 @@ dependencies = [
 
 [[package]]
 name = "toml_edit"
-version = "0.25.22+spec-1.1.0"
+version = "0.25.11+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6b9e2f174230a9e221833335599d494f42b5888d57ba05bad4ea1eea52708a79"
+checksum = "0b59c4d22ed448339746c59b905d24568fcbb3ab65a500494f7b8c3e97739f2b"
 dependencies = [
  "indexmap",
  "toml_datetime",
