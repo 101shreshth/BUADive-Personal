@@ -426,6 +426,7 @@ fn run_continuous_listening(
     let mut last_partial = String::new();
     let mut speech_frames = 0usize;
     let mut quiet_frames = 0usize;
+    let mut speech_gain = 1.0f32;
     let mut exit_reason = ListenExit::Muted;
     let silence_limit = vad.silence_limit_frames();
 
@@ -489,6 +490,7 @@ fn run_continuous_listening(
                         while let Some(f) = pre_speech.pop_front() {
                             lead.extend_from_slice(&f);
                         }
+                        apply_soft_gain(&mut lead, speech_gain);
                         let _ = stt.feed(&lead);
                     }
                 } else {
@@ -503,11 +505,19 @@ fn run_continuous_listening(
             speech_frames += 1;
             if voiced {
                 quiet_frames = 0;
+                // Gentle speech-only auto-gain: lifts quiet analog/webcam mics toward ~0.12 RMS (-18 dBFS)
+                // without amplifying silence or clipping loud speech.
+                if rms > 0.004 {
+                    let target_gain = (0.12 / rms).clamp(1.0, 4.5);
+                    speech_gain = speech_gain * 0.82 + target_gain * 0.18;
+                }
             } else {
                 quiet_frames += 1;
             }
 
-            if let Ok(text) = stt.feed(&frame) {
+            let mut conditioned = frame;
+            apply_soft_gain(&mut conditioned, speech_gain);
+            if let Ok(text) = stt.feed(&conditioned) {
                 let trimmed = text.trim();
                 if !trimmed.is_empty() && trimmed != last_partial {
                     last_partial = trimmed.to_string();
@@ -610,21 +620,28 @@ fn confirmation_and_stray_speech_do_not_redirect_a_command() {
     assert!(same_transcript("Like this video.", "like this video"));
     assert!(!same_transcript("play this video", "pause this video"));
     assert!(is_filler_noise("I."));
+    assert!(is_filler_noise("Uh, can you"));
+    assert!(is_filler_noise("And you know"));
     assert!(!is_filler_noise("Pause."));
+    assert!(!is_filler_noise("Open Google Docs"));
+}
+
+fn apply_soft_gain(samples: &mut [f32], gain: f32) {
+    if (gain - 1.0).abs() < 0.02 {
+        return;
+    }
+    for s in samples.iter_mut() {
+        let boosted = *s * gain;
+        *s = if boosted.abs() > 0.85 {
+            boosted.tanh()
+        } else {
+            boosted
+        };
+    }
 }
 
 fn is_filler_noise(text: &str) -> bool {
-    let clean: String = text
-        .chars()
-        .filter(|c| c.is_alphanumeric() || c.is_whitespace())
-        .collect::<String>()
-        .trim()
-        .to_ascii_lowercase();
-    clean.is_empty()
-        || matches!(
-            clean.as_str(),
-            "i" | "a" | "uh" | "um" | "erm" | "ah" | "hmm" | "hm" | "mm" | "oh" | "huh"
-        )
+    !crate::steerer::has_actionable_text(text)
 }
 
 /// Live diagnostic probe for `buadive test-mic`: opens default WASAPI input, records `duration_ms`,

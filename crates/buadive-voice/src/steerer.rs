@@ -66,8 +66,11 @@ impl IncrementalWordSteerer {
         }
         let all_words: Vec<String> = trimmed.split_whitespace().map(|s| s.to_string()).collect();
 
-        // For live typing, exclude the currently-being-typed last token unless followed by whitespace
-        let complete_words: &[String] = if require_word_boundary && !raw_text.ends_with(char::is_whitespace) {
+        // Exclude the trailing potentially-incomplete token when typing without trailing space
+        // OR when streaming subword ASR partials (e.g. "Open Google Do" -> wait until "Docs" completes!).
+        let hold_trailing = !raw_text.ends_with(char::is_whitespace)
+            && !raw_text.ends_with(['.', '!', '?', ',']);
+        let complete_words: &[String] = if hold_trailing {
             if all_words.len() <= 1 {
                 return SteerDecision::None;
             }
@@ -147,7 +150,12 @@ impl IncrementalWordSteerer {
     }
 }
 
-fn has_actionable_content(words: &[String]) -> bool {
+pub fn has_actionable_text(raw: &str) -> bool {
+    let words: Vec<String> = raw.split_whitespace().map(|s| s.to_string()).collect();
+    has_actionable_content(&words)
+}
+
+pub(crate) fn has_actionable_content(words: &[String]) -> bool {
     words.iter().any(|w| {
         let clean: String = w
             .chars()
@@ -196,7 +204,9 @@ mod tests {
         let mut s = IncrementalWordSteerer::new(3);
         assert_eq!(s.on_partial("Uh, can you", false), SteerDecision::None);
         assert_eq!(s.on_partial("And you know", false), SteerDecision::None);
-        let d = s.on_partial("Uh, can you open YouTube", false);
+        // Subword "Do" is held until the next word starts ("Docs and")!
+        assert_eq!(s.on_partial("Open Google Do", false), SteerDecision::None);
+        let d = s.on_partial("Uh, can you open YouTube and", false);
         assert!(matches!(
             d,
             SteerDecision::EmitPartial {
@@ -226,8 +236,10 @@ mod tests {
         let mut s = IncrementalWordSteerer::new(3);
         assert_eq!(s.on_partial("open", false), SteerDecision::None);
         assert_eq!(s.on_partial("open youtube", false), SteerDecision::None);
+        // Without trailing word/punctuation, "and" may still be a subword stem -> waits for next token
+        assert_eq!(s.on_partial("open youtube and", false), SteerDecision::None);
 
-        let d1 = s.on_partial("open youtube and", false);
+        let d1 = s.on_partial("open youtube and go", false);
         assert_eq!(
             d1,
             SteerDecision::EmitPartial {
@@ -238,10 +250,10 @@ mod tests {
             }
         );
 
-        assert_eq!(s.on_partial("open youtube and go", false), SteerDecision::None);
         assert_eq!(s.on_partial("open youtube and go to", false), SteerDecision::None);
+        assert_eq!(s.on_partial("open youtube and go to mrbeast", false), SteerDecision::None);
 
-        let d2 = s.on_partial("open youtube and go to mrbeast", false);
+        let d2 = s.on_partial("open youtube and go to mrbeast videos", false);
         assert_eq!(
             d2,
             SteerDecision::EmitPartial {

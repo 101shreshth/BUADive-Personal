@@ -228,7 +228,7 @@ impl Default for VoiceConfig {
                 .to_string() },
             vad_model_path: if installed { vad.to_string_lossy().into_owned() } else { r"C:\AppsNew\LocalJarvis\models\silero_vad.onnx".to_string() },
             steer_word_stride: 3,
-            vad_silence_ms: 720,
+            vad_silence_ms: 780,
             n_threads: 4,
             use_vulkan: false,
         }
@@ -291,6 +291,10 @@ impl AppConfig {
         if let Ok(raw) = std::fs::read_to_string(&path) {
             if let Ok(mut cfg) = serde_json::from_str::<Self>(&raw) {
                 cfg.normalize_model_variant();
+                // Upgrade legacy 512ms VAD silence (which chopped natural sentences mid-clause)
+                if cfg.voice.vad_silence_ms <= 512 {
+                    cfg.voice.vad_silence_ms = 780;
+                }
                 return cfg;
             }
         }

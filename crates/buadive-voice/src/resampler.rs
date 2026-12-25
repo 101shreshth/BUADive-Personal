@@ -12,6 +12,14 @@ pub struct Resampler16k {
     buf: Vec<f32>,
     half_taps: usize,
     cutoff_ratio: f64,
+    /// Sticky mono-in-stereo channel lock (determined once after 200ms of audio, never flipping per callback!)
+    locked_channel: Option<Option<usize>>,
+    calib_frames: usize,
+    calib_e0: f64,
+    calib_e1: f64,
+    /// 1-pole 80 Hz DC-blocking high-pass filter state on the 16 kHz output
+    hp_prev_x: f32,
+    hp_prev_y: f32,
 }
 
 impl Resampler16k {
@@ -34,7 +42,22 @@ impl Resampler16k {
             buf: vec![0.0f32; half_taps * 2],
             half_taps,
             cutoff_ratio,
+            locked_channel: if channels == 1 { Some(Some(0)) } else { None },
+            calib_frames: 0,
+            calib_e0: 0.0,
+            calib_e1: 0.0,
+            hp_prev_x: 0.0,
+            hp_prev_y: 0.0,
         }
+    }
+
+    #[inline]
+    fn highpass_16k(&mut self, x: f32) -> f32 {
+        // 1-pole DC blocker / ~80 Hz high-pass at 16 kHz (R = 0.969) removes analog mic DC bias & 50/60 Hz hum
+        let y = 0.969 * (self.hp_prev_y + x - self.hp_prev_x);
+        self.hp_prev_x = x;
+        self.hp_prev_y = if y.is_finite() { y } else { 0.0 };
+        self.hp_prev_y.clamp(-1.0, 1.0)
     }
 
     pub fn push_interleaved(&mut self, interleaved: &[f32]) -> Vec<f32> {
@@ -47,36 +70,47 @@ impl Resampler16k {
         if self.src_rate == 16000 && self.channels == 1 {
             return interleaved
                 .iter()
-                .map(|&s| if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 })
+                .map(|&s| {
+                    let clean = if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 };
+                    self.highpass_16k(clean)
+                })
                 .collect();
         }
 
-        // Convert interleaved multi-channel to clean mono without phase-cancellation halving:
-        // average all channels if stereo both have signal, or pick channel 0 (matching sounddevice pcm[:, 0]).
+        // Convert interleaved multi-channel to clean mono with ZERO per-callback channel flipping.
         self.buf.reserve(frames);
         if self.channels == 1 {
             for &s in interleaved {
                 self.buf.push(if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 });
             }
         } else {
-            // Compute channel 0 vs channel 1 energy for this callback to avoid -6dB loss on mono-in-stereo mics
-            let mut e0 = 0.0f32;
-            let mut e1 = 0.0f32;
-            for i in 0..frames {
-                let s0 = interleaved[i * self.channels];
-                let s1 = interleaved[i * self.channels + 1];
-                e0 += s0 * s0;
-                e1 += s1 * s1;
+            if self.locked_channel.is_none() {
+                for i in 0..frames {
+                    let s0 = interleaved[i * self.channels] as f64;
+                    let s1 = interleaved[i * self.channels + 1] as f64;
+                    if s0.is_finite() {
+                        self.calib_e0 += s0 * s0;
+                    }
+                    if s1.is_finite() {
+                        self.calib_e1 += s1 * s1;
+                    }
+                }
+                self.calib_frames += frames;
+                // Lock channel mode once after ~200ms of audio so we never inject 100 Hz switching clicks
+                if self.calib_frames >= (self.src_rate as usize / 5).max(1600) {
+                    let chosen = if self.calib_e1 > 1e-9 && self.calib_e0 < self.calib_e1 * 1e-4 {
+                        Some(1)
+                    } else if self.calib_e0 > 1e-9 && self.calib_e1 < self.calib_e0 * 1e-4 {
+                        Some(0)
+                    } else {
+                        None
+                    };
+                    self.locked_channel = Some(chosen);
+                }
             }
-            let pick_ch = if e1 > e0 * 4.0 {
-                Some(1)
-            } else if e0 > e1 * 4.0 {
-                Some(0)
-            } else {
-                None
-            };
+            let mode = self.locked_channel.unwrap_or(None);
             for i in 0..frames {
-                let v = match pick_ch {
+                let v = match mode {
                     Some(c) => interleaved[i * self.channels + c],
                     None => {
                         let mut sum = 0.0f32;
@@ -92,9 +126,9 @@ impl Resampler16k {
 
         if self.src_rate == 16000 {
             let start = self.half_taps * 2;
-            let out = self.buf[start..].to_vec();
+            let raw = self.buf[start..].to_vec();
             self.buf.truncate(start);
-            return out;
+            return raw.into_iter().map(|s| self.highpass_16k(s)).collect();
         }
 
         let mut out = Vec::with_capacity(((frames as f64) / self.step).ceil() as usize + 2);
@@ -130,7 +164,7 @@ impl Resampler16k {
             } else {
                 0.0
             };
-            out.push(sample.clamp(-1.0, 1.0));
+            out.push(self.highpass_16k(sample.clamp(-1.0, 1.0)));
             self.phase += self.step;
         }
 
