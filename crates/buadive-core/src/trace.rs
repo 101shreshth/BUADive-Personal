@@ -226,16 +226,33 @@ impl TraceStore {
     }
 
     pub fn finish_run(&self, run_id: &str, success: bool, summary: impl Into<String>) {
-        let mut guard = self.inner.write();
-        if let Some(run) = guard.iter_mut().rev().find(|r| r.run_id == run_id) {
-            let now = Utc::now();
-            run.finished_at = Some(now);
-            let start = run.events.iter().rev().find(|e| e.kind == TraceEventKind::RunStarted)
-                .map_or(run.started_at, |e| e.timestamp);
-            run.total_ms = Some(run.total_ms.unwrap_or(0) + (now - start).num_milliseconds().max(0) as u64);
-            run.success = Some(success);
-            run.summary = Some(summary.into());
+        let exported = {
+            let mut guard = self.inner.write();
+            if let Some(run) = guard.iter_mut().rev().find(|r| r.run_id == run_id) {
+                let now = Utc::now();
+                run.finished_at = Some(now);
+                let start = run.events.iter().rev().find(|e| e.kind == TraceEventKind::RunStarted)
+                    .map_or(run.started_at, |e| e.timestamp);
+                run.total_ms = Some(run.total_ms.unwrap_or(0) + (now - start).num_milliseconds().max(0) as u64);
+                run.success = Some(success);
+                run.summary = Some(summary.into());
+                Some(run.to_markdown())
+            } else {
+                None
+            }
+        };
+        #[cfg(not(test))]
+        if let Some(md) = exported {
+            let log_dir = crate::AppConfig::config_path()
+                .parent()
+                .map(|p| p.join("logs"))
+                .unwrap_or_else(|| std::env::temp_dir().join("buadive-logs"));
+            if std::fs::create_dir_all(&log_dir).is_ok() {
+                let _ = std::fs::write(log_dir.join("latest-trace.md"), md);
+            }
         }
+        #[cfg(test)]
+        let _ = exported;
     }
 
     pub fn runs(&self) -> Vec<RunTrace> {
