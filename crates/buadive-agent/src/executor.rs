@@ -43,7 +43,8 @@ impl ToolExecutor {
         let started = Instant::now();
         let mut attached_image: Option<ChatImage> = None;
         let mut need_dom_refresh = false;
-        let mut settle_ms: u64 = 60;
+        let mut settle_ms: u64 = 24;
+        let mut refresh_budget = 0;
         let mut aborted_by_user = false;
         let summary: String;
         let output: String;
@@ -61,7 +62,7 @@ impl ToolExecutor {
                 }
                 output = AppCatalog::open_url(url)?;
                 need_dom_refresh = true;
-                settle_ms = 900;
+                settle_ms = 85;
             }
 
             "open_app" => {
@@ -76,7 +77,7 @@ impl ToolExecutor {
                 }
                 output = self.apps.launch_app(app, extra_args)?;
                 need_dom_refresh = true;
-                settle_ms = 650;
+                settle_ms = 85;
             }
 
             "list_apps" => {
@@ -99,7 +100,7 @@ impl ToolExecutor {
                 summary = format!("Opening {}", short_label(path, 22));
                 output = AppCatalog::open_path(path)?;
                 need_dom_refresh = true;
-                settle_ms = 450;
+                settle_ms = 85;
             }
 
             "list_files" => {
@@ -178,7 +179,7 @@ impl ToolExecutor {
                 summary = format!("{} \"{}\"", action_str, short_label(&target.title, 20));
                 output = format!("Window action '{}' applied to \"{}\"", action_str, target.title);
                 need_dom_refresh = true;
-                settle_ms = 180;
+                settle_ms = 24;
             }
 
             "click" => {
@@ -249,7 +250,7 @@ impl ToolExecutor {
                     ));
                 }
                 need_dom_refresh = !aborted_by_user;
-                settle_ms = 140;
+                settle_ms = 24;
             }
 
             "type_text" => {
@@ -285,16 +286,13 @@ impl ToolExecutor {
                     output = "Aborted by user override.".into();
                 } else {
                     if clear {
-                        let _ = send_hotkey("ctrl+a");
-                        tokio::time::sleep(Duration::from_millis(25)).await;
-                        let _ = send_hotkey("backspace");
-                        tokio::time::sleep(Duration::from_millis(25)).await;
+                        send_hotkey("ctrl+a")?;
+                        if text.is_empty() { send_hotkey("backspace")?; }
                     }
                     if !text.is_empty() {
                         type_unicode_text(text)?;
                     }
                     if press_enter {
-                        tokio::time::sleep(Duration::from_millis(30)).await;
                         send_hotkey("enter")?;
                     }
                     output = format!(
@@ -304,7 +302,7 @@ impl ToolExecutor {
                     );
                 }
                 need_dom_refresh = !aborted_by_user;
-                settle_ms = if press_enter { 260 } else { 110 };
+                settle_ms = if press_enter { 50 } else { 16 };
             }
 
             "toggle" => {
@@ -335,7 +333,7 @@ impl ToolExecutor {
                     }
                 }
                 need_dom_refresh = !aborted_by_user;
-                settle_ms = 120;
+                settle_ms = 24;
             }
 
             "select" => {
@@ -354,7 +352,7 @@ impl ToolExecutor {
                     }
                 }
                 need_dom_refresh = true;
-                settle_ms = 120;
+                settle_ms = 24;
             }
 
             "expand" => {
@@ -374,7 +372,7 @@ impl ToolExecutor {
                     }
                 }
                 need_dom_refresh = true;
-                settle_ms = 150;
+                settle_ms = 24;
             }
 
             "hotkey" => {
@@ -390,7 +388,7 @@ impl ToolExecutor {
                 send_hotkey(keys)?;
                 output = format!("Sent hotkey '{}'", keys);
                 need_dom_refresh = true;
-                settle_ms = 140;
+                settle_ms = 24;
             }
 
             "scroll" => {
@@ -420,7 +418,7 @@ impl ToolExecutor {
                     output = format!("Sent scroll {} x{}", dir, amount);
                 }
                 need_dom_refresh = true;
-                settle_ms = 140;
+                settle_ms = 24;
             }
 
             "drag" => {
@@ -432,7 +430,7 @@ impl ToolExecutor {
                 mouse_drag(window, fx, fy, tx, ty)?;
                 output = summary.clone();
                 need_dom_refresh = true;
-                settle_ms = 150;
+                settle_ms = 24;
             }
 
             "wait" => {
@@ -440,13 +438,13 @@ impl ToolExecutor {
                     .get("ms")
                     .and_then(|v| v.as_u64())
                     .or_else(|| args.get("seconds").and_then(|v| v.as_u64()).map(|s| s * 1000))
-                    .unwrap_or(500)
-                    .clamp(100, 4000);
-                summary = format!("Waiting {}ms", ms);
-                tokio::time::sleep(Duration::from_millis(ms)).await;
-                output = format!("Waited {}ms", ms);
+                    .unwrap_or(250)
+                    .clamp(16, 1500);
+                summary = "Checking for changes".into();
                 need_dom_refresh = true;
-                settle_ms = 0;
+                settle_ms = ms.min(60);
+                output = format!("Checked UI readiness (budget {ms}ms)");
+                refresh_budget = ms;
             }
 
             "inspect" => {
@@ -529,7 +527,32 @@ impl ToolExecutor {
             if settle_ms > 0 {
                 tokio::time::sleep(Duration::from_millis(settle_ms)).await;
             }
-            self.uia.snapshot_foreground(90).await.ok()
+            let mut fresh = self.uia.snapshot_foreground(90).await.ok();
+            // Browser navigation and sorting can briefly expose the old results.
+            // Recheck locally instead of paying for another model turn just to wait.
+            let budget = match tool {
+                "open_url" | "open_app" | "open_path" => 850,
+                "click" | "select" => 650,
+                _ => refresh_budget,
+            };
+            while started.elapsed() < Duration::from_millis(budget) {
+                let (Some(prev), Some(now)) = (last_snap, fresh.as_ref()) else { break; };
+                let pending = match tool {
+                    "wait" => now.diff_from(prev).is_none(),
+                    "open_url" | "open_app" | "open_path" =>
+                        now.diff_from(prev).is_none() || channel_loading(now),
+                    "click" | "select" => {
+                        let target = prev.find_node(args["id"].as_str(), args["name"].as_str());
+                        target.is_some_and(|n| n.role == "tab" && matches!(n.name.as_str(), "Oldest" | "Latest" | "Popular"))
+                            && is_channel(prev) && first_video(prev) == first_video(now)
+                    }
+                    _ => false,
+                };
+                if !pending { break; }
+                tokio::time::sleep(Duration::from_millis(48)).await;
+                fresh = self.uia.snapshot_foreground(90).await.ok();
+            }
+            fresh
         } else {
             None
         };
@@ -557,4 +580,18 @@ fn short_label(s: &str, max_chars: usize) -> String {
     } else {
         format!("{}…", t.chars().take(max_chars.saturating_sub(1)).collect::<String>())
     }
+}
+
+fn is_channel(snap: &UiSnapshot) -> bool {
+    snap.nodes.iter().any(|n| n.role == "doc" && n.value.as_deref().is_some_and(|url|
+        url.starts_with("https://www.youtube.com/@") && url.contains("/videos")))
+}
+
+fn first_video(snap: &UiSnapshot) -> Option<&str> {
+    snap.nodes.iter().find(|n| n.role == "link" && n.value.as_deref().is_some_and(|v|
+        v.starts_with("https://www.youtube.com/watch?"))).map(|n| n.name.as_str())
+}
+
+fn channel_loading(snap: &UiSnapshot) -> bool {
+    is_channel(snap) && first_video(snap).is_none()
 }
