@@ -15,7 +15,7 @@ use rune::{
     ScrollSpec, TextEdit, TextStyle, Tx,
 };
 use rune_kit::{
-    Button, ButtonSkin, ButtonVariant, ControlSize, Kit, SegmentedControl, Spinner, Switch,
+    Button, ButtonSkin, ButtonVariant, ControlSize, Kit, SegmentedControl, Switch,
     TextInput,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -112,6 +112,8 @@ pub struct CompanionState {
     text_steerer: IncrementalWordSteerer,
     text_session: u64,
     selected_run_id: Option<String>,
+    details: bool,
+    settings_page: usize,
     toast: Option<String>,
 
     // Cached snapshots updated from background events / sync tick
@@ -142,6 +144,8 @@ impl CompanionState {
             live_word_steer: true,
             text_session: buadive_voice::next_session(),
             text_steerer: IncrementalWordSteerer::new(stride),
+            details: false,
+            settings_page: 0,
             selected_run_id: None,
             toast: None,
             live_status: deps.harness.status(),
@@ -243,6 +247,8 @@ impl CompanionState {
             live_word_steer: true,
             text_session: buadive_voice::next_session(),
             text_steerer: IncrementalWordSteerer::new(3),
+            details: false,
+            settings_page: 0,
             selected_run_id: Some(rid.clone()),
             toast: None,
             live_status: LiveStatus {
@@ -823,72 +829,48 @@ fn build_timeline_pane(s: &CompanionState, k: &Kit) -> El {
             );
     };
 
-    let md_export = run.to_markdown();
-    let json_export = run.to_json_pretty();
-
-    let header = row()
-        .w_full()
-        .px(24.0)
-        .py(16.0)
-        .gap(12.0)
-        .items_center()
-        .fill(bg_void())
-        .border_sides([0.0, 0.0, 1.0, 0.0], border_subtle())
-        .child(
-            col()
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .gap(5.0)
-                .child(
-                    text(run.goal.clone())
-                        .font(TextStyle::new(15.5, 600.0).lh(20.0))
-                        .color(text_primary())
-                        .truncate(),
-                )
-                .child(
-                    row()
-                        .gap(8.0)
-                        .items_center()
-                        .child(pill_badge(
-                            &format!("{} · {}", run.provider, run.model),
-                            text_primary(),
-                        ))
-                        .child(pill_badge(
-                            &format!("effort: {}", run.reasoning_effort),
-                            text_muted(),
-                        ))
-                        .child(pill_badge(
-                            &format!("{} events", run.events.len()),
-                            text_muted(),
-                        ))
-                        .child(pill_badge(
-                            &format!("{} ms", run.total_ms.unwrap_or(0)),
-                            text_primary(),
-                        )),
-                ),
-        )
-        .child(
-            Button::new("Copy MD")
-                .icon(&ICON_COPY)
-                .variant(ButtonVariant::Neutral)
-                .control_size(ControlSize::Regular)
-                .on_press(move |s: &mut CompanionState| s.copy_text(&md_export, "Markdown trace"))
-                .build(k)
-                .key("btn-copy-md"),
-        )
-        .child(
-            Button::new("Copy JSON")
-                .icon(&ICON_COPY)
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Regular)
-                .on_press(move |s: &mut CompanionState| s.copy_text(&json_export, "JSON trace"))
-                .build(k)
-                .key("btn-copy-json"),
-        );
+    let run_id = run.run_id.clone();
+    let json_id = run_id.clone();
+    let state = match run.success { Some(true) => "Completed", Some(false) => "Stopped", None => "Running" };
+    let header = row().w_full().px(28.).py(24.).gap(8.).items_center()
+        .child(col().grow(1.).shrink().min_w(0.).gap(6.)
+            .child(text(run.goal.clone()).font(TextStyle::new(21., 600.).lh(28.)).color(text_primary()).truncate())
+            .child(text(format!("{}   ·   {}   ·   {:.2} s", state, short_model(&run.model), run.total_ms.unwrap_or(0) as f64 / 1000.))
+                .font(TextStyle::new(12., 450.)).color(text_dim())))
+        .child(Button::new(if s.details {"Summary"} else {"Details"})
+            .variant(ButtonVariant::Neutral).on_press(|s: &mut CompanionState| s.details = !s.details).build(k).key("details"))
+        .child(Button::new("Copy").icon(&ICON_COPY).variant(ButtonVariant::GhostMuted)
+            .on_press(move |s: &mut CompanionState| {
+                if let Some(r) = s.runs.iter().find(|r| r.run_id == run_id) { s.copy_text(&r.to_markdown(), "Markdown"); }
+            }).build(k).key("copy-md"))
+        .child(Button::new("JSON").variant(ButtonVariant::GhostMuted)
+            .on_press(move |s: &mut CompanionState| {
+                if let Some(r) = s.runs.iter().find(|r| r.run_id == json_id) { s.copy_text(&r.to_json_pretty(), "JSON"); }
+            }).build(k).key("copy-json"));
 
     let mut feed = col().w_full().px(24.0).py(16.0).gap(10.0);
-    for (idx, ev) in run.events.iter().enumerate() {
+    for (idx, ev) in run.events.iter().enumerate().rev() {
+        if !s.details {
+            let (label, body) = match ev.kind {
+                TraceEventKind::RunStarted => ("You", ev.content.trim_start_matches("Goal: ")),
+                TraceEventKind::WordSteer => ("Update", ev.content.as_str()),
+                TraceEventKind::ToolResult => ("Action", ev.content.as_str()),
+                TraceEventKind::Error => ("Error", ev.content.as_str()),
+                TraceEventKind::RunCompleted => ("Done", ev.content.as_str()),
+                TraceEventKind::RunCancelled => ("Stopped", ev.content.as_str()),
+                _ => continue,
+            };
+            let mut item = row().w_full().gap(18.).px(6.).py(16.)
+                .border_sides([1.,0.,0.,0.],border_subtle())
+                .child(text(label).w(65.).font(TextStyle::new(13.,550.).lh(21.)).color(text_dim()))
+                .child(text(body.to_owned()).grow(1.).shrink().min_w(0.).wrap()
+                    .font(TextStyle::new(14.,450.).lh(21.)).color(text_primary()));
+            if let Some(ms) = ev.duration_ms {
+                item = item.child(text(format!("{ms} ms")).font(TextStyle::new(11.,450.).mono().lh(21.)).color(text_dim()));
+            }
+            feed = feed.child(item);
+            continue;
+        }
         let (accent, tag) = match ev.kind {
             TraceEventKind::WordSteer | TraceEventKind::UserUtterance => (text_primary(), "3-WORD STEER"),
             TraceEventKind::DomChangeSteer => (text_primary(), "DOM EVENT"),
@@ -902,7 +884,7 @@ fn build_timeline_pane(s: &CompanionState, k: &Kit) -> El {
             _ => (text_muted(), "INFO"),
         };
 
-        let step_md = ev.to_markdown();
+        let event_id = ev.id.clone();
         let copy_lbl = format!("Step {} {}", ev.step, tag);
         let time_str = ev.timestamp.format("%H:%M:%S%.3f").to_string();
 
@@ -940,7 +922,11 @@ fn build_timeline_pane(s: &CompanionState, k: &Kit) -> El {
                         Button::new("Copy")
                             .variant(ButtonVariant::GhostMuted)
                             .control_size(ControlSize::Small)
-                            .on_press(move |s: &mut CompanionState| s.copy_text(&step_md, &copy_lbl))
+                            .on_press(move |s: &mut CompanionState| {
+                                if let Some(ev) = s.runs.iter().flat_map(|r| &r.events).find(|e| e.id == event_id) {
+                                    s.copy_text(&ev.to_markdown(), &copy_lbl);
+                                }
+                            })
                             .build(k)
                             .key(format!("copy-ev-{idx}")),
                     ),
@@ -975,7 +961,6 @@ fn build_timeline_pane(s: &CompanionState, k: &Kit) -> El {
             .fill(bg_surface())
             .border(1.0, border_subtle())
             .clip_rounded(9.0)
-            .child(el().w(3.0).h_full().fill(accent))
             .child(card_inner);
 
         feed = feed.child(card);
@@ -1854,7 +1839,8 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
             let trace_rt = trace_deps.runtime.clone();
             trace_rt.spawn(async move {
                 let mut rx = trace_deps.harness.traces.subscribe();
-                while rx.recv().await.is_ok() {
+                while !matches!(rx.recv().await, Err(tokio::sync::broadcast::error::RecvError::Closed)) {
+                    while rx.try_recv().is_ok() {}
                     trace_handle.update(|s, _| s.sync_from_live());
                 }
             });
@@ -1875,8 +1861,12 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
 
                     if (running || listening) && !was_active { crate::notch::wake(); }
                     if running || listening || was_active || open_req {
+                        let pulse_deps_status = pulse_deps.harness.status();
+                        let pulse_voice = pulse_deps.voice.ui_state();
                         pulse_handle.update(move |s, tx: &mut Tx| {
-                            s.sync_from_live();
+                            s.live_status = pulse_deps_status;
+                            s.voice_ui = pulse_voice;
+                            if !running && was_active { s.sync_from_live(); }
                             if open_req {
                                 tx.instant();
                             }
