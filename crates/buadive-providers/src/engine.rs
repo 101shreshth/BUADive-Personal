@@ -2,7 +2,7 @@ use crate::acp::WarmAcpClient;
 use crate::cli_runners::{run_byok_turn, run_cli_turn};
 use crate::types::{TurnDelta, TurnRequest, TurnResponse};
 use anyhow::Result;
-use buadive_core::{ByokConfig, ProviderKind};
+use buadive_core::{ByokConfig, ProviderKind, ReasoningEffort};
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::{mpsc, Mutex};
@@ -18,8 +18,29 @@ impl ProviderEngine {
         Self::default()
     }
 
-    /// Pre-warms an ACP provider (e.g. `agy acp`) in the background so the very first voice/text
-    /// turn has near-zero startup latency.
+    /// Pre-warms an ACP provider (e.g. `agy acp`) AND a standby configured session in the background
+    /// so the very first voice/text turn has 0ms session setup overhead!
+    pub async fn warm_up_session(
+        &self,
+        kind: ProviderKind,
+        model: &str,
+        effort: ReasoningEffort,
+        system_prompt: &str,
+    ) -> Result<()> {
+        if matches!(
+            kind,
+            ProviderKind::Antigravity
+                | ProviderKind::OpenCode
+                | ProviderKind::Cursor
+                | ProviderKind::Kiro
+        ) {
+            let client = self.get_or_connect_acp(kind).await?;
+            let _ = client.prewarm_session(model, effort, system_prompt).await;
+        }
+        Ok(())
+    }
+
+    /// Pre-warms an ACP provider process in the background.
     pub async fn warm_up(&self, kind: ProviderKind) -> Result<()> {
         if matches!(
             kind,

@@ -43,7 +43,7 @@ impl ToolExecutor {
         let started = Instant::now();
         let mut attached_image: Option<ChatImage> = None;
         let mut need_dom_refresh = false;
-        let mut settle_ms: u64 = 90;
+        let mut settle_ms: u64 = 60;
         let mut aborted_by_user = false;
         let summary: String;
         let output: String;
@@ -527,7 +527,7 @@ impl ToolExecutor {
             if settle_ms > 0 {
                 tokio::time::sleep(Duration::from_millis(settle_ms)).await;
             }
-            self.uia.snapshot_foreground(65).await.ok()
+            self.uia.snapshot_foreground(90).await.ok()
         } else {
             None
         };

@@ -181,14 +181,26 @@ fn run_gui(rt: tokio::runtime::Runtime) -> Result<()> {
 
     let voice = VoiceEngine::start(cfg.read().voice.clone(), hub.clone());
 
-    // Pre-warm active ACP provider (e.g. agy acp) in background for instant first-turn latency
-    let warm_provider = cfg.read().provider.clone();
+    // Pre-warm active ACP provider + standby configured session in background for 0ms first-turn setup!
+    let warm_cfg = cfg.read().clone();
     let providers_warm = providers.clone();
     rt.spawn(async move {
-        if let Err(e) = providers_warm.warm_up(warm_provider.clone()).await {
-            tracing::warn!("Background warm-up for {:?} skipped: {e:#}", warm_provider);
+        if let Err(e) = providers_warm
+            .warm_up_session(
+                warm_cfg.provider.clone(),
+                &warm_cfg.model,
+                warm_cfg.reasoning_effort,
+                buadive_agent::SYSTEM_PROMPT,
+            )
+            .await
+        {
+            tracing::warn!("Background warm-up for {:?} skipped: {e:#}", warm_cfg.provider);
         } else {
-            tracing::info!("Persistent warm session ready for {:?}", warm_provider);
+            tracing::info!(
+                "Persistent warm session ready for {:?} ({})",
+                warm_cfg.provider,
+                warm_cfg.model
+            );
         }
     });
 

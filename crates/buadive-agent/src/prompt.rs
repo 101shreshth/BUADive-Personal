@@ -35,8 +35,12 @@ TOOLS:
 
 RULES:
 - NEVER run shell commands or external CLI tools yourself; ONLY output the JSON object above.
+- Keep "thought" ultra-short (<= 8 words) for instant latency!
 - Prefer UIA element IDs (e1, e2, ...) or exact names from the latest UIA DOM snapshot.
-- FAST KEYBOARD TIP: In Calculator, Notepad, or search boxes, prefer a single `type_text` (e.g. `{"text":"12+34","press_enter":true}`) instead of clicking buttons one by one!
+- INSTANT ACTION TIPS:
+  - In Calculator, Notepad, or search boxes, prefer a single `type_text` (e.g. `{"text":"12+34","press_enter":true}`).
+  - On X/Twitter posts, click the `Like`/`Repost`/`Bookmark` UIA button directly (or press hotkey `l` to like); on YouTube, press `k`/`space` to pause/play or `f` for fullscreen.
+- NEVER take a screenshot if the target button/link is ALREADY visible in the UIA DOM or solvable via a direct hotkey/URL!
 - Do NOT waste turns inspecting when the current DOM already shows the target or the task is already verified complete.
 - If a message contains [LIVE USER STEER], the user updated or extended their goal mid-flight (often while still speaking). Immediately pivot to fulfill the full updated goal without restarting completed work.
 - If a message contains [DOM CHANGED], use that live change immediately.

@@ -1,7 +1,7 @@
 use crate::chromium::wake_chromium_accessibility;
 use crate::types::{Rect, UiAction, UiNode, UiSnapshot, WindowInfo};
 use anyhow::{anyhow, Context, Result};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc;
 use std::time::Instant;
 use tokio::sync::oneshot;
@@ -142,6 +142,7 @@ impl UiaEngine {
                 };
 
                 let mut element_cache: HashMap<String, (IUIAutomationElement, Rect)> = HashMap::new();
+                let mut woken_hwnds: HashSet<isize> = HashSet::new();
 
                 while let Ok(cmd) = rx.recv() {
                     match cmd {
@@ -153,6 +154,7 @@ impl UiaEngine {
                                 hwnd,
                                 max_nodes,
                                 &mut element_cache,
+                                &mut woken_hwnds,
                             );
                             let _ = reply.send(res);
                         }
@@ -168,6 +170,7 @@ impl UiaEngine {
                                 h,
                                 max_nodes,
                                 &mut element_cache,
+                                &mut woken_hwnds,
                             );
                             let _ = reply.send(res);
                         }
@@ -377,6 +380,7 @@ fn capture_window_snapshot(
     hwnd: HWND,
     max_nodes: usize,
     element_cache: &mut HashMap<String, (IUIAutomationElement, Rect)>,
+    woken_hwnds: &mut HashSet<isize>,
 ) -> Result<UiSnapshot> {
     let start = Instant::now();
     let open_windows = enumerate_visible_windows();
@@ -392,8 +396,15 @@ fn capture_window_snapshot(
         });
     }
 
-    // Wake Chromium / Electron / WebView2 renderer accessibility before traversing.
-    wake_chromium_accessibility(hwnd, &win_info.class_name, &win_info.process_name);
+    // Wake Chromium / Electron / WebView2 renderer accessibility ONCE per HWND (saves round-trips!)
+    let hwnd_key = hwnd.0 as isize;
+    if woken_hwnds.insert(hwnd_key) {
+        wake_chromium_accessibility(hwnd, &win_info.class_name, &win_info.process_name);
+        if woken_hwnds.len() > 64 {
+            woken_hwnds.clear();
+            woken_hwnds.insert(hwnd_key);
+        }
+    }
 
     let root = unsafe {
         automation
@@ -402,14 +413,22 @@ fn capture_window_snapshot(
             .context("ElementFromHandle failed")?
     };
 
-    let cond = unsafe { automation.CreateTrueCondition()? };
+    // Filter out offscreen elements in native C++ UIA BEFORE marshaling properties across COM!
+    let cond = unsafe {
+        automation
+            .CreatePropertyCondition(
+                UIA_IsOffscreenPropertyId,
+                &windows::core::VARIANT::from(false),
+            )
+            .or_else(|_| automation.CreateTrueCondition())?
+    };
     let all_elements = unsafe { root.FindAllBuildCache(TreeScope_Subtree, &cond, cache_req) };
 
-    let mut nodes = Vec::new();
+    let mut nodes: Vec<UiNode> = Vec::new();
     element_cache.clear();
 
     if let Ok(arr) = all_elements {
-        let len = unsafe { arr.Length().unwrap_or(0) }.min(900);
+        let len = unsafe { arr.Length().unwrap_or(0) }.min(1800);
         let mut idx = 1usize;
 
         for i in 0..len {
@@ -419,7 +438,15 @@ fn capture_window_snapshot(
             let Ok(elem) = (unsafe { arr.GetElement(i) }) else {
                 continue;
             };
-            if let Some((node, rect)) = extract_node(&elem, idx) {
+            if let Some((node, rect)) = extract_node(&elem, idx, &win_info.rect) {
+                // Skip redundant static `text` node that duplicates the exact name of an immediately preceding btn/link
+                if node.role == "text" && !node.name.is_empty() {
+                    if let Some(prev) = nodes.last() {
+                        if prev.is_interactive() && prev.name == node.name {
+                            continue;
+                        }
+                    }
+                }
                 element_cache.insert(node.id.clone(), (elem, rect));
                 nodes.push(node);
                 idx += 1;
@@ -437,7 +464,18 @@ fn capture_window_snapshot(
     })
 }
 
-fn extract_node(elem: &IUIAutomationElement, idx: usize) -> Option<(UiNode, Rect)> {
+fn rect_intersects_viewport(rect: &Rect, win: &Rect) -> bool {
+    if win.is_empty() {
+        return true;
+    }
+    let margin = 24;
+    rect.right >= win.left - margin
+        && rect.left <= win.right + margin
+        && rect.bottom >= win.top - margin
+        && rect.top <= win.bottom + margin
+}
+
+fn extract_node(elem: &IUIAutomationElement, idx: usize, win_rect: &Rect) -> Option<(UiNode, Rect)> {
     unsafe {
         let is_offscreen = elem.CachedIsOffscreen().map(|b| b.as_bool()).unwrap_or(false);
         if is_offscreen {
@@ -452,6 +490,10 @@ fn extract_node(elem: &IUIAutomationElement, idx: usize) -> Option<(UiNode, Rect
             bottom: rect_raw.bottom,
         };
         if rect.is_empty() || rect.width() < 2 || rect.height() < 2 {
+            return None;
+        }
+        // Clip strictly to the visible window viewport (kills scrolled off-screen React DOM nodes!)
+        if !rect_intersects_viewport(&rect, win_rect) {
             return None;
         }
 
@@ -526,9 +568,16 @@ fn extract_node(elem: &IUIAutomationElement, idx: usize) -> Option<(UiNode, Rect
             Some(states.join(","))
         };
 
-        // Prune noisy decorative containers with no actions and no meaningful text
+        // Aggressively prune noisy React/Chromium wrapper divs (`group "" [inv]`, `pane ""`, etc.)
+        // that have no human-readable name/value — even if they advertise InvokePattern!
         let is_container = matches!(role, "pane" | "group" | "win" | "toolbar" | "custom");
-        if is_container && actions.is_empty() && value.is_none() && !has_focus {
+        if is_container && name.is_empty() && value.is_none() && !has_focus {
+            return None;
+        }
+        if is_container && actions.is_empty() && value.is_none() && !has_focus && name.len() < 4 {
+            return None;
+        }
+        if role == "link" && name.is_empty() && !has_focus {
             return None;
         }
         if role == "text" && name.is_empty() && value.is_none() {

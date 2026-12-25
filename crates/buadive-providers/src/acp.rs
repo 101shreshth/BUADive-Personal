@@ -13,8 +13,15 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin};
 use tokio::sync::{mpsc, oneshot, Mutex};
 
+#[derive(Debug, Clone)]
+struct StandbySession {
+    session_id: String,
+    model: String,
+    effort: ReasoningEffort,
+}
+
 /// Persistent warm JSON-RPC 2.0 ACP client (e.g. `agy acp`, `opencode acp`, `cursor-agent acp`).
-/// Keeps the child process & auth warm across turns AND reuses a session across steps in a task!
+/// Keeps the child process, auth, AND a pre-configured standby session warm for 0ms first-turn setup!
 pub struct WarmAcpClient {
     kind: ProviderKind,
     cwd: PathBuf,
@@ -24,6 +31,7 @@ pub struct WarmAcpClient {
     next_id: AtomicU64,
     child: Arc<Mutex<Option<Child>>>,
     active_session_id: Arc<Mutex<Option<String>>>,
+    standby_session: Arc<Mutex<Option<StandbySession>>>,
     current_model: Arc<Mutex<String>>,
     current_effort: Arc<Mutex<ReasoningEffort>>,
     supports_sys_prompt_append: bool,
@@ -161,6 +169,7 @@ impl WarmAcpClient {
             next_id: AtomicU64::new(1),
             child: Arc::new(Mutex::new(Some(child))),
             active_session_id: Arc::new(Mutex::new(None)),
+            standby_session: Arc::new(Mutex::new(None)),
             current_model: Arc::new(Mutex::new(String::new())),
             current_effort: Arc::new(Mutex::new(ReasoningEffort::Low)),
             supports_sys_prompt_append: false,
@@ -253,6 +262,65 @@ impl WarmAcpClient {
         }
     }
 
+    /// Pre-creates and configures a fresh ACP session while idle so the next voice/text command
+    /// skips `session/new` + `session/set_model` + `set_config_option` (~1.2s saved per task!).
+    pub async fn prewarm_session(
+        &self,
+        model: &str,
+        effort: ReasoningEffort,
+        system_prompt: &str,
+    ) -> Result<()> {
+        let inferred = infer_effort_from_model(model).unwrap_or(effort);
+        if let Some(ref existing) = *self.standby_session.lock().await {
+            if existing.model == model && existing.effort == inferred {
+                return Ok(());
+            }
+        }
+        let (sid, _) = self.create_configured_session(model, effort, system_prompt).await?;
+        *self.standby_session.lock().await = Some(StandbySession {
+            session_id: sid,
+            model: model.to_string(),
+            effort: inferred,
+        });
+        Ok(())
+    }
+
+    async fn create_configured_session(
+        &self,
+        model: &str,
+        effort: ReasoningEffort,
+        system_prompt: &str,
+    ) -> Result<(String, Value)> {
+        let mut params = json!({
+            "cwd": self.cwd.to_string_lossy(),
+            "mcpServers": []
+        });
+        if matches!(self.kind, ProviderKind::Antigravity)
+            && self.supports_sys_prompt_append
+            && !system_prompt.is_empty()
+        {
+            params["_meta"] = json!({
+                "antigravity": {
+                    "systemPrompt": {
+                        "append": system_prompt
+                    }
+                }
+            });
+        }
+
+        let sess = self
+            .request("session/new", params, Duration::from_secs(20))
+            .await?;
+        let sid = sess
+            .get("sessionId")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow!("ACP session/new returned no sessionId"))?
+            .to_string();
+
+        self.apply_model_and_effort(&sid, model, effort, &sess).await;
+        Ok((sid, sess))
+    }
+
     pub async fn send_turn(
         &self,
         req: &TurnRequest,
@@ -262,35 +330,31 @@ impl WarmAcpClient {
 
         let need_new = req.new_session || self.active_session_id.lock().await.is_none();
         let session_id = if need_new {
-            let mut params = json!({
-                "cwd": self.cwd.to_string_lossy(),
-                "mcpServers": []
-            });
-            if matches!(self.kind, ProviderKind::Antigravity)
-                && self.supports_sys_prompt_append
-                && !req.system_prompt.is_empty()
-            {
-                params["_meta"] = json!({
-                    "antigravity": {
-                        "systemPrompt": {
-                            "append": req.system_prompt
-                        }
-                    }
-                });
-            }
+            let inferred = infer_effort_from_model(&req.model).unwrap_or(req.effort);
+            let popped = {
+                let mut guard = self.standby_session.lock().await;
+                if guard
+                    .as_ref()
+                    .is_some_and(|st| st.model == req.model && st.effort == inferred)
+                {
+                    guard.take().map(|st| st.session_id)
+                } else {
+                    None
+                }
+            };
 
-            let sess = self
-                .request("session/new", params, Duration::from_secs(20))
-                .await?;
-            let sid = sess
-                .get("sessionId")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| anyhow!("ACP session/new returned no sessionId"))?
-                .to_string();
-
+            let sid = if let Some(ready_sid) = popped {
+                tracing::debug!("Using pre-warmed standby ACP session {} (0ms setup!)", ready_sid);
+                *self.current_model.lock().await = req.model.clone();
+                *self.current_effort.lock().await = inferred;
+                ready_sid
+            } else {
+                let (sid, _) = self
+                    .create_configured_session(&req.model, req.effort, &req.system_prompt)
+                    .await?;
+                sid
+            };
             *self.active_session_id.lock().await = Some(sid.clone());
-            self.apply_model_and_effort(&sid, &req.model, req.effort, &sess)
-                .await;
             sid
         } else {
             let sid = self.active_session_id.lock().await.clone().unwrap();
@@ -373,7 +437,12 @@ impl WarmAcpClient {
         effort: ReasoningEffort,
         sess_info: &Value,
     ) {
-        if !model.is_empty() && model != "default" {
+        let current_model_in_sess = sess_info
+            .pointer("/models/currentModelId")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+
+        if !model.is_empty() && model != "default" && current_model_in_sess != model {
             // Try direct modelId (e.g. "gemini-helium-low") first
             let direct = self
                 .request(
@@ -396,8 +465,8 @@ impl WarmAcpClient {
             }
         }
 
-        // Apply thought_level / reasoning effort if advertised or requested
-        let effort_id = sess_info
+        // Apply thought_level / reasoning effort ONLY if not already set to the target value
+        let (effort_id, current_effort_val) = sess_info
             .get("configOptions")
             .and_then(|v| v.as_array())
             .and_then(|arr| {
@@ -405,26 +474,33 @@ impl WarmAcpClient {
                     let cat = opt.get("category").and_then(|c| c.as_str()).unwrap_or("");
                     let id = opt.get("id").and_then(|c| c.as_str()).unwrap_or("");
                     if cat == "thought_level" || id.contains("thought") || id.contains("effort") {
-                        Some(id.to_string())
+                        let cur = opt
+                            .get("currentValue")
+                            .and_then(|c| c.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        Some((id.to_string(), cur))
                     } else {
                         None
                     }
                 })
             })
-            .unwrap_or_else(|| "thought_level".to_string());
+            .unwrap_or_else(|| ("thought_level".to_string(), String::new()));
 
         let inferred_effort = infer_effort_from_model(model).unwrap_or(effort);
-        let _ = self
-            .request(
-                "session/set_config_option",
-                json!({
-                    "sessionId": session_id,
-                    "configId": effort_id,
-                    "value": inferred_effort.as_str()
-                }),
-                Duration::from_secs(5),
-            )
-            .await;
+        if !current_effort_val.eq_ignore_ascii_case(inferred_effort.as_str()) {
+            let _ = self
+                .request(
+                    "session/set_config_option",
+                    json!({
+                        "sessionId": session_id,
+                        "configId": effort_id,
+                        "value": inferred_effort.as_str()
+                    }),
+                    Duration::from_secs(5),
+                )
+                .await;
+        }
 
         *self.current_model.lock().await = model.to_string();
         *self.current_effort.lock().await = inferred_effort;

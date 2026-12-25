@@ -115,14 +115,14 @@ impl AgentHarness {
 
         let mut steer_rx = self.hub.subscribe();
 
-        // Capture initial foreground (or pinned sandbox) UIA DOM
+        // Capture initial foreground (or pinned sandbox) UIA DOM (high-signal, pruned!)
         let mut last_snap: Option<UiSnapshot> = match pinned_hwnd {
             Some(hwnd) => {
                 let _ = self.executor.focus_hwnd(hwnd);
-                tokio::time::sleep(std::time::Duration::from_millis(120)).await;
-                self.executor.uia.snapshot_window(hwnd, 65).await.ok()
+                tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                self.executor.uia.snapshot_window(hwnd, 90).await.ok()
             }
-            None => self.executor.uia.snapshot_foreground(65).await.ok(),
+            None => self.executor.uia.snapshot_foreground(90).await.ok(),
         };
 
         if let Some(ref snap) = last_snap {
@@ -132,7 +132,7 @@ impl AgentHarness {
                     0,
                     TraceEventKind::DomSnapshot,
                     format!("Initial UIA DOM ({} nodes)", snap.nodes.len()),
-                    snap.to_compact_prompt(55),
+                    snap.to_compact_prompt(75),
                 )
                 .with_duration(snap.captured_ms),
             );
@@ -195,7 +195,7 @@ impl AgentHarness {
             }
             if let Some(ref snap) = last_snap {
                 turn_prompt.push_str("\nCURRENT SCREEN UIA DOM:\n");
-                turn_prompt.push_str(&snap.to_compact_prompt(55));
+                turn_prompt.push_str(&snap.to_compact_prompt(75));
             }
             turn_prompt.push_str("\nReply with ONE JSON object for the next step (or {\"done\":\"...\"}):");
 
@@ -230,6 +230,7 @@ impl AgentHarness {
             tokio::pin!(turn_future);
 
             let mut interrupted_by_steer: Option<SteerEvent> = None;
+            let mut restarted_for_steer = false;
             let turn_res = loop {
                 tokio::select! {
                     res = &mut turn_future => break Some(res),
@@ -240,10 +241,13 @@ impl AgentHarness {
                                 break None;
                             }
                             if ev.is_user_intent() {
-                                // User spoke/typed ~3 more words while model was thinking!
-                                // Record immediately and let turn finish or pivot on next step
+                                // User spoke/typed a new or updated intent while model was thinking!
+                                // Cancel the obsolete in-flight turn immediately so we don't waste 2-3s waiting for it!
                                 self.apply_steer_event(&run_id, step, &ev, &mut goal, &mut steer_notes);
                                 interrupted_by_steer = Some(ev);
+                                self.providers.cancel_inflight(&cfg.provider).await;
+                                restarted_for_steer = true;
+                                break None;
                             } else if ev.source == SteerSource::DomChange {
                                 self.traces.push_event(
                                     &run_id,
@@ -255,6 +259,16 @@ impl AgentHarness {
                 }
             };
             stream_watcher.abort();
+
+            if restarted_for_steer && !self.hub.is_cancelled() {
+                if let Some(st_ev) = interrupted_by_steer.take() {
+                    recovery_note = format!(
+                        "User updated goal mid-flight to: \"{}\". Act immediately on this updated goal.",
+                        st_ev.text
+                    );
+                }
+                continue;
+            }
 
             if self.hub.is_cancelled() {
                 final_summary = "Cancelled by user.".into();
@@ -510,6 +524,17 @@ impl AgentHarness {
                 final_summary.clone()
             };
         }
+
+        // Pre-warm the NEXT standby ACP session in the background so the next command has 0ms setup!
+        let bg_providers = self.providers.clone();
+        let bg_provider = cfg.provider.clone();
+        let bg_model = cfg.model.clone();
+        let bg_effort = cfg.reasoning_effort;
+        tokio::spawn(async move {
+            let _ = bg_providers
+                .warm_up_session(bg_provider, &bg_model, bg_effort, SYSTEM_PROMPT)
+                .await;
+        });
 
         Ok(AgentRunOutcome {
             run_id,
