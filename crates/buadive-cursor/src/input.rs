@@ -6,13 +6,17 @@ use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
-    KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
-    MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
-    MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, VIRTUAL_KEY, VK_BACK, VK_CONTROL,
-    VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F10, VK_F11, VK_F12, VK_F2, VK_F3, VK_F4,
-    VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_HOME, VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT, VK_PRIOR,
-    VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+    MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC,
+    MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+    MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
+    MOUSEEVENTF_WHEEL, MOUSEINPUT, VIRTUAL_KEY, VK_ADD, VK_BACK, VK_CONTROL, VK_DECIMAL,
+    VK_DELETE, VK_DIVIDE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F10, VK_F11, VK_F12, VK_F2,
+    VK_F3, VK_F4, VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_HOME, VK_INSERT, VK_LEFT, VK_LWIN,
+    VK_MENU, VK_MULTIPLY, VK_NEXT, VK_NUMPAD0, VK_NUMPAD1, VK_NUMPAD2, VK_NUMPAD3, VK_NUMPAD4,
+    VK_NUMPAD5, VK_NUMPAD6, VK_NUMPAD7, VK_NUMPAD8, VK_NUMPAD9, VK_OEM_1, VK_OEM_2, VK_OEM_3,
+    VK_OEM_4, VK_OEM_5, VK_OEM_6, VK_OEM_7, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PERIOD,
+    VK_OEM_PLUS, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_SUBTRACT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, BringWindowToTop, GetAncestor, GetCursorPos, GetForegroundWindow,
@@ -373,6 +377,16 @@ mod tests {
         let (nx0, ny0) = normalize_virtual_desktop_xy(-381, -2160, -381, -2160, 3840, 4320);
         assert_eq!((nx0, ny0), (0, 0));
     }
+
+    #[test]
+    fn parses_oem_punctuation_and_blender_numpad_hotkeys() {
+        assert_eq!(parse_hotkey_vks("ctrl+shift+[").unwrap(), vec![VK_CONTROL, VK_SHIFT, VK_OEM_4]);
+        assert_eq!(parse_hotkey_vks("ctrl+shift+]").unwrap(), vec![VK_CONTROL, VK_SHIFT, VK_OEM_6]);
+        assert_eq!(parse_hotkey_vks("ctrl++").unwrap(), vec![VK_CONTROL, VK_OEM_PLUS]);
+        assert_eq!(parse_hotkey_vks("ctrl+-").unwrap(), vec![VK_CONTROL, VK_OEM_MINUS]);
+        assert_eq!(parse_hotkey_vks("numpad7").unwrap(), vec![VK_NUMPAD7]);
+        assert_eq!(parse_hotkey_vks("shift+a").unwrap(), vec![VK_SHIFT, VIRTUAL_KEY(b'A' as u16)]);
+    }
 }
 
 /// Fast, reliable Unicode text typing via SendInput (handles newlines & arbitrary Unicode).
@@ -426,45 +440,101 @@ pub fn type_unicode_text(text: &str) -> Result<()> {
     Ok(())
 }
 
-/// Sends a key chord like "ctrl+l", "ctrl+a", "alt+f4", "enter", "win+r", "ctrl+shift+t".
-pub fn send_hotkey(combo: &str) -> Result<()> {
-    let parts: Vec<String> = combo
-        .split('+')
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty())
-        .collect();
+/// Parses a hotkey combo string like `"ctrl+shift+["`, `"shift+a"`, `"ctrl++"`, or `"numpad7"`
+/// into Win32 `VIRTUAL_KEY`s.
+fn parse_hotkey_vks(combo: &str) -> Result<Vec<VIRTUAL_KEY>> {
+    let trimmed = combo.trim();
+    if trimmed.is_empty() {
+        return Err(anyhow!("empty hotkey"));
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if trimmed == "+" {
+        parts.push("+".to_string());
+    } else if let Some(prefix) = trimmed.strip_suffix("++") {
+        for p in prefix.split('+').map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()) {
+            parts.push(p);
+        }
+        parts.push("+".to_string());
+    } else {
+        for p in trimmed.split('+').map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()) {
+            parts.push(p);
+        }
+    }
     if parts.is_empty() {
         return Err(anyhow!("empty hotkey"));
     }
-
     let mut vks = Vec::with_capacity(parts.len());
     for part in &parts {
         let vk = parse_vk(part).ok_or_else(|| anyhow!("unknown key '{}'", part))?;
         vks.push(vk);
     }
+    Ok(vks)
+}
 
-    let mut inputs = Vec::with_capacity(vks.len() * 2);
-    for &vk in &vks {
-        inputs.push(vk_input(vk, false));
+/// Sends a hardware-scanned key chord like `"shift+a"`, `"ctrl+shift+["`, `"alt+f4"`, `"numpad7"`.
+/// Uses real Win32 hardware scan codes (`MapVirtualKeyW`), extended-key flags, and brief modifier
+/// hold pacing so OpenGL/Vulkan apps like Blender (`GHOST_SystemWin32`), games, Excalidraw,
+/// and Chromium register every shortcut cleanly!
+pub fn send_hotkey(combo: &str) -> Result<()> {
+    let vks = parse_hotkey_vks(combo)?;
+    if vks.len() == 1 {
+        send_inputs(&[vk_input(vks[0], false)])?;
+        std::thread::sleep(Duration::from_millis(8));
+        send_inputs(&[vk_input(vks[0], true)])?;
+        return Ok(());
     }
-    for &vk in vks.iter().rev() {
-        inputs.push(vk_input(vk, true));
-    }
-    send_inputs(&inputs)
+
+    let (mods, main_keys) = vks.split_at(vks.len() - 1);
+    let main_vk = main_keys[0];
+
+    let mod_downs: Vec<INPUT> = mods.iter().map(|&vk| vk_input(vk, false)).collect();
+    send_inputs(&mod_downs)?;
+    std::thread::sleep(Duration::from_millis(10));
+
+    send_inputs(&[vk_input(main_vk, false)])?;
+    std::thread::sleep(Duration::from_millis(10));
+    send_inputs(&[vk_input(main_vk, true)])?;
+    std::thread::sleep(Duration::from_millis(6));
+
+    let mod_ups: Vec<INPUT> = mods.iter().rev().map(|&vk| vk_input(vk, true)).collect();
+    send_inputs(&mod_ups)
+}
+
+fn is_extended_vk(vk: VIRTUAL_KEY) -> bool {
+    matches!(
+        vk,
+        VK_INSERT
+            | VK_DELETE
+            | VK_HOME
+            | VK_END
+            | VK_PRIOR
+            | VK_NEXT
+            | VK_LEFT
+            | VK_RIGHT
+            | VK_UP
+            | VK_DOWN
+            | VK_DIVIDE
+            | VK_LWIN
+    )
 }
 
 fn vk_input(vk: VIRTUAL_KEY, key_up: bool) -> INPUT {
+    let scan = unsafe { MapVirtualKeyW(vk.0 as u32, MAPVK_VK_TO_VSC) as u16 };
+    let mut flags = if key_up {
+        KEYEVENTF_KEYUP
+    } else {
+        Default::default()
+    };
+    if is_extended_vk(vk) {
+        flags |= KEYEVENTF_EXTENDEDKEY;
+    }
     INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
             ki: KEYBDINPUT {
                 wVk: vk,
-                wScan: 0,
-                dwFlags: if key_up {
-                    KEYEVENTF_KEYUP
-                } else {
-                    Default::default()
-                },
+                wScan: scan,
+                dwFlags: flags,
                 time: 0,
                 dwExtraInfo: 0,
             },
@@ -483,6 +553,7 @@ fn parse_vk(key: &str) -> Option<VIRTUAL_KEY> {
         "esc" | "escape" => Some(VK_ESCAPE),
         "space" => Some(VK_SPACE),
         "backspace" | "bksp" => Some(VK_BACK),
+        "ins" | "insert" => Some(VK_INSERT),
         "del" | "delete" => Some(VK_DELETE),
         "home" => Some(VK_HOME),
         "end" => Some(VK_END),
@@ -492,6 +563,32 @@ fn parse_vk(key: &str) -> Option<VIRTUAL_KEY> {
         "down" => Some(VK_DOWN),
         "left" => Some(VK_LEFT),
         "right" => Some(VK_RIGHT),
+        "[" | "lbracket" | "bracketleft" | "opening square bracket" => Some(VK_OEM_4),
+        "]" | "rbracket" | "bracketright" | "closing square bracket" => Some(VK_OEM_6),
+        "-" | "minus" | "hyphen" => Some(VK_OEM_MINUS),
+        "=" | "equal" | "equals" | "+" | "plus" => Some(VK_OEM_PLUS),
+        "," | "comma" => Some(VK_OEM_COMMA),
+        "." | "period" | "dot" | "full stop" => Some(VK_OEM_PERIOD),
+        "/" | "slash" => Some(VK_OEM_2),
+        ";" | "semicolon" => Some(VK_OEM_1),
+        "'" | "quote" | "apostrophe" => Some(VK_OEM_7),
+        "\\" | "backslash" => Some(VK_OEM_5),
+        "`" | "backtick" | "grave" | "~" | "tilde" => Some(VK_OEM_3),
+        "numpad0" | "num0" => Some(VK_NUMPAD0),
+        "numpad1" | "num1" => Some(VK_NUMPAD1),
+        "numpad2" | "num2" => Some(VK_NUMPAD2),
+        "numpad3" | "num3" => Some(VK_NUMPAD3),
+        "numpad4" | "num4" => Some(VK_NUMPAD4),
+        "numpad5" | "num5" => Some(VK_NUMPAD5),
+        "numpad6" | "num6" => Some(VK_NUMPAD6),
+        "numpad7" | "num7" => Some(VK_NUMPAD7),
+        "numpad8" | "num8" => Some(VK_NUMPAD8),
+        "numpad9" | "num9" => Some(VK_NUMPAD9),
+        "numpad+" | "numpadadd" | "add" => Some(VK_ADD),
+        "numpad-" | "numpadsubtract" | "subtract" => Some(VK_SUBTRACT),
+        "numpad*" | "numpadmultiply" | "multiply" => Some(VK_MULTIPLY),
+        "numpad/" | "numpaddivide" | "divide" => Some(VK_DIVIDE),
+        "numpad." | "numpaddecimal" | "decimal" => Some(VK_DECIMAL),
         "f1" => Some(VK_F1),
         "f2" => Some(VK_F2),
         "f3" => Some(VK_F3),
