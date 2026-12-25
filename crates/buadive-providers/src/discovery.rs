@@ -88,6 +88,8 @@ pub fn fallback_models(kind: &ProviderKind) -> Vec<ModelInfo> {
             ModelInfo { id: "gemini-4-hydrogen".into(), name: "Gemini Hydrogen".into(), description: "Lightweight".into(), supported_efforts: effort_4() },
             ModelInfo { id: "gemini-pro-orchestrator-neon".into(), name: "Orchestrator (Neon)".into(), description: "Multi-step orchestrator".into(), supported_efforts: effort_none() },
             ModelInfo { id: "gemini-pro-orchestrator".into(), name: "Orchestrator (Carbon)".into(), description: "Multi-step orchestrator".into(), supported_efforts: effort_none() },
+            ModelInfo { id: "claude-sonnet-5-6".into(), name: "Claude Sonnet 5.6".into(), description: "".into(), supported_efforts: effort_4() },
+            ModelInfo { id: "claude-opus-5-6".into(), name: "Claude Opus 5.6".into(), description: "".into(), supported_efforts: effort_4() },
             ModelInfo { id: "claude-sonnet-5-5".into(), name: "Claude Sonnet 5.5".into(), description: "".into(), supported_efforts: effort_3() },
             ModelInfo { id: "claude-opus-5-5".into(), name: "Claude Opus 5.5".into(), description: "".into(), supported_efforts: effort_3() },
         ],
@@ -103,9 +105,14 @@ pub fn fallback_models(kind: &ProviderKind) -> Vec<ModelInfo> {
             ModelInfo { id: "gpt-5.6-luna".into(), name: "GPT-5.6-Luna".into(), description: "".into(), supported_efforts: effort_4() },
         ],
         ProviderKind::Claude => vec![
-            ModelInfo { id: "haiku".into(), name: "Claude Haiku".into(), description: "".into(), supported_efforts: effort_3() },
-            ModelInfo { id: "sonnet".into(), name: "Claude Sonnet".into(), description: "".into(), supported_efforts: effort_3() },
-            ModelInfo { id: "opus".into(), name: "Claude Opus".into(), description: "".into(), supported_efforts: effort_3() },
+            ModelInfo { id: "claude-opus-5-6".into(), name: "Claude Opus 5.6".into(), description: "Flagship reasoning".into(), supported_efforts: effort_4() },
+            ModelInfo { id: "claude-sonnet-5-6".into(), name: "Claude Sonnet 5.6".into(), description: "Fast balanced flagship".into(), supported_efforts: effort_4() },
+            ModelInfo { id: "claude-fable-5-2".into(), name: "Claude Fable 5.2".into(), description: "Deep synthesis & agents".into(), supported_efforts: effort_4() },
+            ModelInfo { id: "claude-haiku-5-5".into(), name: "Claude Haiku 5.5".into(), description: "Ultra-fast low latency".into(), supported_efforts: effort_4() },
+            ModelInfo { id: "claude-opus-5-5".into(), name: "Claude Opus 5.5".into(), description: "".into(), supported_efforts: effort_4() },
+            ModelInfo { id: "claude-sonnet-5-5".into(), name: "Claude Sonnet 5.5".into(), description: "".into(), supported_efforts: effort_4() },
+            ModelInfo { id: "claude-fable-5-1".into(), name: "Claude Fable 5.1".into(), description: "".into(), supported_efforts: effort_4() },
+            ModelInfo { id: "claude-sonnet-4-6".into(), name: "Claude Sonnet 4.6".into(), description: "".into(), supported_efforts: effort_3() },
         ],
         ProviderKind::Cursor => vec![
             ModelInfo { id: "auto".into(), name: "Auto".into(), description: "".into(), supported_efforts: effort_none() },
@@ -127,13 +134,20 @@ pub fn fallback_models(kind: &ProviderKind) -> Vec<ModelInfo> {
             ModelInfo { id: "default".into(), name: "Default".into(), description: "".into(), supported_efforts: effort_3() },
         ],
         ProviderKind::OpenAiByok => vec![
+            ModelInfo { id: "gpt-5.4-mini".into(), name: "GPT-5.4 Mini".into(), description: "Fast multimodal".into(), supported_efforts: effort_none() },
+            ModelInfo { id: "gpt-5.4".into(), name: "GPT-5.4".into(), description: "".into(), supported_efforts: effort_none() },
             ModelInfo { id: "gpt-4.1-mini".into(), name: "GPT-4.1 Mini".into(), description: "".into(), supported_efforts: effort_none() },
             ModelInfo { id: "gpt-4.1".into(), name: "GPT-4.1".into(), description: "".into(), supported_efforts: effort_none() },
             ModelInfo { id: "gpt-4o-mini".into(), name: "GPT-4o Mini".into(), description: "".into(), supported_efforts: effort_none() },
         ],
         ProviderKind::AnthropicByok => vec![
-            ModelInfo { id: "claude-3-5-haiku-latest".into(), name: "Claude 3.5 Haiku".into(), description: "".into(), supported_efforts: effort_none() },
-            ModelInfo { id: "claude-sonnet-4-20250514".into(), name: "Claude Sonnet 4".into(), description: "".into(), supported_efforts: effort_none() },
+            ModelInfo { id: "claude-opus-5-6".into(), name: "Claude Opus 5.6".into(), description: "".into(), supported_efforts: effort_none() },
+            ModelInfo { id: "claude-sonnet-5-6".into(), name: "Claude Sonnet 5.6".into(), description: "".into(), supported_efforts: effort_none() },
+            ModelInfo { id: "claude-fable-5-2".into(), name: "Claude Fable 5.2".into(), description: "".into(), supported_efforts: effort_none() },
+            ModelInfo { id: "claude-haiku-5-5".into(), name: "Claude Haiku 5.5".into(), description: "".into(), supported_efforts: effort_none() },
+            ModelInfo { id: "claude-opus-5-5".into(), name: "Claude Opus 5.5".into(), description: "".into(), supported_efforts: effort_none() },
+            ModelInfo { id: "claude-sonnet-5-5".into(), name: "Claude Sonnet 5.5".into(), description: "".into(), supported_efforts: effort_none() },
+            ModelInfo { id: "claude-sonnet-4-6".into(), name: "Claude Sonnet 4.6".into(), description: "".into(), supported_efforts: effort_none() },
         ],
         ProviderKind::GeminiByok => vec![
             ModelInfo { id: "gemini-2.5-flash".into(), name: "Gemini 2.5 Flash".into(), description: "".into(), supported_efforts: effort_none() },
@@ -217,7 +231,7 @@ pub async fn discover_provider(kind: ProviderKind, live_discover: bool) -> Provi
     let (supports_effort, effort_levels) = match kind {
         ProviderKind::Antigravity => (true, vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()]),
         ProviderKind::Codex => (true, vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()]),
-        ProviderKind::Claude => (true, vec!["low".into(), "medium".into(), "high".into()]),
+        ProviderKind::Claude => (true, vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()]),
         ProviderKind::OpenCode | ProviderKind::Pi => (true, vec!["low".into(), "medium".into(), "high".into()]),
         _ => (false, vec![]),
     };

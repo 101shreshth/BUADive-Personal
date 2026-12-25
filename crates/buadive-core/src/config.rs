@@ -245,7 +245,7 @@ impl Default for VoiceConfig {
     }
 }
 
-fn find_moonshine_medium() -> Option<String> {
+pub fn find_moonshine_medium() -> Option<String> {
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
         let base = PathBuf::from(local).join("BUADive-Computer");
         for rel in [
@@ -272,6 +272,10 @@ fn find_moonshine_medium() -> Option<String> {
     None
 }
 
+pub fn moonshine_medium_installed() -> bool {
+    find_moonshine_medium().is_some()
+}
+
 fn find_handy_q8_nemotron() -> Option<String> {
     let profile = std::env::var("USERPROFILE").ok()?;
     let snapshots = PathBuf::from(profile)
@@ -288,10 +292,18 @@ fn find_handy_q8_nemotron() -> Option<String> {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ByokConfig {
+    #[serde(default)]
     pub openai_api_key: String,
+    #[serde(default)]
     pub openai_base_url: String,
+    #[serde(default)]
     pub anthropic_api_key: String,
+    #[serde(default)]
+    pub anthropic_base_url: String,
+    #[serde(default)]
     pub gemini_api_key: String,
+    #[serde(default)]
+    pub gemini_base_url: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -395,31 +407,41 @@ impl AppConfig {
         Ok(())
     }
 
-    pub fn model_pill_label(&self) -> String {
-        let model_name = match self.model.as_str() {
+    pub fn model_display_name(&self) -> String {
+        match self.model.as_str() {
             "gemini-helium" => "Gemini Helium".to_string(),
             "gemini-4-neon" => "Gemini Neon".to_string(),
             "gemini-4-carbon" => "Gemini Carbon".to_string(),
             "gemini-4-hydrogen" => "Gemini Hydrogen".to_string(),
             "gemini-pro-orchestrator-neon" => "Orchestrator (Neon)".to_string(),
             "gemini-pro-orchestrator" => "Orchestrator (Carbon)".to_string(),
+            "claude-opus-5-6" => "Claude Opus 5.6".to_string(),
+            "claude-sonnet-5-6" => "Claude Sonnet 5.6".to_string(),
+            "claude-fable-5-2" => "Claude Fable 5.2".to_string(),
+            "claude-haiku-5-5" => "Claude Haiku 5.5".to_string(),
             "claude-opus-5-5" => "Claude Opus 5.5".to_string(),
             "claude-sonnet-5-5" => "Claude Sonnet 5.5".to_string(),
+            "claude-fable-5-1" => "Claude Fable 5.1".to_string(),
+            "claude-sonnet-4-6" => "Claude Sonnet 4.6".to_string(),
             other => other
                 .replace("gemini-4-", "")
                 .replace("gemini-", "")
                 .replace('-', " "),
-        };
-        if self.model.contains("orchestrator") {
-            format!("{} · {}", self.provider.short_name(), model_name)
-        } else {
-            format!(
-                "{} · {} · {}",
-                self.provider.short_name(),
-                model_name,
-                self.reasoning_effort.label()
-            )
         }
+    }
+
+    /// Row 1 under BUA Dive in sidebar: model name + reasoning effort (e.g. "Gemini Helium · Low").
+    pub fn model_effort_label(&self) -> String {
+        let model_name = self.model_display_name();
+        if self.model.contains("orchestrator") || self.provider.is_byok() {
+            model_name
+        } else {
+            format!("{} · {}", model_name, self.reasoning_effort.label())
+        }
+    }
+
+    pub fn model_pill_label(&self) -> String {
+        format!("{} · {}", self.provider.short_name(), self.model_effort_label())
     }
 }
 
