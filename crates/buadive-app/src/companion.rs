@@ -715,13 +715,21 @@ fn welcome(s: &CompanionState, page: usize, k: &Kit) -> El {
                 .child(next(if s.voice_ui.ready { "Continue" } else { "Continue with text" }, "voice-next", 2));
         }
         _ => {
+            let mut choices = row().gap(10.).items_center();
+            for provider in s.providers.iter().filter(|p| matches!(p.kind, ProviderKind::Antigravity | ProviderKind::Codex)) {
+                choices = choices.child(provider_button(s, provider, k, "welcome"));
+            }
             let available = s.providers.iter().any(|p| p.kind == s.cfg_snapshot.provider && p.installed);
             center = center.child(logo(84.)).child(heading("You’re in control."))
                 .child(note(&format!("{} toggles the microphone. Stop on the notch ends the task.", s.cfg_snapshot.hotkeys.toggle_notch)))
                 .child(note("Try saying “Open YouTube” or type a command below the timeline."))
                 .child(el().h(12.))
                 .child(note(&format!("{}  ·  {}", s.cfg_snapshot.model_pill_label(),
-                    if available { "Provider detected" } else { "Choose a provider in Settings" })))
+                    if available { "Provider detected" } else { "Choose one provider to get started" })))
+                .child(choices)
+                .child(text(s.connection_note.clone().unwrap_or_else(||
+                    "Windows installs the CLI and its dependencies. Sign in with your own account.".into()))
+                    .w(560.).wrap().font(TextStyle::new(12., 400.).lh(17.)).color(text_muted()))
                 .child(row().gap(12.).items_center()
                     .child(Button::new("Choose model").variant(ButtonVariant::Neutral).control_size(ControlSize::Large)
                         .on_press(|s: &mut CompanionState| s.finish_setup(true)).build(k).key("choose-model"))
@@ -2136,6 +2144,10 @@ pub fn render_headless_snap(out_path: &str, tab: ActiveTab, screen: &str) -> any
         "welcome" => state.setup_page = Some(0),
         "setup" => {state.setup_page = Some(1); state.voice_ui.ready = false; state.voice_ui.listening = false;}
         "ready" => state.setup_page = Some(2),
+        "fresh" => {
+            state.setup_page = Some(2);
+            for p in &mut state.providers {p.installed = false;}
+        }
         "home" => state.runs.clear(),
         "details" => state.details = true,
         "providers" => { state.tab = ActiveTab::Models; state.settings_page = 3; }
