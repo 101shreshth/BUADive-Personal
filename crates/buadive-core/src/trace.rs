@@ -196,6 +196,18 @@ impl TraceStore {
         id
     }
 
+    /// Resume only the last completed trace for this input session. Command
+    /// timings accumulate active work, excluding silence between utterances.
+    pub fn resume(&self, id: &str, goal: &str) -> Option<usize> {
+        let mut guard = self.inner.write();
+        let run = guard.last_mut().filter(|r| r.run_id == id && r.finished_at.is_some())?;
+        run.finished_at = None;
+        run.success = None;
+        run.summary = None;
+        run.goal = goal.to_owned();
+        Some(run.events.last().map_or(0, |e| e.step + 1))
+    }
+
     pub fn push_event(&self, run_id: &str, event: TraceEvent) {
         {
             let mut guard = self.inner.write();
@@ -218,7 +230,9 @@ impl TraceStore {
         if let Some(run) = guard.iter_mut().rev().find(|r| r.run_id == run_id) {
             let now = Utc::now();
             run.finished_at = Some(now);
-            run.total_ms = Some((now - run.started_at).num_milliseconds().max(0) as u64);
+            let start = run.events.iter().rev().find(|e| e.kind == TraceEventKind::RunStarted)
+                .map_or(run.started_at, |e| e.timestamp);
+            run.total_ms = Some(run.total_ms.unwrap_or(0) + (now - start).num_milliseconds().max(0) as u64);
             run.success = Some(success);
             run.summary = Some(summary.into());
         }
@@ -240,6 +254,21 @@ impl TraceStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn four_phrases_share_one_trace_and_keep_their_steps() {
+        let store = TraceStore::new();
+        let id = store.start_run(RunTrace::new("open", "test", "model", "low"));
+        for i in 0..4 {
+            if i > 0 { assert_eq!(store.resume(&id, "next"), Some(i)); }
+            store.push_event(&id, TraceEvent::new(i, TraceEventKind::RunStarted, "Command", ""));
+            store.finish_run(&id, true, "done");
+        }
+        assert_eq!(store.runs().len(), 1);
+        assert_eq!(store.latest_run().unwrap().events.len(), 4);
+        store.start_run(RunTrace::new("new", "test", "model", "low"));
+        assert!(store.resume(&id, "old").is_none());
+    }
 
     #[test]
     fn trace_store_records_and_exports_markdown_and_json() {
