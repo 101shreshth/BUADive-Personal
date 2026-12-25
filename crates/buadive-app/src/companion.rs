@@ -474,6 +474,7 @@ impl CompanionState {
         self.setup_error = None;
         deps.runtime.spawn(async move {
             let result = async {
+                crate::dependencies::speech_runtime().await?;
                 let dir = crate::install::folder()?;
                 crate::install::download(&dir, |percent| {
                     handle.update(move |s, _| { s.installing = Some(percent); });
