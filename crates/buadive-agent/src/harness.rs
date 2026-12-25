@@ -501,6 +501,29 @@ impl AgentHarness {
                     let pre_batch_snap = last_snap.clone();
                     let batch_steps: Vec<_> = steps.into_iter().take(6).collect();
                     let batch_len = batch_steps.len();
+                    let step_needs_observe: Vec<bool> = (0..batch_len)
+                        .map(|i| {
+                            if i + 1 == batch_len {
+                                true
+                            } else {
+                                let next = &batch_steps[i + 1];
+                                let next_needs_dom = next.args.get("id").is_some()
+                                    || next.args.get("name").is_some()
+                                    || matches!(next.tool.as_str(), "screenshot" | "done");
+                                let curr_navigates = matches!(
+                                    batch_steps[i].tool.as_str(),
+                                    "open_url"
+                                        | "open_app"
+                                        | "open_path"
+                                        | "window_control"
+                                        | "focus_window"
+                                        | "wait"
+                                        | "inspect"
+                                );
+                                next_needs_dom || curr_navigates
+                            }
+                        })
+                        .collect();
 
                     for (idx, mut planned) in batch_steps.into_iter().enumerate() {
                         let mut hard_redirect = false;
@@ -601,12 +624,24 @@ impl AgentHarness {
                             .with_tool(&planned.tool, planned.args.clone()),
                         );
 
+                        let observe_after = step_needs_observe[idx];
                         match self
                             .executor
-                            .execute(&planned.tool, &planned.args, last_snap.as_ref(), &cfg)
+                            .execute_observed(
+                                &planned.tool,
+                                &planned.args,
+                                last_snap.as_ref(),
+                                &cfg,
+                                observe_after,
+                            )
                             .await
                         {
                             Ok(exec) => {
+                                if !observe_after {
+                                    // Brief 30ms inter-step settle so Chromium/Docs processes focus or hotkeys
+                                    // without paying 300-450ms for an unused intermediate UIA DOM scan.
+                                    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                                }
                                 self.set_status_text(&exec.summary);
                                 self.traces.push_event(
                                     &run_id,
