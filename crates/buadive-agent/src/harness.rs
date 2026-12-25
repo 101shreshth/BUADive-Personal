@@ -596,6 +596,11 @@ impl AgentHarness {
             };
         }
 
+        // Publish only after both status and total duration are committed, so a
+        // local task shorter than a UI frame cannot leave the UI showing Running.
+        self.traces.push_event(&run_id, TraceEvent::new(offset + steps_taken,
+            TraceEventKind::StatusUpdate, "Ready", "").with_duration(total_ms));
+
         if used_provider {
             // Pre-warm the NEXT standby ACP session in the background so the next command has 0ms setup!
             let bg_providers = self.providers.clone();
