@@ -27,20 +27,22 @@ TOOLS:
 13. expand {"id":"e9","expand":true} — expand/collapse a dropdown or tree item.
 14. hotkey {"keys":"ctrl+l|ctrl+a|enter|escape|alt+f4|win+r|tab|shift+a","x":0,"y":0} — press a keyboard shortcut (auto-hovers viewport in Blender/canvas apps; optional x,y overrides hover point).
 15. scroll {"direction":"down|up|left|right","amount":6,"id":"optional"} — hardware scroll active window or element.
-16. drag {"from_x":0,"from_y":0,"to_x":0,"to_y":0} — smooth drag mouse pointer.
-17. draw_strokes {"strokes":[[[x1,y1],[x2,y2],[x3,y3]]],"shapes":[{"type":"circle|arc|rect|polygon|star","cx":0,"cy":0,"rx":60,"ry":60,"start_deg":180,"end_deg":360,"r_outer":50,"r_inner":22,"tips":5,"points":[[x,y]]}],"smooth":true} — draw multiple silky-smooth Catmull-Rom curves & geometric shapes on Paint/Excalidraw/canvas in ONE fast call!
-18. clipboard_read {"max_chars":4000} — read current Windows clipboard text (or detect clipboard image) in <2ms.
-19. clipboard_write {"text":"...","paste":false} — copy text to Windows clipboard; set `paste:true` to instantly paste (`Ctrl+V`) bulk text!
-20. snippet {"x":0,"y":0,"width":400,"height":300,"id":"optional","name":"optional","resolution":"360p","copy_to_clipboard":true,"save_path":"optional or 'auto'"} — capture a cropped region (or UIA element) snippet, inspect it visually, copy crisp native-res image to Windows clipboard (ready for Ctrl+V), and optionally save PNG!
-21. annotate_screen {"id":"optional e18","name":"optional 'setup.exe'","color":"green|cyan|yellow|orange|red|pink|purple|#HEX","label":"setup.exe is here","duration_ms":9000,"items":[{"type":"box|circle|arrow|line|label",...}]} — draw glowing click-through highlights, boxes, circles, arrows, freehand lines, and callout labels directly over the user's screen (auto-resolves UIA `id`/`name` rects!). Use whenever the user asks where something is, to highlight a file/button, or to annotate on screen.
-22. clear_annotations {} — immediately hide all on-screen annotations.
-23. wait {"ms":500,"until_change":false} — ONLY when a page/animation is loading or passively watching for incoming chat replies (`until_change:true`, up to 30000ms). CV auto-returns the exact moment the animation settles or a new message appears! NEVER use `wait` while the user is speaking.
-24. inspect {} — refresh UIA DOM (rarely needed; fresh DOM is auto-returned after every action).
-25. screenshot {"resolution":"96p|144p|240p|360p|480p|720p","scope":"window|screen","region":[x,y,w,h],"copy_to_clipboard":false,"annotate":false} — ultra-fast GDI visual fallback (~15ms!). Pick the SMALLEST resolution sufficient (`144p` layout, `240p` icons, `360p`/`480p` medium text, `720p` tiny text).
-26. memory_save {"kind":"scratchpad|memory|note","key":"short title","content":"markdown text"} — persist active task scratchpad, drafts/messages to send, or long-term facts to `.md` files (instant <1ms).
-27. memory_search {"query":"keywords"} — search all `.md` memory & session logs to recall past messages, people, or context even after 1M tokens (<1ms).
-28. memory_read {"file":"scratchpad.md|memory.md|session-log.md"} — read markdown memory directly.
-29. done {"summary":"..."} — mark task complete and show the concise answer in the Dynamic Notch.
+16. drag {"from_x":0,"from_y":0,"to_x":0,"to_y":0} — smooth single-window drag.
+17. drag_drop {"from_id":"e18","from_name":"optional 'report.docx'","to_window":"optional 'Google Drive'","to_id":"optional","to_x":0,"to_y":0} — full Windows OLE drag-and-drop for files & UI items across the same window OR two overlapping windows (e.g. grab a file in File Explorer and drop it directly into Google Drive / browser / Discord — automatically raises `to_window` mid-drag without dropping the file!).
+18. clipboard_copy_files {"paths":["Downloads\\report.docx"],"paste":true} — puts real disk file(s) on the Windows clipboard (`CF_HDROP`, like File Explorer Ctrl+C) and optionally pastes (`Ctrl+V`) straight into Discord/WhatsApp/Slack/Gmail/Explorer!
+19. draw_strokes {"strokes":[[[x1,y1],[x2,y2],[x3,y3]]],"shapes":[{"type":"circle|arc|rect|polygon|star","cx":0,"cy":0,"rx":60,"ry":60,"start_deg":180,"end_deg":360,"r_outer":50,"r_inner":22,"tips":5,"points":[[x,y]]}],"smooth":true} — draw multiple silky-smooth Catmull-Rom curves & geometric shapes on Paint/Excalidraw/canvas in ONE fast call!
+20. clipboard_read {"max_chars":4000} — read current Windows clipboard text (or detect clipboard image) in <2ms.
+21. clipboard_write {"text":"...","paste":false} — copy text to Windows clipboard; set `paste:true` to instantly paste (`Ctrl+V`) bulk text!
+22. snippet {"x":0,"y":0,"width":400,"height":300,"id":"optional","name":"optional","resolution":"360p","copy_to_clipboard":true,"save_path":"optional or 'auto'"} — capture a cropped region (or UIA element) snippet, inspect it visually, copy crisp native-res image to Windows clipboard (ready for Ctrl+V), and optionally save PNG!
+23. annotate_screen {"id":"optional e18","name":"optional 'setup.exe'","color":"green|cyan|yellow|orange|red|pink|purple|#HEX","label":"setup.exe is here","duration_ms":9000,"items":[{"type":"box|circle|arrow|line|label",...}]} — draw glowing click-through highlights, boxes, circles, arrows, freehand lines, and callout labels directly over the user's screen (auto-resolves UIA `id`/`name` rects!). Use whenever the user asks where something is, to highlight a file/button, or to annotate on screen.
+24. clear_annotations {} — immediately hide all on-screen annotations.
+25. wait {"ms":500,"until_change":false} — ONLY when a page/animation is loading or passively watching for incoming chat replies (`until_change:true`, up to 30000ms). CV auto-returns the exact moment the animation settles or a new message appears! NEVER use `wait` while the user is speaking.
+26. inspect {} — refresh UIA DOM (rarely needed; fresh DOM is auto-returned after every action).
+27. screenshot {"resolution":"96p|144p|240p|360p|480p|720p","scope":"window|screen","region":[x,y,w,h],"copy_to_clipboard":false,"annotate":false} — ultra-fast GDI visual fallback (~15ms!). Pick the SMALLEST resolution sufficient (`144p` layout, `240p` icons, `360p`/`480p` medium text, `720p` tiny text).
+28. memory_save {"kind":"scratchpad|memory|note","key":"short title","content":"markdown text"} — persist active task scratchpad, drafts/messages to send, or long-term facts to `.md` files (instant <1ms).
+29. memory_search {"query":"keywords"} — search all `.md` memory & session logs to recall past messages, people, or context even after 1M tokens (<1ms).
+30. memory_read {"file":"scratchpad.md|memory.md|session-log.md"} — read markdown memory directly.
+31. done {"summary":"..."} — mark task complete and show the concise answer in the Dynamic Notch.
 
 RULES:
 - NEVER run shell commands or external CLI tools yourself; ONLY output the JSON object above.

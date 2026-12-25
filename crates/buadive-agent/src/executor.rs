@@ -2,12 +2,12 @@ use anyhow::{anyhow, Result};
 use buadive_core::{AppConfig, MemoryStore};
 use buadive_cursor::{
     capture_cv_frame, capture_screenshot, capture_snippet, clear_screen_annotations,
-    clipboard_read, clipboard_write_text, focus_window_by_hwnd, foreground_window_rect,
-    generate_arc_points, generate_ellipse_points, generate_star_points, hover_point,
-    manage_window_hwnd, mouse_click, mouse_drag, mouse_draw_strokes, mouse_scroll, send_hotkey,
-    show_screen_annotations, type_unicode_text, wait_for_visual_transition, AnnotationItem,
-    AppCatalog, BatchCursorScope, ClipboardContent, CursorAnimator, ScreenResolution,
-    ScreenshotResult, ScreenshotScope, WindowAction,
+    clipboard_read, clipboard_write_files, clipboard_write_text, focus_window_by_hwnd,
+    foreground_window_rect, generate_arc_points, generate_ellipse_points, generate_star_points,
+    hover_point, manage_window_hwnd, mouse_click, mouse_drag, mouse_drag_drop, mouse_draw_strokes,
+    mouse_scroll, send_hotkey, show_screen_annotations, type_unicode_text,
+    wait_for_visual_transition, AnnotationItem, AppCatalog, BatchCursorScope, ClipboardContent,
+    CursorAnimator, ScreenResolution, ScreenshotScope, WindowAction,
 };
 use buadive_providers::ChatImage;
 use buadive_uia::{UiNode, UiSnapshot, UiaEngine};
@@ -531,6 +531,122 @@ impl ToolExecutor {
                 output = summary.clone();
                 need_dom_refresh = true;
                 settle_ms = 24;
+            }
+
+            "drag_drop" => {
+                let from_id = args.get("from_id").or_else(|| args.get("id")).and_then(|v| v.as_str());
+                let from_name = args.get("from_name").or_else(|| args.get("name")).and_then(|v| v.as_str());
+                let from_node = last_snap.and_then(|s| s.find_node(from_id, from_name));
+                let (fx, fy) = if let Some(n) = from_node {
+                    n.center()
+                } else {
+                    let x = args.get("from_x").and_then(|v| v.as_i64()).ok_or_else(|| {
+                        anyhow!("drag_drop requires from_id/from_name or from_x/from_y")
+                    })? as i32;
+                    let y = args.get("from_y").and_then(|v| v.as_i64()).ok_or_else(|| {
+                        anyhow!("drag_drop requires from_id/from_name or from_x/from_y")
+                    })? as i32;
+                    (x, y)
+                };
+
+                let to_window_q = args
+                    .get("to_window")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty());
+
+                let (dst_hwnd, default_dst_xy) = if let Some(ref q) = to_window_q {
+                    let wins = self.uia.list_windows().await?;
+                    let target_win = wins
+                        .into_iter()
+                        .find(|w| {
+                            w.hwnd != window
+                                && (w.title.to_ascii_lowercase().contains(q)
+                                    || w.process_name.to_ascii_lowercase().contains(q))
+                        })
+                        .ok_or_else(|| anyhow!("no destination window matching '{}'", q))?;
+                    (Some(target_win.hwnd), Some(target_win.rect.center()))
+                } else {
+                    (None, None)
+                };
+
+                let to_id = args.get("to_id").and_then(|v| v.as_str());
+                let to_name = args.get("to_name").and_then(|v| v.as_str());
+                let to_node = last_snap.and_then(|s| s.find_node(to_id, to_name));
+                let (tx, ty) = if let (Some(x), Some(y)) = (
+                    args.get("to_x").and_then(|v| v.as_i64()),
+                    args.get("to_y").and_then(|v| v.as_i64()),
+                ) {
+                    (x as i32, y as i32)
+                } else if let Some(n) = to_node {
+                    n.center()
+                } else if let Some(xy) = default_dst_xy {
+                    xy
+                } else {
+                    return Err(anyhow!(
+                        "drag_drop requires to_window, to_id/to_name, or to_x/to_y"
+                    ));
+                };
+
+                let src_label = from_node
+                    .map(|n| short_label(&n.name, 16))
+                    .unwrap_or_else(|| format!("({fx},{fy})"));
+                let dst_label = to_window_q
+                    .as_deref()
+                    .map(|q| short_label(q, 16))
+                    .or_else(|| to_node.map(|n| short_label(&n.name, 16)))
+                    .unwrap_or_else(|| format!("({tx},{ty})"));
+                summary = format!("Dropping {} -> {}", src_label, dst_label);
+                if let Some(ref c) = self.cursor {
+                    c.set_label(&summary);
+                }
+                mouse_drag_drop(window, fx, fy, dst_hwnd, tx, ty)?;
+                output = format!(
+                    "Dragged {} from ({},{}) and dropped onto {} at ({},{}).",
+                    src_label, fx, fy, dst_label, tx, ty
+                );
+                need_dom_refresh = true;
+                settle_ms = 60;
+            }
+
+            "clipboard_copy_files" => {
+                let mut paths: Vec<String> = Vec::new();
+                if let Some(arr) = args.get("paths").and_then(|v| v.as_array()) {
+                    for p in arr {
+                        if let Some(s) = p.as_str().filter(|s| !s.trim().is_empty()) {
+                            paths.push(s.to_string());
+                        }
+                    }
+                } else if let Some(single) = args.get("path").and_then(|v| v.as_str()) {
+                    if !single.trim().is_empty() {
+                        paths.push(single.to_string());
+                    }
+                }
+                let paste = args.get("paste").and_then(|v| v.as_bool()).unwrap_or(false);
+                let resolved = clipboard_write_files(&paths)?;
+                summary = if paste {
+                    format!("Pasting {} file(s)", resolved.len())
+                } else {
+                    format!("Copied {} file(s)", resolved.len())
+                };
+                if paste {
+                    if window != 0 {
+                        let _ = focus_window_by_hwnd(window);
+                    }
+                    send_hotkey("ctrl+v")?;
+                    need_dom_refresh = true;
+                    settle_ms = 50;
+                }
+                let names: Vec<String> = resolved
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect();
+                output = format!(
+                    "Placed {} file(s) on Windows clipboard (CF_HDROP){}: {}",
+                    resolved.len(),
+                    if paste { " and pressed Ctrl+V" } else { "" },
+                    names.join(", ")
+                );
             }
 
             "draw_strokes" => {
