@@ -885,7 +885,7 @@ fn exec_focus(
         .get(id)
         .ok_or_else(|| anyhow!("element '{}' not in latest UIA snapshot", id))?;
     unsafe {
-        let _ = elem.SetFocus();
+        elem.SetFocus().context("Could not focus typing target")?;
     }
     Ok(UiaActionResult {
         used_pattern: true,

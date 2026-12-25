@@ -5,7 +5,7 @@ pub mod screenshot;
 
 pub use apps::{AppCatalog, FileEntry, InstalledApp};
 pub use input::{
-    focus_window_by_hwnd, manage_window_hwnd, mouse_click, mouse_drag, mouse_move, mouse_scroll,
+    focus_window_by_hwnd, manage_window_hwnd, mouse_click, mouse_drag, mouse_scroll,
     send_hotkey, type_unicode_text, WindowAction,
 };
 pub use overlay::{CursorAnimator, CursorState};

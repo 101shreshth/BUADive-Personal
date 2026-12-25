@@ -48,6 +48,7 @@ impl ToolExecutor {
         let summary: String;
         let output: String;
 
+        let window = last_snap.map_or(0, |s| s.window.hwnd);
         match tool {
             "open_url" => {
                 let url = args.get("url").and_then(|v| v.as_str()).unwrap_or("").trim();
@@ -189,7 +190,7 @@ impl ToolExecutor {
                     args.get("x").and_then(|v| v.as_i64()),
                     args.get("y").and_then(|v| v.as_i64()),
                 ) {
-                    (Some(x), Some(y)) if x > 0 || y > 0 => Some((x as i32, y as i32)),
+                    (Some(x), Some(y)) => Some((x.try_into()?, y.try_into()?)),
                     _ => None,
                 };
 
@@ -223,25 +224,25 @@ impl ToolExecutor {
                     output = "Aborted by user override.".into();
                 } else if let Some(node) = matched_node {
                     if !double && !right {
-                        // Prefer instant UIA pattern first, fall back cleanly to physical click
+                        // Prefer instant UIA pattern first, fall back cleanly to a targeted window message
                         match self.uia.invoke(&node.id).await {
                             Ok(res) if res.used_pattern => {
                                 output = format!("{} (\"{}\")", res.message, node.name);
                             }
                             _ => {
                                 let (cx, cy) = node.center();
-                                mouse_click(cx, cy, false, false)?;
-                                output = format!("Clicked \"{}\" at ({},{})", node.name, cx, cy);
+                                mouse_click(window, cx, cy, false, false)?;
+                                output = format!("Sent click to \"{}\" at ({},{})", node.name, cx, cy);
                             }
                         }
                     } else {
                         let (cx, cy) = node.center();
-                        mouse_click(cx, cy, right, double)?;
-                        output = format!("Clicked \"{}\" at ({},{})", node.name, cx, cy);
+                        mouse_click(window, cx, cy, right, double)?;
+                        output = format!("Sent click to \"{}\" at ({},{})", node.name, cx, cy);
                     }
                 } else if let Some((cx, cy)) = explicit_xy {
-                    mouse_click(cx, cy, right, double)?;
-                    output = format!("Clicked ({},{})", cx, cy);
+                    mouse_click(window, cx, cy, right, double)?;
+                    output = format!("Sent click to ({},{})", cx, cy);
                 } else {
                     return Err(anyhow!(
                         "click target not found (id={:?}, name={:?}); check latest UIA IDs or pass (x,y)",
@@ -276,11 +277,10 @@ impl ToolExecutor {
                         }
                     }
                     if !aborted_by_user {
-                        // Focus + click the input field so caret is guaranteed inside
-                        let _ = self.uia.focus(&node.id).await;
-                        let _ = mouse_click(cx, cy, false, false);
-                        tokio::time::sleep(Duration::from_millis(45)).await;
+                        self.uia.focus(&node.id).await?;
                     }
+                } else if id.is_some() || name.is_some() {
+                    return Err(anyhow!("Typing target missing from the observed window"));
                 } else if let Some(ref animator) = self.cursor {
                     animator.set_label(&summary);
                 }
@@ -333,7 +333,7 @@ impl ToolExecutor {
                         Ok(res) if res.used_pattern => output = res.message,
                         _ => {
                             let (cx, cy) = node.center();
-                            mouse_click(cx, cy, false, false)?;
+                            mouse_click(window, cx, cy, false, false)?;
                             output = format!("Clicked to toggle \"{}\"", node.name);
                         }
                     }
@@ -353,7 +353,7 @@ impl ToolExecutor {
                     Ok(res) if res.used_pattern => output = res.message,
                     _ => {
                         let (cx, cy) = node.center();
-                        mouse_click(cx, cy, false, false)?;
+                        mouse_click(window, cx, cy, false, false)?;
                         output = format!("Clicked to select \"{}\"", node.name);
                     }
                 }
@@ -373,7 +373,7 @@ impl ToolExecutor {
                     Ok(res) if res.used_pattern => output = res.message,
                     _ => {
                         let (cx, cy) = node.center();
-                        mouse_click(cx, cy, false, false)?;
+                        mouse_click(window, cx, cy, false, false)?;
                         output = format!("Clicked to toggle expand \"{}\"", node.name);
                     }
                 }
@@ -405,17 +405,23 @@ impl ToolExecutor {
                 let amount = args.get("amount").and_then(|v| v.as_i64()).unwrap_or(4) as i32;
                 let id = args.get("id").and_then(|v| v.as_str());
                 summary = format!("Scrolling {}", dir);
+                let snap = last_snap.ok_or_else(|| anyhow!("Scroll requires an observed window"))?;
+                let point = if id.is_some() {
+                    snap.find_node(id, None).ok_or_else(|| anyhow!("Scroll target missing"))?.center()
+                } else {
+                    snap.window.rect.center()
+                };
                 if let Some(elem_id) = id {
                     match self.uia.scroll(elem_id, dir).await {
                         Ok(res) if res.used_pattern => output = res.message,
                         _ => {
-                            mouse_scroll(dir, amount)?;
-                            output = format!("Mouse scrolled {} x{}", dir, amount);
+                            mouse_scroll(window, point, dir, amount)?;
+                            output = format!("Sent scroll {} x{}", dir, amount);
                         }
                     }
                 } else {
-                    mouse_scroll(dir, amount)?;
-                    output = format!("Scrolled {} x{}", dir, amount);
+                    mouse_scroll(window, point, dir, amount)?;
+                    output = format!("Sent scroll {} x{}", dir, amount);
                 }
                 need_dom_refresh = true;
                 settle_ms = 140;
@@ -427,7 +433,7 @@ impl ToolExecutor {
                 let tx = args.get("to_x").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
                 let ty = args.get("to_y").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
                 summary = format!("Dragging ({},{})->({},{})", fx, fy, tx, ty);
-                mouse_drag(fx, fy, tx, ty)?;
+                mouse_drag(window, fx, fy, tx, ty)?;
                 output = summary.clone();
                 need_dom_refresh = true;
                 settle_ms = 150;
