@@ -177,15 +177,15 @@ impl Default for HotkeyConfig {
     }
 }
 
-fn default_true() -> bool {
-    true
+fn default_false() -> bool {
+    false
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VoiceConfig {
     pub enabled: bool,
-    /// Stay continuously listening across utterances and auto-start on launch (until muted)
-    #[serde(default = "default_true")]
+    /// Auto-start always-on mic on app launch (pressing Alt+Shift+Space always toggles always-on mic ON/OFF)
+    #[serde(default = "default_false")]
     pub always_listening: bool,
     /// Preferred Windows microphone device name (`None` = system default input device)
     #[serde(default)]
@@ -216,7 +216,7 @@ impl Default for VoiceConfig {
             .unwrap_or_else(|| candidates[2].clone());
         Self {
             enabled: true,
-            always_listening: true,
+            always_listening: false,
             input_device: None,
             transcribe_dll_path,
             stt_model_path: r"C:\AppsNew\LocalJarvis\models\nemotron-3.5-asr-streaming-0.6b-Q5_K_M.gguf"

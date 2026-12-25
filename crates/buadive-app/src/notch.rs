@@ -289,22 +289,42 @@ fn ensure_timer(hwnd: HWND, st: &mut NotchWindowState, run: bool) {
     }
 }
 
-fn toggle_notch_expanded(hwnd: HWND, start_voice_if_opening: bool) {
+fn toggle_notch_expanded(hwnd: HWND, from_hotkey: bool) {
     let mut guard = state_slot().lock();
     let Some(st) = guard.as_mut() else { return };
-    st.expanded = !st.expanded;
-    st.shared.expanded.store(st.expanded, Ordering::SeqCst);
     st.last_tick = Instant::now();
-    if st.expanded {
-        unsafe {
-            let _ = SetForegroundWindow(hwnd);
+
+    if from_hotkey {
+        // Shortcut press #1 -> expand notch & turn Mic ALWAYS ON (continuous listening).
+        // Shortcut press #2 -> turn Mic OFF & collapse notch, while CUA actions keep running!
+        if !st.shared.voice.is_listening() {
+            st.expanded = true;
+            st.shared.expanded.store(true, Ordering::SeqCst);
+            unsafe {
+                let _ = SetForegroundWindow(hwnd);
+            }
+            if st.shared.voice.ui_state().ready {
+                st.shared.voice.start_listening();
+            }
+        } else {
+            st.shared.voice.stop_listening();
+            // Keep the notch visible with the Stop button if CUA actions are still running;
+            // collapse cleanly when idle.
+            if !st.shared.harness.status().running {
+                st.expanded = false;
+                st.shared.expanded.store(false, Ordering::SeqCst);
+            }
         }
-        if start_voice_if_opening && st.shared.voice.ui_state().ready && !st.shared.voice.is_listening() {
-            st.shared.voice.start_listening();
+    } else {
+        st.expanded = !st.expanded;
+        st.shared.expanded.store(st.expanded, Ordering::SeqCst);
+        if st.expanded {
+            unsafe {
+                let _ = SetForegroundWindow(hwnd);
+            }
         }
-    } else if !st.shared.config.read().voice.always_listening {
-        st.shared.voice.stop_listening();
     }
+
     ensure_timer(hwnd, st, true);
     drop(guard);
     render_and_present(hwnd);
@@ -331,20 +351,16 @@ fn handle_notch_click(hwnd: HWND, x: i32, y: i32) {
         st.shared.voice.toggle_listening();
         ensure_timer(hwnd, st, true);
     } else if in_rect(x, y, BTN_STOP_RECT) {
+        // Stop button explicitly cancels CUA actions!
         st.shared.hub.request_cancel();
-        if !st.shared.config.read().voice.always_listening {
-            st.shared.voice.stop_listening();
-        }
         st.task_spawned_for_input = false;
         st.text_steerer.reset();
     } else if in_rect(x, y, BTN_APP_RECT) {
         st.shared.open_companion.store(true, Ordering::SeqCst);
     } else if in_rect(x, y, BTN_CLOSE_RECT) {
+        // Collapsing the notch keeps running CUA actions alive; only Stop cancels CUA.
         st.expanded = false;
         st.shared.expanded.store(false, Ordering::SeqCst);
-        if !st.shared.config.read().voice.always_listening {
-            st.shared.voice.stop_listening();
-        }
         st.last_tick = Instant::now();
         ensure_timer(hwnd, st, true);
     }
@@ -365,9 +381,6 @@ fn handle_notch_keydown(hwnd: HWND, vk: u16) {
         } else {
             st.expanded = false;
             st.shared.expanded.store(false, Ordering::SeqCst);
-            if !st.shared.config.read().voice.always_listening {
-                st.shared.voice.stop_listening();
-            }
             st.last_tick = Instant::now();
             ensure_timer(hwnd, st, true);
         }

@@ -445,14 +445,13 @@ impl CompanionState {
 
     fn select_microphone(&mut self, device: Option<String>) {
         self.cfg_snapshot.voice.input_device = device.clone();
-        self.cfg_snapshot.voice.always_listening = true;
         if let Some(ref deps) = self.deps {
             deps.voice.set_input_device(device.clone());
             self.voice_ui = deps.voice.ui_state();
         }
         self.commit_config(true);
         self.toast = Some(format!(
-            "Switched mic -> {} (always on)",
+            "Switched mic -> {} (listening)",
             device.as_deref().unwrap_or("System Default")
         ));
     }
@@ -1552,8 +1551,8 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
             )
             .child(mic_chips)
             .child(toggle_row(
-                "Keep Microphone Always On (Auto-Start)",
-                "Auto-starts on launch and stays continuously listening across commands until you click Listening to mute",
+                "Auto-Start Mic on App Launch",
+                "Press Alt+Shift+Space anytime to toggle Always-On Mic ON/OFF (CUA keeps running until you press Stop on the Notch)",
                 s.cfg_snapshot.voice.always_listening,
                 "sw-always-listen",
                 |s: &mut CompanionState| {
