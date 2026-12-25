@@ -1,3 +1,4 @@
+mod updates;
 mod package;
 mod art;
 mod install;
@@ -266,7 +267,9 @@ fn run_gui(rt: tokio::runtime::Runtime) -> Result<()> {
 
     voice.shutdown();
     rt.block_on(providers.shutdown_all());
-    Ok(())
+    let result = updates::finish();
+    if let Err(e) = &result { package::report_error(e); }
+    result
 }
 
 #[allow(clippy::too_many_arguments)]
