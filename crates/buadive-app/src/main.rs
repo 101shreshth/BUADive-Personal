@@ -204,47 +204,30 @@ fn run_gui(rt: tokio::runtime::Runtime) -> Result<()> {
         }
     });
 
-    // Listen for live voice utterances -> automatically trigger/steer agent!
-    let mut voice_rx = hub.subscribe();
-    let harness_voice = harness.clone();
-    let cfg_voice = Arc::clone(&cfg);
-    let voice_launching = Arc::new(AtomicBool::new(false));
+    // One receiver owns both dispatch and steering. No gap between launch and
+    // subscription, and a final transcript cannot be consumed twice.
+    let mut events = hub.subscribe();
+    let runner = harness.clone();
+    let settings = Arc::clone(&cfg);
     rt.spawn(async move {
-        while let Ok(ev) = voice_rx.recv().await {
-            if !matches!(
-                ev.source,
-                buadive_core::SteerSource::VoicePartial | buadive_core::SteerSource::VoiceFinal
-            ) {
-                continue;
-            }
-            if harness_voice.status().running {
-                // Active harness already subscribed to `hub` and will steer mid-flight!
-                tracing::info!(
-                    "Mid-flight voice steer ({:?}): {:?}",
-                    ev.source,
-                    ev.text
-                );
-                continue;
-            }
-            if voice_launching
-                .compare_exchange(false, true, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst)
-                .is_err()
-            {
-                continue;
-            }
-            let h = harness_voice.clone();
-            let c = cfg_voice.read().clone();
-            let g = ev.text.clone();
-            let launch_guard = Arc::clone(&voice_launching);
-            tracing::info!("Launching voice task ({:?}): {:?}", ev.source, g);
-            tokio::spawn(async move {
-                let res = h.run_task(g.clone(), c, None).await;
-                launch_guard.store(false, std::sync::atomic::Ordering::SeqCst);
-                if let Err(e) = res {
-                    tracing::error!("Voice task {:?} failed: {e:#}", g);
-                    h.set_status_text(format!("Error: {e:#}"));
-                }
+        let mut previous = None;
+        loop {
+            let ev = match events.recv().await {
+                Ok(ev) if ev.is_user_intent() => ev,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                _ => continue,
+            };
+            if runner.status().running { continue; }
+            let config = settings.read().clone();
+            let key = (ev.session, config.provider.clone(), config.model.clone(), config.reasoning_effort);
+            let resume = previous.as_ref().and_then(|(old, id): &(_, String)| {
+                (key.0.is_some() && old == &key).then_some(id.as_str())
             });
+            match runner.run_with_events(ev.text, config, None, resume, &mut events).await {
+                Ok(outcome) if !runner.hub.is_cancelled() => previous = Some((key, outcome.run_id)),
+                Ok(_) => previous = None,
+                Err(e) => runner.set_status_text(format!("Error: {e:#}")),
+            }
         }
     });
 

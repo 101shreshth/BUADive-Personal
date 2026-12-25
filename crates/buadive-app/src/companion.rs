@@ -111,6 +111,7 @@ pub struct CompanionState {
 
     live_word_steer: bool,
     text_steerer: IncrementalWordSteerer,
+    text_session: u64,
     selected_run_id: Option<String>,
     toast: Option<String>,
 
@@ -140,6 +141,7 @@ impl CompanionState {
             anthropic_key_edit: TextEdit::new(&cfg.byok.anthropic_api_key),
             gemini_key_edit: TextEdit::new(&cfg.byok.gemini_api_key),
             live_word_steer: true,
+            text_session: buadive_voice::next_session(),
             text_steerer: IncrementalWordSteerer::new(stride),
             selected_run_id: None,
             toast: None,
@@ -240,6 +242,7 @@ impl CompanionState {
             anthropic_key_edit: TextEdit::new(""),
             gemini_key_edit: TextEdit::new(""),
             live_word_steer: true,
+            text_session: buadive_voice::next_session(),
             text_steerer: IncrementalWordSteerer::new(3),
             selected_run_id: Some(rid.clone()),
             toast: None,
@@ -386,54 +389,32 @@ impl CompanionState {
     }
 
     fn handle_goal_changed(&mut self) {
-        if !self.live_word_steer {
+        if self.goal_edit.text.trim().is_empty() {
+            self.text_steerer.reset();
+            self.text_session = buadive_voice::next_session();
             return;
         }
-        let raw = self.goal_edit.text.clone();
-        if let SteerDecision::EmitPartial {
-            full,
-            delta,
-            word_count,
-            is_initial,
-        } = self.text_steerer.on_partial(&raw, true)
+        if !self.live_word_steer { return; }
+        if let SteerDecision::EmitPartial { full, delta, word_count, .. } =
+            self.text_steerer.on_partial(&self.goal_edit.text, true)
         {
-            if is_initial && !self.live_status.running {
-                self.launch_goal(full);
-            } else if let Some(ref deps) = self.deps {
-                deps.hub
-                    .send(SteerEvent::text_partial(full, delta, word_count));
+            if let Some(deps) = &self.deps {
+                deps.hub.send(SteerEvent::text_partial(full, delta, word_count).in_session(self.text_session));
             }
         }
     }
 
     fn submit_goal(&mut self) {
-        let raw = self.goal_edit.text.trim().to_string();
-        if raw.is_empty() {
-            return;
-        }
-        if let SteerDecision::Finalize {
-            full, word_count, ..
-        } = self.text_steerer.on_final(&raw)
-        {
-            if self.live_status.running {
-                if let Some(ref deps) = self.deps {
-                    deps.hub.send(SteerEvent::text_final(full, word_count));
-                }
-            } else {
-                self.launch_goal(full);
+        let raw = self.goal_edit.text.trim();
+        if raw.is_empty() { return; }
+        if let SteerDecision::Finalize { full, word_count, .. } = self.text_steerer.on_final(raw) {
+            if let Some(deps) = &self.deps {
+                deps.hub.send(SteerEvent::text_final(full, word_count).in_session(self.text_session));
             }
         }
-        self.goal_edit = TextEdit::new("");
-    }
-
-    fn launch_goal(&mut self, goal: String) {
-        let Some(deps) = self.deps.clone() else { return };
-        let cfg = deps.config.read().clone();
         self.tab = ActiveTab::Timeline;
-        let rt = deps.runtime.clone();
-        rt.spawn(async move {
-            let _ = deps.harness.run_task(goal, cfg, None).await;
-        });
+        self.text_session = buadive_voice::next_session();
+        self.goal_edit = TextEdit::new("");
     }
 
     fn toggle_voice(&mut self) {

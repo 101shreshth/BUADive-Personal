@@ -80,19 +80,31 @@ impl AgentHarness {
         cfg: AppConfig,
         pinned_hwnd: Option<isize>,
     ) -> Result<AgentRunOutcome> {
+        let mut events = self.hub.subscribe();
+        self.run_with_events(initial_goal.into(), cfg, pinned_hwnd, None, &mut events).await
+    }
+
+    pub async fn run_with_events(
+        &self, initial_goal: String, cfg: AppConfig, pinned_hwnd: Option<isize>,
+        resume: Option<&str>, steer_rx: &mut tokio::sync::broadcast::Receiver<SteerEvent>,
+    ) -> Result<AgentRunOutcome> {
         let started = Instant::now();
-        let mut goal = initial_goal.into().trim().to_string();
-        self.hub.reset_for_run();
+        let mut goal = initial_goal.trim().to_string();
+        {
+            let mut status = self.live_status.write();
+            anyhow::ensure!(!status.running, "Another task is already active");
+            self.hub.reset_for_run();
+            status.running = true;
+        }
         if let Some(ref flag) = self.dom_watch_flag {
             flag.store(cfg.dom_event_steering, std::sync::atomic::Ordering::SeqCst);
         }
 
-        let run_id = self.traces.start_run(RunTrace::new(
-            &goal,
-            cfg.provider.id(),
-            &cfg.model,
-            cfg.reasoning_effort.as_str(),
-        ));
+        let (run_id, offset) = resume.and_then(|id| {
+            self.traces.resume(id, &goal).map(|step| (id.to_string(), step))
+        }).unwrap_or_else(|| (self.traces.start_run(RunTrace::new(
+            &goal, cfg.provider.id(), &cfg.model, cfg.reasoning_effort.as_str(),
+        )), 0));
 
         {
             let mut st = self.live_status.write();
@@ -106,14 +118,13 @@ impl AgentHarness {
         self.traces.push_event(
             &run_id,
             TraceEvent::new(
-                0,
+                offset,
                 TraceEventKind::RunStarted,
                 format!("Started ({} · {})", cfg.provider.short_name(), cfg.model),
                 format!("Goal: {}", goal),
             ),
         );
 
-        let mut steer_rx = self.hub.subscribe();
 
         // Capture initial foreground (or pinned sandbox) UIA DOM (high-signal, pruned!)
         let mut last_snap: Option<UiSnapshot> = match pinned_hwnd {
@@ -129,7 +140,7 @@ impl AgentHarness {
             self.traces.push_event(
                 &run_id,
                 TraceEvent::new(
-                    0,
+                    offset,
                     TraceEventKind::DomSnapshot,
                     format!("Initial UIA DOM ({} nodes)", snap.nodes.len()),
                     snap.to_compact_prompt(75),
@@ -147,7 +158,8 @@ impl AgentHarness {
         let mut final_summary = String::new();
         let mut steps_taken = 0usize;
 
-        for step in 1..=cfg.max_steps {
+        for round in 1..=cfg.max_steps {
+            let step = offset + round;
             if self.hub.is_cancelled() {
                 final_summary = "Cancelled by user.".into();
                 self.traces.push_event(
@@ -157,7 +169,7 @@ impl AgentHarness {
                 break;
             }
 
-            steps_taken = step;
+            steps_taken = round;
             self.live_status.write().step = step;
 
             // Drain any queued 3-word user steers & coalesce DOM-change steers (keep latest 2!)
@@ -177,7 +189,7 @@ impl AgentHarness {
 
             // Build compact prompt for this step
             let mut turn_prompt = String::with_capacity(2048);
-            if step == 1 {
+            if round == 1 {
                 turn_prompt.push_str(&format!("USER GOAL: {}\n", goal));
             } else {
                 turn_prompt.push_str(&format!("GOAL: {}\n", goal));
@@ -207,7 +219,7 @@ impl AgentHarness {
                 images: std::mem::take(&mut pending_images),
                 model: cfg.model.clone(),
                 effort: cfg.reasoning_effort,
-                new_session: step == 1,
+                new_session: round == 1,
             };
 
             let (delta_tx, mut delta_rx) = mpsc::unbounded_channel::<TurnDelta>();
