@@ -1,3 +1,437 @@
-fn main() {
-    println!("BUADive-Computer booting...");
+mod companion;
+mod notch;
+
+use anyhow::Result;
+use buadive_agent::{
+    run_sandbox_deterministic_tests, run_test_case, AgentHarness, TestMode, ToolExecutor,
+};
+use buadive_core::{
+    AppConfig, ProviderKind, ReasoningEffort, SteerEvent, SteeringHub, TraceStore,
+};
+use buadive_cursor::{AppCatalog, CursorAnimator};
+use buadive_providers::{probe_all_providers, ProviderEngine};
+use buadive_uia::{UiaEngine, UiaEventWatcher};
+use buadive_voice::{TranscribeEngine, VoiceEngine};
+use clap::{Parser, Subcommand};
+use parking_lot::RwLock;
+use std::path::Path;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+use std::time::Duration;
+
+#[derive(Parser)]
+#[command(
+    name = "buadive",
+    version,
+    about = "BUADive-Computer: Ultra-fast pure-Rust Windows computer-use agent"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Commands>,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Launch Dynamic Notch + Full Companion Observability App (default)
+    Gui,
+    /// Run a live Windows task and print the full observability trace + timings
+    Run {
+        goal: String,
+        #[arg(long)]
+        provider: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        effort: Option<String>,
+        #[arg(long)]
+        no_cursor: bool,
+        /// Simulate a mid-flight 3-word voice steer after N milliseconds
+        #[arg(long)]
+        steer_after: Option<String>,
+        #[arg(long, default_value_t = 1200)]
+        steer_delay_ms: u64,
+        #[arg(long)]
+        trace_out: Option<String>,
+    },
+    /// Inspect foreground window UIA DOM + estimated token count
+    UiaDump {
+        #[arg(long, default_value_t = 60)]
+        max_nodes: usize,
+    },
+    /// Probe all BYOS subscription CLIs and models
+    Providers {
+        #[arg(long)]
+        discover: bool,
+    },
+    /// Verify local Nemotron 3.5 streaming STT (`transcribe.dll` + GGUF)
+    TestStt,
+    /// Run built-in Sandbox & Live Computer benchmark suite
+    TestSuite {
+        #[arg(long, default_value = "sandbox")]
+        mode: String,
+        #[arg(long)]
+        model: Option<String>,
+    },
+}
+
+fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "info,winit=warn,eframe=warn,egui_glow=warn".into()),
+        )
+        .init();
+
+    // Ensure DPI awareness on Windows so UIA rects, BitBlt screenshots, and cursor overlay align 1:1!
+    unsafe {
+        let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(
+            windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        );
+    }
+
+    let cli = Cli::parse();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+
+    match cli.command.unwrap_or(Commands::Gui) {
+        Commands::Gui => run_gui(rt),
+        Commands::Run {
+            goal,
+            provider,
+            model,
+            effort,
+            no_cursor,
+            steer_after,
+            steer_delay_ms,
+            trace_out,
+        } => rt.block_on(run_cli_task(
+            goal,
+            provider,
+            model,
+            effort,
+            no_cursor,
+            steer_after,
+            steer_delay_ms,
+            trace_out,
+        )),
+        Commands::UiaDump { max_nodes } => rt.block_on(run_uia_dump(max_nodes)),
+        Commands::Providers { discover } => rt.block_on(run_providers_probe(discover)),
+        Commands::TestStt => run_test_stt(),
+        Commands::TestSuite { mode, model } => rt.block_on(run_test_suite(mode, model)),
+    }
+}
+
+fn run_gui(rt: tokio::runtime::Runtime) -> Result<()> {
+    let cfg = Arc::new(RwLock::new(AppConfig::load()));
+    let hub = SteeringHub::new();
+    let traces = TraceStore::new();
+    let uia = UiaEngine::start()?;
+    let apps = AppCatalog::new_indexed();
+    let cursor = CursorAnimator::start(hub.clone(), cfg.read().human_override_enabled).ok();
+    let providers = ProviderEngine::new();
+    let executor = ToolExecutor::new(uia.clone(), cursor, apps);
+    let harness = AgentHarness::new(providers.clone(), executor, traces, hub.clone());
+
+    let _watcher = UiaEventWatcher::start(
+        uia,
+        hub.clone(),
+        cfg.read().dom_debounce_ms,
+        rt.handle().clone(),
+    )
+    .ok();
+
+    let voice = VoiceEngine::start(cfg.read().voice.clone(), hub.clone());
+
+    // Pre-warm active ACP provider (e.g. agy acp) in background for instant first-turn latency
+    let warm_provider = cfg.read().provider.clone();
+    let providers_warm = providers.clone();
+    rt.spawn(async move {
+        if let Err(e) = providers_warm.warm_up(warm_provider.clone()).await {
+            tracing::warn!("Background warm-up for {:?} skipped: {e:#}", warm_provider);
+        } else {
+            tracing::info!("Persistent warm session ready for {:?}", warm_provider);
+        }
+    });
+
+    // Listen for live voice utterances -> automatically trigger/steer agent!
+    let mut voice_rx = hub.subscribe();
+    let harness_voice = harness.clone();
+    let cfg_voice = Arc::clone(&cfg);
+    rt.spawn(async move {
+        while let Ok(ev) = voice_rx.recv().await {
+            if matches!(
+                ev.source,
+                buadive_core::SteerSource::VoicePartial | buadive_core::SteerSource::VoiceFinal
+            ) && !harness_voice.status().running
+            {
+                let h = harness_voice.clone();
+                let c = cfg_voice.read().clone();
+                let g = ev.text.clone();
+                tokio::spawn(async move {
+                    let _ = h.run_task(g, c, None).await;
+                });
+            }
+        }
+    });
+
+    let open_companion = Arc::new(AtomicBool::new(false));
+    let notch_shared = Arc::new(notch::NotchShared {
+        harness: harness.clone(),
+        voice: voice.clone(),
+        hub: hub.clone(),
+        config: Arc::clone(&cfg),
+        runtime: rt.handle().clone(),
+        open_companion: Arc::clone(&open_companion),
+        expanded: Arc::new(AtomicBool::new(false)),
+    });
+    notch::spawn_dynamic_notch(notch_shared)?;
+
+    let native_options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("BUADive-Computer — Observability & Control")
+            .with_inner_size([1080.0, 680.0])
+            .with_min_inner_size([760.0, 480.0]),
+        ..Default::default()
+    };
+
+    let app = companion::CompanionApp::new(
+        harness,
+        voice.clone(),
+        hub,
+        cfg,
+        rt.handle().clone(),
+        open_companion,
+    );
+
+    eframe::run_native(
+        "BUADive-Computer",
+        native_options,
+        Box::new(|cc| {
+            cc.egui_ctx.set_visuals(egui::Visuals::dark());
+            Ok(Box::new(app))
+        }),
+    )
+    .map_err(|e| anyhow::anyhow!("eframe error: {e}"))?;
+
+    voice.shutdown();
+    rt.block_on(providers.shutdown_all());
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_cli_task(
+    goal: String,
+    provider: Option<String>,
+    model: Option<String>,
+    effort: Option<String>,
+    no_cursor: bool,
+    steer_after: Option<String>,
+    steer_delay_ms: u64,
+    trace_out: Option<String>,
+) -> Result<()> {
+    let mut cfg = AppConfig::load();
+    if let Some(p) = provider.and_then(|s| ProviderKind::from_id(&s)) {
+        cfg.provider = p;
+    }
+    if let Some(m) = model {
+        cfg.model = m;
+    }
+    if let Some(e) = effort.and_then(|s| ReasoningEffort::from_str_loose(&s)) {
+        cfg.reasoning_effort = e;
+    }
+    if no_cursor {
+        cfg.animate_cursor = false;
+    }
+
+    let hub = SteeringHub::new();
+    let traces = TraceStore::new();
+    let uia = UiaEngine::start()?;
+    let apps = AppCatalog::new_indexed();
+    let cursor = if cfg.animate_cursor {
+        CursorAnimator::start(hub.clone(), cfg.human_override_enabled).ok()
+    } else {
+        None
+    };
+    let providers = ProviderEngine::new();
+    let executor = ToolExecutor::new(uia.clone(), cursor, apps);
+    let harness = AgentHarness::new(providers.clone(), executor, traces.clone(), hub.clone());
+
+    let watcher = UiaEventWatcher::start(
+        uia,
+        hub.clone(),
+        cfg.dom_debounce_ms,
+        tokio::runtime::Handle::current(),
+    )
+    .ok();
+    if let Some(ref w) = watcher {
+        w.set_task_active(true);
+    }
+
+    if let Some(extra_steer) = steer_after {
+        let hub_s = hub.clone();
+        let initial_goal = goal.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(steer_delay_ms)).await;
+            let full = format!("{} {}", initial_goal.trim(), extra_steer.trim());
+            let words = full.split_whitespace().count();
+            println!(">>> [SIMULATED 3-WORD MID-FLIGHT STEER @ {}ms]: \"{}\"", steer_delay_ms, full);
+            hub_s.send(SteerEvent::voice_partial(full, extra_steer, words));
+        });
+    }
+
+    println!(
+        "=== BUADive-Computer Run ===\nProvider: {} | Model: {} ({})\nGoal: {}\n",
+        cfg.provider.display_name(),
+        cfg.model,
+        cfg.reasoning_effort.label(),
+        goal
+    );
+
+    let outcome = harness.run_task(goal, cfg, None).await?;
+    if let Some(ref w) = watcher {
+        w.set_task_active(false);
+    }
+
+    if let Some(run) = traces.get_run(&outcome.run_id) {
+        let md = run.to_markdown();
+        println!("{}", md);
+        if let Some(path) = trace_out {
+            std::fs::write(&path, &md)?;
+            println!("Saved trace to {}", path);
+        }
+    }
+
+    providers.shutdown_all().await;
+    Ok(())
+}
+
+async fn run_uia_dump(max_nodes: usize) -> Result<()> {
+    let uia = UiaEngine::start()?;
+    let snap = uia.snapshot_foreground(max_nodes).await?;
+    let compact = snap.to_compact_prompt(max_nodes);
+    let est_tokens = (compact.len() as f32 / 4.0).ceil() as usize;
+    println!("{}", compact);
+    println!(
+        "--- Summary: {} chars (~{} tokens), {} nodes, captured in {}ms ---",
+        compact.len(),
+        est_tokens,
+        snap.nodes.len(),
+        snap.captured_ms
+    );
+    Ok(())
+}
+
+async fn run_providers_probe(discover: bool) -> Result<()> {
+    println!("Probing BYOS subscription CLIs (live_discover={})...", discover);
+    let list = probe_all_providers(discover).await;
+    for p in list {
+        println!(
+            "- {:22} | installed={:<5} | protocol={:<18} | models={:<2} ({}) | {}",
+            p.label,
+            p.installed,
+            p.protocol,
+            p.models.len(),
+            p.source,
+            p.executable_path.as_deref().unwrap_or(&p.login_command)
+        );
+        if discover && p.installed {
+            let preview: Vec<&str> = p.models.iter().take(6).map(|m| m.id.as_str()).collect();
+            println!("    sample models: {}", preview.join(", "));
+        }
+    }
+    Ok(())
+}
+
+fn run_test_stt() -> Result<()> {
+    let cfg = AppConfig::load();
+    println!("Loading transcribe.dll: {}", cfg.voice.transcribe_dll_path);
+    println!("Loading STT model:      {}", cfg.voice.stt_model_path);
+    let started = std::time::Instant::now();
+    let mut eng = TranscribeEngine::load(
+        Path::new(&cfg.voice.transcribe_dll_path),
+        Path::new(&cfg.voice.stt_model_path),
+        cfg.voice.n_threads,
+        cfg.voice.use_vulkan,
+    )?;
+    println!(
+        "Loaded transcribe.cpp {} in {}ms! ABI verified OK.",
+        eng.version(),
+        started.elapsed().as_millis()
+    );
+    eng.begin_stream()?;
+    let silence = vec![0.0f32; 1600]; // 100ms @ 16kHz
+    let t1 = std::time::Instant::now();
+    let partial = eng.feed(&silence)?;
+    let feed_ms = t1.elapsed().as_millis();
+    let final_txt = eng.finalize()?;
+    println!(
+        "Streaming feed(100ms PCM) succeeded in {}ms | partial={:?} | final={:?}",
+        feed_ms, partial, final_txt
+    );
+    Ok(())
+}
+
+async fn run_test_suite(mode: String, model: Option<String>) -> Result<()> {
+    let mut cfg = AppConfig::load();
+    if let Some(m) = model {
+        cfg.model = m;
+    }
+    let hub = SteeringHub::new();
+    let traces = TraceStore::new();
+    let uia = UiaEngine::start()?;
+    let apps = AppCatalog::new_indexed();
+    let cursor = CursorAnimator::start(hub.clone(), false).ok();
+    let providers = ProviderEngine::new();
+    let executor = ToolExecutor::new(uia, cursor, apps);
+    let harness = AgentHarness::new(providers.clone(), executor, traces, hub);
+
+    let mut results = Vec::new();
+    if mode == "sandbox" || mode == "all" {
+        results.extend(run_sandbox_deterministic_tests(&harness, &cfg).await);
+        results.push(
+            run_test_case(
+                &harness,
+                &cfg,
+                "Sandbox Agent End-to-End",
+                "In the BUADive Sandbox Target window, type 'BUADive' into the edit box, click Submit Query, toggle Enable Turbo, and click Increment Counter, then call done.",
+                TestMode::Sandbox,
+            )
+            .await,
+        );
+    }
+    if mode == "live" || mode == "all" {
+        results.push(
+            run_test_case(
+                &harness,
+                &cfg,
+                "Live Calculator 12 + 34",
+                "Open Calculator and compute 12 + 34, then report the result.",
+                TestMode::Live,
+            )
+            .await,
+        );
+    }
+
+    println!("\n=== BUADive-Computer Test Suite Report ({}) ===", cfg.model);
+    let mut all_ok = true;
+    for r in &results {
+        if !r.passed {
+            all_ok = false;
+        }
+        println!(
+            "[{}] {} | {:?} | {} steps | {} ms | {}",
+            if r.passed { "PASS" } else { "FAIL" },
+            r.name,
+            r.mode,
+            r.steps,
+            r.duration_ms,
+            r.details
+        );
+    }
+    providers.shutdown_all().await;
+    if !all_ok {
+        anyhow::bail!("One or more test suite cases failed");
+    }
+    Ok(())
 }
