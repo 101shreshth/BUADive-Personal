@@ -21,6 +21,16 @@ pub struct LiveStatus {
     pub goal: String,
     pub status_text: String,
     pub last_run_id: Option<String>,
+    /// Row 2 in Dynamic Notch: live streaming / latest reasoning thought
+    pub thinking_text: String,
+    /// Row 3 in Dynamic Notch: latest active tool call / action summary
+    pub tool_text: String,
+    /// Expanded Row 3 log: recent tool calls with timings in this session
+    pub tool_history: Vec<String>,
+    /// Row 4 in Dynamic Notch: latest response / answer transcript from BUADive
+    pub output_text: String,
+    /// Timestamp when `output_text` was last updated (keeps notch gently open to read responses)
+    pub output_updated_at: Option<Instant>,
 }
 
 #[derive(Debug, Clone)]
@@ -34,6 +44,8 @@ pub struct AgentRunOutcome {
     pub run_id: String,
     pub latest_input: SteerEvent,
     pub used_provider: bool,
+    pub provider_turns_in_session: usize,
+    pub model_signature: String,
     pub history: Vec<SessionTurn>,
     pub success: bool,
     pub summary: String,
@@ -113,7 +125,10 @@ impl AgentHarness {
 
         let (run_id, offset) = resume.and_then(|prior| {
             let id = &prior.run_id;
-            self.traces.resume(id, &input.text).map(|step| (id.to_string(), step))
+            self.traces.resume(id, &input.text).map(|step| {
+                self.traces.update_model_info(id, cfg.provider.id(), &cfg.model, cfg.reasoning_effort.as_str());
+                (id.to_string(), step)
+            })
         }).unwrap_or_else(|| (self.traces.start_run(RunTrace::new(
             &input.text, cfg.provider.id(), &cfg.model, cfg.reasoning_effort.as_str(),
         )), 0));
@@ -124,6 +139,8 @@ impl AgentHarness {
             st.step = 0;
             st.goal = input.text.clone();
             st.status_text = format!("Starting: {}", input.text);
+            st.thinking_text.clear();
+            st.tool_text.clear();
             st.last_run_id = Some(run_id.clone());
         }
 
@@ -155,7 +172,7 @@ impl AgentHarness {
                     offset,
                     TraceEventKind::DomSnapshot,
                     format!("Initial UIA DOM ({} nodes)", snap.nodes.len()),
-                    snap.to_compact_prompt(75),
+                    snap.to_compact_prompt(90),
                 )
                 .with_duration(snap.captured_ms),
             );
@@ -171,8 +188,29 @@ impl AgentHarness {
         let mut steps_taken = 0usize;
         let mut committed_prefix = String::new();
 
-        let mut needs_session = !resume.is_some_and(|p| p.used_provider && p.run_id == run_id);
-        let mut used_provider = resume.is_some_and(|p| p.used_provider && p.run_id == run_id);
+        let model_signature = format!(
+            "{}:{}:{}",
+            cfg.provider.id(),
+            cfg.model,
+            cfg.reasoning_effort.as_str()
+        );
+        // Roll over the underlying ACP LLM context every 10 turns (or on model switch) so turn #92
+        // stays just as fast as turn #1 (~2s instead of 14s!), while the UI stays in ONE continuous session
+        // and long-term context is preserved seamlessly via scratchpad.md + memory.md + session history!
+        const MAX_ACP_TURNS_BEFORE_ROLLOVER: usize = 10;
+        let same_acp_context = resume.is_some_and(|p| {
+            p.used_provider
+                && p.run_id == run_id
+                && p.model_signature == model_signature
+                && p.provider_turns_in_session < MAX_ACP_TURNS_BEFORE_ROLLOVER
+        });
+        let mut needs_session = !same_acp_context;
+        let mut used_provider = same_acp_context;
+        let mut provider_turns_in_session = if same_acp_context {
+            resume.map_or(0, |p| p.provider_turns_in_session)
+        } else {
+            0
+        };
         let prior_history: Vec<SessionTurn> = resume
             .map(|p| p.history.clone())
             .unwrap_or_default();
@@ -228,10 +266,25 @@ impl AgentHarness {
                     let tool = launch.tool;
                     let args = launch.args;
                     let has_trailing = has_more || launch.has_trailing_clause;
+                    {
+                        let mut st = self.live_status.write();
+                        st.tool_text = format!("{} (instant)", tool);
+                        st.tool_history.push(format!("local · {}", tool));
+                        if st.tool_history.len() > 10 {
+                            st.tool_history.remove(0);
+                        }
+                    }
                     self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::ToolCall,
                         format!("Local · {tool}"), "").with_tool(tool, args.clone()));
                     match self.executor.execute_observed(tool, &args, last_snap.as_ref(), &cfg, tool == "click" || has_trailing).await {
                         Ok(action) => {
+                            {
+                                let mut st = self.live_status.write();
+                                st.tool_text = format!("{} ({}ms)", action.summary, action.duration_ms);
+                                if let Some(last) = st.tool_history.last_mut() {
+                                    *last = format!("{} ({}ms)", action.summary, action.duration_ms);
+                                }
+                            }
                             self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::ToolResult,
                                 &action.summary, &action.output).with_duration(action.duration_ms));
                             last_action_report = action.output;
@@ -272,8 +325,7 @@ impl AgentHarness {
 
             // Skydive-style hybrid vision-DOM: whenever a foreground app exposes a sparse UIA tree
             // (<= 8 interactive nodes, e.g. Blender 3D viewport, Paint canvas, Photoshop, Premiere, games),
-            // auto-attach a fast 480p window frame (~140ms) directly into this turn so the model NEVER
-            // wastes a 4-second round-trip calling `screenshot` after every click!
+            // auto-attach a blazing-fast 240p GDI StretchBlt frame (~15ms, ~12KB!) directly into this turn!
             let mut auto_shot_note = String::new();
             if pending_images.is_empty() {
                 if let Some(ref snap) = last_snap {
@@ -281,15 +333,15 @@ impl AgentHarness {
                     let is_self = snap.window.process_name.eq_ignore_ascii_case("buadive.exe");
                     if !is_self && interactive_count <= 8 {
                         if let Ok(shot) = buadive_cursor::capture_screenshot(
-                            buadive_cursor::ScreenResolution::P480,
+                            buadive_cursor::ScreenResolution::P240,
                             buadive_cursor::ScreenshotScope::Window,
                             &[],
                         ) {
                             auto_shot_note = format!(
-                                "[AUTO-VISION 480p FRAME ({}x{}, {}KB)]: Screen origin=({},{}), original size={}x{}. Convert image pixel (ix,iy) to screen coords: x = {} + ix*{}/{}, y = {} + iy*{}/{}.\n",
+                                "[AUTO-VISION 240p FRAME ({}x{}, {}KB)]: Screen origin=({},{}), original size={}x{}. Convert image pixel (ix,iy) to screen coords: x = {} + ix*{}/{}, y = {} + iy*{}/{}.\n",
                                 shot.img_width,
                                 shot.img_height,
-                                shot.size_bytes / 1024,
+                                (shot.size_bytes + 512) / 1024,
                                 shot.orig_left,
                                 shot.orig_top,
                                 shot.orig_width,
@@ -314,15 +366,19 @@ impl AgentHarness {
             let mut turn_prompt = String::with_capacity(2048);
             if round == 1 {
                 turn_prompt.push_str(&format!("USER GOAL: {}\n", input.text));
+                let mem_ctx = self.executor.memory.compact_prompt_context(900);
+                if !mem_ctx.is_empty() {
+                    turn_prompt.push_str(&mem_ctx);
+                }
             } else {
                 turn_prompt.push_str(&format!("GOAL: {}\n", input.text));
                 if !last_action_report.is_empty() {
                     turn_prompt.push_str(&format!("LAST RESULT:\n{}\n", last_action_report));
                 }
             }
-            if !prior_history.is_empty() && round == 1 {
-                turn_prompt.push_str("[PRIOR TURNS IN THIS VOICE SESSION]:\n");
-                for (i, h) in prior_history.iter().rev().take(5).rev().enumerate() {
+            if !prior_history.is_empty() && (round == 1 || needs_session) {
+                turn_prompt.push_str("[PRIOR TURNS IN THIS SESSION]:\n");
+                for (i, h) in prior_history.iter().rev().take(6).rev().enumerate() {
                     turn_prompt.push_str(&format!(
                         "{}. User: \"{}\" -> {}\n",
                         i + 1,
@@ -338,7 +394,7 @@ impl AgentHarness {
                 ));
             }
             if !input.is_final {
-                turn_prompt.push_str("Live partial speech: begin clear navigation/search/scroll right now while the user keeps speaking. Do not call done until the full instruction is complete.\n");
+                turn_prompt.push_str("[LIVE PARTIAL SPEECH — USER IS STILL SPEAKING MID-SENTENCE]: Break what they've said so far into chunks, infer the immediate prerequisite action (focus window, click input box, take 144p/240p screenshot, open URL/app, or type any completed clause), and ACT IMMEDIATELY RIGHT NOW. NEVER output wait; do NOT call done until speech finishes.\n");
             }
             if !steer_notes.is_empty() {
                 turn_prompt.push_str(&steer_notes.join("\n"));
@@ -353,7 +409,7 @@ impl AgentHarness {
             }
             if let Some(ref snap) = last_snap {
                 turn_prompt.push_str("\nCURRENT SCREEN UIA DOM:\n");
-                turn_prompt.push_str(&snap.to_compact_prompt(75));
+                turn_prompt.push_str(&snap.to_compact_prompt(90));
             }
             turn_prompt.push_str("\nReply with ONE JSON object for the next step (or {\"done\":\"...\"}):");
 
@@ -370,14 +426,20 @@ impl AgentHarness {
 
             needs_session = false;
             used_provider = true;
+            provider_turns_in_session += 1;
             let (delta_tx, mut delta_rx) = mpsc::unbounded_channel::<TurnDelta>();
             let status_arc = Arc::clone(&self.live_status);
             let stream_watcher = tokio::spawn(async move {
+                let mut acc_thought = String::new();
                 while let Some(d) = delta_rx.recv().await {
                     if let TurnDelta::Thought(th) = d {
-                        let snippet: String = th.trim().chars().take(48).collect();
-                        if !snippet.is_empty() {
-                            status_arc.write().status_text = format!("Thinking: {}…", snippet);
+                        acc_thought.push_str(&th);
+                        let clean = acc_thought.trim();
+                        if !clean.is_empty() {
+                            let mut st = status_arc.write();
+                            st.thinking_text = clean.to_string();
+                            let snippet: String = clean.chars().take(48).collect();
+                            st.status_text = format!("Thinking: {}…", snippet);
                         }
                     }
                 }
@@ -462,6 +524,7 @@ impl AgentHarness {
             };
 
             if !resp.thoughts.trim().is_empty() {
+                self.live_status.write().thinking_text = resp.thoughts.trim().to_string();
                 self.traces.push_event(
                     &run_id,
                     TraceEvent::new(
@@ -557,6 +620,7 @@ impl AgentHarness {
 
                 AgentDecision::Steps { thought, steps } => {
                     if let Some(th) = thought {
+                        self.live_status.write().thinking_text = th.clone();
                         self.traces.push_event(
                             &run_id,
                             TraceEvent::new(step, TraceEventKind::ModelThought, "Plan Thought", th)
@@ -614,16 +678,31 @@ impl AgentHarness {
                         if hard_redirect {
                             break;
                         }
-                        if interrupted_by_steer.is_some() {
-                            // Execute progressive navigation/search/scroll/click immediately while the user
-                            // keeps speaking! Only defer `done` or final submission until the updated turn sees the full sentence.
-                            let safe_progressive = matches!(
-                                planned.tool.as_str(),
-                                "open_url" | "open_app" | "open_path" | "click" | "scroll" | "inspect" | "list_windows" | "list_apps" | "window_control"
-                            );
-                            if idx > 0 || !safe_progressive {
+                        if interrupted_by_steer.is_some() || !input.is_final {
+                            // Execute EVERY real tool mid-sentence (click, screenshot, window_control,
+                            // open_url, open_app, hotkey, type_text, scroll, memory_*) right away!
+                            // Only defer `done` until the user finishes speaking, and replace pointless
+                            // mid-speech `wait` with a snappy 140ms chunk check!
+                            if planned.tool == "done" {
                                 recovery_note = format!(
-                                    "The user continued speaking. Full cumulative goal is now: \"{}\". Continue from here.",
+                                    "The user is still speaking. Cumulative goal so far: \"{}\". Do NOT call done yet; act on the latest chunk or continue.",
+                                    input.text
+                                );
+                                break;
+                            }
+                            if planned.tool == "wait" {
+                                if let Ok(Ok(ev)) = tokio::time::timeout(
+                                    std::time::Duration::from_millis(140),
+                                    steer_rx.recv(),
+                                )
+                                .await
+                                {
+                                    if ev.is_user_intent() {
+                                        self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes);
+                                    }
+                                }
+                                recovery_note = format!(
+                                    "Do NOT use wait while the user is speaking! Act immediately on what they've said so far (focus/click/screenshot 144p/type completed clause): \"{}\"",
                                     input.text
                                 );
                                 break;
@@ -688,6 +767,10 @@ impl AgentHarness {
                         }
 
                         self.set_status_text(format!("Step {} · {}", step, planned.tool));
+                        {
+                            let mut st = self.live_status.write();
+                            st.tool_text = format!("{}…", planned.tool);
+                        }
                         self.traces.push_event(
                             &run_id,
                             TraceEvent::new(
@@ -717,7 +800,16 @@ impl AgentHarness {
                                     // without paying 300-450ms for an unused intermediate UIA DOM scan.
                                     tokio::time::sleep(std::time::Duration::from_millis(30)).await;
                                 }
-                                self.set_status_text(&exec.summary);
+                                {
+                                    let mut st = self.live_status.write();
+                                    let entry = format!("{} ({}ms)", exec.summary, exec.duration_ms);
+                                    st.status_text = exec.summary.clone();
+                                    st.tool_text = entry.clone();
+                                    st.tool_history.push(entry);
+                                    if st.tool_history.len() > 10 {
+                                        st.tool_history.remove(0);
+                                    }
+                                }
                                 self.traces.push_event(
                                     &run_id,
                                     TraceEvent::new(
@@ -799,11 +891,18 @@ impl AgentHarness {
         {
             let mut st = self.live_status.write();
             st.running = false;
+            st.output_text = final_summary.clone();
+            st.output_updated_at = Some(Instant::now());
             st.status_text = if final_success {
                 format!("Done ({}ms): {}", total_ms, final_summary)
             } else {
                 final_summary.clone()
             };
+        }
+
+        // Persist a compact turn record to session-log.md for 1M+ token recall via memory_search!
+        if !input.text.trim().is_empty() && !final_summary.trim().is_empty() && !self.hub.is_cancelled() {
+            self.executor.memory.append_session_turn(&input.text, &final_summary);
         }
 
         // Publish only after both status and total duration are committed, so a
@@ -830,8 +929,8 @@ impl AgentHarness {
                 goal: input.text.clone(),
                 summary: final_summary.clone(),
             });
-            if history.len() > 6 {
-                let drop_n = history.len() - 6;
+            if history.len() > 8 {
+                let drop_n = history.len() - 8;
                 history.drain(0..drop_n);
             }
         }
@@ -840,6 +939,8 @@ impl AgentHarness {
             latest_input: input,
             run_id,
             used_provider,
+            provider_turns_in_session,
+            model_signature,
             history,
             success: final_success,
             summary: final_summary,

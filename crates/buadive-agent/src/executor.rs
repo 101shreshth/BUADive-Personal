@@ -1,5 +1,5 @@
 use anyhow::{anyhow, Result};
-use buadive_core::AppConfig;
+use buadive_core::{AppConfig, MemoryStore};
 use buadive_cursor::{
     capture_screenshot, focus_window_by_hwnd, hover_point, manage_window_hwnd, mouse_click,
     mouse_drag, mouse_scroll, send_hotkey, type_unicode_text, AppCatalog, BatchCursorScope,
@@ -26,11 +26,17 @@ pub struct ToolExecutor {
     pub uia: UiaEngine,
     pub cursor: Option<CursorAnimator>,
     pub apps: AppCatalog,
+    pub memory: MemoryStore,
 }
 
 impl ToolExecutor {
     pub fn new(uia: UiaEngine, cursor: Option<CursorAnimator>, apps: AppCatalog) -> Self {
-        Self { uia, cursor, apps }
+        Self {
+            uia,
+            cursor,
+            apps,
+            memory: MemoryStore::new_default(),
+        }
     }
 
     pub async fn execute(
@@ -499,7 +505,7 @@ impl ToolExecutor {
                 let res_str = args
                     .get("resolution")
                     .and_then(|v| v.as_str())
-                    .unwrap_or("480p");
+                    .unwrap_or("240p");
                 let scope_str = args
                     .get("scope")
                     .and_then(|v| v.as_str())
@@ -507,7 +513,7 @@ impl ToolExecutor {
                 let annotate = args
                     .get("annotate")
                     .and_then(|v| v.as_bool())
-                    .unwrap_or(true);
+                    .unwrap_or(false);
                 let resolution = ScreenResolution::from_str_loose(res_str);
                 let scope = if scope_str.eq_ignore_ascii_case("screen") {
                     ScreenshotScope::Screen
@@ -534,7 +540,7 @@ impl ToolExecutor {
                     "Captured {} {} ({}KB)",
                     shot.resolution,
                     scope_str,
-                    shot.size_bytes / 1024
+                    (shot.size_bytes + 512) / 1024
                 );
                 output = format!(
                     "Screenshot captured ({}, {}x{}, {} bytes). Screen origin=({},{}), original size={}x{}. To click a visual pixel (ix,iy) in this image, convert to screen coords: x = {} + ix*{}/{}, y = {} + iy*{}/{}.",
@@ -557,6 +563,43 @@ impl ToolExecutor {
                     mime_type: shot.mime_type,
                     base64_data: shot.base64_data,
                 });
+            }
+
+            "memory_save" => {
+                let kind = args
+                    .get("kind")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("memory");
+                let key = args.get("key").and_then(|v| v.as_str()).unwrap_or("");
+                let content = args.get("content").and_then(|v| v.as_str()).unwrap_or("");
+                summary = format!("Saved memory \"{}\"", short_label(key, 20));
+                output = self.memory.save(kind, key, content)?;
+            }
+
+            "memory_search" => {
+                let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+                let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(5) as usize;
+                let hits = self.memory.search(query, limit)?;
+                summary = format!("Memory search ({} hits)", hits.len());
+                if hits.is_empty() {
+                    output = format!("No markdown memory entries matched '{}'.", query);
+                } else {
+                    output = hits
+                        .into_iter()
+                        .map(|h| format!("[{}] {}\n{}", h.file, h.heading, h.snippet))
+                        .collect::<Vec<_>>()
+                        .join("\n---\n");
+                }
+            }
+
+            "memory_read" => {
+                let file = args
+                    .get("file")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("scratchpad.md");
+                let max_chars = args.get("max_chars").and_then(|v| v.as_u64()).unwrap_or(2400) as usize;
+                summary = format!("Read {}", short_label(file, 20));
+                output = self.memory.read(file, max_chars)?;
             }
 
             other => {
