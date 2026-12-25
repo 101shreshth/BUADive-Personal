@@ -1,3 +1,4 @@
+mod package;
 mod art;
 mod install;
 mod companion;
@@ -113,6 +114,14 @@ fn main() -> Result<()> {
     }
 
     let cli = Cli::parse();
+    if cli.command.is_none() {
+        let path = std::env::current_exe()?;
+        if package::is_setup(&path) {
+            let result = package::setup(&path, true);
+            if let Err(e) = &result { package::report_error(e); }
+            return result;
+        }
+    }
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
