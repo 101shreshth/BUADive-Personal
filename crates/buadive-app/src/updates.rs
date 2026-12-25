@@ -82,6 +82,8 @@ static PENDING: parking_lot::Mutex<Option<Pending>> = parking_lot::Mutex::new(No
 static RESTART: AtomicBool = AtomicBool::new(false);
 
 pub async fn check() -> Result<String> {
+    static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = LOCK.lock().await;
     if let Some(p) = PENDING.lock().as_ref() {
         return Ok(format!("Version {} ready", p.version));
     }
@@ -156,15 +158,16 @@ pub fn finish() -> Result<()> {
         "Update changed after download"
     );
     drop(input);
+    if !installed {
+        package::setup(&next.file, true)?;
+        let _ = std::fs::remove_file(next.file);
+        return Ok(());
+    }
     // Rename our own image on exit. Never overwrite another running application.
     let backup = target.with_extension("previous.exe");
-    if installed {
-        std::fs::rename(&target, &backup)?;
-    }
+    std::fs::rename(&target, &backup)?;
     if let Err(err) = std::fs::rename(&next.file, &target) {
-        if installed {
-            std::fs::rename(&backup, &target)?;
-        }
+        std::fs::rename(&backup, &target)?;
         return Err(err.into());
     }
     if restart {

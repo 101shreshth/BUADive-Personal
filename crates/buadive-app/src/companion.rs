@@ -109,6 +109,8 @@ pub struct CompanionState {
     selected_run_id: Option<String>,
     details: bool,
     settings_page: usize,
+    update_status: String,
+    checking: bool,
     installing: Option<u8>,
     setup_error: Option<String>,
     setup_page: Option<usize>,
@@ -145,6 +147,8 @@ impl CompanionState {
             text_steerer: IncrementalWordSteerer::new(stride),
             details: false,
             settings_page: 0,
+            update_status: "Automatic updates enabled".into(),
+            checking: false,
             installing: None,
             setup_error: None,
             setup_page: (!welcome_marker().is_file()).then_some(0),
@@ -252,6 +256,8 @@ impl CompanionState {
             text_steerer: IncrementalWordSteerer::new(3),
             details: false,
             settings_page: 0,
+            update_status: "Automatic updates enabled".into(),
+            checking: false,
             installing: None,
             setup_error: None,
             setup_page: None,
@@ -438,6 +444,27 @@ impl CompanionState {
         self.setup_page = None;
         self.tab = if settings { ActiveTab::Models } else { ActiveTab::Timeline };
         self.settings_page = 0;
+    }
+
+    fn check_updates(&mut self) {
+        let (Some(deps), Some(handle)) = (self.deps.clone(), self.app_handle.clone()) else { return };
+        if self.checking { return; }
+        self.checking = true;
+        deps.runtime.spawn(async move {
+            let result = crate::updates::check().await;
+            handle.update(move |s, _| {
+                s.checking = false;
+                s.update_status = result.unwrap_or_else(|e| format!("Check failed · {e}"));
+            });
+        });
+    }
+
+    fn restart_for_update(&mut self) {
+        if let (Some(deps), Some(app)) = (&self.deps, &self.app_handle) {
+            if deps.harness.status().running || deps.voice.is_listening() || self.test_running || self.installing.is_some() {return;}
+            crate::updates::restart();
+            app.quit();
+        }
     }
 
     fn install_voice(&mut self) {
@@ -819,9 +846,13 @@ fn build_sidebar(s: &CompanionState, k: &Kit) -> El {
         }
     }
 
-    let footer = row().w_full().px(18.).py(20.).gap(10.).items_center()
+    let footer = if crate::updates::ready() {
+        row().w_full().px(18.).py(16.).child(Button::new("Update ready")
+            .on_press(|s: &mut CompanionState| {s.tab = ActiveTab::Models; s.settings_page = 4;})
+            .build(k).key("show-updates"))
+    } else { row().w_full().px(18.).py(20.).gap(10.).items_center()
         .child(icon(&ICON_MIC, 16.).color(text_muted()))
-        .child(text(s.cfg_snapshot.hotkeys.toggle_notch.clone()).font(TextStyle::new(12., 500.)).color(text_muted()));
+        .child(text(s.cfg_snapshot.hotkeys.toggle_notch.clone()).font(TextStyle::new(12., 500.)).color(text_muted())) };
 
     let _ = k;
     col()
@@ -1619,7 +1650,7 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
         .gap(16.0)
         .scroll(ScrollSpec::default())
         .child(header)
-        .child(SegmentedControl::new(&["Model", "Voice", "Controls", "Providers"], Some(s.settings_page))
+        .child(SegmentedControl::new(&["Model", "Voice", "Controls", "Providers", "Updates"], Some(s.settings_page))
             .key("settings-section").fit().on_pick(|s: &mut CompanionState, page, _| s.settings_page = page).build(k))
         .child(match s.settings_page {
             1 => col().w_full().gap(16.).child(voice_card).child(voice_setup(s,k))
@@ -1628,6 +1659,18 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                     .build(k).key("review-setup")),
             2 => toggles_card,
             3 => roster_card,
+            4 => {
+                let ready = crate::updates::ready();
+                let busy = s.live_status.running || s.voice_ui.listening || s.test_running || s.installing.is_some();
+                section_card(concat!("BUA Dive  ·  ", env!("CARGO_PKG_VERSION")), col().gap(14.)
+                    .child(field_label(if s.checking { "Checking GitHub…" } else { &s.update_status }))
+                    .child(field_label(if ready && busy { "Finish your task and turn off the microphone to restart." }
+                        else { "Checks every six hours. Installed copies update when you quit." }))
+                    .child(row().child(Button::new(if ready { "Install and restart" } else { "Check now" })
+                        .disabled(s.checking || (ready && busy)).variant(ButtonVariant::Contrast)
+                        .on_press(|s: &mut CompanionState| if crate::updates::ready() {s.restart_for_update()} else {s.check_updates()})
+                        .build(k).key("check-updates"))))
+            }
             _ => active_card,
         })
         .child(field_label(s.toast.as_deref().unwrap_or("")))
@@ -1977,6 +2020,13 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
                     }
                 });
             }
+            let updates = ready_handle.clone();
+            ready_deps.runtime.spawn(async move {
+                loop {
+                    updates.update(|s, _| s.check_updates());
+                    tokio::time::sleep(Duration::from_secs(6 * 60 * 60)).await;
+                }
+            });
             // 1. Initial fast CLI install probe (non-blocking)
             let probe_handle = ready_handle.clone();
             let probe_deps = Arc::clone(&ready_deps);
@@ -2050,6 +2100,9 @@ pub fn render_headless_snap(out_path: &str, tab: ActiveTab, screen: &str) -> any
         "ready" => state.setup_page = Some(2),
         "home" => state.runs.clear(),
         "details" => state.details = true,
+        "providers" => { state.tab = ActiveTab::Models; state.settings_page = 3; }
+        "updates" => { state.tab = ActiveTab::Models; state.settings_page = 4; }
+        "controls" => { state.tab = ActiveTab::Models; state.settings_page = 2; }
         "voice" => { state.tab = ActiveTab::Models; state.settings_page = 1; }
         _ => {}
     }
