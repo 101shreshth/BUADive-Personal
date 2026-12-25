@@ -148,8 +148,13 @@ fn run_overlay_loop(
     let mut current_pos = get_mouse_pos();
     let mut visible = false;
 
-    while let Ok(cmd) = rx.recv() {
+    loop {
         pump_messages();
+        let cmd = match rx.recv_timeout(Duration::from_millis(25)) {
+            Ok(c) => c,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
         match cmd {
             CursorCmd::Shutdown => break,
             CursorCmd::Hide => {
