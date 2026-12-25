@@ -493,17 +493,17 @@ fn render_and_present(hwnd: HWND) {
     let radius = 14.0 + 10.0 * t;
     if let Some(body) = notch_path(w as f32, h as f32, radius) {
         let mut bg = Paint::default();
-        bg.set_color(Color::from_rgba8(8, 10, 15, 246));
+        bg.set_color(Color::from_rgba8(5, 6, 9, 250));
         bg.anti_alias = true;
         pixmap.fill_path(&body, &bg, FillRule::Winding, Transform::identity(), None);
 
         let mut rim = Paint::default();
         let rim_color = if voice.listening {
-            Color::from_rgba8(56, 224, 255, 210)
+            Color::from_rgba8(56, 189, 248, 225)
         } else if live.running {
-            Color::from_rgba8(59, 130, 246, 215)
+            Color::from_rgba8(94, 163, 250, 210)
         } else {
-            Color::from_rgba8(64, 76, 98, 150)
+            Color::from_rgba8(35, 42, 58, 195)
         };
         rim.set_color(rim_color);
         rim.anti_alias = true;
@@ -511,7 +511,7 @@ fn render_and_present(hwnd: HWND) {
             &body,
             &rim,
             &Stroke {
-                width: 1.3,
+                width: 1.2,
                 ..Stroke::default()
             },
             Transform::identity(),
