@@ -76,46 +76,70 @@ pub fn protocol_for_provider(kind: &ProviderKind) -> &'static str {
 }
 
 pub fn fallback_models(kind: &ProviderKind) -> Vec<ModelInfo> {
-    let items: &[(&str, &str)] = match kind {
-        ProviderKind::Antigravity => &[
-            ("gemini-helium-low", "Gemini Helium (Low)"),
-            ("gemini-helium-medium", "Gemini Helium (Medium)"),
-            ("gemini-helium-high", "Gemini Helium (High)"),
-            ("gemini-4-neon-low", "Gemini Neon (Low)"),
-            ("gemini-4-neon-medium", "Gemini Neon (Medium)"),
-            ("gemini-4-neon-high", "Gemini Neon (High)"),
-            ("gemini-4-carbon-low", "Gemini Carbon (Low)"),
-            ("gemini-4-carbon-medium", "Gemini Carbon (Medium)"),
-            ("claude-sonnet-5-5-low", "Claude Sonnet 5.5 (Low)"),
-            ("claude-opus-5-5-low", "Claude Opus 5.5 (Low)"),
+    let effort_4 = || vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()];
+    let effort_3 = || vec!["low".into(), "medium".into(), "high".into()];
+    let effort_none = || Vec::<String>::new();
+
+    match kind {
+        ProviderKind::Antigravity => vec![
+            ModelInfo { id: "gemini-helium".into(), name: "Gemini Helium".into(), description: "Fast default".into(), supported_efforts: effort_4() },
+            ModelInfo { id: "gemini-4-neon".into(), name: "Gemini Neon".into(), description: "Balanced reasoning".into(), supported_efforts: effort_4() },
+            ModelInfo { id: "gemini-4-carbon".into(), name: "Gemini Carbon".into(), description: "Deep reasoning".into(), supported_efforts: effort_3() },
+            ModelInfo { id: "gemini-4-hydrogen".into(), name: "Gemini Hydrogen".into(), description: "Lightweight".into(), supported_efforts: effort_4() },
+            ModelInfo { id: "gemini-pro-orchestrator-neon".into(), name: "Orchestrator (Neon)".into(), description: "Multi-step orchestrator".into(), supported_efforts: effort_none() },
+            ModelInfo { id: "gemini-pro-orchestrator".into(), name: "Orchestrator (Carbon)".into(), description: "Multi-step orchestrator".into(), supported_efforts: effort_none() },
+            ModelInfo { id: "claude-sonnet-5-5".into(), name: "Claude Sonnet 5.5".into(), description: "".into(), supported_efforts: effort_3() },
+            ModelInfo { id: "claude-opus-5-5".into(), name: "Claude Opus 5.5".into(), description: "".into(), supported_efforts: effort_3() },
         ],
-        ProviderKind::Codex => &[
-            ("gpt-5.4", "GPT-5.4"),
-            ("gpt-5.3-codex", "GPT-5.3 Codex"),
-            ("o4-mini", "o4-mini"),
+        ProviderKind::Codex => vec![
+            ModelInfo { id: "gpt-6.3-astra".into(), name: "GPT-6.3-Astra".into(), description: "Latest Codex flagship".into(), supported_efforts: effort_4() },
+            ModelInfo { id: "gpt-6.2-astra".into(), name: "GPT-6.2-Astra".into(), description: "".into(), supported_efforts: effort_4() },
+            ModelInfo { id: "gpt-6.2-sol".into(), name: "GPT-6.2-Sol".into(), description: "".into(), supported_efforts: effort_4() },
+            ModelInfo { id: "gpt-6.1-terra".into(), name: "GPT-6.1 Terra".into(), description: "".into(), supported_efforts: effort_4() },
+            ModelInfo { id: "gpt-6.1-sol".into(), name: "GPT-6.1-Sol".into(), description: "".into(), supported_efforts: effort_4() },
+            ModelInfo { id: "gpt-6-astra".into(), name: "GPT-6-Astra".into(), description: "".into(), supported_efforts: effort_4() },
+            ModelInfo { id: "gpt-6-sol".into(), name: "GPT-6-Sol".into(), description: "".into(), supported_efforts: effort_4() },
+            ModelInfo { id: "gpt-6-luna".into(), name: "GPT-6-Luna".into(), description: "".into(), supported_efforts: effort_4() },
+            ModelInfo { id: "gpt-5.6-luna".into(), name: "GPT-5.6-Luna".into(), description: "".into(), supported_efforts: effort_4() },
         ],
-        ProviderKind::Claude => &[
-            ("haiku", "Claude Haiku"),
-            ("sonnet", "Claude Sonnet"),
-            ("opus", "Claude Opus"),
+        ProviderKind::Claude => vec![
+            ModelInfo { id: "haiku".into(), name: "Claude Haiku".into(), description: "".into(), supported_efforts: effort_3() },
+            ModelInfo { id: "sonnet".into(), name: "Claude Sonnet".into(), description: "".into(), supported_efforts: effort_3() },
+            ModelInfo { id: "opus".into(), name: "Claude Opus".into(), description: "".into(), supported_efforts: effort_3() },
         ],
-        ProviderKind::Cursor => &[("auto", "Auto"), ("sonnet-4.5", "Sonnet 4.5")],
-        ProviderKind::OpenCode => &[("opencode/glm-5.3-flash-free", "GLM 5.3 Flash"), ("opencode/big-pickle", "Big Pickle")],
-        ProviderKind::Grok => &[("grok-4.7", "Grok 4.7"), ("grok-4.6", "Grok 4.6")],
-        ProviderKind::Kiro => &[("auto", "Auto"), ("claude-haiku-4.5", "Claude Haiku 4.5")],
-        ProviderKind::Pi => &[("default", "Default")],
-        ProviderKind::OpenAiByok => &[("gpt-4.1-mini", "GPT-4.1 Mini"), ("gpt-4.1", "GPT-4.1"), ("gpt-4o-mini", "GPT-4o Mini")],
-        ProviderKind::AnthropicByok => &[("claude-3-5-haiku-latest", "Claude 3.5 Haiku"), ("claude-sonnet-4-20250514", "Claude Sonnet 4")],
-        ProviderKind::GeminiByok => &[("gemini-2.5-flash", "Gemini 2.5 Flash"), ("gemini-2.5-pro", "Gemini 2.5 Pro")],
-    };
-    items
-        .iter()
-        .map(|(id, name)| ModelInfo {
-            id: (*id).to_string(),
-            name: (*name).to_string(),
-            description: String::new(),
-        })
-        .collect()
+        ProviderKind::Cursor => vec![
+            ModelInfo { id: "auto".into(), name: "Auto".into(), description: "".into(), supported_efforts: effort_none() },
+            ModelInfo { id: "sonnet-4.5".into(), name: "Sonnet 4.5".into(), description: "".into(), supported_efforts: effort_none() },
+        ],
+        ProviderKind::OpenCode => vec![
+            ModelInfo { id: "opencode/glm-5.3-flash-free".into(), name: "GLM 5.3 Flash".into(), description: "".into(), supported_efforts: effort_3() },
+            ModelInfo { id: "opencode/big-pickle".into(), name: "Big Pickle".into(), description: "".into(), supported_efforts: effort_3() },
+        ],
+        ProviderKind::Grok => vec![
+            ModelInfo { id: "grok-4.7".into(), name: "Grok 4.7".into(), description: "".into(), supported_efforts: effort_none() },
+            ModelInfo { id: "grok-4.6".into(), name: "Grok 4.6".into(), description: "".into(), supported_efforts: effort_none() },
+        ],
+        ProviderKind::Kiro => vec![
+            ModelInfo { id: "auto".into(), name: "Auto".into(), description: "".into(), supported_efforts: effort_none() },
+            ModelInfo { id: "claude-haiku-4.5".into(), name: "Claude Haiku 4.5".into(), description: "".into(), supported_efforts: effort_none() },
+        ],
+        ProviderKind::Pi => vec![
+            ModelInfo { id: "default".into(), name: "Default".into(), description: "".into(), supported_efforts: effort_3() },
+        ],
+        ProviderKind::OpenAiByok => vec![
+            ModelInfo { id: "gpt-4.1-mini".into(), name: "GPT-4.1 Mini".into(), description: "".into(), supported_efforts: effort_none() },
+            ModelInfo { id: "gpt-4.1".into(), name: "GPT-4.1".into(), description: "".into(), supported_efforts: effort_none() },
+            ModelInfo { id: "gpt-4o-mini".into(), name: "GPT-4o Mini".into(), description: "".into(), supported_efforts: effort_none() },
+        ],
+        ProviderKind::AnthropicByok => vec![
+            ModelInfo { id: "claude-3-5-haiku-latest".into(), name: "Claude 3.5 Haiku".into(), description: "".into(), supported_efforts: effort_none() },
+            ModelInfo { id: "claude-sonnet-4-20250514".into(), name: "Claude Sonnet 4".into(), description: "".into(), supported_efforts: effort_none() },
+        ],
+        ProviderKind::GeminiByok => vec![
+            ModelInfo { id: "gemini-2.5-flash".into(), name: "Gemini 2.5 Flash".into(), description: "".into(), supported_efforts: effort_none() },
+            ModelInfo { id: "gemini-2.5-pro".into(), name: "Gemini 2.5 Pro".into(), description: "".into(), supported_efforts: effort_none() },
+        ],
+    }
 }
 
 pub fn resolve_executable(command: &str) -> Option<PathBuf> {
@@ -290,19 +314,7 @@ async fn probe_acp_models(kind: &ProviderKind, exe: &Path) -> Result<Option<Vec<
 
         send_rpc(&mut stdin, 3, "session/new", json!({ "cwd": cwd.to_string_lossy(), "mcpServers": [] })).await?;
         let sess = read_rpc_response(&mut lines, 3).await?;
-        let mut models = Vec::new();
-        if let Some(arr) = sess.pointer("/models/availableModels").and_then(|v| v.as_array()) {
-            for item in arr {
-                if let Some(id) = item.get("modelId").or_else(|| item.get("id")).and_then(|v| v.as_str()) {
-                    let name = item.get("name").and_then(|v| v.as_str()).unwrap_or(id);
-                    models.push(ModelInfo {
-                        id: id.to_string(),
-                        name: name.to_string(),
-                        description: item.get("description").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                    });
-                }
-            }
-        }
+        let models = parse_acp_session_models(&sess);
         Ok::<_, anyhow::Error>(Some(models))
     }).await;
 
@@ -311,6 +323,106 @@ async fn probe_acp_models(kind: &ProviderKind, exe: &Path) -> Result<Option<Vec<
         Ok(Ok(m)) => Ok(m),
         _ => Ok(None),
     }
+}
+
+/// Parses ACP `session/new` into clean base model families (e.g. `gemini-helium` -> `"Gemini Helium"`)
+/// paired with their exact supported reasoning effort levels (no duplicate `-low`/`-high` model entries!).
+pub fn parse_acp_session_models(sess: &Value) -> Vec<ModelInfo> {
+    // 1. Collect per-base-model supported efforts from `models.availableModels`
+    let mut efforts_by_base: HashMap<String, Vec<String>> = HashMap::new();
+    let mut raw_models: Vec<(String, String, String)> = Vec::new();
+    if let Some(arr) = sess.pointer("/models/availableModels").and_then(|v| v.as_array()) {
+        for item in arr {
+            if let Some(id) = item.get("modelId").or_else(|| item.get("id")).and_then(|v| v.as_str()) {
+                let name = item.get("name").and_then(|v| v.as_str()).unwrap_or(id);
+                let desc = item.get("description").and_then(|v| v.as_str()).unwrap_or("");
+                let (base, effort) = split_model_effort_suffix(id);
+                if let Some(eff) = effort {
+                    let list = efforts_by_base.entry(base.to_string()).or_default();
+                    if !list.iter().any(|e| e == eff) {
+                        list.push(eff.to_string());
+                    }
+                }
+                raw_models.push((id.to_string(), name.to_string(), desc.to_string()));
+            }
+        }
+    }
+
+    let order_efforts = |list: &mut Vec<String>| {
+        const ORDER: &[&str] = &["low", "medium", "high", "xhigh"];
+        list.sort_by_key(|e| ORDER.iter().position(|o| *o == e.as_str()).unwrap_or(99));
+    };
+
+    // 2. Prefer clean base models from `configOptions[category == "model"]` when exposed by ACP (e.g. agy 1.6+)
+    if let Some(opts) = sess.get("configOptions").and_then(|v| v.as_array()) {
+        if let Some(model_opt) = opts.iter().find(|o| {
+            o.get("category").and_then(|c| c.as_str()) == Some("model")
+                || o.get("id").and_then(|c| c.as_str()) == Some("model")
+        }) {
+            if let Some(arr) = model_opt.get("options").and_then(|v| v.as_array()) {
+                let mut grouped = Vec::new();
+                for opt in arr {
+                    if let Some(id) = opt.get("value").and_then(|v| v.as_str()) {
+                        let name = opt.get("name").and_then(|v| v.as_str()).unwrap_or(id);
+                        let desc = opt.get("description").and_then(|v| v.as_str()).unwrap_or("");
+                        let mut effs = efforts_by_base.remove(id).unwrap_or_default();
+                        order_efforts(&mut effs);
+                        grouped.push(ModelInfo {
+                            id: id.to_string(),
+                            name: name.to_string(),
+                            description: desc.to_string(),
+                            supported_efforts: effs,
+                        });
+                    }
+                }
+                if !grouped.is_empty() {
+                    return grouped;
+                }
+            }
+        }
+    }
+
+    // 3. Fallback: group `availableModels` by stripping effort suffixes
+    let mut grouped: Vec<ModelInfo> = Vec::new();
+    for (id, name, desc) in raw_models {
+        let (base, _) = split_model_effort_suffix(&id);
+        if grouped.iter().any(|m| m.id == base) {
+            continue;
+        }
+        let clean_name = strip_effort_paren(&name);
+        let mut effs = efforts_by_base.remove(base).unwrap_or_default();
+        order_efforts(&mut effs);
+        grouped.push(ModelInfo {
+            id: base.to_string(),
+            name: clean_name.to_string(),
+            description: desc,
+            supported_efforts: effs,
+        });
+    }
+    grouped
+}
+
+fn split_model_effort_suffix(id: &str) -> (&str, Option<&'static str>) {
+    for (suf, eff) in [
+        ("-xhigh", "xhigh"),
+        ("-high", "high"),
+        ("-medium", "medium"),
+        ("-low", "low"),
+    ] {
+        if let Some(base) = id.strip_suffix(suf) {
+            return (base, Some(eff));
+        }
+    }
+    (id, None)
+}
+
+fn strip_effort_paren(name: &str) -> &str {
+    for suf in [" (XHigh)", " (High)", " (Medium)", " (Low)"] {
+        if let Some(base) = name.strip_suffix(suf) {
+            return base;
+        }
+    }
+    name
 }
 
 async fn probe_codex_models(exe: &Path) -> Result<Option<Vec<ModelInfo>>, anyhow::Error> {
@@ -345,10 +457,22 @@ async fn probe_codex_models(exe: &Path) -> Result<Option<Vec<ModelInfo>>, anyhow
             for item in arr {
                 if let Some(id) = item.get("model").or_else(|| item.get("id")).and_then(|v| v.as_str()) {
                     let name = item.get("displayName").or_else(|| item.get("name")).and_then(|v| v.as_str()).unwrap_or(id);
+                    let supported_efforts: Vec<String> = item
+                        .get("supportedReasoningEfforts")
+                        .and_then(|v| v.as_array())
+                        .map(|effs| {
+                            effs.iter()
+                                .filter_map(|e| e.get("reasoningEffort").and_then(|s| s.as_str()))
+                                .filter(|s| matches!(*s, "low" | "medium" | "high" | "xhigh"))
+                                .map(|s| s.to_string())
+                                .collect()
+                        })
+                        .unwrap_or_default();
                     models.push(ModelInfo {
                         id: id.to_string(),
                         name: name.to_string(),
                         description: item.get("description").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                        supported_efforts,
                     });
                 }
             }
@@ -412,4 +536,42 @@ async fn read_rpc_response(
         }
     }
     Err(anyhow::anyhow!("RPC stream closed before response {}", expected_id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn groups_antigravity_variants_into_clean_base_models_with_exact_efforts() {
+        let sess = json!({
+            "models": {
+                "availableModels": [
+                    { "modelId": "gemini-helium-low", "name": "Gemini Helium (Low)" },
+                    { "modelId": "gemini-helium-high", "name": "Gemini Helium (High)" },
+                    { "modelId": "gemini-4-carbon-medium", "name": "Gemini Carbon (Medium)" },
+                    { "modelId": "gemini-pro-orchestrator-neon", "name": "Orchestrator (Neon)" }
+                ]
+            },
+            "configOptions": [
+                {
+                    "id": "model",
+                    "category": "model",
+                    "options": [
+                        { "value": "gemini-helium", "name": "Gemini Helium" },
+                        { "value": "gemini-4-carbon", "name": "Gemini Carbon" },
+                        { "value": "gemini-pro-orchestrator-neon", "name": "Orchestrator (Neon)" }
+                    ]
+                }
+            ]
+        });
+        let models = parse_acp_session_models(&sess);
+        assert_eq!(models.len(), 3);
+        assert_eq!(models[0].id, "gemini-helium");
+        assert_eq!(models[0].name, "Gemini Helium");
+        assert_eq!(models[0].supported_efforts, vec!["low", "high"]);
+        assert_eq!(models[1].id, "gemini-4-carbon");
+        assert_eq!(models[1].supported_efforts, vec!["medium"]);
+        assert!(models[2].supported_efforts.is_empty());
+    }
 }

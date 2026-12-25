@@ -7,6 +7,10 @@ pub struct ModelInfo {
     pub name: String,
     #[serde(default)]
     pub description: String,
+    /// Reasoning effort levels supported by this specific model (e.g. ["low","medium","high","xhigh"]).
+    /// Empty means the model does not expose a separate reasoning effort selector.
+    #[serde(default)]
+    pub supported_efforts: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
