@@ -11,3 +11,5 @@ pub use resampler::Resampler16k;
 pub use silero::{SileroVad, VadEngine};
 pub use steerer::{IncrementalWordSteerer, SteerDecision};
 pub use vad::SimpleVad;
+
+pub use steerer::next_session;

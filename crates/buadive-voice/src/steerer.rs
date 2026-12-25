@@ -1,3 +1,10 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+
+pub fn next_session() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 /// Incremental ~3-word mid-flight steerer shared by BOTH local streaming voice and live notch text input.
 ///
 /// Example:
@@ -99,6 +106,12 @@ impl IncrementalWordSteerer {
         }
         let words: Vec<String> = trimmed.split_whitespace().map(|s| s.to_string()).collect();
         let prev_len = self.last_steered_words.len();
+        // A confirmed partial is already in flight (or may even be complete).
+        // Only ASR adds punctuation. Preserve case and symbols in typed commands.
+        if words == self.last_steered_words {
+            self.reset();
+            return SteerDecision::None;
+        }
         let delta = if words.len() > prev_len {
             Some(words[prev_len..].join(" "))
         } else if words != self.last_steered_words {
@@ -165,6 +178,14 @@ mod tests {
                 is_initial: false,
             }
         );
+    }
+
+    #[test]
+    fn enter_confirms_once_but_a_second_command_still_runs() {
+        let mut s = IncrementalWordSteerer::new(3);
+        s.on_partial("open the browser ", true);
+        assert_eq!(s.on_final("open the browser"), SteerDecision::None);
+        assert!(matches!(s.on_final("open the browser"), SteerDecision::Finalize { is_initial: true, .. }));
     }
 
     #[test]
