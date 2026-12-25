@@ -226,13 +226,16 @@ fn run_gui(rt: tokio::runtime::Runtime) -> Result<()> {
         }
     });
 
-    // One receiver owns both dispatch and steering. No gap between launch and
-    // subscription, and a final transcript cannot be consumed twice.
+    // One receiver owns both dispatch and steering. Always stay in ONE single continuous session
+    // across mute/unmute, Stop/Cancel, >90s idle gaps, or model switches so context is NEVER lost
+    // and Recent never splits one session into multiple chats (unless user clicks "New").
     let mut events = hub.subscribe();
     let runner = harness.clone();
     let settings = Arc::clone(&cfg);
+    let new_session_signal = Arc::new(AtomicBool::new(false));
+    let new_session_bg = Arc::clone(&new_session_signal);
     rt.spawn(async move {
-        let mut previous: Option<((Option<u64>, ProviderKind, String, ReasoningEffort), std::time::Instant, buadive_agent::AgentRunOutcome)> = None;
+        let mut active_session: Option<buadive_agent::AgentRunOutcome> = None;
         loop {
             let ev = match events.recv().await {
                 Ok(ev) if ev.is_user_intent() => ev,
@@ -240,21 +243,20 @@ fn run_gui(rt: tokio::runtime::Runtime) -> Result<()> {
                 _ => continue,
             };
             if runner.status().running { continue; }
+            if new_session_bg.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                active_session = None;
+            }
+            notch::wake();
             let config = settings.read().clone();
-            let key = (ev.session, config.provider.clone(), config.model.clone(), config.reasoning_effort);
-            let resume = previous.as_ref().and_then(|(old, finished_at, prior)| {
-                let same_model = old.1 == key.1 && old.2 == key.2 && old.3 == key.3;
-                let same_session = key.0.is_some() && old.0 == key.0;
-                let recent_followup = finished_at.elapsed() < Duration::from_secs(90);
-                (same_model && (same_session || recent_followup) && !runner.hub.is_cancelled())
-                    .then_some(prior)
-            });
-            match runner.run_with_events(ev, config, None, resume, &mut events).await {
-                Ok(outcome) if !runner.hub.is_cancelled() => {
-                    previous = Some((key, std::time::Instant::now(), outcome));
+            match runner.run_with_events(ev, config, None, active_session.as_ref(), &mut events).await {
+                Ok(outcome) => {
+                    active_session = Some(outcome);
+                    notch::wake();
                 }
-                Ok(_) => previous = None,
-                Err(e) => runner.set_status_text(format!("Error: {e:#}")),
+                Err(e) => {
+                    runner.set_status_text(format!("Error: {e:#}"));
+                    notch::wake();
+                }
             }
         }
     });
@@ -276,6 +278,7 @@ fn run_gui(rt: tokio::runtime::Runtime) -> Result<()> {
         config: cfg,
         runtime: rt.handle().clone(),
         open_companion_signal: open_companion,
+        new_session_signal,
     });
 
     companion::run_rune_companion(deps);

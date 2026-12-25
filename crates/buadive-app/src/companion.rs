@@ -88,6 +88,7 @@ pub struct AppDeps {
     pub config: Arc<RwLock<AppConfig>>,
     pub runtime: tokio::runtime::Handle,
     pub open_companion_signal: Arc<AtomicBool>,
+    pub new_session_signal: Arc<AtomicBool>,
 }
 
 pub struct CompanionState {
@@ -276,6 +277,11 @@ impl CompanionState {
                 goal: "open youtube and go to mrbeast".into(),
                 status_text: "Ready · Nemotron 3.5 Streaming · Alt+Shift+Space".into(),
                 last_run_id: None,
+                thinking_text: "Open MrBeast channel videos directly via fast-path URL.".into(),
+                tool_text: "Opening youtube.com/@MrBeast (485ms)".into(),
+                tool_history: vec!["Opening youtube.com/@MrBeast (485ms)".into()],
+                output_text: "Opened YouTube and navigated to MrBeast's channel videos.".into(),
+                output_updated_at: None,
             },
             voice_ui: VoiceUiState {
                 ready: true,
@@ -911,11 +917,36 @@ fn build_sidebar(s: &CompanionState, k: &Kit) -> El {
         .child(nav)
         .child(el().w_full().h(1.0).my(12.0).fill(border_subtle()))
         .child(
-            text("RECENT")
-                .font(TextStyle::new(10.0, 600.0).lh(12.0).tracking(0.8))
-                .color(text_dim())
+            row()
+                .w_full()
                 .px(16.0)
-                .pb(6.0),
+                .pb(6.0)
+                .items_center()
+                .justify_between()
+                .child(
+                    text("RECENT")
+                        .font(TextStyle::new(10.0, 600.0).lh(12.0).tracking(0.8))
+                        .color(text_dim()),
+                )
+                .child(
+                    el()
+                        .key("new-session-btn")
+                        .px(6.0)
+                        .py(2.0)
+                        .radius(4.0)
+                        .hover(bg_hover())
+                        .on_press(|s: &mut CompanionState| {
+                            if let Some(ref d) = s.deps {
+                                d.new_session_signal.store(true, Ordering::SeqCst);
+                                s.toast = Some("Next command starts a fresh session (memory .md persists)".into());
+                            }
+                        })
+                        .child(
+                            text("+ New")
+                                .font(TextStyle::new(10.0, 500.0).lh(12.0))
+                                .color(text_muted()),
+                        ),
+                ),
         )
         .child(
             runs_list

@@ -5,19 +5,21 @@ use buadive_voice::VoiceEngine;
 use fontdue::{Font, FontSettings};
 use parking_lot::RwLock;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::time::Instant;
-use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Stroke, Transform};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+use tiny_skia::{
+    Color, FillRule, FilterQuality, Paint, PathBuilder, Pixmap, PixmapPaint, Transform,
+};
 use windows::core::w;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject, AC_SRC_ALPHA,
-    AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS,
+    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, ScreenToClient, SelectObject,
+    AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
-    MOD_SHIFT, VK_SPACE, GetAsyncKeyState, VK_ESCAPE,
+    GetAsyncKeyState, RegisterHotKey, TrackMouseEvent, UnregisterHotKey, HOT_KEY_MODIFIERS,
+    MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE, VK_SPACE,
 };
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
@@ -28,41 +30,64 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetCursor, SetTimer, SetWindowPos, ShowWindow, TranslateMessage, UpdateLayeredWindow,
     CS_HREDRAW, CS_VREDRAW, HTCLIENT, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDI_APPLICATION,
     MA_NOACTIVATE, MSG, SM_CXSCREEN, SWP_NOACTIVATE, SWP_NOSIZE, SW_SHOWNOACTIVATE, ULW_ALPHA,
-    WM_APP, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_NCHITTEST,
-    WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WM_APP, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
+    WM_MOUSEMOVE, WM_NCHITTEST, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
-use windows::Win32::Graphics::Gdi::ScreenToClient;
 
 const HOTKEY_TOGGLE_ID: i32 = 0xBD01;
 const TIMER_ANIM_ID: usize = 1;
 const TRAY_ICON_ID: u32 = 0xBD02;
 const WM_TRAY_ICON: u32 = WM_APP + 17;
+const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 
-const IDLE_W: i32 = 248;
-const IDLE_H: i32 = 36;
-const EXP_W: i32 = 760;
-const EXP_H: i32 = 112;
+/// Sleek, compact MacBook-Pro–style Dynamic Notch dimensions (logical px, DPI-scaled cleanly).
+const IDLE_W: i32 = 166;
+const IDLE_H: i32 = 26;
+const EXP_W: i32 = 492;
+const EXP_BASE_H: i32 = 114;
+const ROW1_Y0: f32 = 6.0;
+const ROW1_H: f32 = 28.0;
+const ROW_H: f32 = 24.0;
+const EXPAND_PAD_TOP: f32 = 4.0;
+const EXPAND_LINE_H: f32 = 15.5;
+const EXPAND_PAD_BOT: f32 = 10.0;
+const MAX_EXPAND_LINES: usize = 7;
+
+/// Keep notch gently visible for 14s after BUADive finishes answering so the user can read Output!
+const OUTPUT_HOLD_SECS: u64 = 14;
+
 const RELEASE_HOTKEY: u32 = WM_APP + 20;
+const REBIND: u32 = WM_APP + 19;
+const WAKE: u32 = WM_APP + 18;
+static ACTIVE_KEY: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+static NOTCH_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
 pub fn release_shortcut() {
     let raw = NOTCH_HWND.load(Ordering::Acquire);
     if raw != 0 {
-        unsafe { windows::Win32::UI::WindowsAndMessaging::SendMessageW(
-            HWND(raw as *mut _), RELEASE_HOTKEY, WPARAM(0), LPARAM(0)); }
+        unsafe {
+            windows::Win32::UI::WindowsAndMessaging::SendMessageW(
+                HWND(raw as *mut _),
+                RELEASE_HOTKEY,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
     }
 }
-
-const REBIND: u32 = WM_APP + 19;
-static ACTIVE_KEY: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
-const WAKE: u32 = WM_APP + 18;
-static NOTCH_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
 pub fn wake() {
     let raw = NOTCH_HWND.load(Ordering::Acquire);
     if raw != 0 {
-        unsafe { let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-            HWND(raw as *mut _), WAKE, WPARAM(0), LPARAM(0)); }
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                HWND(raw as *mut _),
+                WAKE,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
     }
 }
 
@@ -74,12 +99,36 @@ pub struct NotchShared {
     pub open_companion: Arc<AtomicBool>,
 }
 
+struct NotchRows<'a> {
+    speech: &'a str,
+    thinking: &'a str,
+    tools: &'a str,
+    tool_history: &'a [String],
+    output: &'a str,
+    running: bool,
+    listening: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+struct RowGeometry {
+    row_y: [(f32, f32); 4],
+    detail_y: (f32, f32),
+    total_h: f32,
+}
+
 struct NotchWindowState {
     shared: Arc<NotchShared>,
     font_bold: Option<Font>,
     font_reg: Option<Font>,
     expanded: bool,
-    anim_progress: f32, // 0.0 = idle pill, 1.0 = expanded Dynamic Island
+    anim_progress: f32,
+    extra_h: f32,
+    extra_vel: f32,
+    expanded_row: Option<usize>,
+    hovered_row: Option<usize>,
+    hovered_stop: bool,
+    tracking_mouse: bool,
+    dismissed_output_at: Option<Instant>,
     last_tick: Instant,
     velocity: f32,
     scale: f32,
@@ -88,11 +137,28 @@ struct NotchWindowState {
     stop_flash_until: Option<Instant>,
 }
 
-static NOTCH_STATE: std::sync::OnceLock<Arc<parking_lot::Mutex<Option<NotchWindowState>>>> =
-    std::sync::OnceLock::new();
+static NOTCH_STATE: OnceLock<Arc<parking_lot::Mutex<Option<NotchWindowState>>>> = OnceLock::new();
 
 fn state_slot() -> &'static Arc<parking_lot::Mutex<Option<NotchWindowState>>> {
     NOTCH_STATE.get_or_init(|| Arc::new(parking_lot::Mutex::new(None)))
+}
+
+fn bua_logo_pixmap() -> &'static Pixmap {
+    static LOGO: OnceLock<Pixmap> = OnceLock::new();
+    LOGO.get_or_init(|| {
+        let raw = include_bytes!(concat!(env!("OUT_DIR"), "/logo.rgba"));
+        let mut pix = Pixmap::new(256, 256).expect("256x256 logo pixmap");
+        let dst = pix.data_mut();
+        // Convert straight RGBA (from build.rs) -> premultiplied RGBA (required by tiny_skia!)
+        for (s, d) in raw.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+            let a = s[3] as u16;
+            d[0] = ((s[0] as u16 * a + 127) / 255) as u8;
+            d[1] = ((s[1] as u16 * a + 127) / 255) as u8;
+            d[2] = ((s[2] as u16 * a + 127) / 255) as u8;
+            d[3] = s[3];
+        }
+        pix
+    })
 }
 
 /// Spawns the native Win32 MacBook Pro–style Dynamic Notch overlay on a dedicated UI thread.
@@ -104,6 +170,13 @@ pub fn spawn_dynamic_notch(shared: Arc<NotchShared>) -> Result<()> {
         font_reg: load_font(r"C:\Windows\Fonts\segoeui.ttf"),
         expanded: false,
         anim_progress: 0.0,
+        extra_h: 0.0,
+        extra_vel: 0.0,
+        expanded_row: None,
+        hovered_row: None,
+        hovered_stop: false,
+        tracking_mouse: false,
+        dismissed_output_at: None,
         last_tick: Instant::now(),
         velocity: 0.0,
         scale: 1.0,
@@ -162,25 +235,18 @@ fn run_notch_window(shared: Arc<NotchShared>) -> Result<()> {
             return Err(anyhow!("CreateWindowExW for Dynamic Notch returned null"));
         }
 
-        // Register global configurable hotkey (default: Alt+Shift+Space, non-conflicting with Handy!)
         let hotkey_str = shared.config.read().hotkeys.toggle_notch.clone();
         if let Ok((mods, vk)) = parse_hotkey(&hotkey_str) {
             if RegisterHotKey(hwnd, HOTKEY_TOGGLE_ID, mods | MOD_NOREPEAT, vk).is_ok() {
                 ACTIVE_KEY.store(HOTKEY_TOGGLE_ID, Ordering::Release);
             } else {
-                tracing::warn!("Shortcut {hotkey_str} unavailable. Click the notch or change it in Controls.");
+                tracing::warn!(
+                    "Shortcut {hotkey_str} unavailable. Click the notch or change it in Controls."
+                );
             }
         }
 
-        let _ = SetWindowPos(
-            hwnd,
-            HWND_TOPMOST,
-            init_x,
-            0,
-            0,
-            0,
-            SWP_NOSIZE | SWP_NOACTIVATE,
-        );
+        let _ = SetWindowPos(hwnd, HWND_TOPMOST, init_x, 0, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         add_tray_icon(hwnd);
         hwnd
@@ -189,13 +255,11 @@ fn run_notch_window(shared: Arc<NotchShared>) -> Result<()> {
     NOTCH_HWND.store(hwnd.0 as isize, Ordering::Release);
     if let Some(st) = state_slot().lock().as_mut() {
         let scale = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd) } as f32 / 96.0;
-        st.scale = scale.clamp(1.0, 3.0).min((screen_w - 32) as f32 / EXP_W as f32);
+        st.scale = scale.clamp(1.0, 2.5).min((screen_w - 32) as f32 / EXP_W as f32);
     }
     wake();
-    // Initial render
     render_and_present(hwnd);
 
-    // Lightweight periodic check ONLY when voice/agent is active or animating
     let mut msg = MSG::default();
     unsafe {
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -217,7 +281,12 @@ fn add_tray_icon(hwnd: HWND) {
             uID: TRAY_ICON_ID,
             uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
             uCallbackMessage: WM_TRAY_ICON,
-            hIcon: LoadIconW(GetModuleHandleW(None).unwrap_or_default(), windows::core::PCWSTR(1usize as _)).or_else(|_| LoadIconW(None, IDI_APPLICATION)).unwrap_or_default(),
+            hIcon: LoadIconW(
+                GetModuleHandleW(None).unwrap_or_default(),
+                windows::core::PCWSTR(1usize as _),
+            )
+            .or_else(|_| LoadIconW(None, IDI_APPLICATION))
+            .unwrap_or_default(),
             ..Default::default()
         };
         let tip = "BUA Dive · Click to toggle the mic · Right-click for the app";
@@ -249,19 +318,27 @@ unsafe extern "system" fn notch_wnd_proc(
     match msg {
         RELEASE_HOTKEY => {
             let old = ACTIVE_KEY.swap(0, Ordering::AcqRel);
-            if old != 0 { let _ = unsafe { UnregisterHotKey(hwnd, old) }; }
+            if old != 0 {
+                let _ = unsafe { UnregisterHotKey(hwnd, old) };
+            }
             remove_tray_icon(hwnd);
             LRESULT(0)
         }
         REBIND => {
             let previous = ACTIVE_KEY.load(Ordering::Acquire);
-            let new = if previous == HOTKEY_TOGGLE_ID { HOTKEY_TOGGLE_ID + 1 } else { HOTKEY_TOGGLE_ID };
+            let new = if previous == HOTKEY_TOGGLE_ID {
+                HOTKEY_TOGGLE_ID + 1
+            } else {
+                HOTKEY_TOGGLE_ID
+            };
             let mods = HOT_KEY_MODIFIERS(wparam.0 as u32);
             if unsafe { RegisterHotKey(hwnd, new, mods | MOD_NOREPEAT, lparam.0 as u32) }.is_err() {
                 return LRESULT(0);
             }
             ACTIVE_KEY.store(new, Ordering::Release);
-            if previous != 0 { let _ = unsafe { UnregisterHotKey(hwnd, previous) }; }
+            if previous != 0 {
+                let _ = unsafe { UnregisterHotKey(hwnd, previous) };
+            }
             LRESULT(1)
         }
         WM_HOTKEY => {
@@ -281,6 +358,55 @@ unsafe extern "system" fn notch_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_MOUSEMOVE => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let changed = {
+                let mut guard = state_slot().lock();
+                if let Some(st) = guard.as_mut() {
+                    if !st.tracking_mouse {
+                        let mut tme = TRACKMOUSEEVENT {
+                            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                            dwFlags: TME_LEAVE,
+                            hwndTrack: hwnd,
+                            dwHoverTime: 0,
+                        };
+                        unsafe {
+                            let _ = TrackMouseEvent(&mut tme);
+                        }
+                        st.tracking_mouse = true;
+                    }
+                    let prev_row = st.hovered_row;
+                    let prev_stop = st.hovered_stop;
+                    update_hover(st, x, y);
+                    prev_row != st.hovered_row || prev_stop != st.hovered_stop
+                } else {
+                    false
+                }
+            };
+            if changed {
+                render_and_present(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE_MSG => {
+            let changed = {
+                let mut guard = state_slot().lock();
+                if let Some(st) = guard.as_mut() {
+                    st.tracking_mouse = false;
+                    let had = st.hovered_row.is_some() || st.hovered_stop;
+                    st.hovered_row = None;
+                    st.hovered_stop = false;
+                    had
+                } else {
+                    false
+                }
+            };
+            if changed {
+                render_and_present(hwnd);
+            }
+            LRESULT(0)
+        }
         WM_LBUTTONDOWN => {
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
@@ -289,7 +415,7 @@ unsafe extern "system" fn notch_wnd_proc(
         }
         WM_NCHITTEST => LRESULT(HTCLIENT as isize),
         WM_SETCURSOR => {
-            let hand = is_cursor_over_stop(hwnd);
+            let hand = is_cursor_over_interactive(hwnd);
             if let Ok(cur) = unsafe { LoadCursorW(None, if hand { IDC_HAND } else { IDC_ARROW }) } {
                 unsafe { SetCursor(cur) };
                 return LRESULT(1);
@@ -334,60 +460,119 @@ fn ensure_timer(hwnd: HWND, st: &mut NotchWindowState, run: bool) {
 
 fn toggle_mic(hwnd: HWND) {
     if let Some(st) = state_slot().lock().as_mut() {
-        st.shared.voice.toggle_listening();
+        let on = st.shared.voice.toggle_listening();
+        if !on {
+            st.expanded_row = None;
+        }
         st.last_tick = Instant::now();
         ensure_timer(hwnd, st, true);
     }
 }
 
-fn stop_button_bounds(anim_progress: f32) -> (f32, f32, f32, f32) {
+fn stop_icon_bounds(anim_progress: f32) -> (f32, f32, f32, f32) {
     let w = IDLE_W as f32 + (EXP_W - IDLE_W) as f32 * anim_progress;
-    let h = IDLE_H as f32 + (EXP_H - IDLE_H) as f32 * anim_progress;
-    let right = w - 24.0;
-    // Generous hit area covering the full Stop pill with comfortable margin
-    (right - 118.0, 12.0, right + 16.0, h - 12.0)
+    // Compact 24x24 circular stop icon button on top-right (Row 1), with comfortable hit margin
+    let cx = w - 22.0;
+    let cy = ROW1_Y0 + ROW1_H * 0.5;
+    (cx - 16.0, cy - 15.0, cx + 16.0, cy + 15.0)
 }
 
-fn point_in_stop_button(st: &NotchWindowState, client_x: i32, client_y: i32) -> bool {
+fn compute_row_geometry(expanded_row: Option<usize>, extra_h: f32) -> RowGeometry {
+    let mut g = RowGeometry::default();
+    let mut y = ROW1_Y0;
+    for r in 0..4 {
+        let rh = if r == 0 { ROW1_H } else { ROW_H };
+        g.row_y[r] = (y, y + rh);
+        y += rh;
+        if expanded_row == Some(r) && extra_h > 1.0 {
+            g.detail_y = (y, y + extra_h);
+            y += extra_h;
+        }
+    }
+    g.total_h = (EXP_BASE_H as f32) + extra_h;
+    g
+}
+
+fn hit_test_expanded(st: &NotchWindowState, client_x: i32, client_y: i32) -> (bool, Option<usize>) {
     if st.anim_progress < 0.75 {
-        return false;
+        return (false, None);
     }
     let lx = client_x as f32 / st.scale.max(0.5);
     let ly = client_y as f32 / st.scale.max(0.5);
-    let (x0, y0, x1, y1) = stop_button_bounds(st.anim_progress);
-    lx >= x0 && lx <= x1 && ly >= y0 && ly <= y1
+    let (sx0, sy0, sx1, sy1) = stop_icon_bounds(st.anim_progress);
+    if lx >= sx0 && lx <= sx1 && ly >= sy0 && ly <= sy1 {
+        return (true, None);
+    }
+    let g = compute_row_geometry(st.expanded_row, st.extra_h);
+    for r in 0..4 {
+        let (y0, y1) = g.row_y[r];
+        if ly >= y0 && ly <= y1 {
+            return (false, Some(r));
+        }
+    }
+    // Clicking inside an open detail drawer collapses it cleanly
+    if let Some(er) = st.expanded_row {
+        if ly >= g.detail_y.0 && ly <= g.detail_y.1 {
+            return (false, Some(er));
+        }
+    }
+    (false, None)
 }
 
-fn is_cursor_over_stop(hwnd: HWND) -> bool {
+fn update_hover(st: &mut NotchWindowState, client_x: i32, client_y: i32) {
+    if !st.expanded {
+        st.hovered_row = None;
+        st.hovered_stop = false;
+        return;
+    }
+    let (stop, row) = hit_test_expanded(st, client_x, client_y);
+    st.hovered_stop = stop;
+    st.hovered_row = row;
+}
+
+fn is_cursor_over_interactive(hwnd: HWND) -> bool {
     let guard = state_slot().lock();
     let Some(st) = guard.as_ref() else { return false };
     if !st.expanded {
-        return true; // Idle pill is clickable to toggle mic
+        return true;
     }
     let mut pt = POINT::default();
     unsafe {
-        if GetCursorPos(&mut pt).is_err() {
-            return false;
-        }
-        if !ScreenToClient(hwnd, &mut pt).as_bool() {
+        if GetCursorPos(&mut pt).is_err() || !ScreenToClient(hwnd, &mut pt).as_bool() {
             return false;
         }
     }
-    point_in_stop_button(st, pt.x, pt.y)
+    let (stop, row) = hit_test_expanded(st, pt.x, pt.y);
+    stop || row.is_some()
 }
 
 fn handle_notch_click(hwnd: HWND, x: i32, y: i32) {
     let mut guard = state_slot().lock();
     let Some(st) = guard.as_mut() else { return };
     if st.expanded {
-        if point_in_stop_button(st, x, y) {
-            let was_running = st.shared.harness.status().running;
+        let (over_stop, over_row) = hit_test_expanded(st, x, y);
+        if over_stop {
+            let live = st.shared.harness.status();
             st.shared.hub.request_cancel();
-            // If no CUA task was running (only mic was open), Stop also turns off the mic so the button always responds!
-            if !was_running && st.shared.voice.is_listening() {
+            if !live.running && st.shared.voice.is_listening() {
                 st.shared.voice.stop_listening();
             }
-            st.stop_flash_until = Some(Instant::now() + std::time::Duration::from_millis(260));
+            // If neither running nor listening (notch stayed open for Output hold), Stop dismisses cleanly!
+            if !live.running {
+                st.dismissed_output_at = live.output_updated_at;
+                st.expanded_row = None;
+            }
+            st.stop_flash_until = Some(Instant::now() + Duration::from_millis(240));
+            st.last_tick = Instant::now();
+            ensure_timer(hwnd, st, true);
+            drop(guard);
+            render_and_present(hwnd);
+        } else if let Some(row_idx) = over_row {
+            st.expanded_row = if st.expanded_row == Some(row_idx) {
+                None
+            } else {
+                Some(row_idx)
+            };
             st.last_tick = Instant::now();
             ensure_timer(hwnd, st, true);
             drop(guard);
@@ -399,6 +584,54 @@ fn handle_notch_click(hwnd: HWND, x: i32, y: i32) {
     }
 }
 
+fn expanded_detail_lines(
+    row_idx: usize,
+    rows: &NotchRows<'_>,
+    font: Option<&Font>,
+    scale: f32,
+) -> Vec<String> {
+    let max_w = (EXP_W as f32 - 36.0) * scale;
+    let font_px = 11.5 * scale;
+    let source = match row_idx {
+        0 => rows.speech.to_string(),
+        1 => rows.thinking.to_string(),
+        2 => {
+            if rows.tool_history.is_empty() {
+                rows.tools.to_string()
+            } else {
+                rows.tool_history
+                    .iter()
+                    .rev()
+                    .take(MAX_EXPAND_LINES)
+                    .rev()
+                    .map(|item| format!("· {}", item))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }
+        }
+        _ => rows.output.to_string(),
+    };
+    let trimmed = source.trim();
+    if trimmed.is_empty() {
+        return vec!["(empty)".to_string()];
+    }
+    wrap_text_lines(trimmed, font, font_px, max_w, MAX_EXPAND_LINES)
+}
+
+fn target_extra_height(
+    expanded_row: Option<usize>,
+    rows: &NotchRows<'_>,
+    font: Option<&Font>,
+    scale: f32,
+) -> f32 {
+    let Some(r) = expanded_row else {
+        return 0.0;
+    };
+    let lines = expanded_detail_lines(r, rows, font, scale);
+    let n = lines.len().clamp(1, MAX_EXPAND_LINES) as f32;
+    EXPAND_PAD_TOP + n * EXPAND_LINE_H + EXPAND_PAD_BOT
+}
+
 fn tick_notch_animation(hwnd: HWND) {
     {
         let mut guard = state_slot().lock();
@@ -406,29 +639,88 @@ fn tick_notch_animation(hwnd: HWND) {
         let dt = st.last_tick.elapsed().as_secs_f32().min(0.05);
         st.last_tick = Instant::now();
         let voice = st.shared.voice.ui_state();
-        let running = st.shared.harness.status().running;
-        if running && unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) } < 0 {
+        let live = st.shared.harness.status();
+        if live.running && unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) } < 0 {
             st.shared.hub.request_cancel();
         }
-        st.expanded = st.shared.voice.is_listening() || running;
+        let listening = st.shared.voice.is_listening();
+        let output_fresh = live.output_updated_at.is_some_and(|at| {
+            st.dismissed_output_at != Some(at)
+                && !live.output_text.trim().is_empty()
+                && at.elapsed() < Duration::from_secs(OUTPUT_HOLD_SECS)
+        });
+        st.expanded = listening || live.running || output_fresh || st.expanded_row.is_some();
         let target = if st.expanded { 1.0 } else { 0.0 };
-        // Analytic critically damped spring. A reversal preserves velocity.
+
+        // Critically damped spring for width/base expansion
         let diff = st.anim_progress - target;
         let rate = 24.0;
         let decay = (-rate * dt).exp();
         let v = st.velocity + rate * diff;
         st.anim_progress = target + (diff + v * dt) * decay;
         st.velocity = (st.velocity - rate * v * dt) * decay;
+
+        // Smooth spring for individual clicked-row vertical expansion
+        let speech_str = resolve_speech_text(&voice, &live, st.stop_flash_until);
+        let rows = NotchRows {
+            speech: &speech_str,
+            thinking: &live.thinking_text,
+            tools: &live.tool_text,
+            tool_history: &live.tool_history,
+            output: &live.output_text,
+            running: live.running,
+            listening,
+        };
+        let target_extra = if st.expanded {
+            target_extra_height(st.expanded_row, &rows, st.font_reg.as_ref(), st.scale)
+        } else {
+            0.0
+        };
+        let ediff = st.extra_h - target_extra;
+        let ev = st.extra_vel + rate * ediff;
+        st.extra_h = (target_extra + (ediff + ev * dt) * decay).max(0.0);
+        st.extra_vel = (st.extra_vel - rate * ev * dt) * decay;
+
         for (bar, level) in st.wave.iter_mut().zip(voice.waveform) {
             *bar += (level - *bar) * (1.0 - (-22.0 * dt).exp());
         }
-        if (target - st.anim_progress).abs() < 0.001 && st.velocity.abs() < 0.04 {
+
+        let base_settled = (target - st.anim_progress).abs() < 0.001 && st.velocity.abs() < 0.04;
+        let extra_settled = (target_extra - st.extra_h).abs() < 0.2 && st.extra_vel.abs() < 0.5;
+        if base_settled && extra_settled {
             st.anim_progress = target;
             st.velocity = 0.0;
-            if !st.expanded { ensure_timer(hwnd, st, false); }
+            st.extra_h = target_extra;
+            st.extra_vel = 0.0;
+            if !st.expanded {
+                ensure_timer(hwnd, st, false);
+            }
         }
     }
     render_and_present(hwnd);
+}
+
+fn resolve_speech_text(
+    voice: &buadive_voice::VoiceUiState,
+    live: &buadive_agent::LiveStatus,
+    stop_flash_until: Option<Instant>,
+) -> String {
+    if stop_flash_until.is_some_and(|until| Instant::now() < until) {
+        return "Stopped".to_string();
+    }
+    if !voice.partial_transcript.is_empty() {
+        voice.partial_transcript.clone()
+    } else if live.running && !live.goal.is_empty() {
+        live.goal.clone()
+    } else if !voice.last_heard.is_empty() {
+        voice.last_heard.clone()
+    } else if !live.goal.is_empty() {
+        live.goal.clone()
+    } else if voice.listening {
+        "Listening…".to_string()
+    } else {
+        String::new()
+    }
 }
 
 fn render_and_present(hwnd: HWND) {
@@ -436,90 +728,409 @@ fn render_and_present(hwnd: HWND) {
     let Some(st) = guard.as_ref() else { return };
     let voice = st.shared.voice.ui_state();
     let live = st.shared.harness.status();
-    let caption = if st.stop_flash_until.is_some_and(|until| Instant::now() < until) {
-        "Stopped"
-    } else if !voice.partial_transcript.is_empty() {
-        &voice.partial_transcript
-    } else if live.running {
-        &live.goal
-    } else {
-        &voice.last_heard
+    let speech = resolve_speech_text(&voice, &live, st.stop_flash_until);
+    let rows = NotchRows {
+        speech: &speech,
+        thinking: &live.thinking_text,
+        tools: &live.tool_text,
+        tool_history: &live.tool_history,
+        output: &live.output_text,
+        running: live.running,
+        listening: st.shared.voice.is_listening(),
     };
     let flashing = st.stop_flash_until.is_some_and(|until| Instant::now() < until);
-    if let Some(frame) = paint_notch(st.anim_progress, st.scale, &st.wave, caption, flashing,
-        st.font_reg.as_ref(), st.font_bold.as_ref()) {
+    if let Some(frame) = paint_notch(
+        st.anim_progress,
+        st.extra_h,
+        st.scale,
+        &st.wave,
+        &rows,
+        st.expanded_row,
+        st.hovered_row,
+        st.hovered_stop,
+        flashing,
+        st.font_reg.as_ref(),
+        st.font_bold.as_ref(),
+    ) {
         let x = (unsafe { GetSystemMetrics(SM_CXSCREEN) } - frame.width() as i32) / 2;
         present_layered(hwnd, x, 0, &frame);
     }
 }
 
-fn paint_notch(t: f32, scale: f32, wave: &[f32; 16], caption: &str, stop_flashing: bool, regular: Option<&Font>, bold: Option<&Font>) -> Option<Pixmap> {
-    let w = (IDLE_W as f32 + (EXP_W - IDLE_W) as f32 * t) * scale;
-    let h = (IDLE_H as f32 + (EXP_H - IDLE_H) as f32 * t) * scale;
-    let mut frame = Pixmap::new(w.round() as u32, h.round() as u32)?;
-    let body = notch_path(w, h, (18. + t * 18.) * scale)?;
+#[allow(clippy::too_many_arguments)]
+fn paint_notch(
+    t: f32,
+    extra_h: f32,
+    scale: f32,
+    wave: &[f32; 16],
+    rows: &NotchRows<'_>,
+    expanded_row: Option<usize>,
+    hovered_row: Option<usize>,
+    hovered_stop: bool,
+    stop_flashing: bool,
+    regular: Option<&Font>,
+    bold: Option<&Font>,
+) -> Option<Pixmap> {
+    let lw = IDLE_W as f32 + (EXP_W - IDLE_W) as f32 * t;
+    let lh = IDLE_H as f32 + (EXP_BASE_H - IDLE_H) as f32 * t + extra_h * t;
+    let w = (lw * scale).round().max(1.0);
+    let h = (lh * scale).round().max(1.0);
+    let mut frame = Pixmap::new(w as u32, h as u32)?;
+
+    // Pure borderless obsidian MacBook notch — ZERO white outline!
+    let body = notch_path(w, h, (13.0 + t * 9.0) * scale)?;
     let mut paint = Paint::default();
     paint.set_color(Color::BLACK);
+    paint.anti_alias = true;
     frame.fill_path(&body, &paint, FillRule::Winding, Transform::identity(), None);
-    paint.set_color(Color::from_rgba8(75, 75, 80, 210));
-    frame.stroke_path(&body, &paint, &Stroke { width: 1.7 * scale, ..Stroke::default() }, Transform::identity(), None);
+
     let transform = Transform::from_scale(scale, scale);
-    let bands: [[f32;3];4] = [[240.,161.,106.],[255.,129.,169.],[198.,145.,255.],[142.,221.,224.]];
-    for i in 0..32 {
-        let u = i as f32 / 31.;
-        let j = (u * 15.) as usize;
-        let a = wave[j] + (wave[(j + 1).min(15)] - wave[j]) * (u * 15.).fract();
+
+    // Crisp BUA PNG logo on the left (present in both idle pill and Row 1 of expanded notch!)
+    let logo_size = (15.0 + t * 3.0) * scale;
+    let logo_x = (14.0 + t * 1.0) * scale;
+    let logo_y = ((IDLE_H as f32 * 0.5) * (1.0 - t) + (ROW1_Y0 + ROW1_H * 0.5) * t) * scale
+        - logo_size * 0.5;
+    let logo_scale = logo_size / 256.0;
+    frame.draw_pixmap(
+        0,
+        0,
+        bua_logo_pixmap().as_ref(),
+        &PixmapPaint {
+            quality: FilterQuality::Bicubic,
+            ..Default::default()
+        },
+        Transform::from_row(logo_scale, 0.0, 0.0, logo_scale, logo_x, logo_y),
+        None,
+    );
+
+    // Compact Siri-accent audio waveform right beside the BUA logo
+    let bands: [[f32; 3]; 4] = [
+        [240., 161., 106.],
+        [255., 129., 169.],
+        [198., 145., 255.],
+        [142., 221., 224.],
+    ];
+    let bars = 16usize;
+    let wave_x0 = (IDLE_W as f32 * 0.5 - 12.0) * (1.0 - t) + 40.0 * t;
+    let wave_cy = (IDLE_H as f32 * 0.5) * (1.0 - t) + (ROW1_Y0 + ROW1_H * 0.5) * t;
+    for i in 0..bars {
+        let u = i as f32 / (bars - 1) as f32;
+        let a = wave[i];
         let ease = (u * std::f32::consts::PI).sin();
-        let height = 3. + t * (3. + a * 49.) * ease;
-        let x = (w / scale * 0.5 - 31.) * (1. - t) + 30. * t + i as f32 * (2. + t * 2.);
-        let y = (h / scale - height) * 0.5;
-        let band = u * 3.;
+        let active_amp = if rows.listening { a } else { a * 0.25 };
+        let height = 2.2 + t * (2.2 + active_amp * 13.5) * ease;
+        let bx = wave_x0 + i as f32 * (2.8 + t * 0.35);
+        let by = wave_cy - height * 0.5;
+        let band = u * 3.0;
         let k = (band.floor() as usize).min(2);
         let mix = |c: usize| {
             let v = bands[k][c] + (bands[k + 1][c] - bands[k][c]) * (band - k as f32);
-            (92. + (v - 92.) * t) as u8
+            (105.0 + (v - 105.0) * t) as u8
         };
-        paint.set_color(Color::from_rgba8(mix(0), mix(1), mix(2), 255));
-        let bar = rounded_rect(x, y, 1. + 1.7 * t, height, 1.5)?;
+        paint.set_color(Color::from_rgba8(mix(0), mix(1), mix(2), 245));
+        let bar = rounded_rect(bx, by, 1.5, height, 0.75)?;
         frame.fill_path(&bar, &paint, FillRule::Winding, transform, None);
     }
-    if t > 0.90 {
-        let alpha = ((t - 0.9) * 2550.).min(255.) as u8;
-        let right = w / scale - 24.;
-        let center = h / scale * 0.5;
-        let pill = rounded_rect(right - 102., center - 23., 102., 46., 23.)?;
-        if stop_flashing {
-            paint.set_color(Color::from_rgba8(239, 68, 68, alpha));
-        } else {
-            paint.set_color(Color::from_rgba8(248, 248, 249, alpha));
-        }
-        frame.fill_path(&pill, &paint, FillRule::Winding, transform, None);
-        let ink = if stop_flashing { Color::WHITE } else { Color::BLACK };
-        let ink_rgb = if stop_flashing { (255, 255, 255) } else { (5, 5, 5) };
-        paint.set_color(ink);
-        frame.fill_path(&rounded_rect(right - 82., center - 6., 12., 12., 3.)?, &paint, FillRule::Winding, transform, None);
-        if let Some(f) = bold {
-            draw_text(&mut frame, f, "Stop", 17. * scale, ((right - 60.) * scale) as i32, ((center + 6.) * scale) as i32, ink_rgb);
-        }
-        if let Some(f) = regular {
-            let mut width = 0.;
-            let size = 22. * scale;
-            let mut start = 0;
-            for (idx, ch) in caption.char_indices().rev() {
-                width += f.metrics(ch, size).advance_width;
-                if width > (right - 310.) * scale {
-                    start = idx + ch.len_utf8();
-                    if let Some(boundary) = caption[start..].find(char::is_whitespace) {
-                        if boundary < 18 { start += boundary; }
-                    }
-                    break;
-                }
+
+    if t <= 0.72 {
+        return Some(frame);
+    }
+
+    let alpha_f = ((t - 0.72) / 0.28).clamp(0.0, 1.0);
+    let alpha = (alpha_f * 255.0) as u8;
+    let g = compute_row_geometry(expanded_row, extra_h);
+
+    // Subtle hover/expanded row pill background (NO hard borders or divider lines!)
+    for r in 0..4 {
+        let is_exp = expanded_row == Some(r);
+        let is_hov = hovered_row == Some(r);
+        if is_exp || is_hov {
+            let (y0, y1) = g.row_y[r];
+            let rx0 = if r == 0 { 92.0 } else { 10.0 };
+            let rx1 = if r == 0 { lw - 42.0 } else { lw - 10.0 };
+            let bg_a = ((if is_exp { 36.0 } else { 22.0 }) * alpha_f) as u8;
+            paint.set_color(Color::from_rgba8(255, 255, 255, bg_a));
+            if let Some(bg) = rounded_rect(rx0, y0 + 1.0, (rx1 - rx0).max(20.0), (y1 - y0 - 2.0).max(12.0), 7.0) {
+                frame.fill_path(&bg, &paint, FillRule::Winding, transform, None);
             }
-            let text = if start == 0 { caption.into() } else { format!("…{}", &caption[start..]) };
-            draw_text(&mut frame, f, &text, size, (182. * scale) as i32, ((center + 8.) * scale) as i32, (alpha,alpha,alpha));
         }
     }
+
+    // Compact Stop Icon ONLY (top-right, Row 1) — NO giant white pill, NO "Stop" label!
+    let stop_cx = lw - 22.0;
+    let stop_cy = ROW1_Y0 + ROW1_H * 0.5;
+    let stop_r = 10.5;
+    if let Some(circle) = PathBuilder::from_circle(stop_cx, stop_cy, stop_r) {
+        let circle_color = if stop_flashing {
+            Color::from_rgba8(239, 68, 68, alpha)
+        } else if hovered_stop {
+            Color::from_rgba8(56, 56, 62, alpha)
+        } else {
+            Color::from_rgba8(32, 32, 36, alpha)
+        };
+        paint.set_color(circle_color);
+        frame.fill_path(&circle, &paint, FillRule::Winding, transform, None);
+    }
+    let sq_color = if stop_flashing {
+        Color::from_rgba8(255, 255, 255, alpha)
+    } else if rows.running || hovered_stop {
+        Color::from_rgba8(248, 113, 113, alpha)
+    } else {
+        Color::from_rgba8(224, 224, 230, alpha)
+    };
+    paint.set_color(sq_color);
+    if let Some(sq) = rounded_rect(stop_cx - 3.6, stop_cy - 3.6, 7.2, 7.2, 1.8) {
+        frame.fill_path(&sq, &paint, FillRule::Winding, transform, None);
+    }
+
+    // Row 1: User spoken transcript / active goal (tail-truncated so newest spoken words stay in view)
+    if let Some(f) = regular {
+        let text_x = 98.0;
+        let max_w = (lw - 46.0 - text_x).max(60.0) * scale;
+        let size = 13.0 * scale;
+        let shown = if rows.speech.is_empty() {
+            "Listening…".to_string()
+        } else {
+            truncate_tail(rows.speech, f, size, max_w)
+        };
+        let col = if rows.speech.is_empty() {
+            scale_rgb((138, 138, 146), alpha_f)
+        } else {
+            scale_rgb((246, 246, 249), alpha_f)
+        };
+        let baseline = (g.row_y[0].0 + 18.5) * scale;
+        draw_text(&mut frame, f, &shown, size, (text_x * scale) as i32, baseline as i32, col);
+    }
+
+    // Rows 2, 3, 4: Subtle whisper-labeled rows with NO hard dividers!
+    let row_specs: [(usize, &str, (u8, u8, u8), &str, (u8, u8, u8), &str); 3] = [
+        (
+            1,
+            "Think",
+            if rows.running && !rows.thinking.is_empty() {
+                (172, 138, 255)
+            } else {
+                (92, 92, 100)
+            },
+            rows.thinking,
+            (156, 156, 164),
+            if rows.running { "Thinking…" } else { "—" },
+        ),
+        (
+            2,
+            "Tools",
+            if !rows.tools.is_empty() {
+                (118, 222, 210)
+            } else {
+                (92, 92, 100)
+            },
+            rows.tools,
+            (184, 184, 192),
+            "—",
+        ),
+        (
+            3,
+            "Reply",
+            if !rows.output.is_empty() {
+                (110, 231, 183)
+            } else {
+                (92, 92, 100)
+            },
+            rows.output,
+            (238, 238, 244),
+            if rows.running { "Working…" } else { "—" },
+        ),
+    ];
+
+    for (r_idx, label, dot_rgb, content, text_rgb, fallback) in row_specs {
+        let (y0, y1) = g.row_y[r_idx];
+        let cy = (y0 + y1) * 0.5;
+
+        // Soft micro status dot
+        if let Some(dot) = PathBuilder::from_circle(18.0, cy, 2.4) {
+            paint.set_color(Color::from_rgba8(dot_rgb.0, dot_rgb.1, dot_rgb.2, alpha));
+            frame.fill_path(&dot, &paint, FillRule::Winding, transform, None);
+        }
+
+        // Subtle micro tag ("Think", "Tools", "Reply")
+        if let Some(fb) = bold.or(regular) {
+            let tag_size = 10.2 * scale;
+            draw_text(
+                &mut frame,
+                fb,
+                label,
+                tag_size,
+                (27.0 * scale) as i32,
+                ((cy + 3.6) * scale) as i32,
+                scale_rgb((112, 112, 120), alpha_f),
+            );
+        }
+
+        // Single-line compact content (head-truncated cleanly so replies & thoughts read left-to-right!)
+        if let Some(f) = regular {
+            let content_x = 64.0;
+            let max_w = (lw - 18.0 - content_x).max(60.0) * scale;
+            let size = if r_idx == 3 { 12.2 * scale } else { 11.6 * scale };
+            let flat = content.trim().replace('\n', "  ");
+            let display = if flat.is_empty() {
+                fallback.to_string()
+            } else {
+                truncate_head(&flat, f, size, max_w)
+            };
+            let col = if flat.is_empty() {
+                scale_rgb((90, 90, 98), alpha_f)
+            } else {
+                scale_rgb(text_rgb, alpha_f)
+            };
+            draw_text(
+                &mut frame,
+                f,
+                &display,
+                size,
+                (content_x * scale) as i32,
+                ((cy + 4.0) * scale) as i32,
+                col,
+            );
+        }
+    }
+
+    // Individually expanded row drawer (rendered softly inline right beneath the clicked row!)
+    if let Some(er) = expanded_row {
+        if extra_h > 6.0 {
+            let (dy0, dy1) = g.detail_y;
+            let drawer_h = (dy1 - dy0 - 4.0).max(8.0);
+            paint.set_color(Color::from_rgba8(255, 255, 255, (14.0 * alpha_f) as u8));
+            if let Some(box_p) = rounded_rect(12.0, dy0 + 1.0, lw - 24.0, drawer_h, 8.0) {
+                frame.fill_path(&box_p, &paint, FillRule::Winding, transform, None);
+            }
+            if let Some(f) = regular {
+                let lines = expanded_detail_lines(er, rows, Some(f), scale);
+                let px = 11.5 * scale;
+                let col = match er {
+                    1 => scale_rgb((186, 186, 196), alpha_f),
+                    2 => scale_rgb((196, 224, 220), alpha_f),
+                    _ => scale_rgb((240, 240, 246), alpha_f),
+                };
+                for (i, line) in lines.iter().enumerate() {
+                    let ly = dy0 + EXPAND_PAD_TOP + 12.0 + (i as f32) * EXPAND_LINE_H;
+                    if ly + 3.0 > dy1 {
+                        break;
+                    }
+                    draw_text(
+                        &mut frame,
+                        f,
+                        line,
+                        px,
+                        (18.0 * scale) as i32,
+                        (ly * scale) as i32,
+                        col,
+                    );
+                }
+            }
+        }
+    }
+
     Some(frame)
+}
+
+fn scale_rgb(rgb: (u8, u8, u8), a: f32) -> (u8, u8, u8) {
+    (
+        (rgb.0 as f32 * a) as u8,
+        (rgb.1 as f32 * a) as u8,
+        (rgb.2 as f32 * a) as u8,
+    )
+}
+
+fn truncate_tail(text: &str, f: &Font, size: f32, max_w: f32) -> String {
+    let mut width = 0.0;
+    let mut start = 0usize;
+    for (idx, ch) in text.char_indices().rev() {
+        width += f.metrics(ch, size).advance_width;
+        if width > max_w {
+            start = idx + ch.len_utf8();
+            if let Some(boundary) = text[start..].find(char::is_whitespace) {
+                if boundary < 16 {
+                    start += boundary + 1;
+                }
+            }
+            break;
+        }
+    }
+    if start == 0 {
+        text.to_string()
+    } else {
+        format!("…{}", text[start..].trim_start())
+    }
+}
+
+fn truncate_head(text: &str, f: &Font, size: f32, max_w: f32) -> String {
+    let ellipsis_w = f.metrics('…', size).advance_width;
+    let mut width = 0.0;
+    let mut cut = None;
+    for (idx, ch) in text.char_indices() {
+        let cw = f.metrics(ch, size).advance_width;
+        if width + cw + ellipsis_w > max_w {
+            cut = Some(idx);
+            break;
+        }
+        width += cw;
+    }
+    match cut {
+        None => text.to_string(),
+        Some(idx) => format!("{}…", text[..idx].trim_end()),
+    }
+}
+
+fn wrap_text_lines(
+    text: &str,
+    font: Option<&Font>,
+    size: f32,
+    max_w: f32,
+    max_lines: usize,
+) -> Vec<String> {
+    let measure = |s: &str| -> f32 {
+        match font {
+            Some(f) => s.chars().map(|c| f.metrics(c, size).advance_width).sum(),
+            None => s.chars().count() as f32 * (size * 0.55),
+        }
+    };
+    let mut out: Vec<String> = Vec::new();
+    for para in text.lines() {
+        let words: Vec<&str> = para.split_whitespace().collect();
+        if words.is_empty() {
+            continue;
+        }
+        let mut line = String::new();
+        for word in words {
+            let candidate = if line.is_empty() {
+                word.to_string()
+            } else {
+                format!("{} {}", line, word)
+            };
+            if measure(&candidate) <= max_w || line.is_empty() {
+                line = candidate;
+            } else {
+                out.push(line);
+                if out.len() >= max_lines {
+                    if let Some(last) = out.last_mut() {
+                        if !last.ends_with('…') {
+                            last.push('…');
+                        }
+                    }
+                    return out;
+                }
+                line = word.to_string();
+            }
+        }
+        if !line.is_empty() {
+            out.push(line);
+            if out.len() >= max_lines {
+                return out;
+            }
+        }
+    }
+    out
 }
 
 fn notch_path(w: f32, h: f32, bottom_r: f32) -> Option<tiny_skia::Path> {
@@ -668,13 +1279,22 @@ fn parse_hotkey(spec: &str) -> Result<(HOT_KEY_MODIFIERS, u32)> {
                 anyhow::ensure!(key.is_none(), "Use only one key with the modifiers");
                 key = Some(match s {
                     "SPACE" => VK_SPACE.0 as u32,
-                    s if s.len() == 1 && s.as_bytes()[0].is_ascii_alphanumeric() => s.as_bytes()[0] as u32,
+                    s if s.len() == 1 && s.as_bytes()[0].is_ascii_alphanumeric() => {
+                        s.as_bytes()[0] as u32
+                    }
                     s if s.starts_with('F') => {
                         let f = s[1..].parse::<u32>().unwrap_or_default();
-                        anyhow::ensure!((1..=24).contains(&f) && f != 12, "Choose F1–F11 or F13–F24");
+                        anyhow::ensure!(
+                            (1..=24).contains(&f) && f != 12,
+                            "Choose F1–F11 or F13–F24"
+                        );
                         0x70 + f - 1
                     }
-                    _ => return Err(anyhow!("Use Ctrl, Shift or Alt with Space, a letter, number or function key")),
+                    _ => {
+                        return Err(anyhow!(
+                            "Use Ctrl, Shift or Alt with Space, a letter, number or function key"
+                        ))
+                    }
                 });
                 continue;
             }
@@ -686,16 +1306,29 @@ fn parse_hotkey(spec: &str) -> Result<(HOT_KEY_MODIFIERS, u32)> {
     Ok((mods, key.ok_or_else(|| anyhow!("Add a key such as Space"))?))
 }
 
-pub fn registered() -> bool { ACTIVE_KEY.load(Ordering::Acquire) != 0 }
+pub fn registered() -> bool {
+    ACTIVE_KEY.load(Ordering::Acquire) != 0
+}
 
 pub fn rebind(previous: &str, requested: &str) -> Result<()> {
     let (mods, key) = parse_hotkey(requested)?;
-    if registered() && parse_hotkey(previous).ok() == Some((mods, key)) { return Ok(()); }
+    if registered() && parse_hotkey(previous).ok() == Some((mods, key)) {
+        return Ok(());
+    }
     let raw = NOTCH_HWND.load(Ordering::Acquire);
     anyhow::ensure!(raw != 0, "The notch is still starting");
-    let result = unsafe { windows::Win32::UI::WindowsAndMessaging::SendMessageW(
-        HWND(raw as *mut _), REBIND, WPARAM(mods.0 as usize), LPARAM(key as isize)) };
-    anyhow::ensure!(result.0 == 1, "Shortcut unavailable. Try a different combination.");
+    let result = unsafe {
+        windows::Win32::UI::WindowsAndMessaging::SendMessageW(
+            HWND(raw as *mut _),
+            REBIND,
+            WPARAM(mods.0 as usize),
+            LPARAM(key as isize),
+        )
+    };
+    anyhow::ensure!(
+        result.0 == 1,
+        "Shortcut unavailable. Try a different combination."
+    );
     Ok(())
 }
 
@@ -711,8 +1344,60 @@ fn validate_shortcuts_without_silent_fallbacks() {
 pub fn preview(path: &str) -> Result<()> {
     let regular = load_font(r"C:\Windows\Fonts\segoeui.ttf");
     let bold = load_font(r"C:\Windows\Fonts\segoeuib.ttf");
-    let levels = [0.1,0.2,0.45,0.32,0.9,0.62,0.25,0.15,0.72,0.9,0.52,0.2,0.16,0.36,0.21,0.1];
-    paint_notch(1., 1.5, &levels, "Open YouTube and play his oldest video", false, regular.as_ref(), bold.as_ref())
-        .ok_or_else(|| anyhow!("Could not paint notch"))?.save_png(path)?;
+    let levels = [
+        0.1, 0.2, 0.45, 0.32, 0.9, 0.62, 0.25, 0.15, 0.72, 0.9, 0.52, 0.2, 0.16, 0.36, 0.21, 0.1,
+    ];
+    let history = vec![
+        "screenshot 144p (16ms)".to_string(),
+        "click \"Gmail\" (34ms)".to_string(),
+    ];
+    let rows = NotchRows {
+        speech: "Check if there's anything important in my Gmail inbox",
+        thinking: "Primary inbox is visible in UIA; summarizing top unread priority messages.",
+        tools: "click \"Gmail\" (34ms)",
+        tool_history: &history,
+        output: "Top priority: 1) NayaPay failed international transaction alert (00:22). 2) Unread direct message from Jorge Reis-Filho (21:04).",
+        running: false,
+        listening: true,
+    };
+    // Render compact 4-row preview
+    paint_notch(
+        1.0,
+        0.0,
+        1.5,
+        &levels,
+        &rows,
+        None,
+        None,
+        false,
+        false,
+        regular.as_ref(),
+        bold.as_ref(),
+    )
+    .ok_or_else(|| anyhow!("Could not paint notch"))?
+    .save_png(path)?;
+
+    // Also render expanded Row 4 (Output) preview alongside for visual verification!
+    let extra = target_extra_height(Some(3), &rows, regular.as_ref(), 1.5);
+    let exp_path = if let Some(stem) = path.strip_suffix(".png") {
+        format!("{}-expanded.png", stem)
+    } else {
+        format!("{}-expanded.png", path)
+    };
+    paint_notch(
+        1.0,
+        extra,
+        1.5,
+        &levels,
+        &rows,
+        Some(3),
+        Some(3),
+        false,
+        false,
+        regular.as_ref(),
+        bold.as_ref(),
+    )
+    .ok_or_else(|| anyhow!("Could not paint expanded notch"))?
+    .save_png(&exp_path)?;
     Ok(())
 }
