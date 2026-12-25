@@ -290,28 +290,203 @@ pub fn mouse_drag(window: isize, fx: i32, fy: i32, tx: i32, ty: i32) -> Result<(
     if window != 0 {
         let _ = focus_window_by_hwnd(window);
     }
+    let in_batch = BATCH_CURSOR_STATE.lock().is_some();
     let _guard = SyntheticPointerGuard::enter();
     let mut saved = POINT::default();
-    let have_saved = unsafe { GetCursorPos(&mut saved).is_ok() };
+    let have_saved = !in_batch && unsafe { GetCursorPos(&mut saved).is_ok() };
 
-    send_inputs(&[
-        mouse_abs_input(fx, fy, Default::default()),
-        mouse_abs_input(fx, fy, MOUSEEVENTF_LEFTDOWN),
-    ])?;
-    for i in 1..=8 {
-        let ix = fx + (tx - fx) * i / 8;
-        let iy = fy + (ty - fy) * i / 8;
+    let dist = (((tx - fx) as f64).hypot((ty - fy) as f64)).max(1.0);
+    let steps = ((dist / 14.0).ceil() as i32).clamp(12, 36);
+
+    // Separate hover -> press -> smooth drag -> release settle so WinUI 3 MS Paint & Excalidraw
+    // canvas pointer trackers never miss shape start or truncate drags on rapid batches.
+    send_inputs(&[mouse_abs_input(fx, fy, Default::default())])?;
+    std::thread::sleep(Duration::from_millis(6));
+    send_inputs(&[mouse_abs_input(fx, fy, MOUSEEVENTF_LEFTDOWN)])?;
+    std::thread::sleep(Duration::from_millis(8));
+    for i in 1..=steps {
+        let ix = fx + (tx - fx) * i / steps;
+        let iy = fy + (ty - fy) * i / steps;
         send_inputs(&[mouse_abs_input(ix, iy, Default::default())])?;
-        std::thread::sleep(Duration::from_millis(6));
+        std::thread::sleep(Duration::from_millis(3));
     }
     send_inputs(&[mouse_abs_input(tx, ty, MOUSEEVENTF_LEFTUP)])?;
-    std::thread::sleep(Duration::from_millis(5));
+    std::thread::sleep(Duration::from_millis(12));
     if have_saved {
         unsafe {
             let _ = SetCursorPos(saved.x, saved.y);
         }
     }
     Ok(())
+}
+
+/// Draws one or more multi-point freehand strokes or smooth Catmull-Rom curves on a canvas
+/// (MS Paint, Excalidraw, Krita, Figma, etc.) inside a single atomic cursor-preserving batch.
+pub fn mouse_draw_strokes(
+    window: isize,
+    strokes: &[Vec<(i32, i32)>],
+    smooth: bool,
+) -> Result<usize> {
+    if strokes.is_empty() {
+        return Err(anyhow!("draw_strokes requires at least one stroke"));
+    }
+    if window != 0 {
+        let _ = focus_window_by_hwnd(window);
+    }
+    let _batch = BatchCursorScope::enter();
+    let mut drawn = 0usize;
+
+    for raw in strokes {
+        if raw.len() < 2 {
+            continue;
+        }
+        let dense = if smooth && raw.len() >= 3 {
+            catmull_rom_resample(raw, 10.0)
+        } else {
+            subdivide_polyline(raw, 12.0)
+        };
+        if dense.len() < 2 {
+            continue;
+        }
+        let first = dense[0];
+        let last = dense[dense.len() - 1];
+        let _ = PointerTarget::at(window, first.0, first.1)?;
+
+        send_inputs(&[mouse_abs_input(first.0, first.1, Default::default())])?;
+        std::thread::sleep(Duration::from_millis(5));
+        send_inputs(&[mouse_abs_input(first.0, first.1, MOUSEEVENTF_LEFTDOWN)])?;
+        std::thread::sleep(Duration::from_millis(6));
+
+        for &(px, py) in &dense[1..] {
+            send_inputs(&[mouse_abs_input(px, py, Default::default())])?;
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        send_inputs(&[mouse_abs_input(last.0, last.1, MOUSEEVENTF_LEFTUP)])?;
+        std::thread::sleep(Duration::from_millis(10));
+        drawn += 1;
+    }
+    if drawn == 0 {
+        return Err(anyhow!("no valid strokes (>= 2 points) to draw"));
+    }
+    Ok(drawn)
+}
+
+/// Subdivides a polyline so consecutive points are spaced at most `max_step_px` apart.
+pub fn subdivide_polyline(pts: &[(i32, i32)], max_step_px: f64) -> Vec<(i32, i32)> {
+    if pts.len() < 2 {
+        return pts.to_vec();
+    }
+    let step_px = max_step_px.max(4.0);
+    let mut out = Vec::with_capacity(pts.len() * 2);
+    out.push(pts[0]);
+    for win in pts.windows(2) {
+        let (x0, y0) = win[0];
+        let (x1, y1) = win[1];
+        let dist = ((x1 - x0) as f64).hypot((y1 - y0) as f64);
+        let n = ((dist / step_px).ceil() as usize).clamp(1, 80);
+        for i in 1..=n {
+            let t = i as f64 / n as f64;
+            let ix = (x0 as f64 + (x1 - x0) as f64 * t).round() as i32;
+            let iy = (y0 as f64 + (y1 - y0) as f64 * t).round() as i32;
+            if out.last().copied() != Some((ix, iy)) {
+                out.push((ix, iy));
+            }
+        }
+    }
+    out
+}
+
+/// Smooth centripetal Catmull-Rom spline resampling for organic Paint/canvas strokes (clouds,
+/// birds, hills, trees, waves, handwriting).
+pub fn catmull_rom_resample(pts: &[(i32, i32)], spacing_px: f64) -> Vec<(i32, i32)> {
+    if pts.len() < 3 {
+        return subdivide_polyline(pts, spacing_px);
+    }
+    let step_px = spacing_px.max(4.0);
+    let mut out = Vec::with_capacity(pts.len() * 6);
+    out.push(pts[0]);
+    let n = pts.len();
+    for i in 0..(n - 1) {
+        let p0 = if i == 0 { pts[0] } else { pts[i - 1] };
+        let p1 = pts[i];
+        let p2 = pts[i + 1];
+        let p3 = if i + 2 >= n { pts[n - 1] } else { pts[i + 2] };
+        let chord = ((p2.0 - p1.0) as f64).hypot((p2.1 - p1.1) as f64);
+        let segs = ((chord / step_px).ceil() as usize).clamp(4, 32);
+        for s in 1..=segs {
+            let t = s as f64 / segs as f64;
+            let t2 = t * t;
+            let t3 = t2 * t;
+            let eval = |a: i32, b: i32, c: i32, d: i32| -> i32 {
+                let v = 0.5
+                    * ((2.0 * b as f64)
+                        + (-a as f64 + c as f64) * t
+                        + (2.0 * a as f64 - 5.0 * b as f64 + 4.0 * c as f64 - d as f64) * t2
+                        + (-a as f64 + 3.0 * b as f64 - 3.0 * c as f64 + d as f64) * t3);
+                v.round() as i32
+            };
+            let pt = (eval(p0.0, p1.0, p2.0, p3.0), eval(p0.1, p1.1, p2.1, p3.1));
+            if out.last().copied() != Some(pt) {
+                out.push(pt);
+            }
+        }
+    }
+    out
+}
+
+/// Generates a closed smooth circle/ellipse polyline around `(cx, cy)`.
+pub fn generate_ellipse_points(cx: i32, cy: i32, rx: i32, ry: i32, segments: usize) -> Vec<(i32, i32)> {
+    let segs = segments.clamp(12, 96);
+    (0..=segs)
+        .map(|i| {
+            let theta = 2.0 * std::f64::consts::PI * (i as f64) / (segs as f64);
+            (
+                (cx as f64 + (rx as f64) * theta.cos()).round() as i32,
+                (cy as f64 + (ry as f64) * theta.sin()).round() as i32,
+            )
+        })
+        .collect()
+}
+
+/// Generates an arc polyline from `start_deg` to `end_deg` (0° = right, 90° = down, -90° = up).
+pub fn generate_arc_points(
+    cx: i32,
+    cy: i32,
+    rx: i32,
+    ry: i32,
+    start_deg: f64,
+    end_deg: f64,
+    segments: usize,
+) -> Vec<(i32, i32)> {
+    let segs = segments.clamp(6, 72);
+    let a0 = start_deg.to_radians();
+    let a1 = end_deg.to_radians();
+    (0..=segs)
+        .map(|i| {
+            let theta = a0 + (a1 - a0) * (i as f64) / (segs as f64);
+            (
+                (cx as f64 + (rx as f64) * theta.cos()).round() as i32,
+                (cy as f64 + (ry as f64) * theta.sin()).round() as i32,
+            )
+        })
+        .collect()
+}
+
+/// Generates a closed N-pointed star polyline around `(cx, cy)`.
+pub fn generate_star_points(cx: i32, cy: i32, r_outer: i32, r_inner: i32, tips: usize) -> Vec<(i32, i32)> {
+    let n = tips.clamp(3, 16);
+    let total = n * 2;
+    let mut pts = Vec::with_capacity(total + 1);
+    for i in 0..=total {
+        let r = if i % 2 == 0 { r_outer as f64 } else { r_inner as f64 };
+        let theta = -std::f64::consts::FRAC_PI_2 + std::f64::consts::PI * (i as f64) / (n as f64);
+        pts.push((
+            (cx as f64 + r * theta.cos()).round() as i32,
+            (cy as f64 + r * theta.sin()).round() as i32,
+        ));
+    }
+    pts
 }
 
 /// Dispatches genuine Win32 hardware mouse-wheel scroll at `(x, y)` so Chromium (LinkedIn,
@@ -386,6 +561,22 @@ mod tests {
         assert_eq!(parse_hotkey_vks("ctrl+-").unwrap(), vec![VK_CONTROL, VK_OEM_MINUS]);
         assert_eq!(parse_hotkey_vks("numpad7").unwrap(), vec![VK_NUMPAD7]);
         assert_eq!(parse_hotkey_vks("shift+a").unwrap(), vec![VK_SHIFT, VIRTUAL_KEY(b'A' as u16)]);
+    }
+
+    #[test]
+    fn generates_smooth_curves_ellipses_and_stars_for_paint() {
+        let curve = catmull_rom_resample(&[(100, 100), (150, 60), (200, 100), (250, 60)], 10.0);
+        assert!(curve.len() >= 15);
+        assert_eq!(curve.first().copied(), Some((100, 100)));
+        assert_eq!(curve.last().copied(), Some((250, 60)));
+
+        let oval = generate_ellipse_points(500, 500, 80, 60, 24);
+        assert_eq!(oval.len(), 25);
+        assert_eq!(oval.first(), oval.last());
+
+        let star = generate_star_points(500, 500, 60, 25, 5);
+        assert_eq!(star.len(), 11);
+        assert_eq!(star.first(), star.last());
     }
 }
 
