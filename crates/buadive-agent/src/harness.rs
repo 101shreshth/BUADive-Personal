@@ -24,9 +24,17 @@ pub struct LiveStatus {
 }
 
 #[derive(Debug, Clone)]
+pub struct SessionTurn {
+    pub goal: String,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone)]
 pub struct AgentRunOutcome {
     pub run_id: String,
     pub latest_input: SteerEvent,
+    pub used_provider: bool,
+    pub history: Vec<SessionTurn>,
     pub success: bool,
     pub summary: String,
     pub steps_taken: usize,
@@ -162,8 +170,11 @@ impl AgentHarness {
         let mut final_summary = String::new();
         let mut steps_taken = 0usize;
 
-        let mut needs_session = true;
-        let mut used_provider = false;
+        let mut needs_session = !resume.is_some_and(|p| p.used_provider && p.run_id == run_id);
+        let mut used_provider = resume.is_some_and(|p| p.used_provider && p.run_id == run_id);
+        let prior_history: Vec<SessionTurn> = resume
+            .map(|p| p.history.clone())
+            .unwrap_or_default();
         for round in 1..=cfg.max_steps {
             let step = offset + round;
             if self.hub.is_cancelled() {
@@ -254,6 +265,17 @@ impl AgentHarness {
                     turn_prompt.push_str(&format!("LAST RESULT:\n{}\n", last_action_report));
                 }
             }
+            if !prior_history.is_empty() && round == 1 {
+                turn_prompt.push_str("[PRIOR TURNS IN THIS VOICE SESSION]:\n");
+                for (i, h) in prior_history.iter().rev().take(5).rev().enumerate() {
+                    turn_prompt.push_str(&format!(
+                        "{}. User: \"{}\" -> {}\n",
+                        i + 1,
+                        h.goal,
+                        h.summary
+                    ));
+                }
+            }
             if let Some(prev) = continuation.filter(|prev| prev.success && input.extends(&prev.latest_input)) {
                 turn_prompt.push_str(&format!(
                     "Already executed during this sentence: {}. Continue from the current screen without repeating it.\n",
@@ -261,7 +283,7 @@ impl AgentHarness {
                 ));
             }
             if !input.is_final {
-                turn_prompt.push_str("Live partial input. Begin clear navigation now. Do not guess missing words or commit irreversible actions from incomplete speech.\n");
+                turn_prompt.push_str("Live partial speech: begin clear navigation/search/scroll right now while the user keeps speaking. Do not call done until the full instruction is complete.\n");
             }
             if !steer_notes.is_empty() {
                 turn_prompt.push_str(&steer_notes.join("\n"));
@@ -311,6 +333,7 @@ impl AgentHarness {
 
             let mut interrupted_by_steer: Option<SteerEvent> = None;
             let mut restarted_for_steer = false;
+            let mut dom_changed_mid_turn = false;
             let turn_res = loop {
                 tokio::select! {
                     res = &mut turn_future => break Some(res),
@@ -321,21 +344,21 @@ impl AgentHarness {
                                 break None;
                             }
                             if ev.is_user_intent() {
-                                if ev.extends(&input) {
-                                    // Continuous speech can outrun inference. Let the current
-                                    // plan finish once and carry the newest text forward.
-                                    self.apply_steer_event(&run_id, step, &ev, &mut input, &mut steer_notes);
-                                    interrupted_by_steer = Some(ev);
-                                    continue;
-                                }
-                                // User spoke/typed a new or updated intent while model was thinking!
-                                // Cancel the obsolete in-flight turn immediately so we don't waste 2-3s waiting for it!
+                                let correction = is_explicit_correction(&ev.text);
+                                let same_session = ev.session.is_some() && ev.session == input.session;
                                 self.apply_steer_event(&run_id, step, &ev, &mut input, &mut steer_notes);
-                                interrupted_by_steer = Some(ev);
-                                self.providers.cancel_inflight(&cfg.provider).await;
-                                restarted_for_steer = true;
-                                break None;
+                                interrupted_by_steer = Some(input.clone());
+                                if correction || (!ev.extends(&input) && !same_session) {
+                                    // Explicit reversal/correction: cancel obsolete turn immediately!
+                                    self.providers.cancel_inflight(&cfg.provider).await;
+                                    restarted_for_steer = true;
+                                    break None;
+                                }
+                                // Continuous speech or multi-clause follow-up in the same mic session:
+                                // let the current plan finish and execute progressive steps immediately!
+                                continue;
                             } else if ev.source == SteerSource::DomChange {
+                                dom_changed_mid_turn = true;
                                 self.traces.push_event(
                                     &run_id,
                                     TraceEvent::new(step, TraceEventKind::DomChangeSteer, "DOM Changed (mid-turn)", &ev.text),
@@ -429,12 +452,21 @@ impl AgentHarness {
                         );
                         continue;
                     }
-                    final_success = true;
+                    final_success = !is_clarification_or_incomplete(&summary);
                     final_summary = summary;
                     self.traces.push_event(
                         &run_id,
-                        TraceEvent::new(step, TraceEventKind::RunCompleted, "Done", &final_summary)
-                            .with_duration(started.elapsed().as_millis() as u64),
+                        TraceEvent::new(
+                            step,
+                            if final_success {
+                                TraceEventKind::RunCompleted
+                            } else {
+                                TraceEventKind::StatusUpdate
+                            },
+                            if final_success { "Done" } else { "Needs Input" },
+                            &final_summary,
+                        )
+                        .with_duration(started.elapsed().as_millis() as u64),
                     );
                     break;
                 }
@@ -458,21 +490,39 @@ impl AgentHarness {
                     let batch_len = batch_steps.len();
 
                     for (idx, mut planned) in batch_steps.into_iter().enumerate() {
-                        let mut redirected = false;
+                        let mut hard_redirect = false;
                         while let Ok(ev) = steer_rx.try_recv() {
                             if ev.is_user_intent() {
-                                redirected = true;
+                                if is_explicit_correction(&ev.text) {
+                                    hard_redirect = true;
+                                }
                                 self.apply_steer_event(&run_id, step, &ev, &mut input, &mut steer_notes);
+                                interrupted_by_steer = Some(input.clone());
                             }
                         }
-                        if redirected { break; }
+                        if hard_redirect {
+                            break;
+                        }
                         if interrupted_by_steer.is_some() {
-                            // Never apply edits, clicks or a "done" from a shorter goal.
-                            // Keep at most one observation useful for the updated turn.
-                            if idx > 0 || !matches!(planned.tool.as_str(), "inspect" | "list_windows" | "list_apps") {
-                                recovery_note = "The sentence continued. Use the latest full goal.".into();
+                            // Execute progressive navigation/search/scroll/click immediately while the user
+                            // keeps speaking! Only defer `done` or final submission until the updated turn sees the full sentence.
+                            let safe_progressive = matches!(
+                                planned.tool.as_str(),
+                                "open_url" | "open_app" | "open_path" | "click" | "scroll" | "inspect" | "list_windows" | "list_apps" | "window_control"
+                            );
+                            if idx > 0 || !safe_progressive {
+                                recovery_note = format!(
+                                    "The user continued speaking. Full cumulative goal is now: \"{}\". Continue from here.",
+                                    input.text
+                                );
                                 break;
                             }
+                        }
+                        // If the DOM already changed mid-turn, convert redundant `wait` into instant `inspect`!
+                        if dom_changed_mid_turn && planned.tool == "wait" {
+                            planned.tool = "inspect".into();
+                            planned.args = serde_json::json!({});
+                            dom_changed_mid_turn = false;
                         }
                         if self.hub.is_cancelled() {
                             aborted = true;
@@ -651,9 +701,23 @@ impl AgentHarness {
             });
         }
 
+        let mut history = prior_history;
+        if !input.text.trim().is_empty() && !final_summary.trim().is_empty() {
+            history.push(SessionTurn {
+                goal: input.text.clone(),
+                summary: final_summary.clone(),
+            });
+            if history.len() > 6 {
+                let drop_n = history.len() - 6;
+                history.drain(0..drop_n);
+            }
+        }
+
         Ok(AgentRunOutcome {
             latest_input: input,
             run_id,
+            used_provider,
+            history,
             success: final_success,
             summary: final_summary,
             steps_taken,
@@ -674,9 +738,21 @@ impl AgentHarness {
             | SteerSource::VoiceFinal
             | SteerSource::TextPartial
             | SteerSource::TextFinal => {
-                *input = ev.clone();
-                self.traces.update_goal(run_id, &ev.text);
-                self.live_status.write().goal = ev.text.clone();
+                let same_session = ev.session.is_some() && ev.session == input.session;
+                let same_utterance = ev.utterance.is_some() && ev.utterance == input.utterance;
+                if ev.extends(input) || same_utterance || is_explicit_correction(&ev.text) || !same_session {
+                    *input = ev.clone();
+                } else {
+                    // Multi-clause speech inside the same active mic session: APPEND instead of erasing earlier clauses!
+                    let merged = merge_voice_clauses(&input.text, &ev.text);
+                    let wc = merged.split_whitespace().count();
+                    let mut next = ev.clone();
+                    next.text = merged;
+                    next.word_count = wc;
+                    *input = next;
+                }
+                self.traces.update_goal(run_id, &input.text);
+                self.live_status.write().goal = input.text.clone();
                 let label = if ev.is_final {
                     "Final Utterance Steer"
                 } else {
@@ -687,10 +763,10 @@ impl AgentHarness {
                     TraceEvent::new(
                         step,
                         TraceEventKind::WordSteer,
-                        format!("{} ({} words)", label, ev.word_count),
+                        format!("{} ({} words)", label, input.word_count),
                         format!(
                             "Full: \"{}\"{}",
-                            ev.text,
+                            input.text,
                             ev.delta
                                 .as_deref()
                                 .map(|d| format!(" | New: \"{}\"", d))
@@ -698,7 +774,7 @@ impl AgentHarness {
                         ),
                     ),
                 );
-                notes.push(format!("[LIVE USER STEER]: Full updated goal is now: \"{}\"", ev.text));
+                notes.push(format!("[LIVE USER STEER]: Full cumulative goal is now: \"{}\"", input.text));
             }
             SteerSource::DomChange => {
                 self.traces.push_event(
@@ -711,5 +787,77 @@ impl AgentHarness {
                 notes.push(format!("[SYSTEM]: {}", ev.text));
             }
         }
+    }
+}
+
+fn is_explicit_correction(text: &str) -> bool {
+    let lower = text.trim().to_ascii_lowercase();
+    [
+        "actually ",
+        "instead ",
+        "never mind",
+        "nevermind",
+        "scratch that",
+        "forget that",
+        "wait no",
+        "no, ",
+        "no ",
+    ]
+    .iter()
+    .any(|p| lower.starts_with(p))
+}
+
+fn merge_voice_clauses(existing: &str, addition: &str) -> String {
+    let a = existing.trim();
+    let b = addition.trim();
+    if a.is_empty() {
+        return b.to_string();
+    }
+    if b.is_empty() {
+        return a.to_string();
+    }
+    let a_low = a.to_ascii_lowercase();
+    let b_low = b.to_ascii_lowercase();
+    if a_low.ends_with(&b_low) {
+        return a.to_string();
+    }
+    if b_low.starts_with(&a_low) {
+        return b.to_string();
+    }
+    if a.ends_with(['.', '!', '?']) {
+        format!("{} {}", a, b)
+    } else {
+        format!("{}. {}", a, b)
+    }
+}
+
+fn is_clarification_or_incomplete(summary: &str) -> bool {
+    let s = summary.trim();
+    let low = s.to_ascii_lowercase();
+    s.ends_with('?')
+        || low.contains("is incomplete")
+        || low.contains("please specify")
+        || low.contains("haven't said what")
+        || low.contains("what would you like me to")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merges_multi_clause_voice_instructions_without_erasing_earlier_clauses() {
+        let m1 = merge_voice_clauses("Niko Omilana", "And play his most popular video");
+        let m2 = merge_voice_clauses(&m1, "And comment Good video.");
+        assert_eq!(m2, "Niko Omilana. And play his most popular video. And comment Good video.");
+        assert!(is_explicit_correction("Actually open Spotify instead"));
+        assert!(!is_explicit_correction("And play his most popular video"));
+    }
+
+    #[test]
+    fn flags_clarification_questions_as_not_completed() {
+        assert!(is_clarification_or_incomplete("Your request ('Send') is incomplete — please specify who to send to."));
+        assert!(is_clarification_or_incomplete("What would you like me to write?"));
+        assert!(!is_clarification_or_incomplete("Typed and sent 'Who is this?' in WhatsApp."));
     }
 }

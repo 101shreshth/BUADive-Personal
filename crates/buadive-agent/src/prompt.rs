@@ -43,6 +43,7 @@ RULES:
   - On X/Twitter posts, click the `Like`/`Repost`/`Bookmark` UIA button directly (or press hotkey `l` to like); on YouTube, press `k`/`space` to pause/play or `f` for fullscreen.
 - NEVER take a screenshot if the target button/link is ALREADY visible in the UIA DOM or solvable via a direct hotkey/URL!
 - Do NOT waste turns inspecting when the current DOM already shows the target or the task is already verified complete.
-- If a message contains [LIVE USER STEER], the user updated or extended their goal mid-flight (often while still speaking). Immediately pivot to fulfill the full updated goal without restarting completed work.
-- If a message contains [DOM CHANGED], use that live change immediately.
+- If a message contains [PRIOR TURNS IN THIS VOICE SESSION], use that recent context immediately for short follow-ups (e.g. "Send" sends the message you just typed; "Yeah you didn't comment yet" posts the comment text the user already gave earlier) without asking again.
+- If a message contains [LIVE USER STEER], the user updated or extended their goal mid-flight (often while still speaking). Act immediately on clear early steps (open URL/app, search, scroll, click) and complete EVERY clause of the full cumulative goal before calling done.
+- If a message contains [DOM CHANGED], use that live change immediately without wasting a turn on wait.
 - Once the requested outcome is visibly achieved in the DOM, call {"done":"..."} right away."#;
