@@ -87,8 +87,13 @@ async fn verify_voice_pack() -> Result<()> {
     let path = std::env::temp_dir().join(format!("buadive-voice-test-{}", std::process::id()));
     std::fs::create_dir(&path)?;
     download(&path, |p| if p % 10 == 0 { println!("{p}%"); }).await?;
+    check_pack(&path)
+}
+
+#[cfg(test)]
+fn check_pack(path: &Path) -> Result<()> {
     let mut cfg = VoiceConfig::default();
-    configure(&mut cfg, &path);
+    configure(&mut cfg, path);
     let engine = buadive_voice::TranscribeEngine::load(Path::new(&cfg.transcribe_dll_path),
         Path::new(&cfg.stt_model_path), 2, false)?;
     println!("Loaded transcribe {}", engine.version());
@@ -96,4 +101,12 @@ async fn verify_voice_pack() -> Result<()> {
     let vad = buadive_voice::VadEngine::load_or_fallback(Path::new(&cfg.vad_model_path), 512, 32);
     assert_eq!(vad.label(), "Silero Neural VAD");
     Ok(())
+}
+
+
+#[test]
+#[ignore = "Requires a local BUA_DIVE_TEST_PACK directory"]
+fn verify_existing_pack() -> Result<()> {
+    let path = PathBuf::from(std::env::var("BUA_DIVE_TEST_PACK")?);
+    check_pack(&path)
 }
