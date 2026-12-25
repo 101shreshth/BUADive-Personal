@@ -194,9 +194,19 @@ impl Default for VoiceConfig {
     fn default() -> Self {
         let local_app_data = std::env::var("LOCALAPPDATA")
             .unwrap_or_else(|_| r"C:\Users\alish\AppData\Local".to_string());
+        let candidates = [
+            r"C:\AppsNew\LocalJarvis\.venv\Lib\site-packages\transcribe_cpp_native\_native\transcribe.dll".to_string(),
+            r"C:\AppsNew\LocalJarvis\.runtime\verify\Lib\site-packages\transcribe_cpp_native\_native\transcribe.dll".to_string(),
+            format!(r"{local_app_data}\Handy\transcribe.dll"),
+        ];
+        let transcribe_dll_path = candidates
+            .iter()
+            .find(|p| std::path::Path::new(p).is_file())
+            .cloned()
+            .unwrap_or_else(|| candidates[2].clone());
         Self {
             enabled: true,
-            transcribe_dll_path: format!(r"{local_app_data}\Handy\transcribe.dll"),
+            transcribe_dll_path,
             stt_model_path: r"C:\AppsNew\LocalJarvis\models\nemotron-3.5-asr-streaming-0.6b-Q5_K_M.gguf"
                 .to_string(),
             vad_model_path: r"C:\AppsNew\LocalJarvis\models\silero_vad.onnx".to_string(),
