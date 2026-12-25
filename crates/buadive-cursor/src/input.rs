@@ -2,7 +2,7 @@ use anyhow::{anyhow, Result};
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -20,11 +20,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, BringWindowToTop, GetAncestor, GetCursorPos, GetForegroundWindow,
-    GetSystemMetrics, GetWindowThreadProcessId, IsIconic, PostMessageW, SetCursorPos,
-    SetForegroundWindow, SetWindowPos, ShowWindow, WindowFromPoint, ASFW_ANY, GA_ROOT,
-    HWND_NOTOPMOST, HWND_TOPMOST, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_MAXIMIZE, SW_MINIMIZE,
-    SW_RESTORE, SW_SHOW, WM_CLOSE,
+    GetSystemMetrics, GetWindowRect, GetWindowThreadProcessId, IsIconic, PostMessageW,
+    SetCursorPos, SetForegroundWindow, SetWindowPos, ShowWindow, WindowFromPoint, ASFW_ANY,
+    GA_ROOT, HWND_NOTOPMOST, HWND_TOPMOST, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_MAXIMIZE,
+    SW_MINIMIZE, SW_RESTORE, SW_SHOW, WM_CLOSE,
 };
 
 static SYNTHETIC_POINTER_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -610,6 +610,23 @@ fn parse_vk(key: &str) -> Option<VIRTUAL_KEY> {
             }
         }
         _ => None,
+    }
+}
+
+/// Returns `(hwnd, left, top, right, bottom)` for the current foreground window in <0.1ms
+/// without walking the UIA tree (ideal for instant local scroll/hotkey fast-paths).
+pub fn foreground_window_rect() -> Option<(isize, i32, i32, i32, i32)> {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            return None;
+        }
+        let mut r = RECT::default();
+        if GetWindowRect(fg, &mut r).is_ok() && (r.right - r.left) > 40 && (r.bottom - r.top) > 40 {
+            Some((fg.0 as isize, r.left, r.top, r.right, r.bottom))
+        } else {
+            None
+        }
     }
 }
 

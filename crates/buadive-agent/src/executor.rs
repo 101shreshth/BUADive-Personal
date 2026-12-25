@@ -1,10 +1,10 @@
 use anyhow::{anyhow, Result};
 use buadive_core::{AppConfig, MemoryStore};
 use buadive_cursor::{
-    capture_cv_frame, capture_screenshot, focus_window_by_hwnd, hover_point, manage_window_hwnd,
-    mouse_click, mouse_drag, mouse_scroll, send_hotkey, type_unicode_text,
-    wait_for_visual_transition, AppCatalog, BatchCursorScope, CursorAnimator, ScreenResolution,
-    ScreenshotResult, ScreenshotScope, WindowAction,
+    capture_cv_frame, capture_screenshot, focus_window_by_hwnd, foreground_window_rect,
+    hover_point, manage_window_hwnd, mouse_click, mouse_drag, mouse_scroll, send_hotkey,
+    type_unicode_text, wait_for_visual_transition, AppCatalog, BatchCursorScope, CursorAnimator,
+    ScreenResolution, ScreenshotResult, ScreenshotScope, WindowAction,
 };
 use buadive_providers::ChatImage;
 use buadive_uia::{UiNode, UiSnapshot, UiaEngine};
@@ -474,32 +474,44 @@ impl ToolExecutor {
                 let amount = args.get("amount").and_then(|v| v.as_i64()).unwrap_or(6) as i32;
                 let id = args.get("id").and_then(|v| v.as_str());
                 summary = format!("Scrolling {}", dir);
-                let snap = last_snap.ok_or_else(|| anyhow!("Scroll requires an observed window"))?;
-                let point = if id.is_some() {
-                    snap.find_node(id, None).ok_or_else(|| anyhow!("Scroll target missing"))?.center()
-                } else {
-                    snap.window.rect.center()
-                };
-                // Chromium/Electron UIA ScrollPattern frequently reports success without moving
-                // web scrollers (e.g. LinkedIn/YouTube/Dia). Use hardware SendInput wheel at target
-                // directly for browser/Electron hosts, and UIA ScrollPattern for native Win32 lists.
-                let use_hw_wheel = id.is_none() || is_chromium_or_browser(&snap.window.process_name);
-                if !use_hw_wheel {
-                    if let Some(elem_id) = id {
-                        match self.uia.scroll(elem_id, dir).await {
-                            Ok(res) if res.used_pattern => output = res.message,
-                            _ => {
-                                mouse_scroll(window, point, dir, amount)?;
-                                output = format!("Sent scroll {} x{}", dir, amount);
+                if let Some(snap) = last_snap {
+                    let point = if id.is_some() {
+                        snap.find_node(id, None)
+                            .ok_or_else(|| anyhow!("Scroll target missing"))?
+                            .center()
+                    } else {
+                        snap.window.rect.center()
+                    };
+                    // Chromium/Electron UIA ScrollPattern frequently reports success without moving
+                    // web scrollers (e.g. LinkedIn/YouTube/Dia). Use hardware SendInput wheel at target
+                    // directly for browser/Electron hosts, and UIA ScrollPattern for native Win32 lists.
+                    let use_hw_wheel =
+                        id.is_none() || is_chromium_or_browser(&snap.window.process_name);
+                    if !use_hw_wheel {
+                        if let Some(elem_id) = id {
+                            match self.uia.scroll(elem_id, dir).await {
+                                Ok(res) if res.used_pattern => output = res.message,
+                                _ => {
+                                    mouse_scroll(window, point, dir, amount)?;
+                                    output = format!("Sent scroll {} x{}", dir, amount);
+                                }
                             }
+                        } else {
+                            mouse_scroll(window, point, dir, amount)?;
+                            output = format!("Sent scroll {} x{}", dir, amount);
                         }
                     } else {
                         mouse_scroll(window, point, dir, amount)?;
                         output = format!("Sent scroll {} x{}", dir, amount);
                     }
-                } else {
-                    mouse_scroll(window, point, dir, amount)?;
+                } else if id.is_none() {
+                    let (fg_hwnd, l, t, r, b) = foreground_window_rect()
+                        .ok_or_else(|| anyhow!("Scroll requires an active foreground window"))?;
+                    let center = ((l + r) / 2, (t + b) / 2);
+                    mouse_scroll(fg_hwnd, center, dir, amount)?;
                     output = format!("Sent scroll {} x{}", dir, amount);
+                } else {
+                    return Err(anyhow!("Scroll by element id requires an observed window"));
                 }
                 need_dom_refresh = true;
                 settle_ms = 24;
