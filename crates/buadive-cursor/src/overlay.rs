@@ -48,7 +48,7 @@ enum CursorCmd {
     Shutdown,
 }
 
-/// Skydive-style animated Win32 layered cursor overlay with glowing cobalt cursor,
+/// Skydive-style animated Win32 layered cursor overlay with pearl cursor,
 /// smooth curved glide, click ripple, floating action pill, and instant human-override stop.
 #[derive(Clone)]
 pub struct CursorAnimator {
@@ -262,7 +262,7 @@ fn render_cursor_frame(
         let alpha = ((1.0 - ripple_t) * 0.85).clamp(0.0, 1.0);
         if let Some(circle) = PathBuilder::from_circle(tx, ty, radius) {
             let mut paint = Paint::default();
-            paint.set_color(Color::from_rgba(0.18, 0.82, 1.0, alpha).unwrap());
+            paint.set_color(Color::from_rgba(1.0, 0.76, 0.91, alpha).unwrap());
             paint.anti_alias = true;
             let stroke = Stroke {
                 width: 2.6 * (1.0 - ripple_t * 0.5),
@@ -272,49 +272,37 @@ fn render_cursor_frame(
         }
     }
 
-    // 2. Soft cobalt glow aura around cursor tip
-    if let Some(glow) = PathBuilder::from_circle(tx + 5.0, ty + 8.0, 16.0) {
-        let mut paint = Paint::default();
-        paint.set_color(Color::from_rgba(0.10, 0.58, 1.0, 0.24).unwrap());
-        paint.anti_alias = true;
-        pixmap.fill_path(&glow, &paint, FillRule::Winding, Transform::identity(), None);
-    }
-
-    // 3. Sleek glowing cobalt/cyan agent cursor arrow
-    let mut pb = PathBuilder::new();
-    pb.move_to(tx, ty);
-    pb.line_to(tx + 1.0, ty + 23.0);
-    pb.line_to(tx + 7.2, ty + 17.8);
-    pb.line_to(tx + 12.2, ty + 26.5);
-    pb.line_to(tx + 15.6, ty + 24.7);
-    pb.line_to(tx + 10.7, ty + 16.0);
-    pb.line_to(tx + 18.5, ty + 15.2);
-    pb.close();
-
-    if let Some(arrow) = pb.finish() {
-        let mut fill = Paint::default();
-        fill.set_color(Color::from_rgba8(22, 155, 255, 250));
-        fill.anti_alias = true;
-        pixmap.fill_path(&arrow, &fill, FillRule::Winding, Transform::identity(), None);
-
-        let mut border = Paint::default();
-        border.set_color(Color::from_rgba8(220, 248, 255, 255));
-        border.anti_alias = true;
-        let stroke = Stroke {
-            width: 1.6,
-            ..Stroke::default()
-        };
-        pixmap.stroke_path(&arrow, &border, &stroke, Transform::identity(), None);
-    }
-
-    // Tiny agent eyes/sparkle badge inside cursor body
-    for (ex, ey) in [(tx + 5.8, ty + 10.6), (tx + 9.4, ty + 11.4)] {
-        if let Some(dot) = PathBuilder::from_circle(ex, ey, 1.35) {
-            let mut p = Paint::default();
-            p.set_color(Color::from_rgba8(255, 255, 255, 255));
-            p.anti_alias = true;
-            pixmap.fill_path(&dot, &p, FillRule::Winding, Transform::identity(), None);
+    // A soft chromatic halo behind a pearl-white pointer.
+    for (ox, oy, rgb) in [(2., 7., (170, 130, 255)), (14., 11., (255, 144, 184)), (6., 19., (112, 236, 210))] {
+        for r in (3..=18).step_by(3) {
+            if let Some(glow) = PathBuilder::from_circle(tx + ox, ty + oy, r as f32) {
+                let mut paint = Paint::default();
+                paint.set_color(Color::from_rgba8(rgb.0, rgb.1, rgb.2, 15));
+                pixmap.fill_path(&glow, &paint, FillRule::Winding, Transform::identity(), None);
+            }
         }
+    }
+    let mut pb = PathBuilder::new();
+    pb.move_to(tx, ty + 2.);
+    pb.quad_to(tx, ty - 1., tx + 2.5, ty + 0.8);
+    pb.line_to(tx + 22., ty + 15.);
+    pb.quad_to(tx + 24., ty + 17., tx + 20.5, ty + 17.2);
+    pb.line_to(tx + 13., ty + 18.);
+    pb.quad_to(tx + 11., ty + 18., tx + 10., ty + 20.);
+    pb.line_to(tx + 5.5, ty + 26.);
+    pb.quad_to(tx + 3., ty + 29., tx + 2.8, ty + 25.);
+    pb.close();
+    if let Some(arrow) = pb.finish() {
+        let mut paint = Paint::default();
+        paint.set_color(Color::from_rgba8(12, 12, 14, 235));
+        pixmap.stroke_path(&arrow, &paint, &Stroke { width: 3., ..Stroke::default() }, Transform::identity(), None);
+        paint.shader = tiny_skia::LinearGradient::new(
+            tiny_skia::Point::from_xy(tx, ty), tiny_skia::Point::from_xy(tx + 4., ty + 27.),
+            vec![tiny_skia::GradientStop::new(0., Color::WHITE),
+                 tiny_skia::GradientStop::new(0.49, Color::from_rgba8(255, 234, 244, 255)),
+                 tiny_skia::GradientStop::new(1., Color::from_rgba8(180, 164, 255, 255))],
+            tiny_skia::SpreadMode::Pad, Transform::identity()).unwrap();
+        pixmap.fill_path(&arrow, &paint, FillRule::Winding, Transform::identity(), None);
     }
 
     // 4. Floating dark-glass micro action pill next to cursor
@@ -329,17 +317,17 @@ fn render_cursor_frame(
         let text_w = measure_text(&pill_text, font_size, font);
         let pill_x = tx + 22.0;
         let pill_y = ty + 16.0;
-        let pill_w = (text_w + 22.0).clamp(56.0, (CANVAS_W as f32) - pill_x - 8.0);
+        let pill_w = (text_w + 30.0).clamp(56.0, (CANVAS_W as f32) - pill_x - 8.0);
         let pill_h = 26.0;
 
         if let Some(pill_path) = rounded_rect(pill_x, pill_y, pill_w, pill_h, 13.0) {
             let mut bg = Paint::default();
-            bg.set_color(Color::from_rgba8(12, 16, 26, 232));
+            bg.set_color(Color::from_rgba8(10, 10, 11, 240));
             bg.anti_alias = true;
             pixmap.fill_path(&pill_path, &bg, FillRule::Winding, Transform::identity(), None);
 
             let mut rim = Paint::default();
-            rim.set_color(Color::from_rgba8(56, 189, 248, 210));
+            rim.set_color(Color::from_rgba8(93, 93, 99, 200));
             rim.anti_alias = true;
             pixmap.stroke_path(
                 &pill_path,
@@ -353,10 +341,10 @@ fn render_cursor_frame(
             );
         }
 
-        // Cyan live dot inside pill
+        // Pearl dot inside pill
         if let Some(dot) = PathBuilder::from_circle(pill_x + 10.5, pill_y + pill_h * 0.5, 3.0) {
             let mut p = Paint::default();
-            p.set_color(Color::from_rgba8(56, 224, 255, 255));
+            p.set_color(Color::from_rgba8(238, 207, 247, 255));
             p.anti_alias = true;
             pixmap.fill_path(&dot, &p, FillRule::Winding, Transform::identity(), None);
         }
@@ -369,7 +357,7 @@ fn render_cursor_frame(
                 font_size,
                 (pill_x + 18.0) as i32,
                 (pill_y + 17.5) as i32,
-                (238, 246, 255),
+                (248, 248, 248),
             );
         }
     }
