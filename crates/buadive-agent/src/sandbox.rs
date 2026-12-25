@@ -508,6 +508,14 @@ pub async fn run_test_case(
     } else {
         None
     };
+    if mode == TestMode::Sandbox && sandbox.is_none() {
+        return TestCaseResult {
+            name, mode, passed: false, steps: 0,
+            duration_ms: started.elapsed().as_millis() as u64,
+            details: "Could not open the sandbox. Desktop left untouched.".into(),
+            run_id: None,
+        };
+    }
     let pinned = sandbox.as_ref().map(|s| s.hwnd);
 
     let outcome = harness.run_task(&goal, cfg.clone(), pinned).await;
