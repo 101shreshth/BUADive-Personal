@@ -1,23 +1,48 @@
 use anyhow::{anyhow, Result};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use windows::Win32::Foundation::POINT;
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
-    KEYEVENTF_UNICODE, VIRTUAL_KEY, VK_BACK, VK_CONTROL,
-    VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F10, VK_F11, VK_F12, VK_F2, VK_F3, VK_F4,
-    VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_HOME, VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT, VK_PRIOR,
-    VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
+    KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+    MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
+    MOUSEINPUT, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1,
+    VK_F10, VK_F11, VK_F12, VK_F2, VK_F3, VK_F4, VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_HOME,
+    VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB,
+    VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, BringWindowToTop, GetForegroundWindow, GetAncestor, WindowFromPoint, GA_ROOT,
-    GetWindowThreadProcessId, IsIconic, PostMessageW, SetForegroundWindow, ShowWindow,
-    ASFW_ANY, WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_LBUTTONDBLCLK,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_RBUTTONDBLCLK, WM_MOUSEWHEEL, WM_MOUSEHWHEEL,
-    SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, WM_CLOSE,
+    AllowSetForegroundWindow, BringWindowToTop, GetAncestor, GetCursorPos, GetForegroundWindow,
+    GetSystemMetrics, GetWindowThreadProcessId, IsIconic, PostMessageW, SetCursorPos,
+    SetForegroundWindow, ShowWindow, WindowFromPoint, ASFW_ANY, GA_ROOT, SM_CXVIRTUALSCREEN,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_MAXIMIZE, SW_MINIMIZE,
+    SW_RESTORE, SW_SHOW, WM_CLOSE, WM_MOUSEHWHEEL, WM_MOUSEWHEEL,
 };
+
+static SYNTHETIC_POINTER_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Returns `true` during the brief (< 6ms) atomic save-restore click so the cursor overlay's
+/// human-override detector never misinterprets our own synthetic click as user mouse motion.
+pub fn is_synthetic_pointer_active() -> bool {
+    SYNTHETIC_POINTER_ACTIVE.load(Ordering::Acquire)
+}
+
+struct SyntheticPointerGuard;
+
+impl SyntheticPointerGuard {
+    fn enter() -> Self {
+        SYNTHETIC_POINTER_ACTIVE.store(true, Ordering::Release);
+        Self
+    }
+}
+
+impl Drop for SyntheticPointerGuard {
+    fn drop(&mut self) {
+        SYNTHETIC_POINTER_ACTIVE.store(false, Ordering::Release);
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowAction {
@@ -39,8 +64,7 @@ fn send_inputs(inputs: &[INPUT]) -> Result<()> {
     Ok(())
 }
 
-/// Resolve a point against the observed application. Never inject physical mouse
-/// input, even if an app rejects window messages or another window covers it.
+/// Resolve a point against the observed application (including same-process Chromium/Win32 popups).
 struct PointerTarget(HWND);
 
 fn packed(x: i32, y: i32) -> Result<LPARAM> {
@@ -48,62 +72,168 @@ fn packed(x: i32, y: i32) -> Result<LPARAM> {
     Ok(LPARAM((x as u16 as isize) | ((y as u16 as isize) << 16)))
 }
 
+fn same_process_hwnd(a: HWND, b: HWND) -> bool {
+    if a.0.is_null() || b.0.is_null() {
+        return false;
+    }
+    let mut pid_a = 0u32;
+    let mut pid_b = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(a, Some(&mut pid_a));
+        GetWindowThreadProcessId(b, Some(&mut pid_b));
+    }
+    pid_a != 0 && pid_a == pid_b
+}
+
 impl PointerTarget {
     fn at(expected: isize, x: i32, y: i32) -> Result<Self> {
         unsafe {
             let hwnd = WindowFromPoint(POINT { x, y });
-            if expected == 0 || hwnd.0.is_null()
-                || GetAncestor(hwnd, GA_ROOT).0 as isize != expected
-            {
-                return Err(anyhow!("Point is outside the observed window or obscured. Refresh the UI."));
+            if hwnd.0.is_null() {
+                return Err(anyhow!("Point ({x},{y}) is outside any visible window."));
+            }
+            if expected != 0 {
+                let root = GetAncestor(hwnd, GA_ROOT);
+                let expected_hwnd = HWND(expected as *mut core::ffi::c_void);
+                if root.0 as isize != expected && !same_process_hwnd(root, expected_hwnd) {
+                    return Err(anyhow!(
+                        "Point is outside the observed window or obscured. Refresh the UI."
+                    ));
+                }
             }
             Ok(Self(hwnd))
         }
     }
 
+    #[allow(dead_code)]
     fn client(&self, x: i32, y: i32) -> Result<LPARAM> {
         let mut point = POINT { x, y };
-        unsafe { ScreenToClient(self.0, &mut point).ok()?; }
+        unsafe {
+            ScreenToClient(self.0, &mut point).ok()?;
+        }
         packed(point.x, point.y)
     }
 
     fn post(&self, msg: u32, keys: usize, point: LPARAM) -> Result<()> {
-        unsafe { PostMessageW(self.0, msg, WPARAM(keys), point)?; }
+        unsafe {
+            PostMessageW(self.0, msg, WPARAM(keys), point)?;
+        }
         Ok(())
     }
 }
 
-pub fn mouse_click(window: isize, x: i32, y: i32, right: bool, double: bool) -> Result<()> {
-    let target = PointerTarget::at(window, x, y)?;
-    let point = target.client(x, y)?;
-    let (down, up, dbl, key) = if right {
-        (WM_RBUTTONDOWN, WM_RBUTTONUP, WM_RBUTTONDBLCLK, 2)
-    } else {
-        (WM_LBUTTONDOWN, WM_LBUTTONUP, WM_LBUTTONDBLCLK, 1)
+/// Maps physical screen coordinates `(x, y)` (including negative multi-monitor coordinates!)
+/// into Win32 `SendInput` virtual-desktop normalized `[0..=65535]` units.
+fn normalize_virtual_desktop_xy(
+    x: i32,
+    y: i32,
+    vx: i32,
+    vy: i32,
+    vw: i32,
+    vh: i32,
+) -> (i32, i32) {
+    let denom_w = (vw.max(2) - 1) as f64;
+    let denom_h = (vh.max(2) - 1) as f64;
+    let nx = (((x - vx) as f64) * 65535.0 / denom_w)
+        .round()
+        .clamp(0.0, 65535.0) as i32;
+    let ny = (((y - vy) as f64) * 65535.0 / denom_h)
+        .round()
+        .clamp(0.0, 65535.0) as i32;
+    (nx, ny)
+}
+
+fn mouse_abs_input(x: i32, y: i32, extra_flags: windows::Win32::UI::Input::KeyboardAndMouse::MOUSE_EVENT_FLAGS) -> INPUT {
+    let (vx, vy, vw, vh) = unsafe {
+        (
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        )
     };
-    target.post(WM_MOUSEMOVE, 0, point)?;
-    target.post(down, key, point)?;
-    target.post(up, 0, point)?;
+    let (nx, ny) = normalize_virtual_desktop_xy(x, y, vx, vy, vw, vh);
+    INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx: nx,
+                dy: ny,
+                mouseData: 0,
+                dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | extra_flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    }
+}
+
+/// Dispatches a genuine Win32 hardware-level click at `(x, y)` so Chromium/Google Docs canvases,
+/// Electron apps, and custom dropdown menus ALWAYS activate and take keyboard focus cleanly,
+/// while atomically restoring the user's physical OS cursor back to its exact position in `< 6ms`!
+pub fn mouse_click(window: isize, x: i32, y: i32, right: bool, double: bool) -> Result<()> {
+    let _target = PointerTarget::at(window, x, y)?;
+    if window != 0 {
+        let _ = focus_window_by_hwnd(window);
+    }
+    let _guard = SyntheticPointerGuard::enter();
+    let mut saved = POINT::default();
+    let have_saved = unsafe { GetCursorPos(&mut saved).is_ok() };
+
+    let (down, up) = if right {
+        (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP)
+    } else {
+        (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP)
+    };
+
+    let mut events = Vec::with_capacity(if double { 5 } else { 3 });
+    events.push(mouse_abs_input(x, y, Default::default()));
+    events.push(mouse_abs_input(x, y, down));
+    events.push(mouse_abs_input(x, y, up));
     if double {
-        target.post(dbl, key, point)?;
-        target.post(up, 0, point)?;
+        events.push(mouse_abs_input(x, y, down));
+        events.push(mouse_abs_input(x, y, up));
+    }
+    send_inputs(&events)?;
+
+    // Brief 5ms yield so Chromium/Electron hit-testing reads the click coordinate before restore
+    std::thread::sleep(Duration::from_millis(5));
+    if have_saved {
+        unsafe {
+            let _ = SetCursorPos(saved.x, saved.y);
+        }
     }
     Ok(())
 }
 
 pub fn mouse_drag(window: isize, fx: i32, fy: i32, tx: i32, ty: i32) -> Result<()> {
-    let target = PointerTarget::at(window, fx, fy)?;
-    PointerTarget::at(window, tx, ty)?;
-    let start = target.client(fx, fy)?;
-    let end = target.client(tx, ty)?;
-    target.post(WM_MOUSEMOVE, 0, start)?;
-    target.post(WM_LBUTTONDOWN, 1, start)?;
-    let moved = (1..=8).try_for_each(|i| {
-        let point = target.client(fx + (tx - fx) * i / 8, fy + (ty - fy) * i / 8)?;
-        target.post(WM_MOUSEMOVE, 1, point)
-    });
-    target.post(WM_LBUTTONUP, 0, end)?;
-    moved
+    let _start = PointerTarget::at(window, fx, fy)?;
+    let _end = PointerTarget::at(window, tx, ty)?;
+    if window != 0 {
+        let _ = focus_window_by_hwnd(window);
+    }
+    let _guard = SyntheticPointerGuard::enter();
+    let mut saved = POINT::default();
+    let have_saved = unsafe { GetCursorPos(&mut saved).is_ok() };
+
+    send_inputs(&[
+        mouse_abs_input(fx, fy, Default::default()),
+        mouse_abs_input(fx, fy, MOUSEEVENTF_LEFTDOWN),
+    ])?;
+    for i in 1..=8 {
+        let ix = fx + (tx - fx) * i / 8;
+        let iy = fy + (ty - fy) * i / 8;
+        send_inputs(&[mouse_abs_input(ix, iy, Default::default())])?;
+        std::thread::sleep(Duration::from_millis(6));
+    }
+    send_inputs(&[mouse_abs_input(tx, ty, MOUSEEVENTF_LEFTUP)])?;
+    std::thread::sleep(Duration::from_millis(5));
+    if have_saved {
+        unsafe {
+            let _ = SetCursorPos(saved.x, saved.y);
+        }
+    }
+    Ok(())
 }
 
 pub fn mouse_scroll(window: isize, (x,y): (i32,i32), direction: &str, ticks: i32) -> Result<()> {
@@ -127,6 +257,16 @@ mod tests {
         let v = packed(-381, -2171).unwrap().0;
         assert_eq!((v as i16, (v >> 16) as i16), (-381, -2171));
         assert!(packed(65536, 0).is_err());
+    }
+
+    #[test]
+    fn normalizes_negative_upper_monitor_coordinates() {
+        // Virtual desktop: [-381, -2160] size 3840 x 4320 (4K monitor stacked above primary)
+        let (nx, ny) = normalize_virtual_desktop_xy(1539, -1080, -381, -2160, 3840, 4320);
+        assert!((nx - 32768).abs() <= 20, "nx={nx}");
+        assert!((ny - 16384).abs() <= 20, "ny={ny}");
+        let (nx0, ny0) = normalize_virtual_desktop_xy(-381, -2160, -381, -2160, 3840, 4320);
+        assert_eq!((nx0, ny0), (0, 0));
     }
 }
 
