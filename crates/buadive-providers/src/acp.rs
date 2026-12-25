@@ -1,0 +1,462 @@
+use crate::discovery::{clean_provider_env, command_for_provider, resolve_executable, spawn_cli_command};
+use crate::types::{TurnDelta, TurnRequest, TurnResponse};
+use anyhow::{anyhow, Context, Result};
+use buadive_core::{ProviderKind, ReasoningEffort};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin};
+use tokio::sync::{mpsc, oneshot, Mutex};
+
+/// Persistent warm JSON-RPC 2.0 ACP client (e.g. `agy acp`, `opencode acp`, `cursor-agent acp`).
+/// Keeps the child process & auth warm across turns AND reuses a session across steps in a task!
+pub struct WarmAcpClient {
+    kind: ProviderKind,
+    cwd: PathBuf,
+    stdin: Arc<Mutex<ChildStdin>>,
+    pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>>,
+    active_stream: Arc<Mutex<Option<mpsc::UnboundedSender<TurnDelta>>>>,
+    next_id: AtomicU64,
+    child: Arc<Mutex<Option<Child>>>,
+    active_session_id: Arc<Mutex<Option<String>>>,
+    current_model: Arc<Mutex<String>>,
+    current_effort: Arc<Mutex<ReasoningEffort>>,
+    supports_sys_prompt_append: bool,
+}
+
+impl WarmAcpClient {
+    pub async fn connect(kind: ProviderKind) -> Result<Self> {
+        let cmd_name = command_for_provider(&kind);
+        let exe = resolve_executable(cmd_name)
+            .ok_or_else(|| anyhow!("CLI '{}' not found in PATH", cmd_name))?;
+        let cwd = std::env::temp_dir().join("buadive-acp-cwd");
+        let _ = std::fs::create_dir_all(&cwd);
+
+        let mut cmd = spawn_cli_command(&exe, &["acp"]);
+        cmd.current_dir(&cwd)
+            .env_clear()
+            .envs(clean_provider_env())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+
+        let mut child = cmd
+            .spawn()
+            .with_context(|| format!("failed to spawn {} acp", exe.display()))?;
+        let stdin = Arc::new(Mutex::new(child.stdin.take().unwrap()));
+        let stdout = child.stdout.take().unwrap();
+
+        let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let active_stream: Arc<Mutex<Option<mpsc::UnboundedSender<TurnDelta>>>> =
+            Arc::new(Mutex::new(None));
+
+        // Background stdout reader dispatching JSON-RPC responses, streaming session/updates,
+        // and auto-rejecting any unsolicited native tool permissions so the planner stays pure!
+        let pending_bg = Arc::clone(&pending);
+        let stream_bg = Arc::clone(&active_stream);
+        let stdin_bg = Arc::clone(&stdin);
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stdout).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let trimmed = line.trim();
+                if !trimmed.starts_with('{') {
+                    continue;
+                }
+                let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+                    continue;
+                };
+
+                // Server -> client RPC request (e.g. session/request_permission): deny cleanly so agy never runs shell/file tools itself!
+                if let (Some(req_id), Some(method)) = (msg.get("id"), msg.get("method").and_then(|m| m.as_str())) {
+                    if method == "session/request_permission" {
+                        let reject_option = msg
+                            .pointer("/params/options")
+                            .and_then(|o| o.as_array())
+                            .and_then(|arr| {
+                                arr.iter()
+                                    .find(|opt| {
+                                        opt.get("kind").and_then(|k| k.as_str()) == Some("reject_once")
+                                    })
+                                    .and_then(|opt| opt.get("optionId").and_then(|v| v.as_str()))
+                            });
+                        let result = if let Some(opt_id) = reject_option {
+                            json!({ "outcome": { "outcome": "selected", "optionId": opt_id } })
+                        } else {
+                            json!({ "outcome": { "outcome": "cancelled" } })
+                        };
+                        let resp = json!({ "jsonrpc": "2.0", "id": req_id, "result": result });
+                        let mut guard = stdin_bg.lock().await;
+                        let _ = guard.write_all(format!("{}\n", resp).as_bytes()).await;
+                        let _ = guard.flush().await;
+                    }
+                    continue;
+                }
+
+                // Response to our request
+                if let Some(id) = msg.get("id").and_then(|v| v.as_u64()) {
+                    if let Some(tx) = pending_bg.lock().await.remove(&id) {
+                        if let Some(err) = msg.get("error") {
+                            let emsg = err
+                                .get("message")
+                                .and_then(|m| m.as_str())
+                                .unwrap_or("ACP error")
+                                .to_string();
+                            let _ = tx.send(Err(anyhow!("{}", emsg)));
+                        } else {
+                            let _ = tx.send(Ok(msg.get("result").cloned().unwrap_or(Value::Null)));
+                        }
+                    }
+                    continue;
+                }
+
+                // Notification: session/update
+                if msg.get("method").and_then(|m| m.as_str()) == Some("session/update") {
+                    let update = msg
+                        .pointer("/params/update")
+                        .or_else(|| msg.get("params"));
+                    if let Some(upd) = update {
+                        let kind = upd
+                            .get("sessionUpdate")
+                            .or_else(|| upd.get("type"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        let text = upd
+                            .pointer("/content/text")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        if !text.is_empty() {
+                            if let Some(tx) = stream_bg.lock().await.as_ref() {
+                                if kind == "agent_thought_chunk" {
+                                    let _ = tx.send(TurnDelta::Thought(text.to_string()));
+                                } else if kind == "agent_message_chunk" {
+                                    let _ = tx.send(TurnDelta::Text(text.to_string()));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Fail any remaining waiters if child exited
+            let mut guard = pending_bg.lock().await;
+            for (_, tx) in guard.drain() {
+                let _ = tx.send(Err(anyhow!("ACP process exited")));
+            }
+        });
+
+        let mut client = Self {
+            kind: kind.clone(),
+            cwd,
+            stdin,
+            pending,
+            active_stream,
+            next_id: AtomicU64::new(1),
+            child: Arc::new(Mutex::new(Some(child))),
+            active_session_id: Arc::new(Mutex::new(None)),
+            current_model: Arc::new(Mutex::new(String::new())),
+            current_effort: Arc::new(Mutex::new(ReasoningEffort::Low)),
+            supports_sys_prompt_append: false,
+        };
+
+        let init = client
+            .request(
+                "initialize",
+                json!({
+                    "protocolVersion": 1,
+                    "clientCapabilities": { "fs": { "readTextFile": false, "writeTextFile": false } },
+                    "clientInfo": { "name": "BUADive-Computer", "title": "BUADive-Computer", "version": "0.1.0" }
+                }),
+                Duration::from_secs(15),
+            )
+            .await?;
+
+        client.supports_sys_prompt_append = init
+            .pointer("/agentCapabilities/_meta/antigravity/systemPrompt/append")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        if matches!(kind, ProviderKind::Antigravity) {
+            client
+                .request(
+                    "authenticate",
+                    json!({ "methodId": "oauth-personal" }),
+                    Duration::from_secs(15),
+                )
+                .await
+                .context("Antigravity ACP authenticate failed — run `agy acp --login`")?;
+        }
+
+        Ok(client)
+    }
+
+    pub async fn is_alive(&self) -> bool {
+        let mut guard = self.child.lock().await;
+        if let Some(child) = guard.as_mut() {
+            matches!(child.try_wait(), Ok(None))
+        } else {
+            false
+        }
+    }
+
+    pub async fn request(&self, method: &str, params: Value, timeout: Duration) -> Result<Value> {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().await.insert(id, tx);
+
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params
+        });
+        {
+            let mut guard = self.stdin.lock().await;
+            guard.write_all(format!("{}\n", payload).as_bytes()).await?;
+            guard.flush().await?;
+        }
+
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => Err(anyhow!("ACP waiter dropped for {}", method)),
+            Err(_) => {
+                self.pending.lock().await.remove(&id);
+                Err(anyhow!("ACP request '{}' timed out after {:?}", method, timeout))
+            }
+        }
+    }
+
+    pub async fn notify(&self, method: &str, params: Value) -> Result<()> {
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "method": method,
+            "params": params
+        });
+        let mut guard = self.stdin.lock().await;
+        guard.write_all(format!("{}\n", payload).as_bytes()).await?;
+        guard.flush().await?;
+        Ok(())
+    }
+
+    pub async fn cancel_active_turn(&self) {
+        if let Some(session_id) = self.active_session_id.lock().await.clone() {
+            let _ = self
+                .notify("session/cancel", json!({ "sessionId": session_id }))
+                .await;
+        }
+    }
+
+    pub async fn send_turn(
+        &self,
+        req: &TurnRequest,
+        delta_tx: Option<mpsc::UnboundedSender<TurnDelta>>,
+    ) -> Result<TurnResponse> {
+        let started = Instant::now();
+
+        let need_new = req.new_session || self.active_session_id.lock().await.is_none();
+        let session_id = if need_new {
+            let mut params = json!({
+                "cwd": self.cwd.to_string_lossy(),
+                "mcpServers": []
+            });
+            if matches!(self.kind, ProviderKind::Antigravity)
+                && self.supports_sys_prompt_append
+                && !req.system_prompt.is_empty()
+            {
+                params["_meta"] = json!({
+                    "antigravity": {
+                        "systemPrompt": {
+                            "append": req.system_prompt
+                        }
+                    }
+                });
+            }
+
+            let sess = self
+                .request("session/new", params, Duration::from_secs(20))
+                .await?;
+            let sid = sess
+                .get("sessionId")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("ACP session/new returned no sessionId"))?
+                .to_string();
+
+            *self.active_session_id.lock().await = Some(sid.clone());
+            self.apply_model_and_effort(&sid, &req.model, req.effort, &sess)
+                .await;
+            sid
+        } else {
+            let sid = self.active_session_id.lock().await.clone().unwrap();
+            let model_changed = *self.current_model.lock().await != req.model;
+            let effort_changed = *self.current_effort.lock().await != req.effort;
+            if model_changed || effort_changed {
+                self.apply_model_and_effort(&sid, &req.model, req.effort, &Value::Null)
+                    .await;
+            }
+            sid
+        };
+
+        let mut content_blocks = Vec::new();
+        let prompt_text = if need_new && !self.supports_sys_prompt_append && !req.system_prompt.is_empty() {
+            format!("{}\n\n{}", req.system_prompt, req.prompt)
+        } else {
+            req.prompt.clone()
+        };
+        content_blocks.push(json!({ "type": "text", "text": prompt_text }));
+
+        for img in &req.images {
+            content_blocks.push(json!({
+                "type": "image",
+                "mimeType": img.mime_type,
+                "data": img.base64_data
+            }));
+        }
+
+        let (local_tx, mut local_rx) = mpsc::unbounded_channel::<TurnDelta>();
+        *self.active_stream.lock().await = Some(local_tx);
+
+        let collector = tokio::spawn(async move {
+            let mut text = String::new();
+            let mut thoughts = String::new();
+            while let Some(d) = local_rx.recv().await {
+                match &d {
+                    TurnDelta::Thought(t) => thoughts.push_str(t),
+                    TurnDelta::Text(t) => text.push_str(t),
+                }
+                if let Some(ref ext) = delta_tx {
+                    let _ = ext.send(d);
+                }
+            }
+            (text, thoughts)
+        });
+
+        let turn_res = self
+            .request(
+                "session/prompt",
+                json!({
+                    "sessionId": session_id,
+                    "prompt": content_blocks
+                }),
+                Duration::from_secs(90),
+            )
+            .await;
+
+        // Close local stream so collector finishes cleanly
+        *self.active_stream.lock().await = None;
+        let (mut text, thoughts) = collector.await.unwrap_or_default();
+
+        let res_val = turn_res?;
+        if text.trim().is_empty() {
+            if let Some(fallback) = res_val.get("text").and_then(|v| v.as_str()) {
+                text = fallback.to_string();
+            }
+        }
+
+        Ok(TurnResponse {
+            raw_text: text,
+            thoughts,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+        })
+    }
+
+    async fn apply_model_and_effort(
+        &self,
+        session_id: &str,
+        model: &str,
+        effort: ReasoningEffort,
+        sess_info: &Value,
+    ) {
+        if !model.is_empty() && model != "default" {
+            // Try direct modelId (e.g. "gemini-helium-low") first
+            let direct = self
+                .request(
+                    "session/set_model",
+                    json!({ "sessionId": session_id, "modelId": model }),
+                    Duration::from_secs(8),
+                )
+                .await;
+
+            // If Antigravity 1.6 separates base family + thought_level config option, also align thought_level
+            if direct.is_err() {
+                let base_family = strip_effort_suffix(model);
+                let _ = self
+                    .request(
+                        "session/set_config_option",
+                        json!({ "sessionId": session_id, "configId": "model", "value": base_family }),
+                        Duration::from_secs(6),
+                    )
+                    .await;
+            }
+        }
+
+        // Apply thought_level / reasoning effort if advertised or requested
+        let effort_id = sess_info
+            .get("configOptions")
+            .and_then(|v| v.as_array())
+            .and_then(|arr| {
+                arr.iter().find_map(|opt| {
+                    let cat = opt.get("category").and_then(|c| c.as_str()).unwrap_or("");
+                    let id = opt.get("id").and_then(|c| c.as_str()).unwrap_or("");
+                    if cat == "thought_level" || id.contains("thought") || id.contains("effort") {
+                        Some(id.to_string())
+                    } else {
+                        None
+                    }
+                })
+            })
+            .unwrap_or_else(|| "thought_level".to_string());
+
+        let inferred_effort = infer_effort_from_model(model).unwrap_or(effort);
+        let _ = self
+            .request(
+                "session/set_config_option",
+                json!({
+                    "sessionId": session_id,
+                    "configId": effort_id,
+                    "value": inferred_effort.as_str()
+                }),
+                Duration::from_secs(5),
+            )
+            .await;
+
+        *self.current_model.lock().await = model.to_string();
+        *self.current_effort.lock().await = inferred_effort;
+    }
+
+    pub async fn shutdown(&self) {
+        if let Some(mut child) = self.child.lock().await.take() {
+            let _ = child.kill().await;
+        }
+    }
+}
+
+fn strip_effort_suffix(model: &str) -> &str {
+    for suf in ["-low", "-medium", "-high", "-xhigh"] {
+        if let Some(base) = model.strip_suffix(suf) {
+            return base;
+        }
+    }
+    model
+}
+
+fn infer_effort_from_model(model: &str) -> Option<ReasoningEffort> {
+    let l = model.to_ascii_lowercase();
+    if l.ends_with("-xhigh") || l.contains("(xhigh)") {
+        Some(ReasoningEffort::XHigh)
+    } else if l.ends_with("-high") || l.contains("(high)") {
+        Some(ReasoningEffort::High)
+    } else if l.ends_with("-medium") || l.contains("(medium)") {
+        Some(ReasoningEffort::Medium)
+    } else if l.ends_with("-low") || l.contains("(low)") {
+        Some(ReasoningEffort::Low)
+    } else {
+        None
+    }
+}

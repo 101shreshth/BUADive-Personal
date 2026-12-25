@@ -1,1 +1,11 @@
-//! Multi-subscription BYOS (warm ACP / Codex / Claude / OpenCode / Grok / Cursor / Kiro / Pi) + BYOK provider engine.
+pub mod acp;
+pub mod cli_runners;
+pub mod decision;
+pub mod discovery;
+pub mod engine;
+pub mod types;
+
+pub use decision::{AgentDecision, PlannedStep, extract_decision};
+pub use discovery::{clean_provider_env, discover_provider, probe_all_providers, resolve_executable};
+pub use engine::ProviderEngine;
+pub use types::{ChatImage, ModelInfo, ProviderStatus, TurnDelta, TurnRequest, TurnResponse};
