@@ -169,6 +169,7 @@ impl AgentHarness {
         let mut final_success = false;
         let mut final_summary = String::new();
         let mut steps_taken = 0usize;
+        let mut committed_prefix = String::new();
 
         let mut needs_session = !resume.is_some_and(|p| p.used_provider && p.run_id == run_id);
         let mut used_provider = resume.is_some_and(|p| p.used_provider && p.run_id == run_id);
@@ -199,12 +200,12 @@ impl AgentHarness {
                 if ev.source == SteerSource::DomChange {
                     dom_steers.push(ev);
                 } else {
-                    self.apply_steer_event(&run_id, step, &ev, &mut input, &mut steer_notes);
+                    self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes);
                 }
             }
             let dom_len = dom_steers.len();
             for ev in dom_steers.into_iter().skip(dom_len.saturating_sub(2)) {
-                self.apply_steer_event(&run_id, step, &ev, &mut input, &mut steer_notes);
+                self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes);
             }
 
             if last_action_report.is_empty() && pinned_hwnd.is_none() {
@@ -229,7 +230,7 @@ impl AgentHarness {
                             let mut redirected = has_more;
                             while let Ok(ev) = steer_rx.try_recv() {
                                 if ev.is_user_intent() {
-                                    self.apply_steer_event(&run_id, step, &ev, &mut input, &mut steer_notes);
+                                    self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes);
                                     redirected = true;
                                 }
                             }
@@ -346,7 +347,7 @@ impl AgentHarness {
                             if ev.is_user_intent() {
                                 let correction = is_explicit_correction(&ev.text);
                                 let same_session = ev.session.is_some() && ev.session == input.session;
-                                self.apply_steer_event(&run_id, step, &ev, &mut input, &mut steer_notes);
+                                self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes);
                                 interrupted_by_steer = Some(input.clone());
                                 if correction || (!ev.extends(&input) && !same_session) {
                                     // Explicit reversal/correction: cancel obsolete turn immediately!
@@ -496,7 +497,7 @@ impl AgentHarness {
                                 if is_explicit_correction(&ev.text) {
                                     hard_redirect = true;
                                 }
-                                self.apply_steer_event(&run_id, step, &ev, &mut input, &mut steer_notes);
+                                self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes);
                                 interrupted_by_steer = Some(input.clone());
                             }
                         }
@@ -731,6 +732,7 @@ impl AgentHarness {
         step: usize,
         ev: &SteerEvent,
         input: &mut SteerEvent,
+        committed_prefix: &mut String,
         notes: &mut Vec<String>,
     ) {
         match ev.source {
@@ -738,19 +740,7 @@ impl AgentHarness {
             | SteerSource::VoiceFinal
             | SteerSource::TextPartial
             | SteerSource::TextFinal => {
-                let same_session = ev.session.is_some() && ev.session == input.session;
-                let same_utterance = ev.utterance.is_some() && ev.utterance == input.utterance;
-                if ev.extends(input) || same_utterance || is_explicit_correction(&ev.text) || !same_session {
-                    *input = ev.clone();
-                } else {
-                    // Multi-clause speech inside the same active mic session: APPEND instead of erasing earlier clauses!
-                    let merged = merge_voice_clauses(&input.text, &ev.text);
-                    let wc = merged.split_whitespace().count();
-                    let mut next = ev.clone();
-                    next.text = merged;
-                    next.word_count = wc;
-                    *input = next;
-                }
+                apply_cumulative_voice_update(input, committed_prefix, ev);
                 self.traces.update_goal(run_id, &input.text);
                 self.live_status.write().goal = input.text.clone();
                 let label = if ev.is_final {
@@ -787,6 +777,41 @@ impl AgentHarness {
                 notes.push(format!("[SYSTEM]: {}", ev.text));
             }
         }
+    }
+}
+
+fn apply_cumulative_voice_update(
+    input: &mut SteerEvent,
+    committed_prefix: &mut String,
+    ev: &SteerEvent,
+) {
+    let same_session = ev.session.is_some() && ev.session == input.session;
+    let same_utterance = ev.utterance.is_some() && ev.utterance == input.utterance;
+    if is_explicit_correction(&ev.text) || !same_session {
+        committed_prefix.clear();
+        *input = ev.clone();
+        return;
+    }
+    if same_utterance {
+        let merged = merge_voice_clauses(committed_prefix, &ev.text);
+        let wc = merged.split_whitespace().count();
+        let mut next = ev.clone();
+        next.text = merged;
+        next.word_count = wc;
+        *input = next;
+    } else if ev.extends(input) {
+        committed_prefix.clear();
+        *input = ev.clone();
+    } else {
+        // New clause inside the same mic session: freeze earlier clauses in `committed_prefix`
+        // so subsequent partials of this new utterance NEVER overwrite clause #1!
+        *committed_prefix = input.text.clone();
+        let merged = merge_voice_clauses(committed_prefix, &ev.text);
+        let wc = merged.split_whitespace().count();
+        let mut next = ev.clone();
+        next.text = merged;
+        next.word_count = wc;
+        *input = next;
     }
 }
 
@@ -852,6 +877,35 @@ mod tests {
         assert_eq!(m2, "Niko Omilana. And play his most popular video. And comment Good video.");
         assert!(is_explicit_correction("Actually open Spotify instead"));
         assert!(!is_explicit_correction("And play his most popular video"));
+    }
+
+    #[test]
+    fn multi_clause_streaming_partials_never_erase_earlier_clause() {
+        let mut input = SteerEvent::voice_final("Open Google Docs.", 3)
+            .in_session(10)
+            .in_utterance(1);
+        let mut prefix = String::new();
+
+        let p1 = SteerEvent::voice_partial("and type heading", "and type heading", 3)
+            .in_session(10)
+            .in_utterance(2);
+        apply_cumulative_voice_update(&mut input, &mut prefix, &p1);
+        assert_eq!(input.text, "Open Google Docs. and type heading");
+
+        // Second partial of utterance #2 must KEEP "Open Google Docs." intact!
+        let p2 = SteerEvent::voice_partial("and type heading one what's up", "one what's up", 6)
+            .in_session(10)
+            .in_utterance(2);
+        apply_cumulative_voice_update(&mut input, &mut prefix, &p2);
+        assert_eq!(input.text, "Open Google Docs. and type heading one what's up");
+
+        // Explicit correction replaces cleanly
+        let corr = SteerEvent::voice_final("Actually open YouTube instead.", 4)
+            .in_session(10)
+            .in_utterance(3);
+        apply_cumulative_voice_update(&mut input, &mut prefix, &corr);
+        assert_eq!(input.text, "Actually open YouTube instead.");
+        assert!(prefix.is_empty());
     }
 
     #[test]

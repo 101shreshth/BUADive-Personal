@@ -174,7 +174,11 @@ impl UiaEventWatcher {
                     }
 
                     // Take a bounded foreground UIA snapshot and emit only meaningful structural diffs
+                    // (ignore our own `buadive.exe` Companion UI updates so we never self-steer!)
                     if let Ok(curr) = runtime.block_on(uia.capture_foreground(55, true)) {
+                        if curr.window.process_name.eq_ignore_ascii_case("buadive.exe") {
+                            continue;
+                        }
                         let diff = last_snap.as_ref().and_then(|prev| curr.diff_from(prev));
                         last_snap = Some(curr);
                         if let Some(d) = diff {

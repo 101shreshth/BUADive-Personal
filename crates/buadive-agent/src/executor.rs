@@ -559,25 +559,37 @@ impl ToolExecutor {
             // Browser navigation and sorting can briefly expose the old results.
             // Recheck locally instead of paying for another model turn just to wait.
             let budget = match tool {
-                "open_url" | "open_app" | "open_path" => 850,
+                "open_url" | "open_app" | "open_path" => 1400,
                 "click" | "select" => 650,
                 _ => refresh_budget,
             };
             while started.elapsed() < Duration::from_millis(budget) {
-                let (Some(prev), Some(now)) = (last_snap, fresh.as_ref()) else { break; };
-                let pending = match tool {
-                    "wait" => now.diff_from(prev).is_none(),
-                    "open_url" | "open_app" | "open_path" =>
-                        now.diff_from(prev).is_none() || channel_loading(now),
-                    "click" | "select" => {
-                        let target = prev.find_node(args["id"].as_str(), args["name"].as_str());
-                        target.is_some_and(|n| n.role == "tab" && matches!(n.name.as_str(), "Oldest" | "Latest" | "Popular"))
-                            && is_channel(prev) && first_video(prev) == first_video(now)
+                let Some(now) = fresh.as_ref() else { break; };
+                let still_self = matches!(tool, "open_url" | "open_app" | "open_path")
+                    && now.window.process_name.eq_ignore_ascii_case("buadive.exe");
+                let pending = if still_self {
+                    true
+                } else if let Some(prev) = last_snap {
+                    match tool {
+                        "wait" => now.diff_from(prev).is_none(),
+                        "open_url" | "open_app" | "open_path" => {
+                            now.diff_from(prev).is_none() || channel_loading(now)
+                        }
+                        "click" | "select" => {
+                            let target = prev.find_node(args["id"].as_str(), args["name"].as_str());
+                            target.is_some_and(|n| {
+                                n.role == "tab"
+                                    && matches!(n.name.as_str(), "Oldest" | "Latest" | "Popular")
+                            }) && is_channel(prev)
+                                && first_video(prev) == first_video(now)
+                        }
+                        _ => false,
                     }
-                    _ => false,
+                } else {
+                    false
                 };
                 if !pending { break; }
-                tokio::time::sleep(Duration::from_millis(48)).await;
+                tokio::time::sleep(Duration::from_millis(55)).await;
                 fresh = self.uia.snapshot_foreground(90).await.ok();
             }
             fresh
