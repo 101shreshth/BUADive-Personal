@@ -26,6 +26,7 @@ pub struct LiveStatus {
 #[derive(Debug, Clone)]
 pub struct AgentRunOutcome {
     pub run_id: String,
+    pub latest_input: SteerEvent,
     pub success: bool,
     pub summary: String,
     pub steps_taken: usize,
@@ -81,15 +82,17 @@ impl AgentHarness {
         pinned_hwnd: Option<isize>,
     ) -> Result<AgentRunOutcome> {
         let mut events = self.hub.subscribe();
-        self.run_with_events(initial_goal.into(), cfg, pinned_hwnd, None, &mut events).await
+        let text = initial_goal.into();
+        let initial = SteerEvent::text_final(&text, text.split_whitespace().count());
+        self.run_with_events(initial, cfg, pinned_hwnd, None, &mut events).await
     }
 
     pub async fn run_with_events(
-        &self, initial_goal: String, cfg: AppConfig, pinned_hwnd: Option<isize>,
-        resume: Option<&str>, steer_rx: &mut tokio::sync::broadcast::Receiver<SteerEvent>,
+        &self, mut input: SteerEvent, cfg: AppConfig, pinned_hwnd: Option<isize>,
+        resume: Option<&AgentRunOutcome>, steer_rx: &mut tokio::sync::broadcast::Receiver<SteerEvent>,
     ) -> Result<AgentRunOutcome> {
         let started = Instant::now();
-        let mut goal = initial_goal.trim().to_string();
+        input.text = input.text.trim().to_string();
         {
             let mut status = self.live_status.write();
             anyhow::ensure!(!status.running, "Another task is already active");
@@ -100,35 +103,35 @@ impl AgentHarness {
             flag.store(cfg.dom_event_steering, std::sync::atomic::Ordering::SeqCst);
         }
 
-        let (run_id, offset) = resume.and_then(|id| {
-            self.traces.resume(id, &goal).map(|step| (id.to_string(), step))
+        let (run_id, offset) = resume.and_then(|prior| {
+            let id = &prior.run_id;
+            self.traces.resume(id, &input.text).map(|step| (id.to_string(), step))
         }).unwrap_or_else(|| (self.traces.start_run(RunTrace::new(
-            &goal, cfg.provider.id(), &cfg.model, cfg.reasoning_effort.as_str(),
+            &input.text, cfg.provider.id(), &cfg.model, cfg.reasoning_effort.as_str(),
         )), 0));
 
         {
             let mut st = self.live_status.write();
             st.running = true;
             st.step = 0;
-            st.goal = goal.clone();
-            st.status_text = format!("Starting: {}", goal);
+            st.goal = input.text.clone();
+            st.status_text = format!("Starting: {}", input.text);
             st.last_run_id = Some(run_id.clone());
         }
 
-        self.traces.push_event(
-            &run_id,
-            TraceEvent::new(
-                offset,
-                TraceEventKind::RunStarted,
-                format!("Started ({} · {})", cfg.provider.short_name(), cfg.model),
-                format!("Goal: {}", goal),
-            ),
-        );
-
+        let continuation = resume.filter(|prev| prev.run_id == run_id && input.extends(&prev.latest_input));
+        let event = if continuation.is_some() {
+            TraceEvent::new(offset, TraceEventKind::WordSteer,
+                format!("Live continuation ({} words)", input.word_count), format!("Full: \"{}\"", input.text))
+        } else {
+            TraceEvent::new(offset, TraceEventKind::RunStarted,
+                format!("Started ({} · {})", cfg.provider.short_name(), cfg.model), format!("Goal: {}", input.text))
+        };
+        self.traces.push_event(&run_id, event);
 
         // Capture initial foreground (or pinned sandbox) UIA DOM (high-signal, pruned!)
         let mut last_snap: Option<UiSnapshot> = match pinned_hwnd {
-            None if crate::local::launch(&goal).is_some() => None,
+            None if crate::local::launch(&input.text).is_some() => None,
             Some(hwnd) => {
                 let _ = self.executor.focus_hwnd(hwnd);
                 tokio::time::sleep(std::time::Duration::from_millis(80)).await;
@@ -182,17 +185,17 @@ impl AgentHarness {
                 if ev.source == SteerSource::DomChange {
                     dom_steers.push(ev);
                 } else {
-                    self.apply_steer_event(&run_id, step, &ev, &mut goal, &mut steer_notes);
+                    self.apply_steer_event(&run_id, step, &ev, &mut input, &mut steer_notes);
                 }
             }
             let dom_len = dom_steers.len();
             for ev in dom_steers.into_iter().skip(dom_len.saturating_sub(2)) {
-                self.apply_steer_event(&run_id, step, &ev, &mut goal, &mut steer_notes);
+                self.apply_steer_event(&run_id, step, &ev, &mut input, &mut steer_notes);
             }
 
             if last_action_report.is_empty() && pinned_hwnd.is_none() {
-                let direct = crate::local::launch(&goal).or_else(|| {
-                    crate::local::playback(&goal, last_snap.as_ref()?)
+                let direct = crate::local::launch(&input.text).or_else(|| {
+                    crate::local::playback(&input.text, last_snap.as_ref()?)
                 });
                 if let Some((tool, args)) = direct {
                     self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::ToolCall,
@@ -210,7 +213,7 @@ impl AgentHarness {
                             let mut redirected = false;
                             while let Ok(ev) = steer_rx.try_recv() {
                                 if ev.is_user_intent() {
-                                    self.apply_steer_event(&run_id, step, &ev, &mut goal, &mut steer_notes);
+                                    self.apply_steer_event(&run_id, step, &ev, &mut input, &mut steer_notes);
                                     redirected = true;
                                 }
                             }
@@ -236,12 +239,21 @@ impl AgentHarness {
             // Build compact prompt for this step
             let mut turn_prompt = String::with_capacity(2048);
             if round == 1 {
-                turn_prompt.push_str(&format!("USER GOAL: {}\n", goal));
+                turn_prompt.push_str(&format!("USER GOAL: {}\n", input.text));
             } else {
-                turn_prompt.push_str(&format!("GOAL: {}\n", goal));
+                turn_prompt.push_str(&format!("GOAL: {}\n", input.text));
                 if !last_action_report.is_empty() {
                     turn_prompt.push_str(&format!("LAST RESULT:\n{}\n", last_action_report));
                 }
+            }
+            if let Some(prev) = continuation.filter(|prev| prev.success && input.extends(&prev.latest_input)) {
+                turn_prompt.push_str(&format!(
+                    "Already executed during this sentence: {}. Continue from the current screen without repeating it.\n",
+                    prev.summary
+                ));
+            }
+            if !input.is_final {
+                turn_prompt.push_str("Live partial input. Begin clear navigation now. Do not guess missing words or commit irreversible actions from incomplete speech.\n");
             }
             if !steer_notes.is_empty() {
                 turn_prompt.push_str(&steer_notes.join("\n"));
@@ -303,7 +315,7 @@ impl AgentHarness {
                             if ev.is_user_intent() {
                                 // User spoke/typed a new or updated intent while model was thinking!
                                 // Cancel the obsolete in-flight turn immediately so we don't waste 2-3s waiting for it!
-                                self.apply_steer_event(&run_id, step, &ev, &mut goal, &mut steer_notes);
+                                self.apply_steer_event(&run_id, step, &ev, &mut input, &mut steer_notes);
                                 interrupted_by_steer = Some(ev);
                                 self.providers.cancel_inflight(&cfg.provider).await;
                                 restarted_for_steer = true;
@@ -435,7 +447,7 @@ impl AgentHarness {
                         while let Ok(ev) = steer_rx.try_recv() {
                             if ev.is_user_intent() {
                                 redirected = true;
-                                self.apply_steer_event(&run_id, step, &ev, &mut goal, &mut steer_notes);
+                                self.apply_steer_event(&run_id, step, &ev, &mut input, &mut steer_notes);
                             }
                         }
                         if redirected { break; }
@@ -615,6 +627,7 @@ impl AgentHarness {
         }
 
         Ok(AgentRunOutcome {
+            latest_input: input,
             run_id,
             success: final_success,
             summary: final_summary,
@@ -628,7 +641,7 @@ impl AgentHarness {
         run_id: &str,
         step: usize,
         ev: &SteerEvent,
-        goal: &mut String,
+        input: &mut SteerEvent,
         notes: &mut Vec<String>,
     ) {
         match ev.source {
@@ -636,7 +649,7 @@ impl AgentHarness {
             | SteerSource::VoiceFinal
             | SteerSource::TextPartial
             | SteerSource::TextFinal => {
-                *goal = ev.text.clone();
+                *input = ev.clone();
                 self.traces.update_goal(run_id, &ev.text);
                 self.live_status.write().goal = ev.text.clone();
                 let label = if ev.is_final {

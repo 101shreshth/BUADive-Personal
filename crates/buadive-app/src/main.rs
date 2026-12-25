@@ -223,11 +223,11 @@ fn run_gui(rt: tokio::runtime::Runtime) -> Result<()> {
             if runner.status().running { continue; }
             let config = settings.read().clone();
             let key = (ev.session, config.provider.clone(), config.model.clone(), config.reasoning_effort);
-            let resume = previous.as_ref().and_then(|(old, id): &(_, String)| {
-                (key.0.is_some() && old == &key).then_some(id.as_str())
+            let resume = previous.as_ref().and_then(|(old, prior): &(_, buadive_agent::AgentRunOutcome)| {
+                (key.0.is_some() && old == &key && !runner.hub.is_cancelled()).then_some(prior)
             });
-            match runner.run_with_events(ev.text, config, None, resume, &mut events).await {
-                Ok(outcome) if !runner.hub.is_cancelled() => previous = Some((key, outcome.run_id)),
+            match runner.run_with_events(ev, config, None, resume, &mut events).await {
+                Ok(outcome) if !runner.hub.is_cancelled() => previous = Some((key, outcome)),
                 Ok(_) => previous = None,
                 Err(e) => runner.set_status_text(format!("Error: {e:#}")),
             }
