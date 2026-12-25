@@ -321,6 +321,13 @@ impl AgentHarness {
                                 break None;
                             }
                             if ev.is_user_intent() {
+                                if ev.extends(&input) {
+                                    // Continuous speech can outrun inference. Let the current
+                                    // plan finish once and carry the newest text forward.
+                                    self.apply_steer_event(&run_id, step, &ev, &mut input, &mut steer_notes);
+                                    interrupted_by_steer = Some(ev);
+                                    continue;
+                                }
                                 // User spoke/typed a new or updated intent while model was thinking!
                                 // Cancel the obsolete in-flight turn immediately so we don't waste 2-3s waiting for it!
                                 self.apply_steer_event(&run_id, step, &ev, &mut input, &mut steer_notes);
@@ -459,6 +466,14 @@ impl AgentHarness {
                             }
                         }
                         if redirected { break; }
+                        if interrupted_by_steer.is_some() {
+                            // Never apply edits, clicks or a "done" from a shorter goal.
+                            // Keep at most one observation useful for the updated turn.
+                            if idx > 0 || !matches!(planned.tool.as_str(), "inspect" | "list_windows" | "list_apps") {
+                                recovery_note = "The sentence continued. Use the latest full goal.".into();
+                                break;
+                            }
+                        }
                         if self.hub.is_cancelled() {
                             aborted = true;
                             break;
@@ -582,7 +597,9 @@ impl AgentHarness {
                         }
                     }
 
-                    last_action_report = batch_reports.join("\n");
+                    if !batch_reports.is_empty() {
+                        last_action_report = batch_reports.join("\n");
+                    }
                     if aborted {
                         break;
                     }
