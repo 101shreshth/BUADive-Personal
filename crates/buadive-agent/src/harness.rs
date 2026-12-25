@@ -374,15 +374,16 @@ impl AgentHarness {
                 last_snap = self.executor.uia.snapshot_foreground(90).await.ok();
             }
 
-            // Skydive-style hybrid vision-DOM: whenever a foreground app exposes a sparse UIA tree
-            // (<= 8 interactive nodes, e.g. Blender 3D viewport, Paint canvas, Photoshop, Premiere, games),
-            // auto-attach a blazing-fast 240p GDI StretchBlt frame (~15ms, ~12KB!) directly into this turn!
+            // Skydive-style hybrid vision-DOM: auto-attach a blazing-fast 240p GDI StretchBlt frame
+            // (~15ms, ~12KB!) directly into this turn when the app is sparse-UIA (<= 8 interactive
+            // nodes, e.g. Blender/Paint/games), a browser/native visual canvas (Excalidraw, Figma,
+            // Miro, Tldraw, Canva), or a Turn-1 spatial drawing/annotation request — so Turn 1 acts
+            // IMMEDIATELY mid-sentence instead of wasting a 4s round-trip asking for a screenshot!
             let mut auto_shot_note = String::new();
             if pending_images.is_empty() {
                 if let Some(ref snap) = last_snap {
-                    let interactive_count = snap.nodes.iter().filter(|n| n.is_interactive()).count();
                     let is_self = snap.window.process_name.eq_ignore_ascii_case("buadive.exe");
-                    if !is_self && interactive_count <= 8 {
+                    if !is_self && needs_canvas_vision(snap, &input.text, round) {
                         if let Ok(shot) = buadive_cursor::capture_screenshot(
                             buadive_cursor::ScreenResolution::P240,
                             buadive_cursor::ScreenshotScope::Window,
@@ -449,7 +450,7 @@ impl AgentHarness {
                 ));
             }
             if !input.is_final {
-                turn_prompt.push_str("[LIVE PARTIAL SPEECH — USER IS STILL SPEAKING MID-SENTENCE]: Break what they've said so far into chunks, infer the immediate prerequisite action (focus window, click input box, take 144p/240p screenshot, open URL/app, or type any completed clause), and ACT IMMEDIATELY RIGHT NOW. NEVER output wait; do NOT call done until speech finishes.\n");
+                turn_prompt.push_str("[LIVE PARTIAL SPEECH — USER IS STILL SPEAKING MID-SENTENCE]: Break what they've said so far into chunks, infer the immediate prerequisite action, and ACT IMMEDIATELY RIGHT NOW. On a canvas (Paint/Excalidraw/Figma/Blender), NEVER spend a whole turn just picking a tool or color — ALWAYS batch tool select + color pick + draw/drag in ONE SINGLE TURN so strokes appear while they are still speaking! Otherwise focus window, click input box, open URL/app, or type any completed clause. NEVER output wait; do NOT call done until speech finishes.\n");
             }
             if !steer_notes.is_empty() {
                 turn_prompt.push_str(&steer_notes.join("\n"));
@@ -1140,6 +1141,45 @@ fn merge_voice_clauses(existing: &str, addition: &str) -> String {
     }
 }
 
+fn needs_canvas_vision(snap: &UiSnapshot, goal: &str, round: usize) -> bool {
+    let interactive_count = snap.nodes.iter().filter(|n| n.is_interactive()).count();
+    if interactive_count <= 8 {
+        return true;
+    }
+    let title = snap.window.title.to_ascii_lowercase();
+    let proc = snap.window.process_name.to_ascii_lowercase();
+    let doc_url = snap
+        .nodes
+        .iter()
+        .find(|n| n.role == "doc")
+        .and_then(|n| n.value.as_deref())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let canvas_app = [
+        "excalidraw", "figma", "figjam", "tldraw", "miro", "canva", "whiteboard", "photopea",
+        "photoshop", "krita", "gimp", "mspaint", "paint", "blender", "draw.io", "diagrams.net",
+        "lucidchart", "illustrator",
+    ]
+    .iter()
+    .any(|k| title.contains(k) || proc.contains(k) || doc_url.contains(k));
+    if canvas_app {
+        return true;
+    }
+    if round == 1 {
+        let g = goal.to_ascii_lowercase();
+        let spatial_goal = [
+            "draw ", "circle", "ellipse", "rectangle", "square", "arrow", "sketch", "diagram",
+            "donut", "torus", "cube", "mesh", "highlight", "annotate", "point to",
+        ]
+        .iter()
+        .any(|k| g.contains(k));
+        if spatial_goal {
+            return true;
+        }
+    }
+    false
+}
+
 fn is_clarification_or_incomplete(summary: &str) -> bool {
     let s = summary.trim();
     let low = s.to_ascii_lowercase();
@@ -1197,5 +1237,37 @@ mod tests {
         assert!(is_clarification_or_incomplete("Your request ('Send') is incomplete — please specify who to send to."));
         assert!(is_clarification_or_incomplete("What would you like me to write?"));
         assert!(!is_clarification_or_incomplete("Typed and sent 'Who is this?' in WhatsApp."));
+    }
+
+    #[test]
+    fn attaches_canvas_auto_vision_for_excalidraw_even_with_many_toolbar_nodes() {
+        use buadive_uia::{UiNode, WindowInfo};
+        let mut snap = UiSnapshot::default();
+        snap.window = WindowInfo {
+            title: "Main: Excalidraw Whiteboard".into(),
+            process_name: "Dia.exe".into(),
+            ..Default::default()
+        };
+        for i in 0..30 {
+            snap.nodes.push(UiNode {
+                id: format!("e{i}"),
+                role: "btn".into(),
+                name: format!("Tool {i}"),
+                automation_id: String::new(),
+                value: None,
+                state: None,
+                rect: buadive_uia::Rect::default(),
+                actions: vec![buadive_uia::UiAction::Invoke],
+                has_focus: false,
+                is_enabled: true,
+                runtime_id: Vec::new(),
+            });
+        }
+        assert!(needs_canvas_vision(&snap, "Draw a circle", 1));
+        assert!(needs_canvas_vision(&snap, "Color it green", 2));
+
+        snap.window.title = "Main: LinkedIn Feed".into();
+        assert!(!needs_canvas_vision(&snap, "Scroll down", 1));
+        assert!(needs_canvas_vision(&snap, "Highlight the setup.exe file", 1));
     }
 }
