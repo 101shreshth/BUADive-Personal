@@ -85,6 +85,13 @@ impl IncrementalWordSteerer {
         // to the utterance, even when one decoder update crosses two boundaries.
         let complete_words = if require_word_boundary {
             complete_words
+        } else if !self.has_started && !has_actionable_content(&complete_words[..prev_len + self.stride]) {
+            // Skip pure conversational filler ("Uh, can you", "And you know") so we don't waste
+            // a 4-second LLM turn before the user says the actual verb/target!
+            if !has_actionable_content(complete_words) {
+                return SteerDecision::None;
+            }
+            complete_words
         } else {
             &complete_words[..prev_len + self.stride]
         };
@@ -140,9 +147,65 @@ impl IncrementalWordSteerer {
     }
 }
 
+fn has_actionable_content(words: &[String]) -> bool {
+    words.iter().any(|w| {
+        let clean: String = w
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .collect::<String>()
+            .to_ascii_lowercase();
+        !clean.is_empty()
+            && !matches!(
+                clean.as_str(),
+                "uh" | "um"
+                    | "erm"
+                    | "ah"
+                    | "hmm"
+                    | "hm"
+                    | "like"
+                    | "can"
+                    | "could"
+                    | "would"
+                    | "you"
+                    | "please"
+                    | "hey"
+                    | "and"
+                    | "so"
+                    | "well"
+                    | "know"
+                    | "i"
+                    | "just"
+                    | "want"
+                    | "to"
+                    | "what"
+                    | "okay"
+                    | "ok"
+                    | "actually"
+                    | "the"
+                    | "a"
+            )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skips_pure_filler_initial_partial_and_fires_on_first_real_word() {
+        let mut s = IncrementalWordSteerer::new(3);
+        assert_eq!(s.on_partial("Uh, can you", false), SteerDecision::None);
+        assert_eq!(s.on_partial("And you know", false), SteerDecision::None);
+        let d = s.on_partial("Uh, can you open YouTube", false);
+        assert!(matches!(
+            d,
+            SteerDecision::EmitPartial {
+                is_initial: true,
+                word_count: 5,
+                ..
+            }
+        ));
+    }
 
     #[test]
     fn uneven_decoder_bursts_keep_three_word_boundaries() {
