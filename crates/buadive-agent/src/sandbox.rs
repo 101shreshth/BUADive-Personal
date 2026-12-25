@@ -3,18 +3,18 @@ use anyhow::{anyhow, Result};
 use buadive_core::AppConfig;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use std::sync::mpsc;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, GetWindowTextW,
-    PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW, SetWindowTextW, ShowWindow,
-    TranslateMessage, BM_GETCHECK, CS_HREDRAW, CS_VREDRAW, HMENU, MSG, SW_SHOWNORMAL,
-    WM_CLOSE, WM_COMMAND, WM_DESTROY, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_OVERLAPPED,
-    WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowW, GetMessageW, GetWindowTextW,
+    PostQuitMessage, RegisterClassW, SendMessageW, SetWindowTextW, ShowWindow, TranslateMessage,
+    BM_GETCHECK, CS_HREDRAW, CS_VREDRAW, HMENU, MSG, SW_SHOWNORMAL, WM_COMMAND, WM_DESTROY,
+    WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 
 const ID_EDIT_QUERY: usize = 101;
@@ -38,6 +38,8 @@ pub struct SandboxState {
 static SANDBOX_STATE: std::sync::OnceLock<Arc<Mutex<SandboxState>>> = std::sync::OnceLock::new();
 static SANDBOX_CTRLS: std::sync::OnceLock<Arc<Mutex<(isize, isize, isize)>>> =
     std::sync::OnceLock::new();
+static SANDBOX_STATE_FILE: std::sync::OnceLock<Arc<Mutex<Option<PathBuf>>>> =
+    std::sync::OnceLock::new();
 
 fn shared_state() -> &'static Arc<Mutex<SandboxState>> {
     SANDBOX_STATE.get_or_init(|| Arc::new(Mutex::new(SandboxState::default())))
@@ -47,60 +49,111 @@ fn shared_ctrls() -> &'static Arc<Mutex<(isize, isize, isize)>> {
     SANDBOX_CTRLS.get_or_init(|| Arc::new(Mutex::new((0, 0, 0))))
 }
 
-/// Handle to a real native Win32 accessible sandbox window for deterministic UIA & agent testing.
+fn shared_state_file() -> &'static Arc<Mutex<Option<PathBuf>>> {
+    SANDBOX_STATE_FILE.get_or_init(|| Arc::new(Mutex::new(None)))
+}
+
+/// Cross-process handle to the native Win32 Sandbox Target window (`buadive sandbox-window`).
+/// Running out-of-process ensures authentic cross-process Windows UIA testing without COM re-entrancy.
 pub struct SandboxHandle {
     pub hwnd: isize,
+    child: Child,
+    state_file: PathBuf,
 }
 
 impl SandboxHandle {
     pub fn spawn() -> Result<Self> {
-        {
-            let mut st = shared_state().lock();
-            *st = SandboxState {
-                query_text: String::new(),
-                submitted_text: String::new(),
-                turbo_enabled: false,
-                counter: 0,
-                status_label: "Status: Ready | Count: 0 | Turbo: OFF".into(),
-            };
+        let exe = std::env::current_exe()?;
+        let state_file = std::env::temp_dir().join(format!(
+            "buadive-sandbox-{}.json",
+            uuid::Uuid::new_v4()
+        ));
+
+        let mut child = Command::new(exe)
+            .arg("sandbox-window")
+            .arg("--state-file")
+            .arg(&state_file)
+            .spawn()?;
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut hwnd_found = 0isize;
+        while Instant::now() < deadline {
+            if let Ok(hwnd) = unsafe { FindWindowW(w!("BUADiveSandboxWindowClass"), None) } {
+                if !hwnd.0.is_null() {
+                    hwnd_found = hwnd.0 as isize;
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(40));
         }
 
-        let (tx, rx) = mpsc::channel::<Result<isize>>();
-        std::thread::Builder::new()
-            .name("buadive-sandbox-win".into())
-            .spawn(move || {
-                match create_sandbox_window() {
-                    Ok(hwnd) => {
-                        let _ = tx.send(Ok(hwnd.0 as isize));
-                        let mut msg = MSG::default();
-                        unsafe {
-                            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-                                let _ = TranslateMessage(&msg);
-                                DispatchMessageW(&msg);
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        let _ = tx.send(Err(e));
-                    }
-                }
-            })?;
+        if hwnd_found == 0 {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(anyhow!("sandbox-window did not appear within 5s"));
+        }
 
-        let hwnd = rx
-            .recv_timeout(Duration::from_secs(5))
-            .map_err(|_| anyhow!("sandbox window startup timed out"))??;
-        std::thread::sleep(Duration::from_millis(120));
-        Ok(Self { hwnd })
+        Ok(Self {
+            hwnd: hwnd_found,
+            child,
+            state_file,
+        })
     }
 
     pub fn state(&self) -> SandboxState {
-        shared_state().lock().clone()
+        if let Ok(raw) = std::fs::read_to_string(&self.state_file) {
+            if let Ok(st) = serde_json::from_str::<SandboxState>(&raw) {
+                return st;
+            }
+        }
+        SandboxState::default()
     }
 
-    pub fn close(self) {
-        let hwnd = HWND(self.hwnd as *mut core::ffi::c_void);
-        unsafe {
-            let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+    pub fn close(mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_file(&self.state_file);
+    }
+}
+
+impl Drop for SandboxHandle {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_file(&self.state_file);
+    }
+}
+
+/// Entry point invoked by `buadive sandbox-window --state-file <path>`.
+pub fn run_sandbox_window_process(state_file: &Path) -> Result<()> {
+    *shared_state_file().lock() = Some(state_file.to_path_buf());
+    {
+        let mut st = shared_state().lock();
+        *st = SandboxState {
+            query_text: String::new(),
+            submitted_text: String::new(),
+            turbo_enabled: false,
+            counter: 0,
+            status_label: "Status: Ready | Count: 0 | Turbo: OFF".into(),
+        };
+        persist_sandbox_state(&st);
+    }
+
+    let _hwnd = create_sandbox_window()?;
+    let mut msg = MSG::default();
+    unsafe {
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    Ok(())
+}
+
+fn persist_sandbox_state(st: &SandboxState) {
+    if let Some(ref path) = *shared_state_file().lock() {
+        if let Ok(json) = serde_json::to_string(st) {
+            let _ = std::fs::write(path, json);
         }
     }
 }
@@ -147,6 +200,7 @@ unsafe extern "system" fn sandbox_wnd_proc(
                         st.counter,
                         if st.turbo_enabled { "ON" } else { "OFF" }
                     );
+                    persist_sandbox_state(&st);
                     let wide: Vec<u16> = st
                         .status_label
                         .encode_utf16()
@@ -199,7 +253,11 @@ fn create_sandbox_window() -> Result<HWND> {
             Default::default(),
             w!("EDIT"),
             w!(""),
-            WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL_U32),
+            WS_CHILD
+                | WS_VISIBLE
+                | WS_BORDER
+                | WS_TABSTOP
+                | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL_U32),
             20,
             24,
             280,
@@ -229,7 +287,10 @@ fn create_sandbox_window() -> Result<HWND> {
             Default::default(),
             w!("BUTTON"),
             w!("Enable Turbo"),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_AUTOCHECKBOX_U32),
+            WS_CHILD
+                | WS_VISIBLE
+                | WS_TABSTOP
+                | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_AUTOCHECKBOX_U32),
             20,
             74,
             160,
@@ -270,11 +331,7 @@ fn create_sandbox_window() -> Result<HWND> {
             None,
         )?;
 
-        *shared_ctrls().lock() = (
-            edit.0 as isize,
-            chk.0 as isize,
-            lbl.0 as isize,
-        );
+        *shared_ctrls().lock() = (edit.0 as isize, chk.0 as isize, lbl.0 as isize);
 
         let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
         Ok(hwnd)
@@ -299,8 +356,11 @@ pub struct TestCaseResult {
     pub run_id: Option<String>,
 }
 
-/// Runs deterministic UIA + executor tests directly against the built-in Sandbox Window (no LLM needed).
-pub async fn run_sandbox_deterministic_tests(harness: &AgentHarness, cfg: &AppConfig) -> Vec<TestCaseResult> {
+/// Runs deterministic UIA + executor tests directly against the out-of-process Win32 Sandbox Window.
+pub async fn run_sandbox_deterministic_tests(
+    harness: &AgentHarness,
+    cfg: &AppConfig,
+) -> Vec<TestCaseResult> {
     let mut results = Vec::new();
     let started = Instant::now();
     let sandbox = match SandboxHandle::spawn() {
@@ -339,7 +399,11 @@ pub async fn run_sandbox_deterministic_tests(harness: &AgentHarness, cfg: &AppCo
     let has_submit = snap.find_node(None, Some("Submit Query")).is_some();
     let has_turbo = snap.find_node(None, Some("Enable Turbo")).is_some();
     let has_counter = snap.find_node(None, Some("Increment Counter")).is_some();
-    let edit_id = snap.nodes.iter().find(|n| n.role == "edit").map(|n| n.id.clone());
+    let edit_id = snap
+        .nodes
+        .iter()
+        .find(|n| n.role == "edit")
+        .map(|n| n.id.clone());
 
     results.push(TestCaseResult {
         name: "Sandbox UIA Tree Discovery".into(),
@@ -347,7 +411,14 @@ pub async fn run_sandbox_deterministic_tests(harness: &AgentHarness, cfg: &AppCo
         passed: has_submit && has_turbo && has_counter && edit_id.is_some(),
         steps: 1,
         duration_ms: snap.captured_ms,
-        details: format!("Found {} nodes (submit={}, turbo={}, counter={}, edit={:?})", snap.nodes.len(), has_submit, has_turbo, has_counter, edit_id),
+        details: format!(
+            "Found {} nodes (submit={}, turbo={}, counter={}, edit={:?})",
+            snap.nodes.len(),
+            has_submit,
+            has_turbo,
+            has_counter,
+            edit_id
+        ),
         run_id: None,
     });
 
@@ -398,7 +469,7 @@ pub async fn run_sandbox_deterministic_tests(harness: &AgentHarness, cfg: &AppCo
         )
         .await;
 
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
     let st = sandbox.state();
     let passed = st.submitted_text == "BUADive Fast" && st.turbo_enabled && st.counter >= 1;
     results.push(TestCaseResult {
@@ -447,7 +518,8 @@ pub async fn run_test_case(
             run_id = Some(out.run_id);
             if let Some(ref sb) = sandbox {
                 let st = sb.state();
-                passed = out.success && (!st.submitted_text.is_empty() || st.counter > 0 || st.turbo_enabled);
+                passed = out.success
+                    && (!st.submitted_text.is_empty() || st.counter > 0 || st.turbo_enabled);
                 details = format!("Agent: {} | Sandbox: {}", out.summary, st.status_label);
             } else {
                 passed = out.success;

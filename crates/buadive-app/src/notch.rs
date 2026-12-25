@@ -19,17 +19,23 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
     MOD_SHIFT, VK_BACK, VK_ESCAPE, VK_RETURN, VK_SPACE,
 };
+use windows::Win32::UI::Shell::{
+    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    GetSystemMetrics, KillTimer, PostQuitMessage, RegisterClassW, SetForegroundWindow, SetTimer,
-    SetWindowPos, ShowWindow, TranslateMessage, UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW,
-    HWND_TOPMOST, MSG, SM_CXSCREEN, SWP_NOACTIVATE, SWP_NOSIZE, SW_SHOWNOACTIVATE, ULW_ALPHA,
-    WM_CHAR, WM_DESTROY, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_TIMER, WNDCLASSW,
-    WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    GetSystemMetrics, KillTimer, LoadIconW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
+    SetTimer, SetWindowPos, ShowWindow, TranslateMessage, UpdateLayeredWindow, CS_HREDRAW,
+    CS_VREDRAW, HWND_TOPMOST, IDI_APPLICATION, MSG, SM_CXSCREEN, SWP_NOACTIVATE, SWP_NOSIZE,
+    SW_SHOWNOACTIVATE, ULW_ALPHA, WM_APP, WM_CHAR, WM_DESTROY, WM_HOTKEY, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 const HOTKEY_TOGGLE_ID: i32 = 0xBD01;
 const TIMER_ANIM_ID: usize = 1;
+const TRAY_ICON_ID: u32 = 0xBD02;
+const WM_TRAY_ICON: u32 = WM_APP + 17;
 
 const IDLE_W: i32 = 204;
 const IDLE_H: i32 = 30;
@@ -161,6 +167,7 @@ fn run_notch_window(shared: Arc<NotchShared>) -> Result<()> {
             SWP_NOSIZE | SWP_NOACTIVATE,
         );
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        add_tray_icon(hwnd);
         hwnd
     };
 
@@ -174,10 +181,42 @@ fn run_notch_window(shared: Arc<NotchShared>) -> Result<()> {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        remove_tray_icon(hwnd);
         let _ = UnregisterHotKey(hwnd, HOTKEY_TOGGLE_ID);
         let _ = DestroyWindow(hwnd);
     }
     Ok(())
+}
+
+fn add_tray_icon(hwnd: HWND) {
+    unsafe {
+        let mut nid = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: TRAY_ICON_ID,
+            uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+            uCallbackMessage: WM_TRAY_ICON,
+            hIcon: LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),
+            ..Default::default()
+        };
+        let tip = "BUADive-Computer (Alt+Shift+Space · Left: Notch · Right: App)";
+        for (dst, src) in nid.szTip.iter_mut().zip(tip.encode_utf16()) {
+            *dst = src;
+        }
+        let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+    }
+}
+
+fn remove_tray_icon(hwnd: HWND) {
+    unsafe {
+        let nid = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: TRAY_ICON_ID,
+            ..Default::default()
+        };
+        let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+    }
 }
 
 unsafe extern "system" fn notch_wnd_proc(
@@ -190,6 +229,17 @@ unsafe extern "system" fn notch_wnd_proc(
         WM_HOTKEY => {
             if wparam.0 as i32 == HOTKEY_TOGGLE_ID {
                 toggle_notch_expanded(hwnd, true);
+            }
+            LRESULT(0)
+        }
+        WM_TRAY_ICON => {
+            let ev = (lparam.0 & 0xFFFF) as u32;
+            if ev == WM_LBUTTONUP {
+                toggle_notch_expanded(hwnd, false);
+            } else if ev == WM_RBUTTONUP {
+                if let Some(st) = state_slot().lock().as_ref() {
+                    st.shared.open_companion.store(true, Ordering::SeqCst);
+                }
             }
             LRESULT(0)
         }

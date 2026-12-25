@@ -5,4 +5,7 @@ pub mod sandbox;
 
 pub use executor::{ExecutedAction, ToolExecutor};
 pub use harness::{AgentHarness, AgentRunOutcome, LiveStatus};
-pub use sandbox::{SandboxHandle, TestCaseResult, TestMode, run_sandbox_deterministic_tests, run_test_case};
+pub use sandbox::{
+    run_sandbox_deterministic_tests, run_sandbox_window_process, run_test_case, SandboxHandle,
+    TestCaseResult, TestMode,
+};

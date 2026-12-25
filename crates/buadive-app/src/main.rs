@@ -3,7 +3,8 @@ mod notch;
 
 use anyhow::Result;
 use buadive_agent::{
-    run_sandbox_deterministic_tests, run_test_case, AgentHarness, TestMode, ToolExecutor,
+    run_sandbox_deterministic_tests, run_sandbox_window_process, run_test_case, AgentHarness,
+    TestMode, ToolExecutor,
 };
 use buadive_core::{
     AppConfig, ProviderKind, ReasoningEffort, SteerEvent, SteeringHub, TraceStore,
@@ -72,6 +73,11 @@ enum Commands {
         #[arg(long)]
         model: Option<String>,
     },
+    /// Internal: run the out-of-process Win32 accessible sandbox target window
+    SandboxWindow {
+        #[arg(long)]
+        state_file: String,
+    },
 }
 
 fn main() -> Result<()> {
@@ -119,6 +125,7 @@ fn main() -> Result<()> {
         Commands::Providers { discover } => rt.block_on(run_providers_probe(discover)),
         Commands::TestStt => run_test_stt(),
         Commands::TestSuite { mode, model } => rt.block_on(run_test_suite(mode, model)),
+        Commands::SandboxWindow { state_file } => run_sandbox_window_process(Path::new(&state_file)),
     }
 }
 
