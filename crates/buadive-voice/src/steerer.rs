@@ -1,0 +1,178 @@
+/// Incremental ~3-word mid-flight steerer shared by BOTH local streaming voice and live notch text input.
+///
+/// Example:
+/// - User speaks `"open youtube and"` (3 words) -> immediately fires `SteerDecision::StartOrSteer`
+///   so the agent starts opening YouTube while the user is still talking!
+/// - User continues `"... go to mrbeast"` (6 words) -> fires `SteerDecision::StartOrSteer`
+///   with `delta = "go to mrbeast"`, `full = "open youtube and go to mrbeast"`.
+/// - On VAD silence / Enter -> fires `SteerDecision::Finalize` with the complete utterance.
+#[derive(Debug, Clone)]
+pub struct IncrementalWordSteerer {
+    stride: usize,
+    last_steered_words: Vec<String>,
+    has_started: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SteerDecision {
+    None,
+    /// Fired every `stride` (~3) new words while speaking/typing
+    EmitPartial {
+        full: String,
+        delta: String,
+        word_count: usize,
+        is_initial: bool,
+    },
+    /// Fired on VAD silence or Enter
+    Finalize {
+        full: String,
+        delta: Option<String>,
+        word_count: usize,
+        is_initial: bool,
+    },
+}
+
+impl IncrementalWordSteerer {
+    pub fn new(stride: usize) -> Self {
+        Self {
+            stride: stride.max(1),
+            last_steered_words: Vec::new(),
+            has_started: false,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.last_steered_words.clear();
+        self.has_started = false;
+    }
+
+    pub fn has_started(&self) -> bool {
+        self.has_started
+    }
+
+    /// Feed a live streaming partial transcript or live text-box buffer (with `trailing_space` true when
+    /// a word boundary was just completed, or `is_voice = true` for STT output).
+    pub fn on_partial(&mut self, raw_text: &str, require_word_boundary: bool) -> SteerDecision {
+        let trimmed = raw_text.trim();
+        if trimmed.is_empty() {
+            return SteerDecision::None;
+        }
+        let all_words: Vec<String> = trimmed.split_whitespace().map(|s| s.to_string()).collect();
+
+        // For live typing, exclude the currently-being-typed last token unless followed by whitespace
+        let complete_words: &[String] = if require_word_boundary && !raw_text.ends_with(char::is_whitespace) {
+            if all_words.len() <= 1 {
+                return SteerDecision::None;
+            }
+            &all_words[..all_words.len() - 1]
+        } else {
+            &all_words
+        };
+
+        let prev_len = self.last_steered_words.len();
+        if complete_words.len() < prev_len + self.stride {
+            return SteerDecision::None;
+        }
+
+        let delta_words = &complete_words[prev_len..];
+        let delta = delta_words.join(" ");
+        let full = complete_words.join(" ");
+        let is_initial = !self.has_started;
+
+        self.last_steered_words = complete_words.to_vec();
+        self.has_started = true;
+
+        SteerDecision::EmitPartial {
+            full,
+            delta,
+            word_count: complete_words.len(),
+            is_initial,
+        }
+    }
+
+    /// Finalize the utterance on VAD end-of-speech or Enter press.
+    pub fn on_final(&mut self, raw_text: &str) -> SteerDecision {
+        let trimmed = raw_text.trim();
+        if trimmed.is_empty() {
+            self.reset();
+            return SteerDecision::None;
+        }
+        let words: Vec<String> = trimmed.split_whitespace().map(|s| s.to_string()).collect();
+        let prev_len = self.last_steered_words.len();
+        let delta = if words.len() > prev_len {
+            Some(words[prev_len..].join(" "))
+        } else if words != self.last_steered_words {
+            Some(words.join(" "))
+        } else {
+            None
+        };
+        let is_initial = !self.has_started;
+        let full = words.join(" ");
+        let word_count = words.len();
+        self.reset();
+
+        SteerDecision::Finalize {
+            full,
+            delta,
+            word_count,
+            is_initial,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn steers_every_three_words_like_open_youtube_and_go_to_mrbeast() {
+        let mut s = IncrementalWordSteerer::new(3);
+        assert_eq!(s.on_partial("open", false), SteerDecision::None);
+        assert_eq!(s.on_partial("open youtube", false), SteerDecision::None);
+
+        let d1 = s.on_partial("open youtube and", false);
+        assert_eq!(
+            d1,
+            SteerDecision::EmitPartial {
+                full: "open youtube and".into(),
+                delta: "open youtube and".into(),
+                word_count: 3,
+                is_initial: true,
+            }
+        );
+
+        assert_eq!(s.on_partial("open youtube and go", false), SteerDecision::None);
+        assert_eq!(s.on_partial("open youtube and go to", false), SteerDecision::None);
+
+        let d2 = s.on_partial("open youtube and go to mrbeast", false);
+        assert_eq!(
+            d2,
+            SteerDecision::EmitPartial {
+                full: "open youtube and go to mrbeast".into(),
+                delta: "go to mrbeast".into(),
+                word_count: 6,
+                is_initial: false,
+            }
+        );
+
+        let fin = s.on_final("open youtube and go to mrbeast videos");
+        assert_eq!(
+            fin,
+            SteerDecision::Finalize {
+                full: "open youtube and go to mrbeast videos".into(),
+                delta: Some("videos".into()),
+                word_count: 7,
+                is_initial: false,
+            }
+        );
+    }
+
+    #[test]
+    fn typing_mode_waits_for_word_boundary() {
+        let mut s = IncrementalWordSteerer::new(3);
+        // "open youtube an" has only 2 complete words until space is pressed
+        assert_eq!(s.on_partial("open youtube an", true), SteerDecision::None);
+        let d = s.on_partial("open youtube and ", true);
+        assert!(matches!(d, SteerDecision::EmitPartial { word_count: 3, .. }));
+    }
+}

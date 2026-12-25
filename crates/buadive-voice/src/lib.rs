@@ -1,1 +1,9 @@
-//! Local streaming STT (transcribe.dll / Nemotron 3.5 GGUF), WASAPI capture, VAD, and 3-word incremental steering.
+pub mod capture;
+pub mod ffi;
+pub mod steerer;
+pub mod vad;
+
+pub use capture::{VoiceEngine, VoiceUiState};
+pub use ffi::TranscribeEngine;
+pub use steerer::{IncrementalWordSteerer, SteerDecision};
+pub use vad::SimpleVad;
