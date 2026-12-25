@@ -1,1 +1,12 @@
-//! Skydive-style animated Win32 cursor overlay, native input executor, app/file launcher, and 480p/720p screenshots.
+pub mod apps;
+pub mod input;
+pub mod overlay;
+pub mod screenshot;
+
+pub use apps::{AppCatalog, FileEntry, InstalledApp};
+pub use input::{
+    focus_window_by_hwnd, manage_window_hwnd, mouse_click, mouse_drag, mouse_move, mouse_scroll,
+    send_hotkey, type_unicode_text, WindowAction,
+};
+pub use overlay::{CursorAnimator, CursorState};
+pub use screenshot::{capture_screenshot, ScreenResolution, ScreenshotResult, ScreenshotScope};
