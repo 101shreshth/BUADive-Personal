@@ -8,20 +8,21 @@ use std::sync::OnceLock;
 
 static ORT_ENV: OnceLock<std::result::Result<Environment, String>> = OnceLock::new();
 
-fn find_onnxruntime_dll() -> Option<PathBuf> {
+fn find_onnxruntime_dll(model: &Path) -> Option<PathBuf> {
     let local_app_data = std::env::var("LOCALAPPDATA")
         .unwrap_or_else(|_| r"C:\Users\alish\AppData\Local".to_string());
     let candidates = [
+        model.with_file_name("onnxruntime.dll"),
         PathBuf::from(r"C:\AppsNew\LocalJarvis\.venv\Lib\site-packages\onnxruntime\capi\onnxruntime.dll"),
         PathBuf::from(format!(r"{local_app_data}\Handy\onnxruntime.dll")),
     ];
     candidates.into_iter().find(|p| p.is_file())
 }
 
-fn ensure_ort_env() -> Result<Environment> {
+fn ensure_ort_env(model: &Path) -> Result<Environment> {
     let res = ORT_ENV.get_or_init(|| {
-        let Some(dll) = find_onnxruntime_dll() else {
-            return Err("onnxruntime.dll not found in LocalJarvis or Handy".to_string());
+        let Some(dll) = find_onnxruntime_dll(model) else {
+            return Err("ONNX Runtime is missing. Install the voice pack in Settings.".to_string());
         };
         let env = ort::init_from(&dll)
             .map_err(|e| format!("ort::init_from({}): {e}", dll.display()))?
@@ -55,7 +56,7 @@ impl SileroVad {
         if !model_path.is_file() {
             return Err(anyhow!("silero_vad.onnx not found at {}", model_path.display()));
         }
-        let env = ensure_ort_env()?;
+        let env = ensure_ort_env(model_path)?;
         let session = Session::builder(&env)
             .map_err(|e| anyhow!("Session::builder: {e}"))?
             .with_intra_threads(2)
