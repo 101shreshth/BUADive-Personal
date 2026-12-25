@@ -43,11 +43,6 @@ static ICON_MIC: Icon = Icon {
     view: 16.0,
     body: r#"<rect x="6" y="2.2" width="4" height="6.8" rx="2" stroke="currentColor" stroke-width="1.3" fill="none"/><path d="M3.8 7.6A4.2 4.2 0 0 0 12.2 7.6M8 11.8V14M5.8 14H10.2" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" fill="none"/>"#,
 };
-static ICON_SPARK: Icon = Icon {
-    name: "buadive-spark",
-    view: 16.0,
-    body: r#"<path d="M8 1.8L9.6 6.4L14.2 8L9.6 9.6L8 14.2L6.4 9.6L1.8 8L6.4 6.4L8 1.8Z" fill="currentColor"/>"#,
-};
 static ICON_COPY: Icon = Icon {
     name: "buadive-copy",
     view: 16.0,
@@ -844,30 +839,10 @@ fn build_timeline_pane(s: &CompanionState, k: &Kit) -> El {
         .or_else(|| s.runs.last());
 
     let Some(run) = selected else {
-        return col()
-            .grow(1.0)
-            .w_full()
-            .center()
-            .gap(10.0)
-            .child(
-                row()
-                    .size(44.0, 44.0)
-                    .radius(12.0)
-                    .center()
-                    .fill(bg_surface())
-                    .border(1.0, border_subtle())
-                    .child(icon(&ICON_SPARK, 20.0).color(text_primary())),
-            )
-            .child(
-                text("Ready for your command")
-                    .font(TextStyle::new(16.0, 600.0).lh(20.0))
-                    .color(text_primary()),
-            )
-            .child(
-                text("Type in the bar above or press Alt+Shift+Space to speak — BUADive steers live every 3 words.")
-                    .font(TextStyle::new(12.5, 400.0).lh(18.0))
-                    .color(text_muted()),
-            );
+        return col().grow(1.).w_full().center().gap(12.)
+            .child(crate::art::light(460., 1.))
+            .child(text("What can I do for you?").font(TextStyle::new(25., 560.)).color(text_primary()))
+            .child(field_label(&format!("Type below or press {} to speak.", s.cfg_snapshot.hotkeys.toggle_notch)));
     };
 
     let run_id = run.run_id.clone();

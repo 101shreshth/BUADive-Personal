@@ -1,3 +1,4 @@
+mod art;
 mod install;
 mod companion;
 mod notch;
