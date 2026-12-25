@@ -17,7 +17,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
-    MOD_SHIFT, VK_SPACE,
+    MOD_SHIFT, VK_SPACE, GetAsyncKeyState, VK_ESCAPE,
 };
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
@@ -321,7 +321,11 @@ fn tick_notch_animation(hwnd: HWND) {
         let dt = st.last_tick.elapsed().as_secs_f32().min(0.05);
         st.last_tick = Instant::now();
         let voice = st.shared.voice.ui_state();
-        st.expanded = st.shared.voice.is_listening() || st.shared.harness.status().running;
+        let running = st.shared.harness.status().running;
+        if running && unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) } < 0 {
+            st.shared.hub.request_cancel();
+        }
+        st.expanded = st.shared.voice.is_listening() || running;
         let target = if st.expanded { 1.0 } else { 0.0 };
         // Analytic critically damped spring. A reversal preserves velocity.
         let diff = st.anim_progress - target;
