@@ -80,6 +80,7 @@ impl ToolExecutor {
                     | "open_path"
                     | "window_control"
                     | "focus_window"
+                    | "wait"
             ) {
             capture_cv_frame((window != 0).then_some(window)).ok()
         } else {
@@ -534,12 +535,12 @@ impl ToolExecutor {
                     .get("ms")
                     .and_then(|v| v.as_u64())
                     .or_else(|| args.get("seconds").and_then(|v| v.as_u64()).map(|s| s * 1000))
-                    .unwrap_or(250)
-                    .clamp(16, 1500);
-                summary = "Checking for changes".into();
+                    .unwrap_or(500)
+                    .clamp(16, 4000);
+                summary = "Waiting for state settle".into();
                 need_dom_refresh = true;
                 settle_ms = ms.min(60);
-                output = format!("Checked UI readiness (budget {ms}ms)");
+                output = format!("Waited for visual settle (budget {ms}ms)");
                 refresh_budget = ms;
             }
 
@@ -661,9 +662,10 @@ impl ToolExecutor {
             // paints and stabilizes instead of sleeping fixed multi-second delays!
             let cv_report = if let Some(base) = cv_baseline {
                 let (onset_ms, settle_cap_ms, poll_ms) = match tool {
-                    "open_url" | "open_app" | "open_path" => (950, 550, 32),
-                    "window_control" | "focus_window" => (260, 220, 28),
-                    _ => (180, 380, 28),
+                    "open_url" | "open_app" | "open_path" => (850, 480, 30),
+                    "window_control" | "focus_window" => (220, 180, 24),
+                    "wait" => (refresh_budget.clamp(250, 1200), refresh_budget, 40),
+                    _ => (110, 240, 24),
                 };
                 tokio::task::spawn_blocking(move || {
                     wait_for_visual_transition(&base, onset_ms, settle_cap_ms, poll_ms)
@@ -682,7 +684,7 @@ impl ToolExecutor {
             }
             let mut fresh = self.uia.snapshot_foreground(90).await.ok();
             // Browser navigation and sorting can briefly expose the old results.
-            // Recheck locally only when needed (CV already settled normal clicks!).
+            // Recheck locally only when needed (CV already settled normal clicks & waits!).
             let opened_url = if tool == "open_url" {
                 args.get("url").and_then(|v| v.as_str()).unwrap_or("")
             } else {
@@ -700,15 +702,23 @@ impl ToolExecutor {
                 None
             };
             let cv_already_settled = cv_report.as_ref().is_some_and(|r| r.changed && r.settled);
+            let is_yt_sort_tab = matches!(tool, "click" | "select")
+                && last_snap.is_some_and(|prev| {
+                    is_channel(prev)
+                        && prev.find_node(args["id"].as_str(), args["name"].as_str()).is_some_and(|n| {
+                            n.role == "tab" && matches!(n.name.as_str(), "Oldest" | "Latest" | "Popular")
+                        })
+                });
             let budget = match tool {
                 "open_url" if is_new_google_doc => 2800,
                 "open_url" if is_youtube_results => 2200,
                 "open_app" => 3200,
                 "open_url" | "open_path" if cv_already_settled => 350,
-                "open_url" | "open_path" => 1200,
-                "click" | "select" if cv_already_settled => 0,
-                "click" | "select" => 400,
-                _ => refresh_budget,
+                "open_url" | "open_path" => 1100,
+                "click" | "select" if is_yt_sort_tab => 700,
+                "wait" if cv_already_settled => 0,
+                "wait" => refresh_budget.min(600),
+                _ => 0,
             };
             let mut tried_restore_existing = false;
             while started.elapsed() < Duration::from_millis(budget) {
