@@ -2,7 +2,7 @@
 $ErrorActionPreference = 'Stop'
 Push-Location (Split-Path -Parent $PSScriptRoot)
 try {
-    cargo rustc --locked --release -p buadive-app --bin buadive -j 2 -- -C target-feature=+crt-static -C lto=off -C codegen-units=8
+    cargo rustc --locked --release -p buadive-app --bin buadive -j 2 -- -C target-feature=+crt-static
     if ($LASTEXITCODE -ne 0) { throw 'Release build failed' }
     $app = Join-Path $PWD 'target\release\buadive.exe'
     $setup = Join-Path $PWD 'target\release\BUA-Dive-Setup.exe'
