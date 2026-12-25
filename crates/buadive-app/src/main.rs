@@ -69,10 +69,12 @@ enum Commands {
         #[arg(long)]
         discover: bool,
     },
-    /// Verify local Nemotron 3.5 streaming STT (`transcribe.dll` + GGUF, optional --wav real speech test)
+    /// Verify local streaming STT (`transcribe.dll` + Moonshine Medium / Nemotron GGUF, optional --wav real speech test)
     TestStt {
         #[arg(long)]
         wav: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
     },
     /// Probe the default Windows WASAPI microphone + 16 kHz resampler + VAD levels
     TestMic {
@@ -159,7 +161,7 @@ fn main() -> Result<()> {
         )),
         Commands::UiaDump { max_nodes } => rt.block_on(run_uia_dump(max_nodes)),
         Commands::Providers { discover } => rt.block_on(run_providers_probe(discover)),
-        Commands::TestStt { wav } => run_test_stt(wav),
+        Commands::TestStt { wav, model } => run_test_stt(wav, model),
         Commands::TestMic { ms } => {
             println!("{}", buadive_voice::probe_microphone(ms)?);
             Ok(())
@@ -433,8 +435,11 @@ async fn run_providers_probe(discover: bool) -> Result<()> {
     Ok(())
 }
 
-fn run_test_stt(wav_path: Option<String>) -> Result<()> {
-    let cfg = AppConfig::load();
+fn run_test_stt(wav_path: Option<String>, model_override: Option<String>) -> Result<()> {
+    let mut cfg = AppConfig::load();
+    if let Some(m) = model_override {
+        cfg.voice.stt_model_path = m;
+    }
     println!("Loading transcribe.dll: {}", cfg.voice.transcribe_dll_path);
     println!("Loading STT model:      {}", cfg.voice.stt_model_path);
     let started = std::time::Instant::now();
@@ -445,7 +450,8 @@ fn run_test_stt(wav_path: Option<String>) -> Result<()> {
         cfg.voice.use_vulkan,
     )?;
     println!(
-        "Loaded transcribe.cpp {} in {}ms! ABI verified OK.",
+        "Loaded {} (transcribe.cpp {}) in {}ms! ABI verified OK.",
+        eng.model_label(),
         eng.version(),
         started.elapsed().as_millis()
     );
@@ -486,7 +492,7 @@ fn run_test_stt(wav_path: Option<String>) -> Result<()> {
                         lead.extend_from_slice(&f);
                     }
                     if !lead.is_empty() {
-                        let _ = eng.feed(&lead);
+                        let _ = eng.feed_voiced(&lead, true);
                     }
                 } else {
                     if pre_speech.len() >= 12 {
@@ -496,7 +502,7 @@ fn run_test_stt(wav_path: Option<String>) -> Result<()> {
                     continue;
                 }
             }
-            let text = eng.feed(chunk)?;
+            let text = eng.feed_voiced(chunk, voiced)?;
             if !text.is_empty() && text != last {
                 let audio_ms = (idx + 1) * 32;
                 println!("  [@{:>4}ms audio] partial: \"{}\"", audio_ms, text);

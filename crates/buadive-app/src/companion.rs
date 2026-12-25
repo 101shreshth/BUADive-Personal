@@ -275,7 +275,7 @@ impl CompanionState {
                 running: false,
                 step: 2,
                 goal: "open youtube and go to mrbeast".into(),
-                status_text: "Ready · Nemotron 3.5 Streaming · Alt+Shift+Space".into(),
+                status_text: "Ready · Moonshine Medium Streaming · Alt+Shift+Space".into(),
                 last_run_id: None,
                 thinking_text: "Open MrBeast channel videos directly via fast-path URL.".into(),
                 tool_text: "Opening youtube.com/@MrBeast (485ms)".into(),
@@ -287,7 +287,7 @@ impl CompanionState {
                 ready: true,
                 listening: true,
                 mic_name: "Microphone (Brio 105)".into(),
-                backend_label: "Nemotron 3.5 Streaming (0.6.0)".into(),
+                backend_label: "Moonshine Medium Streaming (0.6.0)".into(),
                 partial_transcript: String::new(),
                 last_heard: "open youtube and go to mrbeast".into(),
                 rms_level: 0.012,
@@ -1237,7 +1237,7 @@ fn provider_button(s: &CompanionState, p: &ProviderStatus, k: &Kit, prefix: &str
 fn voice_setup(s: &CompanionState, k: &Kit) -> El {
     let mut panel = col().w_full().gap(12.).items_center();
     if s.voice_ui.ready {
-        return panel.child(field_label("Nemotron 3.5 is ready on this computer."));
+        return panel.child(field_label(&format!("{} is ready on this computer.", s.voice_ui.backend_label)));
     }
     if let Some(p) = s.installing {
         return panel.child(field_label(&format!("Installing voice  ·  {p}%")))
@@ -1251,10 +1251,10 @@ fn voice_setup(s: &CompanionState, k: &Kit) -> El {
     if let Some(error) = &s.setup_error {
         panel = panel.child(text(error.clone()).w(440.).wrap().color(text_muted()));
     }
-    panel.child(Button::new(if s.setup_error.is_some() { "Retry download" } else { "Install voice  ·  597 MB" })
+    panel.child(Button::new(if s.setup_error.is_some() { "Retry download" } else { "Install voice  ·  333 MB" })
         .variant(ButtonVariant::Contrast).control_size(ControlSize::Large)
         .on_press(|s: &mut CompanionState| s.install_voice()).build(k).key("install-voice"))
-        .child(field_label("Nemotron 3.5, Silero and Windows speech libraries"))
+        .child(field_label("Moonshine Medium Streaming, Silero VAD and Windows speech libraries"))
 }
 
 fn build_models_pane(s: &CompanionState, k: &Kit) -> El {

@@ -75,7 +75,7 @@ fn select_input_device(preferred: Option<&str>) -> Result<cpal::Device> {
 }
 
 /// Manages true always-listening local WASAPI microphone capture, anti-aliased 16 kHz resampling,
-/// Nemotron 3.5 streaming STT (`transcribe.dll`), pre-speech buffered VAD,
+/// Moonshine Medium / local streaming STT (`transcribe.dll`), pre-speech buffered VAD,
 /// and live ~3-word mid-flight steering into `SteeringHub`.
 #[derive(Clone)]
 pub struct VoiceEngine {
@@ -179,7 +179,7 @@ fn run_with_config(
             cfg.use_vulkan,
         ) {
             Ok(eng) => {
-                let label = format!("Nemotron 3.5 Streaming (transcribe.cpp {})", eng.version());
+                let label = format!("{} (transcribe.cpp {})", eng.model_label(), eng.version());
                 tracing::info!("Local STT ready: {}", label);
                 let mut st = ui.write();
                 st.ready = true;
@@ -209,7 +209,7 @@ fn run_with_config(
 
     let mut selected_device: Option<String> = cfg.input_device.clone();
 
-    // Auto-start true always-listening mode as soon as Nemotron 3.5 is ready!
+    // Auto-start true always-listening mode as soon as local STT is ready!
     if engine.is_some() && cfg.always_listening {
         listening_flag.store(true, Ordering::SeqCst);
     }
@@ -489,7 +489,7 @@ fn run_continuous_listening(
                         while let Some(f) = pre_speech.pop_front() {
                             lead.extend_from_slice(&f);
                         }
-                        let _ = stt.feed(&lead);
+                        let _ = stt.feed_voiced(&lead, true);
                     }
                 } else {
                     if pre_speech.len() >= 12 {
@@ -507,9 +507,9 @@ fn run_continuous_listening(
                 quiet_frames += 1;
             }
 
-            // Feed clean un-distorted 16kHz PCM directly to Nemotron (matching Handy's exact pipeline —
-            // Nemotron's log-mel frontend handles low-RMS microphones cleanly without pumping AGC!).
-            if let Ok(text) = stt.feed(&frame) {
+            // Feed clean un-distorted 16kHz PCM directly to local STT (Moonshine's CMVN frontend
+            // and Nemotron's log-mel frontend handle low-RMS mics cleanly without pumping AGC).
+            if let Ok(text) = stt.feed_voiced(&frame, voiced) {
                 let trimmed = text.trim();
                 if !trimmed.is_empty() && trimmed != last_partial {
                     last_partial = trimmed.to_string();

@@ -5,12 +5,12 @@ use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use tokio::io::AsyncWriteExt;
 
-const MODEL: &str = "nemotron-3.5-asr-streaming-0.6b-Q5_K_M.gguf";
+const MODEL: &str = "moonshine-streaming-medium-Q8_0.gguf";
 const FILES: [(&str, &str, u64, &str); 4] = [
     ("speech.whl", "https://files.pythonhosted.org/packages/c1/f5/ec28c26e2b922bf108620beff7526b222820f6ed9608ab3216de38f7cb8f/transcribe_cpp_native-0.6.0-py3-none-win_amd64.whl", 18283895, "962831b15077339d2b2fbf3a70d8ade163e67941577f5ffbee3797e5a7d20d4f"),
     ("runtime.whl", "https://files.pythonhosted.org/packages/a9/3e/27039badc39a1b01628b6b40b1ff1bf4a886e6dfb2f311c483606b7c86f7/onnxruntime-1.32.0-cp312-cp312-win_amd64.whl", 16698767, "efe7456952c243a05a53d5b8732953625144642c2f3989094277f6217f0c0c40"),
     ("silero_vad.onnx", "https://raw.githubusercontent.com/snakers4/silero-vad/v6.3/src/silero_vad/data/silero_vad.onnx", 2204103, "f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31"),
-    (MODEL, "https://huggingface.co/handy-computer/nemotron-3.5-asr-streaming-0.6b-gguf/resolve/53ce288f69326b415aeef030cfcb02a08a8096dd/nemotron-3.5-asr-streaming-0.6b-Q5_K_M.gguf", 559647200, "86429e8c4f7fdcf9b3312269ad1ca6669478ba7805331c4aea7a2e33e9910d65"),
+    (MODEL, "https://huggingface.co/handy-computer/moonshine-streaming-medium-gguf/resolve/56302cde2ae162d1357a833d91775bcd06e91e1b/moonshine-streaming-medium-Q8_0.gguf", 295793568, "f7c9564249b508f6012927ec4f9e536087da53a7047f858ca9975bea5f75299e"),
 ];
 
 pub fn folder() -> Result<PathBuf> {
@@ -82,7 +82,7 @@ pub async fn download(dir: &Path, mut progress: impl FnMut(u8)) -> Result<()> {
 }
 
 #[tokio::test]
-#[ignore = "Downloads the pinned Windows voice pack (597 MB)"]
+#[ignore = "Downloads the pinned Windows voice pack (333 MB)"]
 async fn verify_voice_pack() -> Result<()> {
     let path = std::env::temp_dir().join(format!("buadive-voice-test-{}", std::process::id()));
     std::fs::create_dir(&path)?;

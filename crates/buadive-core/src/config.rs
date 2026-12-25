@@ -205,10 +205,12 @@ impl Default for VoiceConfig {
         let local_app_data = std::env::var("LOCALAPPDATA")
             .unwrap_or_else(|_| r"C:\Users\alish\AppData\Local".to_string());
         let pack = PathBuf::from(&local_app_data).join(r"BUADive-Computer\voice-0.6");
-        let model = pack.join("nemotron-3.5-asr-streaming-0.6b-Q5_K_M.gguf");
+        let moonshine_pack = pack.join("moonshine-streaming-medium-Q8_0.gguf");
+        let legacy_model = pack.join("nemotron-3.5-asr-streaming-0.6b-Q5_K_M.gguf");
         let vad = pack.join("silero_vad.onnx");
         let dll = pack.join("transcribe.dll");
-        let installed = dll.is_file() && model.is_file() && vad.is_file() && pack.join("onnxruntime.dll").is_file();
+        let pack_runtime = dll.is_file() && vad.is_file() && pack.join("onnxruntime.dll").is_file();
+        let installed = pack_runtime && (moonshine_pack.is_file() || legacy_model.is_file());
         let candidates = [
             r"C:\AppsNew\LocalJarvis\.venv\Lib\site-packages\transcribe_cpp_native\_native\transcribe.dll".to_string(),
             r"C:\AppsNew\LocalJarvis\.runtime\verify\Lib\site-packages\transcribe_cpp_native\_native\transcribe.dll".to_string(),
@@ -219,10 +221,12 @@ impl Default for VoiceConfig {
             .find(|p| std::path::Path::new(p).is_file())
             .cloned()
             .unwrap_or_else(|| candidates[2].clone());
-        let stt_model_path = if let Some(q8) = find_handy_q8_nemotron() {
+        let stt_model_path = if let Some(ms) = find_moonshine_medium() {
+            ms
+        } else if let Some(q8) = find_handy_q8_nemotron() {
             q8
-        } else if installed {
-            model.to_string_lossy().into_owned()
+        } else if installed && legacy_model.is_file() {
+            legacy_model.to_string_lossy().into_owned()
         } else {
             r"C:\AppsNew\LocalJarvis\models\nemotron-3.5-asr-streaming-0.6b-Q5_K_M.gguf".to_string()
         };
@@ -230,15 +234,42 @@ impl Default for VoiceConfig {
             enabled: true,
             always_listening: false,
             input_device: None,
-            transcribe_dll_path: if installed { dll.to_string_lossy().into_owned() } else { transcribe_dll_path },
+            transcribe_dll_path: if pack_runtime { dll.to_string_lossy().into_owned() } else { transcribe_dll_path },
             stt_model_path,
-            vad_model_path: if installed { vad.to_string_lossy().into_owned() } else { r"C:\AppsNew\LocalJarvis\models\silero_vad.onnx".to_string() },
+            vad_model_path: if pack_runtime { vad.to_string_lossy().into_owned() } else { r"C:\AppsNew\LocalJarvis\models\silero_vad.onnx".to_string() },
             steer_word_stride: 3,
             vad_silence_ms: 780,
             n_threads: 4,
             use_vulkan: false,
         }
     }
+}
+
+fn find_moonshine_medium() -> Option<String> {
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        let base = PathBuf::from(local).join("BUADive-Computer");
+        for rel in [
+            r"models\moonshine-streaming-medium-Q8_0.gguf",
+            r"voice-0.6\moonshine-streaming-medium-Q8_0.gguf",
+            r"models\moonshine-streaming-medium-F16.gguf",
+        ] {
+            let p = base.join(rel);
+            if p.is_file() {
+                return Some(p.to_string_lossy().into_owned());
+            }
+        }
+    }
+    let profile = std::env::var("USERPROFILE").ok()?;
+    let snapshots = PathBuf::from(profile)
+        .join(r".cache\huggingface\hub\models--handy-computer--moonshine-streaming-medium-gguf\snapshots");
+    let entries = std::fs::read_dir(snapshots).ok()?;
+    for entry in entries.flatten() {
+        let candidate = entry.path().join("moonshine-streaming-medium-Q8_0.gguf");
+        if candidate.is_file() {
+            return Some(candidate.to_string_lossy().into_owned());
+        }
+    }
+    None
 }
 
 fn find_handy_q8_nemotron() -> Option<String> {
@@ -315,15 +346,15 @@ impl AppConfig {
                 if cfg.voice.vad_silence_ms <= 512 {
                     cfg.voice.vad_silence_ms = 780;
                 }
-                // Auto-upgrade legacy Q5_K_M Nemotron to Handy's higher-precision Q8_0 GGUF when present on disk
-                if cfg
-                    .voice
-                    .stt_model_path
-                    .to_ascii_lowercase()
-                    .ends_with("nemotron-3.5-asr-streaming-0.6b-q5_k_m.gguf")
-                {
-                    if let Some(q8) = find_handy_q8_nemotron() {
-                        cfg.voice.stt_model_path = q8;
+                // Auto-upgrade legacy Nemotron GGUF paths to Moonshine Streaming Medium (higher accuracy, 2x lighter & faster)
+                let model_lower = cfg.voice.stt_model_path.to_ascii_lowercase();
+                if model_lower.contains("nemotron-3.5-asr-streaming") {
+                    if let Some(ms) = find_moonshine_medium() {
+                        cfg.voice.stt_model_path = ms;
+                    } else if model_lower.ends_with("q5_k_m.gguf") {
+                        if let Some(q8) = find_handy_q8_nemotron() {
+                            cfg.voice.stt_model_path = q8;
+                        }
                     }
                 }
                 return cfg;
