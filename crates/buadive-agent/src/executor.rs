@@ -1,10 +1,13 @@
 use anyhow::{anyhow, Result};
 use buadive_core::{AppConfig, MemoryStore};
 use buadive_cursor::{
-    capture_cv_frame, capture_screenshot, focus_window_by_hwnd, foreground_window_rect,
-    hover_point, manage_window_hwnd, mouse_click, mouse_drag, mouse_scroll, send_hotkey,
-    type_unicode_text, wait_for_visual_transition, AppCatalog, BatchCursorScope, CursorAnimator,
-    ScreenResolution, ScreenshotResult, ScreenshotScope, WindowAction,
+    capture_cv_frame, capture_screenshot, capture_snippet, clear_screen_annotations,
+    clipboard_read, clipboard_write_text, focus_window_by_hwnd, foreground_window_rect,
+    generate_arc_points, generate_ellipse_points, generate_star_points, hover_point,
+    manage_window_hwnd, mouse_click, mouse_drag, mouse_draw_strokes, mouse_scroll, send_hotkey,
+    show_screen_annotations, type_unicode_text, wait_for_visual_transition, AnnotationItem,
+    AppCatalog, BatchCursorScope, ClipboardContent, CursorAnimator, ScreenResolution,
+    ScreenshotResult, ScreenshotScope, WindowAction,
 };
 use buadive_providers::ChatImage;
 use buadive_uia::{UiNode, UiSnapshot, UiaEngine};
@@ -530,6 +533,135 @@ impl ToolExecutor {
                 settle_ms = 24;
             }
 
+            "draw_strokes" => {
+                let smooth = args.get("smooth").and_then(|v| v.as_bool()).unwrap_or(true);
+                let strokes = parse_draw_strokes_args(args)?;
+                summary = format!("Drawing {} stroke(s)", strokes.len());
+                if let Some(ref c) = self.cursor {
+                    c.set_label(&summary);
+                }
+                let drawn = mouse_draw_strokes(window, &strokes, smooth)?;
+                output = format!("Drew {} smooth stroke(s) on canvas.", drawn);
+                need_dom_refresh = true;
+                settle_ms = 24;
+            }
+
+            "clipboard_read" => {
+                let max_chars = args
+                    .get("max_chars")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(4000) as usize;
+                summary = "Reading clipboard".into();
+                output = match clipboard_read(max_chars)? {
+                    ClipboardContent::Text(t) => {
+                        format!("Clipboard text ({} chars):\n{}", t.chars().count(), t)
+                    }
+                    ClipboardContent::Image { width, height } => {
+                        format!("Clipboard contains an image ({width}x{height} px).")
+                    }
+                    ClipboardContent::Empty => "Clipboard is empty.".into(),
+                };
+            }
+
+            "clipboard_write" => {
+                let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                let paste = args.get("paste").and_then(|v| v.as_bool()).unwrap_or(false);
+                summary = if paste {
+                    format!("Pasting {} chars", text.chars().count())
+                } else {
+                    format!("Copied {} chars", text.chars().count())
+                };
+                clipboard_write_text(text)?;
+                if paste {
+                    if window != 0 {
+                        let _ = focus_window_by_hwnd(window);
+                    }
+                    send_hotkey("ctrl+v")?;
+                    need_dom_refresh = true;
+                    settle_ms = 24;
+                    output = format!("Copied {} chars to clipboard and pressed Ctrl+V.", text.chars().count());
+                } else {
+                    output = format!("Copied {} chars to Windows clipboard.", text.chars().count());
+                }
+            }
+
+            "snippet" => {
+                let res_str = args
+                    .get("resolution")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("360p");
+                let resolution = ScreenResolution::from_str_loose(res_str);
+                let copy_to_clipboard = args
+                    .get("copy_to_clipboard")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let save_path = args.get("save_path").and_then(|v| v.as_str());
+                let scope = parse_region_scope(args, last_snap).unwrap_or(ScreenshotScope::Window);
+                let res = capture_snippet(resolution, scope, copy_to_clipboard, save_path)?;
+                let shot = res.screenshot;
+                summary = format!(
+                    "Snippet {}x{}{}",
+                    shot.orig_width,
+                    shot.orig_height,
+                    if res.copied_to_clipboard { " (copied)" } else { "" }
+                );
+                let mut extra = Vec::new();
+                if res.copied_to_clipboard {
+                    extra.push("Copied crisp PNG image to Windows clipboard (ready for Ctrl+V).".to_string());
+                }
+                if let Some(p) = res.saved_path {
+                    extra.push(format!("Saved PNG to {p}."));
+                }
+                output = format!(
+                    "Snippet captured ({}, {}x{}, {} bytes). Screen origin=({},{}), region={}x{}. To click a visual pixel (ix,iy) in this snippet: x = {} + ix*{}/{}, y = {} + iy*{}/{}. {}",
+                    shot.resolution,
+                    shot.img_width,
+                    shot.img_height,
+                    shot.size_bytes,
+                    shot.orig_left,
+                    shot.orig_top,
+                    shot.orig_width,
+                    shot.orig_height,
+                    shot.orig_left,
+                    shot.orig_width,
+                    shot.img_width.max(1),
+                    shot.orig_top,
+                    shot.orig_height,
+                    shot.img_height.max(1),
+                    extra.join(" ")
+                );
+                attached_image = Some(ChatImage {
+                    mime_type: shot.mime_type,
+                    base64_data: shot.base64_data,
+                });
+            }
+
+            "annotate_screen" | "highlight" => {
+                let duration_ms = args
+                    .get("duration_ms")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(9000);
+                let append = args.get("append").and_then(|v| v.as_bool()).unwrap_or(false);
+                let items = parse_annotation_args(args, last_snap)?;
+                let count = show_screen_annotations(items, duration_ms, append)?;
+                summary = format!("Highlighted {} item(s) on screen", count);
+                output = if duration_ms == 0 {
+                    format!("Drew {} persistent click-through annotation(s) on screen.", count)
+                } else {
+                    format!(
+                        "Drew {} click-through annotation(s) on screen (auto-fades in {}s).",
+                        count,
+                        (duration_ms + 500) / 1000
+                    )
+                };
+            }
+
+            "clear_annotations" => {
+                clear_screen_annotations()?;
+                summary = "Cleared screen annotations".into();
+                output = "Cleared all on-screen highlights and drawings.".into();
+            }
+
             "wait" => {
                 let ms = args
                     .get("ms")
@@ -564,28 +696,46 @@ impl ToolExecutor {
                     .get("annotate")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
+                let copy_to_clipboard = args
+                    .get("copy_to_clipboard")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let save_path = args.get("save_path").and_then(|v| v.as_str());
                 let resolution = ScreenResolution::from_str_loose(res_str);
-                let scope = if scope_str.eq_ignore_ascii_case("screen") {
+                let scope = if let Some(reg) = parse_region_scope(args, last_snap) {
+                    reg
+                } else if scope_str.eq_ignore_ascii_case("screen") {
                     ScreenshotScope::Screen
                 } else {
                     ScreenshotScope::Window
                 };
 
-                let boxes: Vec<(i32, i32, i32, i32)> = if annotate {
-                    last_snap
-                        .map(|s| {
-                            s.nodes
-                                .iter()
-                                .filter(|n| n.is_interactive())
-                                .map(|n| (n.rect.left, n.rect.top, n.rect.right, n.rect.bottom))
-                                .collect()
-                        })
-                        .unwrap_or_default()
+                let (shot, extra_note) = if copy_to_clipboard || save_path.is_some() {
+                    let snip = capture_snippet(resolution, scope, copy_to_clipboard, save_path)?;
+                    let mut notes = Vec::new();
+                    if snip.copied_to_clipboard {
+                        notes.push("Copied image to Windows clipboard.".to_string());
+                    }
+                    if let Some(p) = snip.saved_path {
+                        notes.push(format!("Saved PNG to {p}."));
+                    }
+                    (snip.screenshot, notes.join(" "))
                 } else {
-                    Vec::new()
+                    let boxes: Vec<(i32, i32, i32, i32)> = if annotate {
+                        last_snap
+                            .map(|s| {
+                                s.nodes
+                                    .iter()
+                                    .filter(|n| n.is_interactive())
+                                    .map(|n| (n.rect.left, n.rect.top, n.rect.right, n.rect.bottom))
+                                    .collect()
+                            })
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    (capture_screenshot(resolution, scope, &boxes)?, String::new())
                 };
-
-                let shot: ScreenshotResult = capture_screenshot(resolution, scope, &boxes)?;
                 summary = format!(
                     "Captured {} {} ({}KB)",
                     shot.resolution,
@@ -593,7 +743,7 @@ impl ToolExecutor {
                     (shot.size_bytes + 512) / 1024
                 );
                 output = format!(
-                    "Screenshot captured ({}, {}x{}, {} bytes). Screen origin=({},{}), original size={}x{}. To click a visual pixel (ix,iy) in this image, convert to screen coords: x = {} + ix*{}/{}, y = {} + iy*{}/{}.",
+                    "Screenshot captured ({}, {}x{}, {} bytes). Screen origin=({},{}), original size={}x{}. To click a visual pixel (ix,iy) in this image, convert to screen coords: x = {} + ix*{}/{}, y = {} + iy*{}/{}.{}",
                     shot.resolution,
                     shot.img_width,
                     shot.img_height,
@@ -607,7 +757,8 @@ impl ToolExecutor {
                     shot.img_width.max(1),
                     shot.orig_top,
                     shot.orig_height,
-                    shot.img_height.max(1)
+                    shot.img_height.max(1),
+                    if extra_note.is_empty() { String::new() } else { format!(" {extra_note}") }
                 );
                 attached_image = Some(ChatImage {
                     mime_type: shot.mime_type,
@@ -888,6 +1039,302 @@ fn viewport_hover_point(snap: &UiSnapshot) -> Option<(i32, i32)> {
     }
 }
 
+fn parse_points_array(val: &Value) -> Vec<(i32, i32)> {
+    let Some(arr) = val.as_array() else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|pt| {
+            if let Some(pair) = pt.as_array() {
+                if pair.len() >= 2 {
+                    return Some((pair[0].as_i64()? as i32, pair[1].as_i64()? as i32));
+                }
+            }
+            Some((pt.get("x")?.as_i64()? as i32, pt.get("y")?.as_i64()? as i32))
+        })
+        .collect()
+}
+
+fn parse_draw_strokes_args(args: &Value) -> Result<Vec<Vec<(i32, i32)>>> {
+    let mut strokes: Vec<Vec<(i32, i32)>> = Vec::new();
+
+    if let Some(raw_strokes) = args.get("strokes").and_then(|v| v.as_array()) {
+        for s in raw_strokes {
+            let pts = if let Some(inner) = s.get("points") {
+                parse_points_array(inner)
+            } else {
+                parse_points_array(s)
+            };
+            if pts.len() >= 2 {
+                strokes.push(pts);
+            }
+        }
+    }
+
+    if let Some(pts_val) = args.get("points") {
+        let pts = parse_points_array(pts_val);
+        if pts.len() >= 2 {
+            strokes.push(pts);
+        }
+    }
+
+    if let Some(shapes) = args.get("shapes").and_then(|v| v.as_array()) {
+        for sh in shapes {
+            let kind = sh
+                .get("type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            match kind.as_str() {
+                "circle" | "oval" | "ellipse" => {
+                    let cx = sh.get("cx").or_else(|| sh.get("x")).and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                    let cy = sh.get("cy").or_else(|| sh.get("y")).and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                    let rx = sh.get("rx").or_else(|| sh.get("r")).or_else(|| sh.get("radius")).and_then(|v| v.as_i64()).unwrap_or(40) as i32;
+                    let ry = sh.get("ry").and_then(|v| v.as_i64()).map(|v| v as i32).unwrap_or(rx);
+                    let segs = sh.get("segments").and_then(|v| v.as_u64()).unwrap_or(32) as usize;
+                    strokes.push(generate_ellipse_points(cx, cy, rx.abs().max(4), ry.abs().max(4), segs));
+                }
+                "arc" => {
+                    let cx = sh.get("cx").or_else(|| sh.get("x")).and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                    let cy = sh.get("cy").or_else(|| sh.get("y")).and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                    let rx = sh.get("rx").or_else(|| sh.get("r")).or_else(|| sh.get("radius")).and_then(|v| v.as_i64()).unwrap_or(40) as i32;
+                    let ry = sh.get("ry").and_then(|v| v.as_i64()).map(|v| v as i32).unwrap_or(rx);
+                    let start_deg = sh.get("start_deg").and_then(|v| v.as_f64()).unwrap_or(180.0);
+                    let end_deg = sh.get("end_deg").and_then(|v| v.as_f64()).unwrap_or(360.0);
+                    let segs = sh.get("segments").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
+                    strokes.push(generate_arc_points(cx, cy, rx.abs().max(4), ry.abs().max(4), start_deg, end_deg, segs));
+                }
+                "rect" | "rectangle" | "box" => {
+                    let x = sh.get("x").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                    let y = sh.get("y").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                    let w = sh.get("width").or_else(|| sh.get("w")).and_then(|v| v.as_i64()).unwrap_or(100) as i32;
+                    let h = sh.get("height").or_else(|| sh.get("h")).and_then(|v| v.as_i64()).unwrap_or(80) as i32;
+                    strokes.push(vec![(x, y), (x + w, y), (x + w, y + h), (x, y + h), (x, y)]);
+                }
+                "polygon" | "poly" => {
+                    if let Some(p) = sh.get("points") {
+                        let mut pts = parse_points_array(p);
+                        if pts.len() >= 2 {
+                            if pts.first() != pts.last() {
+                                if let Some(first) = pts.first().copied() {
+                                    pts.push(first);
+                                }
+                            }
+                            strokes.push(pts);
+                        }
+                    }
+                }
+                "star" => {
+                    let cx = sh.get("cx").or_else(|| sh.get("x")).and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                    let cy = sh.get("cy").or_else(|| sh.get("y")).and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                    let ro = sh.get("r_outer").or_else(|| sh.get("r")).and_then(|v| v.as_i64()).unwrap_or(50) as i32;
+                    let ri = sh.get("r_inner").and_then(|v| v.as_i64()).map(|v| v as i32).unwrap_or(ro / 2);
+                    let tips = sh.get("tips").or_else(|| sh.get("points")).and_then(|v| v.as_u64()).unwrap_or(5) as usize;
+                    strokes.push(generate_star_points(cx, cy, ro.abs().max(6), ri.abs().max(3), tips));
+                }
+                "line" | "curve" | "polyline" => {
+                    if let Some(p) = sh.get("points") {
+                        let pts = parse_points_array(p);
+                        if pts.len() >= 2 {
+                            strokes.push(pts);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if strokes.is_empty() {
+        return Err(anyhow!(
+            "draw_strokes requires 'strokes' ([[[x,y],...]]) or 'shapes' ([{{\"type\":\"circle|arc|rect|polygon|star\",...}}])"
+        ));
+    }
+    Ok(strokes)
+}
+
+fn parse_region_scope(args: &Value, last_snap: Option<&UiSnapshot>) -> Option<ScreenshotScope> {
+    if let Some(arr) = args.get("region").and_then(|v| v.as_array()) {
+        if arr.len() >= 4 {
+            let x = arr[0].as_i64()? as i32;
+            let y = arr[1].as_i64()? as i32;
+            let w = arr[2].as_i64()? as i32;
+            let h = arr[3].as_i64()? as i32;
+            if w > 4 && h > 4 {
+                return Some(ScreenshotScope::Region {
+                    left: x,
+                    top: y,
+                    width: w,
+                    height: h,
+                });
+            }
+        }
+    }
+    if let (Some(x), Some(y), Some(w), Some(h)) = (
+        args.get("x").and_then(|v| v.as_i64()),
+        args.get("y").and_then(|v| v.as_i64()),
+        args.get("width").or_else(|| args.get("w")).and_then(|v| v.as_i64()),
+        args.get("height").or_else(|| args.get("h")).and_then(|v| v.as_i64()),
+    ) {
+        if w > 4 && h > 4 {
+            return Some(ScreenshotScope::Region {
+                left: x as i32,
+                top: y as i32,
+                width: w as i32,
+                height: h as i32,
+            });
+        }
+    }
+    let id = args.get("id").and_then(|v| v.as_str());
+    let name = args.get("name").and_then(|v| v.as_str());
+    if id.is_some() || name.is_some() {
+        if let Some(node) = last_snap.and_then(|s| s.find_node(id, name)) {
+            let pad = 16;
+            let w = (node.rect.width() + pad * 2).max(24);
+            let h = (node.rect.height() + pad * 2).max(24);
+            return Some(ScreenshotScope::Region {
+                left: node.rect.left - pad,
+                top: node.rect.top - pad,
+                width: w,
+                height: h,
+            });
+        }
+    }
+    None
+}
+
+fn parse_single_annotation(obj: &Value, last_snap: Option<&UiSnapshot>) -> Option<Vec<AnnotationItem>> {
+    let color = obj.get("color").and_then(|v| v.as_str()).map(|s| s.to_string());
+    let label = obj
+        .get("label")
+        .or_else(|| obj.get("text"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let kind = obj
+        .get("type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("box")
+        .to_ascii_lowercase();
+
+    // Auto-resolve UIA element id / name into exact screen bounding box + optional pointer arrow!
+    let id = obj.get("id").and_then(|v| v.as_str());
+    let name = obj.get("name").and_then(|v| v.as_str());
+    if id.is_some() || name.is_some() {
+        if let Some(node) = last_snap.and_then(|s| s.find_node(id, name)) {
+            let pad = 6;
+            let x = node.rect.left - pad;
+            let y = node.rect.top - pad;
+            let w = (node.rect.width() + pad * 2).max(24);
+            let h = (node.rect.height() + pad * 2).max(20);
+            let lbl = label.or_else(|| {
+                (!node.name.is_empty()).then(|| node.name.clone())
+            });
+            let mut out = Vec::new();
+            if kind == "circle" || kind == "oval" {
+                out.push(AnnotationItem::Circle {
+                    cx: x + w / 2,
+                    cy: y + h / 2,
+                    rx: (w / 2).max(16),
+                    ry: Some((h / 2).max(14)),
+                    color: color.clone(),
+                    label: lbl,
+                });
+            } else {
+                out.push(AnnotationItem::Box {
+                    x,
+                    y,
+                    width: w,
+                    height: h,
+                    color: color.clone(),
+                    label: lbl,
+                    fill_alpha: Some(42),
+                });
+            }
+            if obj.get("arrow").and_then(|v| v.as_bool()).unwrap_or(true) {
+                out.push(AnnotationItem::Arrow {
+                    from_x: x - 68,
+                    from_y: y - 34,
+                    to_x: x - 4,
+                    to_y: y + h / 2,
+                    color,
+                    label: None,
+                });
+            }
+            return Some(out);
+        }
+    }
+
+    match kind.as_str() {
+        "arrow" => Some(vec![AnnotationItem::Arrow {
+            from_x: obj.get("from_x")?.as_i64()? as i32,
+            from_y: obj.get("from_y")?.as_i64()? as i32,
+            to_x: obj.get("to_x")?.as_i64()? as i32,
+            to_y: obj.get("to_y")?.as_i64()? as i32,
+            color,
+            label,
+        }]),
+        "circle" | "oval" | "ellipse" => Some(vec![AnnotationItem::Circle {
+            cx: obj.get("cx").or_else(|| obj.get("x"))?.as_i64()? as i32,
+            cy: obj.get("cy").or_else(|| obj.get("y"))?.as_i64()? as i32,
+            rx: obj.get("rx").or_else(|| obj.get("r")).or_else(|| obj.get("radius"))?.as_i64()? as i32,
+            ry: obj.get("ry").and_then(|v| v.as_i64()).map(|v| v as i32),
+            color,
+            label,
+        }]),
+        "line" | "polyline" | "stroke" | "freehand" => {
+            let pts = obj.get("points").map(parse_points_array).unwrap_or_default();
+            if pts.len() < 2 {
+                return None;
+            }
+            Some(vec![AnnotationItem::Line {
+                points: pts,
+                color,
+                width: obj.get("width").and_then(|v| v.as_f64()).map(|v| v as f32),
+            }])
+        }
+        "label" | "text" | "callout" => Some(vec![AnnotationItem::Label {
+            x: obj.get("x")?.as_i64()? as i32,
+            y: obj.get("y")?.as_i64()? as i32,
+            text: label?,
+            color,
+        }]),
+        _ => {
+            let x = obj.get("x")?.as_i64()? as i32;
+            let y = obj.get("y")?.as_i64()? as i32;
+            let w = obj.get("width").or_else(|| obj.get("w"))?.as_i64()? as i32;
+            let h = obj.get("height").or_else(|| obj.get("h"))?.as_i64()? as i32;
+            Some(vec![AnnotationItem::Box {
+                x,
+                y,
+                width: w,
+                height: h,
+                color,
+                label,
+                fill_alpha: obj.get("fill_alpha").and_then(|v| v.as_u64()).map(|v| v as u8),
+            }])
+        }
+    }
+}
+
+fn parse_annotation_args(args: &Value, last_snap: Option<&UiSnapshot>) -> Result<Vec<AnnotationItem>> {
+    let mut out = Vec::new();
+    if let Some(items) = args.get("items").and_then(|v| v.as_array()) {
+        for item in items {
+            if let Some(parsed) = parse_single_annotation(item, last_snap) {
+                out.extend(parsed);
+            }
+        }
+    } else if let Some(parsed) = parse_single_annotation(args, last_snap) {
+        out.extend(parsed);
+    }
+    if out.is_empty() {
+        return Err(anyhow!(
+            "annotate_screen requires 'id'/'name' (UIA target), explicit box/circle/arrow/line/label args, or 'items' array"
+        ));
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -921,5 +1368,42 @@ mod tests {
         assert!(is_chromium_or_browser("chrome.exe"));
         assert!(is_chromium_or_browser("T3 Code.exe"));
         assert!(!is_chromium_or_browser("explorer.exe"));
+    }
+
+    #[test]
+    fn parses_draw_strokes_shapes_and_uia_highlight_annotations() {
+        let strokes = parse_draw_strokes_args(&serde_json::json!({
+            "shapes": [
+                {"type": "circle", "cx": 500, "cy": 500, "rx": 60},
+                {"type": "star", "cx": 700, "cy": 400, "r_outer": 40, "tips": 5}
+            ],
+            "strokes": [[[100, 100], [140, 80], [180, 100]]]
+        }))
+        .unwrap();
+        assert_eq!(strokes.len(), 3);
+
+        let mut snap = UiSnapshot::default();
+        snap.nodes.push(UiNode {
+            id: "e18".into(),
+            role: "item".into(),
+            name: "setup.exe".into(),
+            automation_id: String::new(),
+            value: None,
+            state: None,
+            rect: Rect { left: 400, top: 320, right: 640, bottom: 348 },
+            actions: vec![buadive_uia::UiAction::Invoke],
+            has_focus: false,
+            is_enabled: true,
+            runtime_id: Vec::new(),
+        });
+        let ann = parse_annotation_args(
+            &serde_json::json!({"id": "e18", "color": "green", "label": "setup.exe is here"}),
+            Some(&snap),
+        )
+        .unwrap();
+        assert_eq!(ann.len(), 2); // Box + pointer Arrow!
+
+        let reg = parse_region_scope(&serde_json::json!({"name": "setup.exe"}), Some(&snap)).unwrap();
+        assert!(matches!(reg, ScreenshotScope::Region { left: 384, top: 304, .. }));
     }
 }
