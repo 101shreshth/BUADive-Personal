@@ -337,17 +337,32 @@ async fn run_cli_task(
         w.set_task_active(true);
     }
 
-    if let Some(extra_steer) = steer_after {
+    let mut events = hub.subscribe();
+    let initial_event = if let Some(extra_steer) = steer_after {
         let hub_s = hub.clone();
         let initial_goal = goal.clone();
+        let session = 1u64;
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(steer_delay_ms)).await;
-            let full = format!("{} {}", initial_goal.trim(), extra_steer.trim());
+            let full = if extra_steer
+                .trim()
+                .to_ascii_lowercase()
+                .starts_with(&initial_goal.trim().to_ascii_lowercase())
+            {
+                extra_steer.trim().to_string()
+            } else {
+                format!("{} {}", initial_goal.trim(), extra_steer.trim())
+            };
             let words = full.split_whitespace().count();
             println!(">>> [SIMULATED 3-WORD MID-FLIGHT STEER @ {}ms]: \"{}\"", steer_delay_ms, full);
-            hub_s.send(SteerEvent::voice_partial(full, extra_steer, words));
+            hub_s.send(SteerEvent::voice_final(full, words).in_session(session).in_utterance(1));
         });
-    }
+        let wc = goal.split_whitespace().count();
+        SteerEvent::voice_partial(&goal, &goal, wc).in_session(1).in_utterance(1)
+    } else {
+        let wc = goal.split_whitespace().count();
+        SteerEvent::text_final(&goal, wc)
+    };
 
     println!(
         "=== BUADive-Computer Run ===\nProvider: {} | Model: {} ({})\nGoal: {}\n",
@@ -357,7 +372,9 @@ async fn run_cli_task(
         goal
     );
 
-    let outcome = harness.run_task(goal, cfg, None).await?;
+    let outcome = harness
+        .run_with_events(initial_event, cfg, None, None, &mut events)
+        .await?;
     if let Some(ref w) = watcher {
         w.set_task_active(false);
     }
