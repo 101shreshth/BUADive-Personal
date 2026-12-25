@@ -512,7 +512,16 @@ impl CompanionState {
 
     fn commit_config(&mut self, save_to_disk: bool) {
         self.cfg_snapshot.model = self.model_edit.text.trim().to_string();
-        self.cfg_snapshot.hotkeys.toggle_notch = self.hotkey_edit.text.trim().to_string();
+        if save_to_disk {
+            let requested = self.hotkey_edit.text.trim();
+            if self.deps.is_some() && requested != self.cfg_snapshot.hotkeys.toggle_notch {
+                if let Err(e) = crate::notch::rebind(&self.cfg_snapshot.hotkeys.toggle_notch, requested) {
+                    self.toast = Some(e.to_string());
+                    return;
+                }
+                self.cfg_snapshot.hotkeys.toggle_notch = requested.to_string();
+            }
+        }
         self.cfg_snapshot.byok.openai_api_key = self.openai_key_edit.text.trim().to_string();
         self.cfg_snapshot.byok.anthropic_api_key = self.anthropic_key_edit.text.trim().to_string();
         self.cfg_snapshot.byok.gemini_api_key = self.gemini_key_edit.text.trim().to_string();
@@ -1531,10 +1540,12 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                                 TextInput::new(&s.hotkey_edit)
                                     .width(None)
                                     .on_edit(|s: &mut CompanionState| &mut s.hotkey_edit)
-                                    .on_blur(|s: &mut CompanionState, _| s.commit_config(false))
                                     .build(k)
                                     .label("Dynamic Notch Hotkey"),
-                            ),
+                            )
+                            .child(field_label(if s.deps.is_some() && !crate::notch::registered() {
+                                "Unavailable · choose another shortcut"
+                            } else { "Try Ctrl+Shift+K, then Save" })),
                     )
                     .child(
                         col()
