@@ -81,6 +81,13 @@ impl IncrementalWordSteerer {
             return SteerDecision::None;
         }
 
+        // Nemotron often releases 2–5 words at once. Keep the stride anchored
+        // to the utterance, even when one decoder update crosses two boundaries.
+        let complete_words = if require_word_boundary {
+            complete_words
+        } else {
+            &complete_words[..prev_len + self.stride]
+        };
         let delta_words = &complete_words[prev_len..];
         let delta = delta_words.join(" ");
         let full = complete_words.join(" ");
@@ -136,6 +143,20 @@ impl IncrementalWordSteerer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uneven_decoder_bursts_keep_three_word_boundaries() {
+        let mut s = IncrementalWordSteerer::new(3);
+        let mut parts = Vec::new();
+        for text in ["Open", "Open YouTube and go to", "Open YouTube and go to his channel and find music"] {
+            while let SteerDecision::EmitPartial { word_count, delta, .. } = s.on_partial(text, false) {
+                parts.push((word_count, delta));
+            }
+        }
+        assert_eq!(parts, vec![(3,"Open YouTube and".into()),(6,"go to his".into()),(9,"channel and find".into())]);
+        assert!(matches!(s.on_final("Open YouTube and go to his channel and find music"),
+            SteerDecision::Finalize { delta: Some(tail), .. } if tail == "music"));
+    }
 
     #[test]
     fn steers_every_three_words_like_open_youtube_and_go_to_mrbeast() {

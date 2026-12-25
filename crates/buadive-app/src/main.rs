@@ -451,7 +451,7 @@ fn run_test_stt(wav_path: Option<String>) -> Result<()> {
             if !text.is_empty() && text != last {
                 let audio_ms = (idx + 1) * 32;
                 println!("  [@{:>4}ms audio] partial: \"{}\"", audio_ms, text);
-                if let buadive_voice::SteerDecision::EmitPartial {
+                while let buadive_voice::SteerDecision::EmitPartial {
                     full,
                     delta,
                     word_count,

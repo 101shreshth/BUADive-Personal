@@ -524,21 +524,23 @@ fn run_continuous_listening(
                         hub.request_cancel();
                     } else if speech_epoch != hub.cancel_epoch() {
                         // Discard the rest of an utterance interrupted by Stop.
-                    } else if let SteerDecision::EmitPartial {
-                        full,
-                        delta,
-                        word_count,
-                        ..
-                    } = steerer.on_partial(&last_partial, false)
-                    {
-                        tracing::info!(
-                            "Voice 3-word steer ({} words): full={:?} delta={:?}",
-                            word_count,
+                    } else {
+                        while let SteerDecision::EmitPartial {
                             full,
-                            delta
-                        );
-                        sent_partial = full.clone();
-                        hub.send(SteerEvent::voice_partial(full, delta, word_count).in_session(session));
+                            delta,
+                            word_count,
+                            ..
+                        } = steerer.on_partial(&last_partial, false)
+                        {
+                            tracing::info!(
+                                "Voice 3-word steer ({} words): full={:?} delta={:?}",
+                                word_count,
+                                full,
+                                delta
+                            );
+                            sent_partial = full.clone();
+                            hub.send(SteerEvent::voice_partial(full, delta, word_count).in_session(session));
+                        }
                     }
                 }
             }
