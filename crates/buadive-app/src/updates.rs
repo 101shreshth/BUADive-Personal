@@ -150,30 +150,37 @@ pub fn finish() -> Result<()> {
         let _ = std::fs::remove_file(next.file);
         return Ok(());
     }
-    let mut input = std::fs::File::open(&next.file)?;
-    let mut hash = Sha256::new();
-    std::io::copy(&mut input, &mut hash)?;
-    ensure!(
-        format!("{:x}", hash.finalize()) == next.hash,
-        "Update changed after download"
-    );
-    drop(input);
     if !installed {
+        verify_file(&next.file, &next.hash)?;
         package::setup(&next.file, true)?;
         let _ = std::fs::remove_file(next.file);
         return Ok(());
     }
+    replace_image(&target, &next.file, &next.hash, restart)
+}
+
+fn replace_image(
+    target: &std::path::Path,
+    staged: &std::path::Path,
+    hash: &str,
+    restart: bool,
+) -> Result<()> {
+    verify_file(staged, hash)?;
     // Rename our own image on exit. Never overwrite another running application.
     let backup = target.with_extension("previous.exe");
-    std::fs::rename(&target, &backup)?;
-    if let Err(err) = std::fs::rename(&next.file, &target) {
-        std::fs::rename(&backup, &target)?;
+    std::fs::rename(target, &backup)?;
+    if let Err(err) = std::fs::rename(staged, target) {
+        std::fs::rename(&backup, target)?;
         return Err(err.into());
     }
     if restart {
-        std::process::Command::new(&target)
+        if let Err(err) = std::process::Command::new(target)
             .current_dir(target.parent().unwrap())
-            .spawn()?;
+            .spawn()
+        {
+            std::fs::rename(&backup, target)?;
+            return Err(err.into());
+        }
     }
     Ok(())
 }
@@ -203,5 +210,37 @@ fn stable_upgrades_require_matching_asset_and_digest() -> Result<()> {
     bad.assets[0].digest = None;
     assert!(candidate(bad).is_err());
     assert!(candidate(release("../other")).is_err());
+    Ok(())
+}
+
+fn verify_file(file: &std::path::Path, expected: &str) -> Result<()> {
+    let mut input = std::fs::File::open(file)?;
+    let mut hash = Sha256::new();
+    std::io::copy(&mut input, &mut hash)?;
+    ensure!(
+        format!("{:x}", hash.finalize()) == expected,
+        "Update changed after download"
+    );
+    Ok(())
+}
+
+#[test]
+fn update_rejects_tampering_and_restores_unlaunchable_replacements() -> Result<()> {
+    let root = std::env::temp_dir().join(format!("bua-swap-{}", std::process::id()));
+    std::fs::create_dir(&root)?;
+    let current = root.join("buadive.exe");
+    let staged = root.join("release.download");
+    let hash = format!("{:x}", Sha256::digest(b"next"));
+    std::fs::write(&current, b"original")?;
+    std::fs::write(&staged, b"corrupt")?;
+    assert!(replace_image(&current, &staged, &hash, false).is_err());
+    assert_eq!(std::fs::read(&current)?, b"original");
+    std::fs::write(&staged, b"next")?;
+    assert!(replace_image(&current, &staged, &hash, true).is_err());
+    assert_eq!(std::fs::read(&current)?, b"original");
+    std::fs::write(&staged, b"next")?;
+    replace_image(&current, &staged, &hash, false)?;
+    assert_eq!(std::fs::read(&current)?, b"next");
+    std::fs::remove_dir_all(root)?;
     Ok(())
 }
