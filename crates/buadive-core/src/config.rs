@@ -219,10 +219,10 @@ impl Default for VoiceConfig {
             .find(|p| std::path::Path::new(p).is_file())
             .cloned()
             .unwrap_or_else(|| candidates[2].clone());
-        let stt_model_path = if installed {
-            model.to_string_lossy().into_owned()
-        } else if let Some(q8) = find_handy_q8_nemotron() {
+        let stt_model_path = if let Some(q8) = find_handy_q8_nemotron() {
             q8
+        } else if installed {
+            model.to_string_lossy().into_owned()
         } else {
             r"C:\AppsNew\LocalJarvis\models\nemotron-3.5-asr-streaming-0.6b-Q5_K_M.gguf".to_string()
         };
@@ -314,6 +314,17 @@ impl AppConfig {
                 // Upgrade legacy 512ms VAD silence (which chopped natural sentences mid-clause)
                 if cfg.voice.vad_silence_ms <= 512 {
                     cfg.voice.vad_silence_ms = 780;
+                }
+                // Auto-upgrade legacy Q5_K_M Nemotron to Handy's higher-precision Q8_0 GGUF when present on disk
+                if cfg
+                    .voice
+                    .stt_model_path
+                    .to_ascii_lowercase()
+                    .ends_with("nemotron-3.5-asr-streaming-0.6b-q5_k_m.gguf")
+                {
+                    if let Some(q8) = find_handy_q8_nemotron() {
+                        cfg.voice.stt_model_path = q8;
+                    }
                 }
                 return cfg;
             }
