@@ -7,7 +7,8 @@ use std::io::Cursor;
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
-    HDC, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, SRCCOPY,
+    GetMonitorInfoW, MonitorFromWindow, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER,
+    BI_RGB, DIB_RGB_COLORS, HDC, MONITORINFO, MONITOR_DEFAULTTONEAREST, SRCCOPY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetSystemMetrics, GetWindowRect, SM_CXSCREEN, SM_CYSCREEN,
@@ -93,7 +94,19 @@ pub fn capture_screenshot(
                 }
             }
             ScreenshotScope::Screen => {
-                (None, 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN))
+                let fg = GetForegroundWindow();
+                let mut mi = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                if !fg.0.is_null()
+                    && GetMonitorInfoW(MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool()
+                {
+                    let r = mi.rcMonitor;
+                    (None, r.left, r.top, r.right - r.left, r.bottom - r.top)
+                } else {
+                    (None, 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN))
+                }
             }
         }
     };
@@ -200,16 +213,6 @@ fn capture_region_bgra(
         }
 
         let old = SelectObject(mem_dc, bmp);
-        let mut captured = false;
-        if let Some(hwnd) = target_hwnd {
-            if PrintWindow(hwnd, mem_dc, PW_RENDERFULLCONTENT) != 0 {
-                captured = true;
-            }
-        }
-        if !captured {
-            captured = BitBlt(mem_dc, 0, 0, width, height, screen_dc, left, top, SRCCOPY).is_ok();
-        }
-
         let mut bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -224,15 +227,47 @@ fn capture_region_bgra(
         };
 
         let mut pixels = vec![0u8; (width * height * 4) as usize];
-        let lines = GetDIBits(
-            mem_dc,
-            bmp,
-            0,
-            height as u32,
-            Some(pixels.as_mut_ptr() as *mut core::ffi::c_void),
-            &mut bmi,
-            DIB_RGB_COLORS,
-        );
+        let mut used_print_window = false;
+        let mut captured = false;
+        if let Some(hwnd) = target_hwnd {
+            if PrintWindow(hwnd, mem_dc, PW_RENDERFULLCONTENT) != 0 {
+                captured = true;
+                used_print_window = true;
+            }
+        }
+        if !captured {
+            captured = BitBlt(mem_dc, 0, 0, width, height, screen_dc, left, top, SRCCOPY).is_ok();
+        }
+
+        let mut lines = if captured {
+            GetDIBits(
+                mem_dc,
+                bmp,
+                0,
+                height as u32,
+                Some(pixels.as_mut_ptr() as *mut core::ffi::c_void),
+                &mut bmi,
+                DIB_RGB_COLORS,
+            )
+        } else {
+            0
+        };
+
+        // Some OpenGL/Vulkan/DirectX apps (e.g. 3D viewports) return an all-black frame via PrintWindow;
+        // detect that quickly by sampling pixels and fall back to DWM desktop BitBlt!
+        if used_print_window && lines > 0 && is_nearly_all_black(&pixels) {
+            if BitBlt(mem_dc, 0, 0, width, height, screen_dc, left, top, SRCCOPY).is_ok() {
+                lines = GetDIBits(
+                    mem_dc,
+                    bmp,
+                    0,
+                    height as u32,
+                    Some(pixels.as_mut_ptr() as *mut core::ffi::c_void),
+                    &mut bmi,
+                    DIB_RGB_COLORS,
+                );
+            }
+        }
 
         let _ = SelectObject(mem_dc, old);
         let _ = DeleteObject(bmp);
@@ -244,4 +279,22 @@ fn capture_region_bgra(
         }
         Ok(pixels)
     }
+}
+
+fn is_nearly_all_black(bgra: &[u8]) -> bool {
+    if bgra.len() < 4096 {
+        return false;
+    }
+    let step = (bgra.len() / 4 / 256).max(1) * 4;
+    let mut non_black = 0usize;
+    let mut sampled = 0usize;
+    let mut i = 0usize;
+    while i + 3 < bgra.len() {
+        if bgra[i] > 8 || bgra[i + 1] > 8 || bgra[i + 2] > 8 {
+            non_black += 1;
+        }
+        sampled += 1;
+        i += step;
+    }
+    sampled > 0 && non_black * 40 < sampled
 }

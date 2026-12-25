@@ -1,4 +1,5 @@
 use anyhow::{anyhow, Result};
+use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
@@ -22,11 +23,66 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 static SYNTHETIC_POINTER_ACTIVE: AtomicBool = AtomicBool::new(false);
+static BATCH_CURSOR_STATE: Mutex<Option<(usize, Option<POINT>)>> = Mutex::new(None);
 
-/// Returns `true` during the brief (< 6ms) atomic save-restore click so the cursor overlay's
+/// Returns `true` during synthetic save-restore pointer batches so the cursor overlay's
 /// human-override detector never misinterprets our own synthetic click as user mouse motion.
 pub fn is_synthetic_pointer_active() -> bool {
     SYNTHETIC_POINTER_ACTIVE.load(Ordering::Acquire)
+}
+
+/// Scoped cursor preservation across a multi-step batch (e.g. Blender `[click(viewport), hotkey("x"), hotkey("enter")]`).
+/// Saves the user's physical OS cursor ONCE when entered, allows clicks inside the batch to keep
+/// hover focus for subsequent hover-scoped hotkeys, and restores the user's exact physical cursor on drop!
+pub struct BatchCursorScope {
+    active: bool,
+}
+
+impl BatchCursorScope {
+    pub fn enter() -> Self {
+        let mut guard = BATCH_CURSOR_STATE.lock();
+        match guard.as_mut() {
+            Some((depth, _)) => {
+                *depth += 1;
+            }
+            None => {
+                let mut saved = POINT::default();
+                let pt = unsafe { GetCursorPos(&mut saved).ok().map(|()| saved) };
+                SYNTHETIC_POINTER_ACTIVE.store(true, Ordering::Release);
+                *guard = Some((1, pt));
+            }
+        }
+        Self { active: true }
+    }
+}
+
+impl Drop for BatchCursorScope {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let restore_pt = {
+            let mut guard = BATCH_CURSOR_STATE.lock();
+            if let Some((depth, pt)) = guard.as_mut() {
+                if *depth > 1 {
+                    *depth -= 1;
+                    None
+                } else {
+                    let pt = *pt;
+                    *guard = None;
+                    SYNTHETIC_POINTER_ACTIVE.store(false, Ordering::Release);
+                    pt
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(saved) = restore_pt {
+            unsafe {
+                let _ = SetCursorPos(saved.x, saved.y);
+            }
+        }
+    }
 }
 
 struct SyntheticPointerGuard;
@@ -40,7 +96,9 @@ impl SyntheticPointerGuard {
 
 impl Drop for SyntheticPointerGuard {
     fn drop(&mut self) {
-        SYNTHETIC_POINTER_ACTIVE.store(false, Ordering::Release);
+        if BATCH_CURSOR_STATE.lock().is_none() {
+            SYNTHETIC_POINTER_ACTIVE.store(false, Ordering::Release);
+        }
     }
 }
 
@@ -169,16 +227,19 @@ fn mouse_abs_input(x: i32, y: i32, extra_flags: windows::Win32::UI::Input::Keybo
 }
 
 /// Dispatches a genuine Win32 hardware-level click at `(x, y)` so Chromium/Google Docs canvases,
-/// Electron apps, and custom dropdown menus ALWAYS activate and take keyboard focus cleanly,
-/// while atomically restoring the user's physical OS cursor back to its exact position in `< 6ms`!
+/// Electron apps, Blender 3D viewports, and custom dropdown menus ALWAYS activate cleanly,
+/// while atomically restoring the user's physical OS cursor back to its exact position!
+/// When called inside a `BatchCursorScope`, restore is deferred until the batch finishes so
+/// hover-scoped hotkeys (like Blender `X` / `Shift+A`) target the clicked panel reliably.
 pub fn mouse_click(window: isize, x: i32, y: i32, right: bool, double: bool) -> Result<()> {
     let _target = PointerTarget::at(window, x, y)?;
     if window != 0 {
         let _ = focus_window_by_hwnd(window);
     }
+    let in_batch = BATCH_CURSOR_STATE.lock().is_some();
     let _guard = SyntheticPointerGuard::enter();
     let mut saved = POINT::default();
-    let have_saved = unsafe { GetCursorPos(&mut saved).is_ok() };
+    let have_saved = !in_batch && unsafe { GetCursorPos(&mut saved).is_ok() };
 
     let (down, up) = if right {
         (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP)
@@ -196,13 +257,24 @@ pub fn mouse_click(window: isize, x: i32, y: i32, right: bool, double: bool) -> 
     }
     send_inputs(&events)?;
 
-    // Brief 5ms yield so Chromium/Electron hit-testing reads the click coordinate before restore
-    std::thread::sleep(Duration::from_millis(5));
+    // Brief 6ms yield so Chromium/Electron/Blender hit-testing reads the click coordinate
+    std::thread::sleep(Duration::from_millis(6));
     if have_saved {
         unsafe {
             let _ = SetCursorPos(saved.x, saved.y);
         }
     }
+    Ok(())
+}
+
+/// Moves hover focus to `(x, y)` during a hover-scoped hotkey (e.g. Blender `Shift+A` in 3D Viewport).
+pub fn hover_point(window: isize, x: i32, y: i32) -> Result<()> {
+    let _target = PointerTarget::at(window, x, y)?;
+    if window != 0 {
+        let _ = focus_window_by_hwnd(window);
+    }
+    send_inputs(&[mouse_abs_input(x, y, Default::default())])?;
+    std::thread::sleep(Duration::from_millis(5));
     Ok(())
 }
 
@@ -271,22 +343,26 @@ mod tests {
 }
 
 /// Fast, reliable Unicode text typing via SendInput (handles newlines & arbitrary Unicode).
+/// Dispatches 1 character (down+up) per SendInput with a tiny 2ms pace so Windows 11 WinUI 3
+/// editors (Notepad RichEditD2DPT), Electron, and Chromium never drop or repeat characters!
 pub fn type_unicode_text(text: &str) -> Result<()> {
-    let mut batch = Vec::with_capacity(text.len() * 2);
+    let char_count = text.chars().count();
+    let pace_ms = if char_count <= 80 { 2 } else { 1 };
     for ch in text.chars() {
         if ch == '\n' {
-            batch.push(vk_input(VK_RETURN, false));
-            batch.push(vk_input(VK_RETURN, true));
+            send_inputs(&[vk_input(VK_RETURN, false), vk_input(VK_RETURN, true)])?;
+            std::thread::sleep(Duration::from_millis(pace_ms));
             continue;
         }
         if ch == '\t' {
-            batch.push(vk_input(VK_TAB, false));
-            batch.push(vk_input(VK_TAB, true));
+            send_inputs(&[vk_input(VK_TAB, false), vk_input(VK_TAB, true)])?;
+            std::thread::sleep(Duration::from_millis(pace_ms));
             continue;
         }
         let mut utf16 = [0u16; 2];
+        let mut pair = Vec::with_capacity(4);
         for &mut unit in ch.encode_utf16(&mut utf16) {
-            batch.push(INPUT {
+            pair.push(INPUT {
                 r#type: INPUT_KEYBOARD,
                 Anonymous: INPUT_0 {
                     ki: KEYBDINPUT {
@@ -298,7 +374,7 @@ pub fn type_unicode_text(text: &str) -> Result<()> {
                     },
                 },
             });
-            batch.push(INPUT {
+            pair.push(INPUT {
                 r#type: INPUT_KEYBOARD,
                 Anonymous: INPUT_0 {
                     ki: KEYBDINPUT {
@@ -311,13 +387,8 @@ pub fn type_unicode_text(text: &str) -> Result<()> {
                 },
             });
         }
-    }
-    // Send in chunks of 64 events so target message queues stay responsive
-    for chunk in batch.chunks(64) {
-        send_inputs(chunk)?;
-        if batch.len() > 64 {
-            std::thread::sleep(Duration::from_millis(4));
-        }
+        send_inputs(&pair)?;
+        std::thread::sleep(Duration::from_millis(pace_ms));
     }
     Ok(())
 }

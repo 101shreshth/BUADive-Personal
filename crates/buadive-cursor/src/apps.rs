@@ -211,7 +211,7 @@ impl AppCatalog {
 
     pub fn open_url(url: &str) -> Result<String> {
         let trimmed = url.trim();
-        let normalized = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        let normalized = if trimmed.contains("://") || trimmed.starts_with("mailto:") || trimmed.starts_with("ms-") {
             trimmed.to_string()
         } else {
             format!("https://{}", trimmed)
