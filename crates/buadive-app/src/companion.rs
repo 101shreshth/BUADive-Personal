@@ -114,6 +114,8 @@ pub struct CompanionState {
     selected_run_id: Option<String>,
     details: bool,
     settings_page: usize,
+    installing: Option<u8>,
+    setup_error: Option<String>,
     toast: Option<String>,
 
     // Cached snapshots updated from background events / sync tick
@@ -146,6 +148,8 @@ impl CompanionState {
             text_steerer: IncrementalWordSteerer::new(stride),
             details: false,
             settings_page: 0,
+            installing: None,
+            setup_error: None,
             selected_run_id: None,
             toast: None,
             live_status: deps.harness.status(),
@@ -249,6 +253,8 @@ impl CompanionState {
             text_steerer: IncrementalWordSteerer::new(3),
             details: false,
             settings_page: 0,
+            installing: None,
+            setup_error: None,
             selected_run_id: Some(rid.clone()),
             toast: None,
             live_status: LiveStatus {
@@ -422,7 +428,42 @@ impl CompanionState {
         self.goal_edit = TextEdit::new("");
     }
 
+    fn install_voice(&mut self) {
+        let (Some(deps), Some(handle)) = (self.deps.clone(), self.app_handle.clone()) else { return };
+        if self.installing.is_some() || self.voice_ui.ready { return; }
+        self.installing = Some(0);
+        self.setup_error = None;
+        deps.runtime.spawn(async move {
+            let result = async {
+                let dir = crate::install::folder()?;
+                crate::install::download(&dir, |percent| {
+                    handle.update(move |s, _| { s.installing = Some(percent); });
+                }).await?;
+                Ok::<_, anyhow::Error>(dir)
+            }.await;
+            handle.update(move |s, _| {
+                s.installing = None;
+                match result {
+                    Ok(dir) => {
+                        crate::install::configure(&mut s.cfg_snapshot.voice, &dir);
+                        s.commit_config(true);
+                        if let Some(d) = &s.deps {
+                            d.voice.reload(s.cfg_snapshot.voice.clone());
+                            s.voice_ui.last_error = None;
+                        }
+                    }
+                    Err(e) => s.setup_error = Some(format!("{e:#}")),
+                }
+            });
+        });
+    }
+
     fn toggle_voice(&mut self) {
+        if !self.voice_ui.ready {
+            self.tab = ActiveTab::Models;
+            self.settings_page = 1;
+            return;
+        }
         if let Some(ref deps) = self.deps {
             deps.voice.toggle_listening();
             crate::notch::wake();
@@ -980,6 +1021,25 @@ fn build_timeline_pane(s: &CompanionState, k: &Kit) -> El {
         )
 }
 
+fn voice_setup(s: &CompanionState, k: &Kit) -> El {
+    let mut panel = col().w_full().gap(12.).items_center();
+    if s.voice_ui.ready {
+        return panel.child(field_label("Nemotron 3.5 is ready on this computer."));
+    }
+    if let Some(p) = s.installing {
+        return panel.child(field_label(&format!("Installing voice  ·  {p}%")))
+            .child(row().w(280.).h(5.).radius(2.5).fill(bg_hover())
+                .child(el().w(2.8 * p as f32).h(5.).radius(2.5).fill(text_primary())));
+    }
+    if let Some(error) = &s.setup_error {
+        panel = panel.child(text(error.clone()).w(440.).wrap().color(text_muted()));
+    }
+    panel.child(Button::new(if s.setup_error.is_some() { "Retry download" } else { "Install voice  ·  597 MB" })
+        .variant(ButtonVariant::Contrast).control_size(ControlSize::Large)
+        .on_press(|s: &mut CompanionState| s.install_voice()).build(k).key("install-voice"))
+        .child(field_label("Nemotron 3.5, Silero and Windows speech libraries"))
+}
+
 fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
     let effort_idx = match s.cfg_snapshot.reasoning_effort {
         ReasoningEffort::Low => 0,
@@ -1487,7 +1547,7 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
         .child(SegmentedControl::new(&["Model", "Voice", "Controls", "Providers"], Some(s.settings_page))
             .key("settings-section").fit().on_pick(|s: &mut CompanionState, page, _| s.settings_page = page).build(k))
         .child(match s.settings_page {
-            1 => voice_card,
+            1 => col().w_full().gap(16.).child(voice_card).child(voice_setup(s,k)),
             2 => toggles_card,
             3 => roster_card,
             _ => active_card,
