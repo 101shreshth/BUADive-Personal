@@ -390,9 +390,10 @@ async fn run_providers_probe(discover: bool) -> Result<()> {
     let list = probe_all_providers(discover).await;
     for p in list {
         println!(
-            "- {:22} | installed={:<5} | protocol={:<18} | models={:<2} ({}) | {}",
+            "- {:22} | installed={:<5} | signed_in={:?} | protocol={:<18} | models={:<2} ({}) | {}",
             p.label,
             p.installed,
+            p.signed_in,
             p.protocol,
             p.models.len(),
             p.source,

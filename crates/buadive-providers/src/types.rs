@@ -18,6 +18,9 @@ pub struct ProviderStatus {
     pub command: String,
     pub executable_path: Option<String>,
     pub installed: bool,
+    /// None for unsupported probes, timeouts and unrecognized CLI errors.
+    #[serde(default)]
+    pub signed_in: Option<bool>,
     pub login_command: String,
     pub protocol: String,
     pub supports_effort: bool,

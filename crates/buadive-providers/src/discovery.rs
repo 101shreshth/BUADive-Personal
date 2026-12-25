@@ -50,7 +50,7 @@ pub fn command_for_provider(kind: &ProviderKind) -> &'static str {
 
 pub fn login_command_for_provider(kind: &ProviderKind) -> &'static str {
     match kind {
-        ProviderKind::Antigravity => "agy acp --login",
+        ProviderKind::Antigravity => "agy login",
         ProviderKind::Codex => "codex login",
         ProviderKind::Claude => "claude auth login",
         ProviderKind::Cursor => "cursor-agent login",
@@ -161,10 +161,34 @@ pub fn resolve_executable(command: &str) -> Option<PathBuf> {
     None
 }
 
+pub async fn signed_in(kind: &ProviderKind, path: &Path) -> Option<bool> {
+    let args: &[&str] = match kind {
+        ProviderKind::Antigravity => &["login", "--status"],
+        ProviderKind::Codex => &["login", "status"],
+        ProviderKind::Claude => &["auth", "status"],
+        _ => return None,
+    };
+    let mut cmd = spawn_cli_command(path, args);
+    cmd.current_dir(std::env::temp_dir()).env_clear().envs(clean_provider_env())
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+    let status = tokio::time::timeout(Duration::from_secs(6), cmd.status()).await.ok()?.ok()?;
+    match status.code() {
+        Some(0) => Some(true),
+        Some(1) => Some(false),
+        _ => None,
+    }
+}
+
 pub async fn discover_provider(kind: ProviderKind, live_discover: bool) -> ProviderStatus {
     let command = command_for_provider(&kind);
     let exe = resolve_executable(command);
     let installed = kind.is_byok() || exe.is_some();
+    let signed_in = match &exe {
+        Some(path) => signed_in(&kind, path).await,
+        None => None,
+    };
 
     let (supports_effort, effort_levels) = match kind {
         ProviderKind::Antigravity => (true, vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()]),
@@ -196,6 +220,7 @@ pub async fn discover_provider(kind: ProviderKind, live_discover: bool) -> Provi
         command: command.to_string(),
         executable_path: exe.map(|p| p.to_string_lossy().to_string()),
         installed,
+        signed_in,
         login_command: login_command_for_provider(&kind).to_string(),
         protocol: protocol_for_provider(&kind).to_string(),
         supports_effort,
@@ -347,7 +372,7 @@ pub fn spawn_cli_command(exe: &Path, args: &[&str]) -> Command {
         .to_ascii_lowercase();
     if ext == "cmd" || ext == "bat" {
         let mut cmd = Command::new("cmd.exe");
-        cmd.arg("/C").arg(exe);
+        cmd.arg("/D").arg("/C").arg(exe);
         for a in args {
             cmd.arg(a);
         }

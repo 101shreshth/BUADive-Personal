@@ -301,6 +301,7 @@ impl CompanionState {
                     short_label: "Antigravity".into(),
                     command: "agy".into(),
                     installed: true,
+                    signed_in: Some(true),
                     executable_path: Some(r"C:\Users\alish\AppData\Local\agy\bin\agy.EXE".into()),
                     protocol: "acp-stdio (warm)".into(),
                     login_command: "agy acp --login".into(),
@@ -333,6 +334,7 @@ impl CompanionState {
                     short_label: "Codex".into(),
                     command: "codex".into(),
                     installed: true,
+                    signed_in: Some(true),
                     executable_path: Some(r"C:\Users\alish\AppData\Roaming\npm\codex.cmd".into()),
                     protocol: "app-server".into(),
                     login_command: "codex login".into(),
@@ -353,6 +355,7 @@ impl CompanionState {
                     short_label: "Claude".into(),
                     command: "claude".into(),
                     installed: true,
+                    signed_in: Some(true),
                     executable_path: Some(r"C:\Users\alish\AppData\Roaming\npm\claude.cmd".into()),
                     protocol: "stream-json".into(),
                     login_command: "claude auth login".into(),
@@ -2146,7 +2149,7 @@ pub fn render_headless_snap(out_path: &str, tab: ActiveTab, screen: &str) -> any
         "ready" => state.setup_page = Some(2),
         "fresh" => {
             state.setup_page = Some(2);
-            for p in &mut state.providers {p.installed = false;}
+            for p in &mut state.providers {p.installed = false; p.signed_in = None;}
         }
         "home" => state.runs.clear(),
         "details" => state.details = true,
