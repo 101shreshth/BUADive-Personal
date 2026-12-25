@@ -9,6 +9,7 @@ use uuid::Uuid;
 #[serde(rename_all = "snake_case")]
 pub enum TraceEventKind {
     RunStarted,
+    ContextHandoff,
     UserUtterance,
     WordSteer,
     DomChangeSteer,

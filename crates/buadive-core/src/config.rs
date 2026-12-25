@@ -378,6 +378,20 @@ impl AppConfig {
     /// Migrates legacy combined Antigravity IDs like `"gemini-helium-low"` into clean base model
     /// `"gemini-helium"` + `reasoning_effort = Low` so effort is never duplicated in the UI.
     pub fn normalize_model_variant(&mut self) {
+        // Guard against cross-provider model mismatches (e.g. Antigravity + gpt-6.3-astra)
+        let low = self.model.to_ascii_lowercase();
+        match self.provider {
+            ProviderKind::Antigravity if low.starts_with("gpt-") || low.is_empty() => {
+                self.model = "gemini-helium".to_string();
+            }
+            ProviderKind::Codex if low.starts_with("gemini-") || low.starts_with("claude-") || low.is_empty() => {
+                self.model = "gpt-6.3-astra".to_string();
+            }
+            ProviderKind::Claude if low.starts_with("gemini-") || low.starts_with("gpt-") || low.is_empty() => {
+                self.model = "claude-sonnet-5-6".to_string();
+            }
+            _ => {}
+        }
         if self.provider != ProviderKind::Antigravity {
             return;
         }

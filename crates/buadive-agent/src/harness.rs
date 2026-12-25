@@ -46,7 +46,9 @@ pub struct AgentRunOutcome {
     pub used_provider: bool,
     pub provider_turns_in_session: usize,
     pub model_signature: String,
+    pub model_label: String,
     pub history: Vec<SessionTurn>,
+    pub recent_actions: Vec<String>,
     pub success: bool,
     pub summary: String,
     pub steps_taken: usize,
@@ -194,10 +196,12 @@ impl AgentHarness {
             cfg.model,
             cfg.reasoning_effort.as_str()
         );
+        let model_label = cfg.model_pill_label();
         // Roll over the underlying ACP LLM context every 10 turns (or on model switch) so turn #92
         // stays just as fast as turn #1 (~2s instead of 14s!), while the UI stays in ONE continuous session
         // and long-term context is preserved seamlessly via scratchpad.md + memory.md + session history!
         const MAX_ACP_TURNS_BEFORE_ROLLOVER: usize = 10;
+        let switched_model = resume.filter(|p| p.run_id == run_id && p.model_signature != model_signature);
         let same_acp_context = resume.is_some_and(|p| {
             p.used_provider
                 && p.run_id == run_id
@@ -214,6 +218,51 @@ impl AgentHarness {
         let prior_history: Vec<SessionTurn> = resume
             .map(|p| p.history.clone())
             .unwrap_or_default();
+        let mut recent_actions: Vec<String> = resume
+            .map(|p| p.recent_actions.clone())
+            .unwrap_or_default();
+
+        // T3-style Provider Context Handoff when user switches provider/model mid-session!
+        let mut handoff_packet: Option<String> = None;
+        if let Some(prev) = switched_model {
+            let mut packet = format!(
+                "[PROVIDER CONTEXT HANDOFF]\nSwitched from {} to {} inside the SAME continuous session.\nContinue seamlessly from the current desktop state without repeating already completed work.\n",
+                prev.model_label, model_label
+            );
+            if !prev.history.is_empty() {
+                packet.push_str("Prior completed turns handed off:\n");
+                for (i, h) in prev.history.iter().rev().take(6).rev().enumerate() {
+                    packet.push_str(&format!("{}. User: \"{}\" -> {}\n", i + 1, h.goal, h.summary));
+                }
+            }
+            if !prev.recent_actions.is_empty() {
+                packet.push_str("Recent actions already executed:\n");
+                for act in prev.recent_actions.iter().rev().take(8).rev() {
+                    packet.push_str(&format!("- {}\n", act));
+                }
+            }
+            let mem = self.executor.memory.compact_prompt_context(1100);
+            if !mem.is_empty() {
+                packet.push_str(&mem);
+            }
+            let visible_note = format!(
+                "Handed off {} turn(s) and {} action(s) from {} -> {}",
+                prev.history.len(),
+                prev.recent_actions.len(),
+                prev.model_label,
+                model_label
+            );
+            self.traces.push_event(
+                &run_id,
+                TraceEvent::new(
+                    offset,
+                    TraceEventKind::ContextHandoff,
+                    format!("Handoff · {} → {}", prev.model_label, model_label),
+                    visible_note,
+                ),
+            );
+            handoff_packet = Some(packet);
+        }
         for round in 1..=cfg.max_steps {
             let step = offset + round;
             if self.hub.is_cancelled() {
@@ -287,6 +336,8 @@ impl AgentHarness {
                             }
                             self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::ToolResult,
                                 &action.summary, &action.output).with_duration(action.duration_ms));
+                            recent_actions.push(format!("{}: {}", action.summary, action.output.chars().take(120).collect::<String>()));
+                            if recent_actions.len() > 10 { recent_actions.remove(0); }
                             last_action_report = action.output;
                             last_snap = action.new_snapshot;
                             if self.hub.is_cancelled() || action.aborted_by_user {
@@ -364,6 +415,10 @@ impl AgentHarness {
 
             // Build compact prompt for this step
             let mut turn_prompt = String::with_capacity(2048);
+            if let Some(packet) = handoff_packet.take() {
+                turn_prompt.push_str(&packet);
+                turn_prompt.push('\n');
+            }
             if round == 1 {
                 turn_prompt.push_str(&format!("USER GOAL: {}\n", input.text));
                 let mem_ctx = self.executor.memory.compact_prompt_context(900);
@@ -376,7 +431,7 @@ impl AgentHarness {
                     turn_prompt.push_str(&format!("LAST RESULT:\n{}\n", last_action_report));
                 }
             }
-            if !prior_history.is_empty() && (round == 1 || needs_session) {
+            if !prior_history.is_empty() && (round == 1 || needs_session) && switched_model.is_none() {
                 turn_prompt.push_str("[PRIOR TURNS IN THIS SESSION]:\n");
                 for (i, h) in prior_history.iter().rev().take(6).rev().enumerate() {
                     turn_prompt.push_str(&format!(
@@ -821,6 +876,10 @@ impl AgentHarness {
                                     .with_duration(exec.duration_ms),
                                 );
                                 batch_reports.push(format!("- {}: {}", exec.tool, exec.output));
+                                recent_actions.push(format!("{}: {}", exec.summary, exec.output.chars().take(120).collect::<String>()));
+                                if recent_actions.len() > 10 {
+                                    recent_actions.remove(0);
+                                }
 
                                 if let Some(img) = exec.attached_image {
                                     pending_images.push(img);
@@ -941,7 +1000,9 @@ impl AgentHarness {
             used_provider,
             provider_turns_in_session,
             model_signature,
+            model_label,
             history,
+            recent_actions,
             success: final_success,
             summary: final_summary,
             steps_taken,
