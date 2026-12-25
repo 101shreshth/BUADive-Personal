@@ -690,7 +690,7 @@ impl AgentHarness {
                     // Pre-resolve IDs against the snapshot this batch was planned on so mid-batch
                     // DOM insertions (like Calculator's Expression label) never cause ID shifts!
                     let pre_batch_snap = last_snap.clone();
-                    let batch_steps: Vec<_> = steps.into_iter().take(6).collect();
+                    let batch_steps: Vec<_> = steps.into_iter().take(10).collect();
                     let batch_len = batch_steps.len();
                     let step_needs_observe: Vec<bool> = (0..batch_len)
                         .map(|i| {
@@ -698,9 +698,14 @@ impl AgentHarness {
                                 true
                             } else {
                                 let next = &batch_steps[i + 1];
+                                if next.tool == "done" && input.is_final {
+                                    // Batch terminates immediately on the next step — never waste
+                                    // 450–1950ms on a CV + UIA snapshot that gets discarded!
+                                    return false;
+                                }
                                 let next_needs_dom = next.args.get("id").is_some()
                                     || next.args.get("name").is_some()
-                                    || matches!(next.tool.as_str(), "screenshot" | "done");
+                                    || matches!(next.tool.as_str(), "screenshot" | "snippet");
                                 let curr_navigates = matches!(
                                     batch_steps[i].tool.as_str(),
                                     "open_url"
