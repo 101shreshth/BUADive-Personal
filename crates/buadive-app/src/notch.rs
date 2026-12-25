@@ -299,10 +299,10 @@ fn toggle_notch_expanded(hwnd: HWND, start_voice_if_opening: bool) {
         unsafe {
             let _ = SetForegroundWindow(hwnd);
         }
-        if start_voice_if_opening && st.shared.voice.ui_state().ready {
+        if start_voice_if_opening && st.shared.voice.ui_state().ready && !st.shared.voice.is_listening() {
             st.shared.voice.start_listening();
         }
-    } else {
+    } else if !st.shared.config.read().voice.always_listening {
         st.shared.voice.stop_listening();
     }
     ensure_timer(hwnd, st, true);
@@ -332,7 +332,9 @@ fn handle_notch_click(hwnd: HWND, x: i32, y: i32) {
         ensure_timer(hwnd, st, true);
     } else if in_rect(x, y, BTN_STOP_RECT) {
         st.shared.hub.request_cancel();
-        st.shared.voice.stop_listening();
+        if !st.shared.config.read().voice.always_listening {
+            st.shared.voice.stop_listening();
+        }
         st.task_spawned_for_input = false;
         st.text_steerer.reset();
     } else if in_rect(x, y, BTN_APP_RECT) {
@@ -340,7 +342,9 @@ fn handle_notch_click(hwnd: HWND, x: i32, y: i32) {
     } else if in_rect(x, y, BTN_CLOSE_RECT) {
         st.expanded = false;
         st.shared.expanded.store(false, Ordering::SeqCst);
-        st.shared.voice.stop_listening();
+        if !st.shared.config.read().voice.always_listening {
+            st.shared.voice.stop_listening();
+        }
         st.last_tick = Instant::now();
         ensure_timer(hwnd, st, true);
     }
@@ -361,7 +365,9 @@ fn handle_notch_keydown(hwnd: HWND, vk: u16) {
         } else {
             st.expanded = false;
             st.shared.expanded.store(false, Ordering::SeqCst);
-            st.shared.voice.stop_listening();
+            if !st.shared.config.read().voice.always_listening {
+                st.shared.voice.stop_listening();
+            }
             st.last_tick = Instant::now();
             ensure_timer(hwnd, st, true);
         }

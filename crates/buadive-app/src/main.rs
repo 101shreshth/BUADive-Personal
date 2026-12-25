@@ -69,6 +69,11 @@ enum Commands {
         #[arg(long)]
         wav: Option<String>,
     },
+    /// Probe the default Windows WASAPI microphone + 16 kHz resampler + VAD levels
+    TestMic {
+        #[arg(long, default_value_t = 1500)]
+        ms: u64,
+    },
     /// Run built-in Sandbox & Live Computer benchmark suite
     TestSuite {
         #[arg(long, default_value = "sandbox")]
@@ -134,6 +139,10 @@ fn main() -> Result<()> {
         Commands::UiaDump { max_nodes } => rt.block_on(run_uia_dump(max_nodes)),
         Commands::Providers { discover } => rt.block_on(run_providers_probe(discover)),
         Commands::TestStt { wav } => run_test_stt(wav),
+        Commands::TestMic { ms } => {
+            println!("{}", buadive_voice::probe_microphone(ms)?);
+            Ok(())
+        }
         Commands::TestSuite { mode, model } => rt.block_on(run_test_suite(mode, model)),
         Commands::SandboxWindow { state_file } => run_sandbox_window_process(Path::new(&state_file)),
         Commands::Snap { out, tab } => {
@@ -187,20 +196,43 @@ fn run_gui(rt: tokio::runtime::Runtime) -> Result<()> {
     let mut voice_rx = hub.subscribe();
     let harness_voice = harness.clone();
     let cfg_voice = Arc::clone(&cfg);
+    let voice_launching = Arc::new(AtomicBool::new(false));
     rt.spawn(async move {
         while let Ok(ev) = voice_rx.recv().await {
-            if matches!(
+            if !matches!(
                 ev.source,
                 buadive_core::SteerSource::VoicePartial | buadive_core::SteerSource::VoiceFinal
-            ) && !harness_voice.status().running
-            {
-                let h = harness_voice.clone();
-                let c = cfg_voice.read().clone();
-                let g = ev.text.clone();
-                tokio::spawn(async move {
-                    let _ = h.run_task(g, c, None).await;
-                });
+            ) {
+                continue;
             }
+            if harness_voice.status().running {
+                // Active harness already subscribed to `hub` and will steer mid-flight!
+                tracing::info!(
+                    "Mid-flight voice steer ({:?}): {:?}",
+                    ev.source,
+                    ev.text
+                );
+                continue;
+            }
+            if voice_launching
+                .compare_exchange(false, true, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst)
+                .is_err()
+            {
+                continue;
+            }
+            let h = harness_voice.clone();
+            let c = cfg_voice.read().clone();
+            let g = ev.text.clone();
+            let launch_guard = Arc::clone(&voice_launching);
+            tracing::info!("Launching voice task ({:?}): {:?}", ev.source, g);
+            tokio::spawn(async move {
+                let res = h.run_task(g.clone(), c, None).await;
+                launch_guard.store(false, std::sync::atomic::Ordering::SeqCst);
+                if let Err(e) = res {
+                    tracing::error!("Voice task {:?} failed: {e:#}", g);
+                    h.set_status_text(format!("Error: {e:#}"));
+                }
+            });
         }
     });
 
@@ -384,10 +416,41 @@ fn run_test_stt(wav_path: Option<String>) -> Result<()> {
             samples_16k.len() as f32 / 16000.0
         );
         let mut steerer = buadive_voice::IncrementalWordSteerer::new(cfg.voice.steer_word_stride);
-        eng.begin_stream()?;
+        let mut vad = buadive_voice::VadEngine::load_or_fallback(
+            Path::new(&cfg.voice.vad_model_path),
+            cfg.voice.vad_silence_ms,
+            32,
+        );
+        println!("VAD engine: {}", vad.label());
+        let mut stream_started = false;
+        let mut pre_speech: std::collections::VecDeque<Vec<f32>> = std::collections::VecDeque::new();
         let t0 = std::time::Instant::now();
         let mut last = String::new();
         for (idx, chunk) in samples_16k.chunks(512).enumerate() {
+            if chunk.len() < 512 {
+                break;
+            }
+            let (voiced, _rms, prob, ended) = vad.process(chunk);
+            if !stream_started {
+                if voiced {
+                    println!("  [@{:>4}ms audio] Silero VAD onset (prob={:.3})", (idx + 1) * 32, prob);
+                    eng.begin_stream()?;
+                    stream_started = true;
+                    let mut lead = Vec::new();
+                    while let Some(f) = pre_speech.pop_front() {
+                        lead.extend_from_slice(&f);
+                    }
+                    if !lead.is_empty() {
+                        let _ = eng.feed(&lead);
+                    }
+                } else {
+                    if pre_speech.len() >= 12 {
+                        pre_speech.pop_front();
+                    }
+                    pre_speech.push_back(chunk.to_vec());
+                    continue;
+                }
+            }
             let text = eng.feed(chunk)?;
             if !text.is_empty() && text != last {
                 let audio_ms = (idx + 1) * 32;
@@ -409,12 +472,27 @@ fn run_test_stt(wav_path: Option<String>) -> Result<()> {
                 }
                 last = text;
             }
+            if ended {
+                println!("  [@{:>4}ms audio] Silero VAD end-of-speech!", (idx + 1) * 32);
+                break;
+            }
         }
-        let final_txt = eng.finalize()?;
-        println!(
-            "Finalized in {}ms wall-clock | FINAL: \"{}\"",
-            t0.elapsed().as_millis(),
+        let final_txt = if stream_started {
+            eng.finalize()?
+        } else {
+            String::new()
+        };
+        let chosen = if final_txt.trim().is_empty() {
+            last
+        } else {
             final_txt
+        };
+        let dec = steerer.on_final(&chosen);
+        println!(
+            "Finalized in {}ms wall-clock | FINAL: \"{}\" | STEER: {:?}",
+            t0.elapsed().as_millis(),
+            chosen,
+            dec
         );
         return Ok(());
     }

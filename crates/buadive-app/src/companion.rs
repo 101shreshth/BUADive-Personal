@@ -6,7 +6,9 @@ use buadive_core::{
     AppConfig, ProviderKind, ReasoningEffort, RunTrace, SteerEvent, SteeringHub, TraceEventKind,
 };
 use buadive_providers::{probe_all_providers, ModelInfo, ProviderStatus};
-use buadive_voice::{IncrementalWordSteerer, SteerDecision, VoiceEngine, VoiceUiState};
+use buadive_voice::{
+    list_input_devices, IncrementalWordSteerer, SteerDecision, VoiceEngine, VoiceUiState,
+};
 use parking_lot::RwLock;
 use rune::{
     col, el, icon, row, text, App, AppHandle, AppSpec, Color, ColorScheme, Cx, El, Icon,
@@ -116,6 +118,7 @@ pub struct CompanionState {
     cfg_snapshot: AppConfig,
     live_status: LiveStatus,
     voice_ui: VoiceUiState,
+    input_devices: Vec<String>,
     runs: Vec<RunTrace>,
     providers: Vec<ProviderStatus>,
     discovering_providers: bool,
@@ -142,6 +145,7 @@ impl CompanionState {
             toast: None,
             live_status: deps.harness.status(),
             voice_ui: deps.voice.ui_state(),
+            input_devices: list_input_devices(),
             runs: deps.harness.traces.runs(),
             providers: Vec::new(),
             discovering_providers: true,
@@ -248,13 +252,19 @@ impl CompanionState {
             },
             voice_ui: VoiceUiState {
                 ready: true,
-                listening: false,
+                listening: true,
+                mic_name: "Microphone (Brio 105)".into(),
                 backend_label: "Nemotron 3.5 Streaming (0.6.0)".into(),
                 partial_transcript: String::new(),
-                rms_level: 0.0,
+                last_heard: "open youtube and go to mrbeast".into(),
+                rms_level: 0.012,
                 waveform: [0.0; 16],
                 last_error: None,
             },
+            input_devices: vec![
+                "Microphone (Brio 105)".into(),
+                "Microphone Array (Intel Smart Sound Technology)".into(),
+            ],
             runs: vec![demo_run],
             providers: vec![
                 ProviderStatus {
@@ -433,11 +443,29 @@ impl CompanionState {
         }
     }
 
+    fn select_microphone(&mut self, device: Option<String>) {
+        self.cfg_snapshot.voice.input_device = device.clone();
+        self.cfg_snapshot.voice.always_listening = true;
+        if let Some(ref deps) = self.deps {
+            deps.voice.set_input_device(device.clone());
+            self.voice_ui = deps.voice.ui_state();
+        }
+        self.commit_config(true);
+        self.toast = Some(format!(
+            "Switched mic -> {} (always on)",
+            device.as_deref().unwrap_or("System Default")
+        ));
+    }
+
+    fn refresh_microphones(&mut self) {
+        self.input_devices = list_input_devices();
+        self.toast = Some(format!("Found {} microphone(s)", self.input_devices.len()));
+    }
+
     fn stop_active(&mut self) {
         if let Some(ref deps) = self.deps {
             deps.hub.request_cancel();
-            deps.voice.stop_listening();
-            self.toast = Some("Stopped active task".into());
+            self.toast = Some("Stopped active task (mic still listening)".into());
         }
     }
 
@@ -735,13 +763,19 @@ fn build_sidebar(s: &CompanionState, k: &Kit) -> El {
                     }),
                 )
                 .child(
-                    text(if s.voice_ui.ready {
-                        "Nemotron 3.5 Ready"
+                    text(if s.voice_ui.listening {
+                        "Always Listening · Nemotron"
+                    } else if s.voice_ui.ready {
+                        "Mic Muted · Click Voice"
                     } else {
                         "Text Steering Mode"
                     })
                     .font(TextStyle::new(11.0, 500.0).lh(14.0))
-                    .color(text_muted())
+                    .color(if s.voice_ui.listening {
+                        accent_cyan()
+                    } else {
+                        text_muted()
+                    })
                     .truncate(),
                 ),
         )
@@ -834,7 +868,7 @@ fn build_top_composer(s: &CompanionState, k: &Kit) -> El {
         .build(k)
         .key("btn-run");
 
-    let mic_btn = Button::new(if s.voice_ui.listening { "Listening" } else { "Voice" })
+    let mic_btn = Button::new(if s.voice_ui.listening { "Listening" } else { "Mic Muted" })
         .icon(&ICON_MIC)
         .control_size(ControlSize::Large)
         .skin(mic_skin)
@@ -876,31 +910,55 @@ fn build_top_composer(s: &CompanionState, k: &Kit) -> El {
             ),
     );
 
-    // Subtle live status strip (transcript / agent step / toast)
-    let status_text = if s.voice_ui.listening {
-        if s.voice_ui.partial_transcript.is_empty() {
-            "Listening via Nemotron 3.5 (fires every 3 words)...".to_string()
+    // Subtle live status strip (error / live transcript / agent step / always-listening status)
+    let has_voice_err = s.voice_ui.last_error.is_some();
+    let status_text = if let Some(ref err) = s.voice_ui.last_error {
+        err.clone()
+    } else if s.voice_ui.listening && !s.voice_ui.partial_transcript.is_empty() {
+        format!("Hearing live: \"{}\"", s.voice_ui.partial_transcript)
+    } else if s.live_status.running && !s.live_status.status_text.is_empty() {
+        s.live_status.status_text.clone()
+    } else if s.voice_ui.listening {
+        if !s.voice_ui.last_heard.is_empty() {
+            format!(
+                "Always listening ({}) · Last heard: \"{}\"",
+                if s.voice_ui.mic_name.is_empty() { "Mic" } else { &s.voice_ui.mic_name },
+                s.voice_ui.last_heard
+            )
         } else {
-            format!("Live voice: \"{}\"", s.voice_ui.partial_transcript)
+            format!(
+                "Always listening ({}) · Speak anytime (steers every 3 words) · {}",
+                if s.voice_ui.mic_name.is_empty() { "Mic" } else { &s.voice_ui.mic_name },
+                s.cfg_snapshot.hotkeys.toggle_notch
+            )
         }
     } else if !s.live_status.status_text.is_empty() {
         s.live_status.status_text.clone()
     } else {
         format!(
-            "Idle · {} · Press {} from anywhere for Dynamic Notch",
+            "Mic muted · {} · Press {} or click Mic Muted to listen",
             s.voice_ui.backend_label, s.cfg_snapshot.hotkeys.toggle_notch
         )
     };
 
     let mut status_bar = row().w_full().items_center().gap(8.0);
-    if s.live_status.running || s.voice_ui.listening {
+    if s.live_status.running {
         status_bar = status_bar.child(Spinner::new().size(13.0).color(accent_cyan()).build(k));
+    } else if s.voice_ui.listening {
+        let dot_color = if s.voice_ui.rms_level > 0.004 {
+            accent_cyan()
+        } else {
+            accent_green()
+        };
+        status_bar = status_bar.child(el().size(7.0, 7.0).radius(3.5).fill(dot_color));
     }
     status_bar = status_bar
         .child(
             text(status_text)
                 .font(TextStyle::new(11.5, 400.0).lh(15.0))
-                .color(if s.voice_ui.listening || s.live_status.running {
+                .color(if has_voice_err {
+                    accent_red()
+                } else if !s.voice_ui.partial_transcript.is_empty() || s.live_status.running {
                     accent_cyan()
                 } else {
                     text_muted()
@@ -1380,9 +1438,142 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
 
     let roster_card = section_card("Installed Subscription CLIs (BYOS)", roster);
 
+    // Microphone & Always-On Voice selector card
+    let mut mic_chips = row().w_full().flex_wrap().gap(6.0);
+    let default_selected = self_mic_matches(&s.cfg_snapshot.voice.input_device, None);
+    mic_chips = mic_chips.child(
+        row()
+            .key("mic-default")
+            .px(11.0)
+            .py(6.0)
+            .radius(7.0)
+            .fill(if default_selected {
+                accent_cyan().alpha(0.14)
+            } else {
+                bg_elevated()
+            })
+            .border(
+                1.0,
+                if default_selected {
+                    accent_cyan().alpha(0.55)
+                } else {
+                    border_subtle()
+                },
+            )
+            .hover(bg_hover())
+            .on_press(|s: &mut CompanionState| s.select_microphone(None))
+            .child(
+                text("System Default")
+                    .font(TextStyle::new(12.0, if default_selected { 600.0 } else { 400.0 }).lh(15.0))
+                    .color(if default_selected { accent_cyan() } else { text_muted() }),
+            ),
+    );
+    for (idx, dev) in s.input_devices.iter().enumerate() {
+        let selected = self_mic_matches(&s.cfg_snapshot.voice.input_device, Some(dev.as_str()));
+        let dev_clone = dev.clone();
+        mic_chips = mic_chips.child(
+            row()
+                .key(format!("mic-dev-{idx}"))
+                .px(11.0)
+                .py(6.0)
+                .radius(7.0)
+                .fill(if selected {
+                    accent_cyan().alpha(0.14)
+                } else {
+                    bg_elevated()
+                })
+                .border(
+                    1.0,
+                    if selected {
+                        accent_cyan().alpha(0.55)
+                    } else {
+                        border_subtle()
+                    },
+                )
+                .hover(bg_hover())
+                .on_press(move |s: &mut CompanionState| s.select_microphone(Some(dev_clone.clone())))
+                .child(
+                    text(dev.clone())
+                        .font(TextStyle::new(12.0, if selected { 600.0 } else { 400.0 }).lh(15.0))
+                        .color(if selected { accent_cyan() } else { text_muted() }),
+                ),
+        );
+    }
+
+    let mic_level_pct = (s.voice_ui.rms_level * 1800.0).clamp(4.0, 140.0);
+    let voice_card = section_card(
+        "Microphone & Always-On Voice (Nemotron 3.5 + Silero Neural VAD)",
+        col()
+            .w_full()
+            .gap(10.0)
+            .child(
+                row()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap(10.0)
+                    .child(
+                        row()
+                            .gap(8.0)
+                            .items_center()
+                            .child(pill_badge(
+                                if s.voice_ui.listening { "ALWAYS ON" } else { "MUTED" },
+                                if s.voice_ui.listening { accent_green() } else { accent_amber() },
+                            ))
+                            .child(
+                                text(if s.voice_ui.mic_name.is_empty() {
+                                    "Waiting for microphone...".to_string()
+                                } else {
+                                    format!("Active: {}", s.voice_ui.mic_name)
+                                })
+                                .font(TextStyle::new(12.0, 500.0).lh(15.0))
+                                .color(text_primary())
+                                .truncate(),
+                            )
+                            .child(
+                                row()
+                                    .w(140.0)
+                                    .h(6.0)
+                                    .radius(3.0)
+                                    .fill(bg_code())
+                                    .border(1.0, border_subtle())
+                                    .clip_rounded(3.0)
+                                    .child(el().w(mic_level_pct).h_full().fill(accent_cyan())),
+                            ),
+                    )
+                    .child(
+                        Button::new("Refresh Mics")
+                            .variant(ButtonVariant::GhostMuted)
+                            .control_size(ControlSize::Small)
+                            .on_press(|s: &mut CompanionState| s.refresh_microphones())
+                            .build(k)
+                            .key("btn-refresh-mics"),
+                    ),
+            )
+            .child(mic_chips)
+            .child(toggle_row(
+                "Keep Microphone Always On (Auto-Start)",
+                "Auto-starts on launch and stays continuously listening across commands until you click Listening to mute",
+                s.cfg_snapshot.voice.always_listening,
+                "sw-always-listen",
+                |s: &mut CompanionState| {
+                    s.cfg_snapshot.voice.always_listening = !s.cfg_snapshot.voice.always_listening;
+                    if s.cfg_snapshot.voice.always_listening {
+                        if let Some(ref deps) = s.deps {
+                            deps.voice.start_listening();
+                        }
+                    } else if let Some(ref deps) = s.deps {
+                        deps.voice.stop_listening();
+                    }
+                    s.commit_config(true);
+                },
+                k,
+            )),
+    );
+
     // Runtime Toggles + Hotkey + BYOK card
     let toggles_card = section_card(
-        "Runtime, Cursor, Voice & BYOK Keys",
+        "Runtime, Cursor & BYOK Keys",
         col()
             .w_full()
             .gap(10.0)
@@ -1512,6 +1703,7 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
         .gap(16.0)
         .scroll(ScrollSpec::default())
         .child(header)
+        .child(voice_card)
         .child(active_card)
         .child(roster_card)
         .child(toggles_card)
@@ -1812,6 +2004,14 @@ fn truncate(s: &str, max: usize) -> String {
         s.to_string()
     } else {
         format!("{}…", s.chars().take(max.saturating_sub(1)).collect::<String>())
+    }
+}
+
+fn self_mic_matches(configured: &Option<String>, candidate: Option<&str>) -> bool {
+    match (configured.as_deref().map(str::trim).filter(|s| !s.is_empty()), candidate) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a == b,
+        _ => false,
     }
 }
 
