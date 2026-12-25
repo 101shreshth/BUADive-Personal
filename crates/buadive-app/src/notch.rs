@@ -1,7 +1,7 @@
 use anyhow::{anyhow, Result};
 use buadive_agent::AgentHarness;
-use buadive_core::{AppConfig, SteerEvent, SteeringHub};
-use buadive_voice::{IncrementalWordSteerer, SteerDecision, VoiceEngine};
+use buadive_core::{AppConfig, SteeringHub};
+use buadive_voice::VoiceEngine;
 use fontdue::{Font, FontSettings};
 use parking_lot::RwLock;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,17 +17,17 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
-    MOD_SHIFT, VK_BACK, VK_ESCAPE, VK_RETURN, VK_SPACE,
+    MOD_SHIFT, VK_SPACE,
 };
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    GetSystemMetrics, KillTimer, LoadIconW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
+    GetSystemMetrics, KillTimer, LoadIconW, PostQuitMessage, RegisterClassW, WS_EX_NOACTIVATE, WM_MOUSEACTIVATE, MA_NOACTIVATE,
     SetTimer, SetWindowPos, ShowWindow, TranslateMessage, UpdateLayeredWindow, CS_HREDRAW,
     CS_VREDRAW, HWND_TOPMOST, IDI_APPLICATION, MSG, SM_CXSCREEN, SWP_NOACTIVATE, SWP_NOSIZE,
-    SW_SHOWNOACTIVATE, ULW_ALPHA, WM_APP, WM_CHAR, WM_DESTROY, WM_HOTKEY, WM_KEYDOWN,
+    SW_SHOWNOACTIVATE, ULW_ALPHA, WM_APP, WM_DESTROY, WM_HOTKEY,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
@@ -37,25 +37,27 @@ const TIMER_ANIM_ID: usize = 1;
 const TRAY_ICON_ID: u32 = 0xBD02;
 const WM_TRAY_ICON: u32 = WM_APP + 17;
 
-const IDLE_W: i32 = 204;
-const IDLE_H: i32 = 30;
-const EXP_W: i32 = 580;
-const EXP_H: i32 = 136;
+const IDLE_W: i32 = 248;
+const IDLE_H: i32 = 36;
+const EXP_W: i32 = 760;
+const EXP_H: i32 = 112;
+const WAKE: u32 = WM_APP + 18;
+static NOTCH_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
-// Button hitboxes inside expanded notch (relative to notch window top-left)
-const BTN_MIC_RECT: (i32, i32, i32, i32) = (356, 10, 412, 34);
-const BTN_STOP_RECT: (i32, i32, i32, i32) = (418, 10, 474, 34);
-const BTN_APP_RECT: (i32, i32, i32, i32) = (480, 10, 536, 34);
-const BTN_CLOSE_RECT: (i32, i32, i32, i32) = (542, 10, 568, 34);
+pub fn wake() {
+    let raw = NOTCH_HWND.load(Ordering::Acquire);
+    if raw != 0 {
+        unsafe { let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+            HWND(raw as *mut _), WAKE, WPARAM(0), LPARAM(0)); }
+    }
+}
 
 pub struct NotchShared {
     pub harness: AgentHarness,
     pub voice: VoiceEngine,
     pub hub: SteeringHub,
     pub config: Arc<RwLock<AppConfig>>,
-    pub runtime: tokio::runtime::Handle,
     pub open_companion: Arc<AtomicBool>,
-    pub expanded: Arc<AtomicBool>,
 }
 
 struct NotchWindowState {
@@ -65,9 +67,9 @@ struct NotchWindowState {
     expanded: bool,
     anim_progress: f32, // 0.0 = idle pill, 1.0 = expanded Dynamic Island
     last_tick: Instant,
-    input_text: String,
-    text_steerer: IncrementalWordSteerer,
-    task_spawned_for_input: bool,
+    velocity: f32,
+    scale: f32,
+    wave: [f32; 16],
     timer_running: bool,
 }
 
@@ -81,7 +83,6 @@ fn state_slot() -> &'static Arc<parking_lot::Mutex<Option<NotchWindowState>>> {
 /// Spawns the native Win32 MacBook Pro–style Dynamic Notch overlay on a dedicated UI thread.
 /// Uses zero idle CPU/GPU when collapsed and idle.
 pub fn spawn_dynamic_notch(shared: Arc<NotchShared>) -> Result<()> {
-    let stride = shared.config.read().voice.steer_word_stride;
     *state_slot().lock() = Some(NotchWindowState {
         shared: Arc::clone(&shared),
         font_bold: load_font(r"C:\Windows\Fonts\segoeuib.ttf"),
@@ -89,9 +90,9 @@ pub fn spawn_dynamic_notch(shared: Arc<NotchShared>) -> Result<()> {
         expanded: false,
         anim_progress: 0.0,
         last_tick: Instant::now(),
-        input_text: String::new(),
-        text_steerer: IncrementalWordSteerer::new(stride),
-        task_spawned_for_input: false,
+        velocity: 0.0,
+        scale: 1.0,
+        wave: [0.0; 16],
         timer_running: false,
     });
 
@@ -128,7 +129,7 @@ fn run_notch_window(shared: Arc<NotchShared>) -> Result<()> {
         let _ = RegisterClassW(&wc);
 
         let hwnd = CreateWindowExW(
-            WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             class_name,
             w!("BUADive Dynamic Notch"),
             WS_POPUP,
@@ -171,6 +172,12 @@ fn run_notch_window(shared: Arc<NotchShared>) -> Result<()> {
         hwnd
     };
 
+    NOTCH_HWND.store(hwnd.0 as isize, Ordering::Release);
+    if let Some(st) = state_slot().lock().as_mut() {
+        let scale = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd) } as f32 / 96.0;
+        st.scale = scale.clamp(1.0, 3.0).min((screen_w - 32) as f32 / EXP_W as f32);
+    }
+    wake();
     // Initial render
     render_and_present(hwnd);
 
@@ -228,14 +235,14 @@ unsafe extern "system" fn notch_wnd_proc(
     match msg {
         WM_HOTKEY => {
             if wparam.0 as i32 == HOTKEY_TOGGLE_ID {
-                toggle_notch_expanded(hwnd, true);
+                toggle_mic(hwnd);
             }
             LRESULT(0)
         }
         WM_TRAY_ICON => {
             let ev = (lparam.0 & 0xFFFF) as u32;
             if ev == WM_LBUTTONUP {
-                toggle_notch_expanded(hwnd, false);
+                toggle_mic(hwnd);
             } else if ev == WM_RBUTTONUP {
                 if let Some(st) = state_slot().lock().as_ref() {
                     st.shared.open_companion.store(true, Ordering::SeqCst);
@@ -249,15 +256,11 @@ unsafe extern "system" fn notch_wnd_proc(
             handle_notch_click(hwnd, x, y);
             LRESULT(0)
         }
-        WM_KEYDOWN => {
-            let vk = wparam.0 as u16;
-            handle_notch_keydown(hwnd, vk);
-            LRESULT(0)
-        }
-        WM_CHAR => {
-            let ch = char::from_u32(wparam.0 as u32);
-            if let Some(c) = ch {
-                handle_notch_char(hwnd, c);
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WAKE => {
+            if let Some(st) = state_slot().lock().as_mut() {
+                st.last_tick = Instant::now();
+                ensure_timer(hwnd, st, true);
             }
             LRESULT(0)
         }
@@ -278,7 +281,7 @@ unsafe extern "system" fn notch_wnd_proc(
 fn ensure_timer(hwnd: HWND, st: &mut NotchWindowState, run: bool) {
     if run && !st.timer_running {
         unsafe {
-            let _ = SetTimer(hwnd, TIMER_ANIM_ID, 33, None);
+            let _ = SetTimer(hwnd, TIMER_ANIM_ID, 16, None);
         }
         st.timer_running = true;
     } else if !run && st.timer_running {
@@ -289,417 +292,121 @@ fn ensure_timer(hwnd: HWND, st: &mut NotchWindowState, run: bool) {
     }
 }
 
-fn toggle_notch_expanded(hwnd: HWND, from_hotkey: bool) {
-    let mut guard = state_slot().lock();
-    let Some(st) = guard.as_mut() else { return };
-    st.last_tick = Instant::now();
-
-    if from_hotkey {
-        // Shortcut press #1 -> expand notch & turn Mic ALWAYS ON (continuous listening).
-        // Shortcut press #2 -> turn Mic OFF & collapse notch, while CUA actions keep running!
-        if !st.shared.voice.is_listening() {
-            st.expanded = true;
-            st.shared.expanded.store(true, Ordering::SeqCst);
-            unsafe {
-                let _ = SetForegroundWindow(hwnd);
-            }
-            if st.shared.voice.ui_state().ready {
-                st.shared.voice.start_listening();
-            }
-        } else {
-            st.shared.voice.stop_listening();
-            // Keep the notch visible with the Stop button if CUA actions are still running;
-            // collapse cleanly when idle.
-            if !st.shared.harness.status().running {
-                st.expanded = false;
-                st.shared.expanded.store(false, Ordering::SeqCst);
-            }
-        }
-    } else {
-        st.expanded = !st.expanded;
-        st.shared.expanded.store(st.expanded, Ordering::SeqCst);
-        if st.expanded {
-            unsafe {
-                let _ = SetForegroundWindow(hwnd);
-            }
-        }
+fn toggle_mic(hwnd: HWND) {
+    if let Some(st) = state_slot().lock().as_mut() {
+        st.shared.voice.toggle_listening();
+        st.last_tick = Instant::now();
+        ensure_timer(hwnd, st, true);
     }
-
-    ensure_timer(hwnd, st, true);
-    drop(guard);
-    render_and_present(hwnd);
 }
 
 fn handle_notch_click(hwnd: HWND, x: i32, y: i32) {
-    let mut guard = state_slot().lock();
-    let Some(st) = guard.as_mut() else { return };
-
-    if !st.expanded {
-        st.expanded = true;
-        st.shared.expanded.store(true, Ordering::SeqCst);
-        st.last_tick = Instant::now();
-        unsafe {
-            let _ = SetForegroundWindow(hwnd);
-        }
-        ensure_timer(hwnd, st, true);
-        drop(guard);
-        render_and_present(hwnd);
-        return;
-    }
-
-    if in_rect(x, y, BTN_MIC_RECT) {
-        st.shared.voice.toggle_listening();
-        ensure_timer(hwnd, st, true);
-    } else if in_rect(x, y, BTN_STOP_RECT) {
-        // Stop button explicitly cancels CUA actions!
-        st.shared.hub.request_cancel();
-        st.task_spawned_for_input = false;
-        st.text_steerer.reset();
-    } else if in_rect(x, y, BTN_APP_RECT) {
-        st.shared.open_companion.store(true, Ordering::SeqCst);
-    } else if in_rect(x, y, BTN_CLOSE_RECT) {
-        // Collapsing the notch keeps running CUA actions alive; only Stop cancels CUA.
-        st.expanded = false;
-        st.shared.expanded.store(false, Ordering::SeqCst);
-        st.last_tick = Instant::now();
-        ensure_timer(hwnd, st, true);
-    }
-    drop(guard);
-    render_and_present(hwnd);
-}
-
-fn handle_notch_keydown(hwnd: HWND, vk: u16) {
-    let mut guard = state_slot().lock();
-    let Some(st) = guard.as_mut() else { return };
-    if !st.expanded {
-        return;
-    }
-
-    if vk == VK_ESCAPE.0 {
-        if st.shared.harness.status().running {
+    let guard = state_slot().lock();
+    let Some(st) = guard.as_ref() else { return };
+    if st.expanded {
+        let (x, y) = (x as f32 / st.scale, y as f32 / st.scale);
+        if (630.0..=744.0).contains(&x) && (26.0..=86.0).contains(&y) {
             st.shared.hub.request_cancel();
-        } else {
-            st.expanded = false;
-            st.shared.expanded.store(false, Ordering::SeqCst);
-            st.last_tick = Instant::now();
-            ensure_timer(hwnd, st, true);
         }
-    } else if vk == VK_BACK.0 {
-        st.input_text.pop();
-    } else if vk == VK_RETURN.0 {
-        let text = st.input_text.trim().to_string();
-        if !text.is_empty() {
-            if let SteerDecision::Finalize {
-                full, word_count, ..
-            } = st.text_steerer.on_final(&text)
-            {
-                if st.task_spawned_for_input && st.shared.harness.status().running {
-                    st.shared.hub.send(SteerEvent::text_final(full, word_count));
-                } else {
-                    spawn_agent_goal(&st.shared, full);
-                }
-            }
-            st.input_text.clear();
-            st.task_spawned_for_input = false;
-            ensure_timer(hwnd, st, true);
-        }
+    } else {
+        drop(guard);
+        toggle_mic(hwnd);
     }
-    drop(guard);
-    render_and_present(hwnd);
-}
-
-fn handle_notch_char(hwnd: HWND, ch: char) {
-    if ch.is_control() {
-        return;
-    }
-    let mut guard = state_slot().lock();
-    let Some(st) = guard.as_mut() else { return };
-    if !st.expanded {
-        return;
-    }
-    if st.input_text.chars().count() < 220 {
-        st.input_text.push(ch);
-    }
-
-    // Live 3-word incremental steering while typing in the Dynamic Notch!
-    if let SteerDecision::EmitPartial {
-        full,
-        delta,
-        word_count,
-        is_initial,
-    } = st.text_steerer.on_partial(&st.input_text, true)
-    {
-        if is_initial && !st.shared.harness.status().running {
-            st.task_spawned_for_input = true;
-            spawn_agent_goal(&st.shared, full);
-        } else {
-            st.shared
-                .hub
-                .send(SteerEvent::text_partial(full, delta, word_count));
-        }
-        ensure_timer(hwnd, st, true);
-    }
-
-    drop(guard);
-    render_and_present(hwnd);
-}
-
-fn spawn_agent_goal(shared: &Arc<NotchShared>, goal: String) {
-    let harness = shared.harness.clone();
-    let cfg = shared.config.read().clone();
-    shared.runtime.spawn(async move {
-        let _ = harness.run_task(goal, cfg, None).await;
-    });
 }
 
 fn tick_notch_animation(hwnd: HWND) {
-    let mut should_render = false;
     {
         let mut guard = state_slot().lock();
         let Some(st) = guard.as_mut() else { return };
-
-        let dt = st.last_tick.elapsed().as_secs_f32().clamp(0.001, 0.1);
+        let dt = st.last_tick.elapsed().as_secs_f32().min(0.05);
         st.last_tick = Instant::now();
-
-        let target = if st.expanded { 1.0 } else { 0.0 };
-        let diff = target - st.anim_progress;
-        let animating = diff.abs() > 0.008;
-        if animating {
-            st.anim_progress += diff * (dt * 14.0).min(1.0);
-            if (target - st.anim_progress).abs() <= 0.008 {
-                st.anim_progress = target;
-            }
-            should_render = true;
-        }
-
-        let live = st.shared.harness.status();
         let voice = st.shared.voice.ui_state();
-        if live.running || voice.listening {
-            should_render = true;
+        st.expanded = st.shared.voice.is_listening() || st.shared.harness.status().running;
+        let target = if st.expanded { 1.0 } else { 0.0 };
+        // Analytic critically damped spring. A reversal preserves velocity.
+        let diff = st.anim_progress - target;
+        let rate = 24.0;
+        let decay = (-rate * dt).exp();
+        let v = st.velocity + rate * diff;
+        st.anim_progress = target + (diff + v * dt) * decay;
+        st.velocity = (st.velocity - rate * v * dt) * decay;
+        for (bar, level) in st.wave.iter_mut().zip(voice.waveform) {
+            *bar += (level - *bar) * (1.0 - (-22.0 * dt).exp());
         }
-
-        // Stop WM_TIMER completely when settled & idle -> ZERO idle CPU/GPU spin!
-        if !animating && !live.running && !voice.listening {
-            ensure_timer(hwnd, st, false);
-            should_render = true; // one final settled paint
+        if (target - st.anim_progress).abs() < 0.001 && st.velocity.abs() < 0.04 {
+            st.anim_progress = target;
+            st.velocity = 0.0;
+            if !st.expanded { ensure_timer(hwnd, st, false); }
         }
     }
-
-    if should_render {
-        render_and_present(hwnd);
-    }
+    render_and_present(hwnd);
 }
 
 fn render_and_present(hwnd: HWND) {
     let guard = state_slot().lock();
     let Some(st) = guard.as_ref() else { return };
-
-    let t = ease_out_cubic(st.anim_progress);
-    let w = (IDLE_W as f32 + (EXP_W - IDLE_W) as f32 * t).round() as i32;
-    let h = (IDLE_H as f32 + (EXP_H - IDLE_H) as f32 * t).round() as i32;
-    let screen_w = unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(800);
-    let x = (screen_w - w) / 2;
-
-    let live = st.shared.harness.status();
     let voice = st.shared.voice.ui_state();
-    let model_pill = st.shared.config.read().model_pill_label();
-
-    let Some(mut pixmap) = Pixmap::new(w as u32, h as u32) else {
-        return;
-    };
-
-    // MacBook Pro notch silhouette: flush flat top edge, sleek deep-rounded bottom corners
-    let radius = 14.0 + 10.0 * t;
-    if let Some(body) = notch_path(w as f32, h as f32, radius) {
-        let mut bg = Paint::default();
-        bg.set_color(Color::from_rgba8(5, 6, 9, 250));
-        bg.anti_alias = true;
-        pixmap.fill_path(&body, &bg, FillRule::Winding, Transform::identity(), None);
-
-        let mut rim = Paint::default();
-        let rim_color = if voice.listening {
-            Color::from_rgba8(56, 189, 248, 225)
-        } else if live.running {
-            Color::from_rgba8(94, 163, 250, 210)
-        } else {
-            Color::from_rgba8(35, 42, 58, 195)
-        };
-        rim.set_color(rim_color);
-        rim.anti_alias = true;
-        pixmap.stroke_path(
-            &body,
-            &rim,
-            &Stroke {
-                width: 1.2,
-                ..Stroke::default()
-            },
-            Transform::identity(),
-            None,
-        );
-    }
-
-    // Status LED dot
-    let dot_color = if voice.listening {
-        Color::from_rgba8(34, 211, 238, 255)
-    } else if live.running {
-        Color::from_rgba8(96, 165, 250, 255)
-    } else {
-        Color::from_rgba8(52, 211, 153, 255)
-    };
-
-    if t < 0.35 {
-        // Compact Idle MacBook Notch Pill
-        if let Some(dot) = PathBuilder::from_circle(18.0, h as f32 * 0.5, 4.0) {
-            let mut p = Paint::default();
-            p.set_color(dot_color);
-            p.anti_alias = true;
-            pixmap.fill_path(&dot, &p, FillRule::Winding, Transform::identity(), None);
-        }
-        if let Some(ref f) = st.font_bold {
-            let label = if live.running {
-                truncate_chars(&live.status_text, 22)
-            } else {
-                truncate_chars(&model_pill, 22)
-            };
-            draw_text(&mut pixmap, f, &label, 12.0, 28, 19, (226, 236, 250));
-        }
-    } else {
-        // Expanded Dynamic Island
-        if let Some(dot) = PathBuilder::from_circle(20.0, 22.0, 4.5) {
-            let mut p = Paint::default();
-            p.set_color(dot_color);
-            p.anti_alias = true;
-            pixmap.fill_path(&dot, &p, FillRule::Winding, Transform::identity(), None);
-        }
-
-        if let Some(ref fb) = st.font_bold {
-            draw_text(&mut pixmap, fb, "BUADive", 13.5, 32, 26, (245, 249, 255));
-        }
-        if let Some(ref fr) = st.font_reg {
-            let pill_label = truncate_chars(&model_pill, 28);
-            draw_pill(&mut pixmap, 106.0, 10.0, 234.0, 24.0, (22, 30, 46, 235), (56, 189, 248, 140));
-            draw_text(&mut pixmap, fr, &pill_label, 11.5, 116, 26, (165, 220, 255));
-        }
-
-        // Top-right action buttons: Mic | Stop | App | X
-        let mic_bg = if voice.listening {
-            (14, 116, 144, 255)
-        } else {
-            (28, 36, 52, 240)
-        };
-        draw_button(&mut pixmap, BTN_MIC_RECT, mic_bg, if voice.listening { "Live" } else { "Mic" }, st.font_bold.as_ref());
-        draw_button(&mut pixmap, BTN_STOP_RECT, if live.running { (153, 27, 27, 245) } else { (28, 36, 52, 240) }, "Stop", st.font_bold.as_ref());
-        draw_button(&mut pixmap, BTN_APP_RECT, (30, 58, 138, 245), "App", st.font_bold.as_ref());
-        draw_button(&mut pixmap, BTN_CLOSE_RECT, (32, 38, 50, 240), "x", st.font_bold.as_ref());
-
-        // Middle row: Live audio waveform OR live agent status
-        if voice.listening {
-            let base_x = 18.0;
-            for (i, &amp) in voice.waveform.iter().enumerate() {
-                let bh = (amp * 28.0).clamp(4.0, 28.0);
-                let bx = base_x + i as f32 * 9.0;
-                let by = 58.0 - bh * 0.5;
-                if let Some(bar) = rounded_rect(bx, by, 5.0, bh, 2.5) {
-                    let mut p = Paint::default();
-                    p.set_color(Color::from_rgba8(56, 224, 255, 240));
-                    p.anti_alias = true;
-                    pixmap.fill_path(&bar, &p, FillRule::Winding, Transform::identity(), None);
-                }
-            }
-            if let Some(ref fr) = st.font_reg {
-                let live_tr = if voice.partial_transcript.is_empty() {
-                    "Listening (steers every 3 words)...".to_string()
-                } else {
-                    truncate_chars(&voice.partial_transcript, 46)
-                };
-                draw_text(&mut pixmap, fr, &live_tr, 13.0, 174, 62, (195, 242, 255));
-            }
-        } else if let Some(ref fr) = st.font_reg {
-            let status_line = if !live.status_text.is_empty() {
-                truncate_chars(&live.status_text, 68)
-            } else {
-                format!("Ready · Hotkey: {} · Steers live every 3 words", st.shared.config.read().hotkeys.toggle_notch)
-            };
-            draw_text(&mut pixmap, fr, &status_line, 12.5, 18, 62, (168, 184, 208));
-        }
-
-        // Bottom live interactive command input box
-        draw_pill(&mut pixmap, 16.0, 82.0, (w - 32) as f32, 38.0, (17, 22, 34, 250), (75, 105, 155, 185));
-        if let Some(ref fr) = st.font_reg {
-            let shown = if st.input_text.is_empty() {
-                "Type a task (steers every 3 words) or press Enter..."
-            } else {
-                &st.input_text
-            };
-            let rgb = if st.input_text.is_empty() {
-                (118, 134, 158)
-            } else {
-                (244, 248, 255)
-            };
-            let display = if st.input_text.is_empty() {
-                shown.to_string()
-            } else {
-                format!("{}|", truncate_tail(&st.input_text, 60))
-            };
-            draw_text(&mut pixmap, fr, &display, 14.0, 28, 106, rgb);
-        }
-    }
-
-    present_layered(hwnd, x, 0, &pixmap);
-}
-
-fn draw_button(
-    pixmap: &mut Pixmap,
-    r: (i32, i32, i32, i32),
-    rgba: (u8, u8, u8, u8),
-    label: &str,
-    font: Option<&Font>,
-) {
-    draw_pill(
-        pixmap,
-        r.0 as f32,
-        r.1 as f32,
-        (r.2 - r.0) as f32,
-        (r.3 - r.1) as f32,
-        rgba,
-        (140, 175, 220, 120),
-    );
-    if let Some(f) = font {
-        let tw: f32 = label.chars().map(|c| f.metrics(c, 11.5).advance_width).sum();
-        let tx = r.0 as f32 + ((r.2 - r.0) as f32 - tw) * 0.5;
-        draw_text(pixmap, f, label, 11.5, tx.round() as i32, r.1 + 16, (238, 246, 255));
+    let live = st.shared.harness.status();
+    let caption = if !voice.partial_transcript.is_empty() { &voice.partial_transcript }
+        else if live.running { &live.goal } else { &voice.last_heard };
+    if let Some(frame) = paint_notch(st.anim_progress, st.scale, &st.wave, caption,
+        st.font_reg.as_ref(), st.font_bold.as_ref()) {
+        let x = (unsafe { GetSystemMetrics(SM_CXSCREEN) } - frame.width() as i32) / 2;
+        present_layered(hwnd, x, 0, &frame);
     }
 }
 
-fn draw_pill(
-    pixmap: &mut Pixmap,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    fill_rgba: (u8, u8, u8, u8),
-    rim_rgba: (u8, u8, u8, u8),
-) {
-    if let Some(p) = rounded_rect(x, y, w, h, h * 0.45) {
-        let mut fill = Paint::default();
-        fill.set_color(Color::from_rgba8(fill_rgba.0, fill_rgba.1, fill_rgba.2, fill_rgba.3));
-        fill.anti_alias = true;
-        pixmap.fill_path(&p, &fill, FillRule::Winding, Transform::identity(), None);
-
-        let mut rim = Paint::default();
-        rim.set_color(Color::from_rgba8(rim_rgba.0, rim_rgba.1, rim_rgba.2, rim_rgba.3));
-        rim.anti_alias = true;
-        pixmap.stroke_path(
-            &p,
-            &rim,
-            &Stroke {
-                width: 1.0,
-                ..Stroke::default()
-            },
-            Transform::identity(),
-            None,
-        );
+fn paint_notch(t: f32, scale: f32, wave: &[f32; 16], caption: &str, regular: Option<&Font>, bold: Option<&Font>) -> Option<Pixmap> {
+    let w = (IDLE_W as f32 + (EXP_W - IDLE_W) as f32 * t) * scale;
+    let h = (IDLE_H as f32 + (EXP_H - IDLE_H) as f32 * t) * scale;
+    let mut frame = Pixmap::new(w.round() as u32, h.round() as u32)?;
+    let body = notch_path(w, h, (18. + t * 18.) * scale)?;
+    let mut paint = Paint::default();
+    paint.set_color(Color::BLACK);
+    frame.fill_path(&body, &paint, FillRule::Winding, Transform::identity(), None);
+    paint.set_color(Color::from_rgba8(75, 75, 80, 210));
+    frame.stroke_path(&body, &paint, &Stroke { width: 1.7 * scale, ..Stroke::default() }, Transform::identity(), None);
+    let transform = Transform::from_scale(scale, scale);
+    let bands = [(240, 161, 106), (255, 129, 169), (198, 145, 255), (142, 221, 224)];
+    for i in 0..32 {
+        let u = i as f32 / 31.;
+        let j = (u * 15.) as usize;
+        let a = wave[j] + (wave[(j + 1).min(15)] - wave[j]) * (u * 15.).fract();
+        let ease = (u * std::f32::consts::PI).sin();
+        let height = 3. + t * (3. + a * 49.) * ease;
+        let x = (w / scale * 0.5 - 31.) * (1. - t) + 30. * t + i as f32 * (2. + t * 2.);
+        let y = (h / scale - height) * 0.5;
+        let (r,g,b) = bands[i / 8];
+        let color = |v: u8| (92. + (v as f32 - 92.) * t) as u8;
+        paint.set_color(Color::from_rgba8(color(r), color(g), color(b), 255));
+        let bar = rounded_rect(x, y, 1. + 1.7 * t, height, 1.5)?;
+        frame.fill_path(&bar, &paint, FillRule::Winding, transform, None);
     }
+    if t > 0.90 {
+        let alpha = ((t - 0.9) * 2550.).min(255.) as u8;
+        let right = w / scale - 24.;
+        let center = h / scale * 0.5;
+        let pill = rounded_rect(right - 102., center - 23., 102., 46., 23.)?;
+        paint.set_color(Color::from_rgba8(248, 248, 249, alpha));
+        frame.fill_path(&pill, &paint, FillRule::Winding, transform, None);
+        paint.set_color(Color::BLACK);
+        frame.fill_path(&rounded_rect(right - 82., center - 6., 12., 12., 3.)?, &paint, FillRule::Winding, transform, None);
+        if let Some(f) = bold {
+            draw_text(&mut frame, f, "Stop", 17. * scale, ((right - 60.) * scale) as i32, ((center + 6.) * scale) as i32, (5,5,5));
+        }
+        if let Some(f) = regular {
+            let mut width = 0.;
+            let size = 23. * scale;
+            let mut start = 0;
+            for (idx, ch) in caption.char_indices().rev() {
+                width += f.metrics(ch, size).advance_width;
+                if width > (right - 330.) * scale { start = idx + ch.len_utf8(); break; }
+            }
+            let text = if start == 0 { caption.into() } else { format!("…{}", &caption[start..]) };
+            draw_text(&mut frame, f, &text, size, (182. * scale) as i32, ((center + 8.) * scale) as i32, (alpha,alpha,alpha));
+        }
+    }
+    Some(frame)
 }
 
 fn notch_path(w: f32, h: f32, bottom_r: f32) -> Option<tiny_skia::Path> {
@@ -833,32 +540,6 @@ fn present_layered(hwnd: HWND, screen_x: i32, screen_y: i32, pixmap: &Pixmap) {
         let _ = SelectObject(mem_dc, old);
         let _ = DeleteObject(hbmp);
         let _ = DeleteDC(mem_dc);
-    }
-}
-
-fn in_rect(x: i32, y: i32, r: (i32, i32, i32, i32)) -> bool {
-    x >= r.0 && x <= r.2 && y >= r.1 && y <= r.3
-}
-
-fn ease_out_cubic(t: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0);
-    1.0 - (1.0 - t).powi(3)
-}
-
-fn truncate_chars(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        s.to_string()
-    } else {
-        format!("{}…", s.chars().take(max.saturating_sub(1)).collect::<String>())
-    }
-}
-
-fn truncate_tail(s: &str, max: usize) -> String {
-    let count = s.chars().count();
-    if count <= max {
-        s.to_string()
-    } else {
-        format!("…{}", s.chars().skip(count - max + 1).collect::<String>())
     }
 }
 

@@ -238,9 +238,7 @@ fn run_gui(rt: tokio::runtime::Runtime) -> Result<()> {
         voice: voice.clone(),
         hub: hub.clone(),
         config: Arc::clone(&cfg),
-        runtime: rt.handle().clone(),
         open_companion: Arc::clone(&open_companion),
-        expanded: Arc::new(AtomicBool::new(false)),
     });
     notch::spawn_dynamic_notch(notch_shared)?;
 

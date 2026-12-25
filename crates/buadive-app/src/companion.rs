@@ -420,6 +420,7 @@ impl CompanionState {
     fn toggle_voice(&mut self) {
         if let Some(ref deps) = self.deps {
             deps.voice.toggle_listening();
+            crate::notch::wake();
             self.voice_ui = deps.voice.ui_state();
         }
     }
@@ -428,6 +429,7 @@ impl CompanionState {
         self.cfg_snapshot.voice.input_device = device.clone();
         if let Some(ref deps) = self.deps {
             deps.voice.set_input_device(device.clone());
+            crate::notch::wake();
             self.voice_ui = deps.voice.ui_state();
         }
         self.commit_config(true);
@@ -2057,6 +2059,7 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
                         .open_companion_signal
                         .swap(false, Ordering::SeqCst);
 
+                    if (running || listening) && !was_active { crate::notch::wake(); }
                     if running || listening || was_active || open_req {
                         pulse_handle.update(move |s, tx: &mut Tx| {
                             s.sync_from_live();
