@@ -1,3 +1,4 @@
+pub mod annotate;
 pub mod apps;
 pub mod clipboard;
 pub mod cv_watch;
@@ -5,6 +6,7 @@ pub mod input;
 pub mod overlay;
 pub mod screenshot;
 
+pub use annotate::{clear_screen_annotations, show_screen_annotations, AnnotationItem};
 pub use apps::{AppCatalog, FileEntry, InstalledApp};
 pub use clipboard::{
     clipboard_read, clipboard_write_image_rgba, clipboard_write_text, ClipboardContent,
