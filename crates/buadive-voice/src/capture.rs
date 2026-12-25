@@ -427,7 +427,6 @@ fn run_continuous_listening(
     let mut speech_epoch = hub.cancel_epoch();
     let mut stream_active = false;
     let mut last_partial = String::new();
-    let mut last_text_change = Instant::now();
     let mut speech_frames = 0usize;
     let mut quiet_frames = 0usize;
     let mut exit_reason = ListenExit::Muted;
@@ -484,7 +483,6 @@ fn run_continuous_listening(
                     speech_epoch = hub.cancel_epoch();
                     steerer.reset();
                     last_partial.clear();
-                    last_text_change = Instant::now();
                     speech_frames = 0;
                     quiet_frames = 0;
 
@@ -515,7 +513,6 @@ fn run_continuous_listening(
                 let trimmed = text.trim();
                 if !trimmed.is_empty() && trimmed != last_partial {
                     last_partial = trimmed.to_string();
-                    last_text_change = Instant::now();
                     ui.write().partial_transcript = last_partial.clone();
 
                     // Instant voice abort command while an agent task is running
@@ -545,19 +542,11 @@ fn run_continuous_listening(
                 }
             }
 
-            // Dual end-of-utterance detection:
-            // 1. Standard VAD silence (~512ms)
-            // 2. Transcript settled (non-empty text unchanged for 950ms + brief quiet, or 1400ms even in steady fan noise)
-            // 3. Max single-utterance cap (~28s) so encoder context stays bounded
-            let has_text = !last_partial.is_empty();
+            // Wall-clock gaps between recognizer updates are not pauses. On a
+            // loaded CPU, several voiced frames can share the same transcript.
             let vad_done = ended || quiet_frames >= silence_limit;
-            let text_settled = has_text
-                && ((last_text_change.elapsed() >= Duration::from_millis(950) && quiet_frames >= 5)
-                    || last_text_change.elapsed() >= Duration::from_millis(1400));
-            let empty_timeout = !has_text && quiet_frames >= silence_limit;
             let max_len = speech_frames >= 900;
-
-            if (vad_done && speech_frames >= 6) || text_settled || empty_timeout || max_len {
+            if vad_done || max_len {
                 let final_text = stt.finalize().unwrap_or_else(|_| last_partial.clone());
                 let chosen = if final_text.trim().is_empty() {
                     last_partial.trim().to_string()
