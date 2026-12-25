@@ -1,0 +1,314 @@
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProviderKind {
+    Antigravity,
+    Codex,
+    Claude,
+    Cursor,
+    OpenCode,
+    Grok,
+    Kiro,
+    Pi,
+    OpenAiByok,
+    AnthropicByok,
+    GeminiByok,
+}
+
+impl ProviderKind {
+    pub fn all_byos() -> &'static [ProviderKind] {
+        &[
+            ProviderKind::Antigravity,
+            ProviderKind::Codex,
+            ProviderKind::Claude,
+            ProviderKind::Cursor,
+            ProviderKind::OpenCode,
+            ProviderKind::Grok,
+            ProviderKind::Kiro,
+            ProviderKind::Pi,
+        ]
+    }
+
+    pub fn all() -> &'static [ProviderKind] {
+        &[
+            ProviderKind::Antigravity,
+            ProviderKind::Codex,
+            ProviderKind::Claude,
+            ProviderKind::Cursor,
+            ProviderKind::OpenCode,
+            ProviderKind::Grok,
+            ProviderKind::Kiro,
+            ProviderKind::Pi,
+            ProviderKind::OpenAiByok,
+            ProviderKind::AnthropicByok,
+            ProviderKind::GeminiByok,
+        ]
+    }
+
+    pub fn id(&self) -> &'static str {
+        match self {
+            ProviderKind::Antigravity => "antigravity",
+            ProviderKind::Codex => "codex",
+            ProviderKind::Claude => "claude",
+            ProviderKind::Cursor => "cursor",
+            ProviderKind::OpenCode => "opencode",
+            ProviderKind::Grok => "grok",
+            ProviderKind::Kiro => "kiro",
+            ProviderKind::Pi => "pi",
+            ProviderKind::OpenAiByok => "openai-byok",
+            ProviderKind::AnthropicByok => "anthropic-byok",
+            ProviderKind::GeminiByok => "gemini-byok",
+        }
+    }
+
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            ProviderKind::Antigravity => "Antigravity (Gemini)",
+            ProviderKind::Codex => "ChatGPT / Codex",
+            ProviderKind::Claude => "Claude Code",
+            ProviderKind::Cursor => "Cursor",
+            ProviderKind::OpenCode => "OpenCode",
+            ProviderKind::Grok => "Grok",
+            ProviderKind::Kiro => "Kiro",
+            ProviderKind::Pi => "Pi",
+            ProviderKind::OpenAiByok => "OpenAI (BYOK)",
+            ProviderKind::AnthropicByok => "Anthropic (BYOK)",
+            ProviderKind::GeminiByok => "Gemini (BYOK)",
+        }
+    }
+
+    pub fn short_name(&self) -> &'static str {
+        match self {
+            ProviderKind::Antigravity => "Antigravity",
+            ProviderKind::Codex => "Codex",
+            ProviderKind::Claude => "Claude",
+            ProviderKind::Cursor => "Cursor",
+            ProviderKind::OpenCode => "OpenCode",
+            ProviderKind::Grok => "Grok",
+            ProviderKind::Kiro => "Kiro",
+            ProviderKind::Pi => "Pi",
+            ProviderKind::OpenAiByok => "OpenAI",
+            ProviderKind::AnthropicByok => "Anthropic",
+            ProviderKind::GeminiByok => "Gemini",
+        }
+    }
+
+    pub fn from_id(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "antigravity" | "agy" => Some(ProviderKind::Antigravity),
+            "codex" => Some(ProviderKind::Codex),
+            "claude" => Some(ProviderKind::Claude),
+            "cursor" => Some(ProviderKind::Cursor),
+            "opencode" => Some(ProviderKind::OpenCode),
+            "grok" => Some(ProviderKind::Grok),
+            "kiro" => Some(ProviderKind::Kiro),
+            "pi" => Some(ProviderKind::Pi),
+            "openai" | "openai-byok" => Some(ProviderKind::OpenAiByok),
+            "anthropic" | "anthropic-byok" => Some(ProviderKind::AnthropicByok),
+            "gemini" | "gemini-byok" => Some(ProviderKind::GeminiByok),
+            _ => None,
+        }
+    }
+
+    pub fn is_byok(&self) -> bool {
+        matches!(
+            self,
+            ProviderKind::OpenAiByok | ProviderKind::AnthropicByok | ProviderKind::GeminiByok
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReasoningEffort {
+    Low,
+    Medium,
+    High,
+    XHigh,
+}
+
+impl ReasoningEffort {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ReasoningEffort::Low => "low",
+            ReasoningEffort::Medium => "medium",
+            ReasoningEffort::High => "high",
+            ReasoningEffort::XHigh => "xhigh",
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            ReasoningEffort::Low => "Low",
+            ReasoningEffort::Medium => "Medium",
+            ReasoningEffort::High => "High",
+            ReasoningEffort::XHigh => "XHigh",
+        }
+    }
+
+    pub fn from_str_loose(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "low" | "minimal" => Some(ReasoningEffort::Low),
+            "medium" | "med" => Some(ReasoningEffort::Medium),
+            "high" => Some(ReasoningEffort::High),
+            "xhigh" | "max" | "extra" => Some(ReasoningEffort::XHigh),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HotkeyConfig {
+    /// Default: "Alt+Shift+Space" (non-conflicting with Handy's Alt+Space & Ctrl+Shift+Space)
+    pub toggle_notch: String,
+    /// Emergency stop key (always Escape during active execution)
+    pub emergency_stop: String,
+}
+
+impl Default for HotkeyConfig {
+    fn default() -> Self {
+        Self {
+            toggle_notch: "Alt+Shift+Space".to_string(),
+            emergency_stop: "Escape".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VoiceConfig {
+    pub enabled: bool,
+    pub transcribe_dll_path: String,
+    pub stt_model_path: String,
+    pub vad_model_path: String,
+    /// Number of new words before firing an incremental mid-flight steer
+    pub steer_word_stride: usize,
+    pub vad_silence_ms: u64,
+    pub n_threads: i32,
+    pub use_vulkan: bool,
+}
+
+impl Default for VoiceConfig {
+    fn default() -> Self {
+        let local_app_data = std::env::var("LOCALAPPDATA")
+            .unwrap_or_else(|_| r"C:\Users\alish\AppData\Local".to_string());
+        Self {
+            enabled: true,
+            transcribe_dll_path: format!(r"{local_app_data}\Handy\transcribe.dll"),
+            stt_model_path: r"C:\AppsNew\LocalJarvis\models\nemotron-3.5-asr-streaming-0.6b-Q5_K_M.gguf"
+                .to_string(),
+            vad_model_path: r"C:\AppsNew\LocalJarvis\models\silero_vad.onnx".to_string(),
+            steer_word_stride: 3,
+            vad_silence_ms: 850,
+            n_threads: 4,
+            use_vulkan: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ByokConfig {
+    pub openai_api_key: String,
+    pub openai_base_url: String,
+    pub anthropic_api_key: String,
+    pub gemini_api_key: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppConfig {
+    pub provider: ProviderKind,
+    pub model: String,
+    pub reasoning_effort: ReasoningEffort,
+    pub max_steps: usize,
+    pub animate_cursor: bool,
+    pub cursor_glide_ms: u64,
+    pub dom_event_steering: bool,
+    pub dom_debounce_ms: u64,
+    pub human_override_enabled: bool,
+    pub hotkeys: HotkeyConfig,
+    pub voice: VoiceConfig,
+    pub byok: ByokConfig,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            provider: ProviderKind::Antigravity,
+            model: "gemini-helium-low".to_string(),
+            reasoning_effort: ReasoningEffort::Low,
+            max_steps: 24,
+            animate_cursor: true,
+            cursor_glide_ms: 180,
+            dom_event_steering: true,
+            dom_debounce_ms: 85,
+            human_override_enabled: true,
+            hotkeys: HotkeyConfig::default(),
+            voice: VoiceConfig::default(),
+            byok: ByokConfig::default(),
+        }
+    }
+}
+
+impl AppConfig {
+    pub fn config_path() -> PathBuf {
+        let base = std::env::var("APPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| std::env::temp_dir());
+        base.join("BUADive-Computer").join("config.json")
+    }
+
+    pub fn load() -> Self {
+        let path = Self::config_path();
+        if let Ok(raw) = std::fs::read_to_string(&path) {
+            if let Ok(cfg) = serde_json::from_str::<Self>(&raw) {
+                return cfg;
+            }
+        }
+        Self::default()
+    }
+
+    pub fn save(&self) -> Result<()> {
+        let path = Self::config_path();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create config dir {}", parent.display()))?;
+        }
+        let body = serde_json::to_string_pretty(self)?;
+        std::fs::write(&path, body)
+            .with_context(|| format!("failed to write config {}", path.display()))?;
+        Ok(())
+    }
+
+    pub fn model_pill_label(&self) -> String {
+        let model_short = self
+            .model
+            .replace("gemini-4-", "")
+            .replace("gemini-", "")
+            .replace('-', " ");
+        format!("{} · {}", self.provider.short_name(), model_short)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_config_uses_helium_low_and_safe_hotkey() {
+        let cfg = AppConfig::default();
+        assert_eq!(cfg.provider, ProviderKind::Antigravity);
+        assert_eq!(cfg.model, "gemini-helium-low");
+        assert_eq!(cfg.reasoning_effort, ReasoningEffort::Low);
+        assert_eq!(cfg.hotkeys.toggle_notch, "Alt+Shift+Space");
+        assert_eq!(cfg.voice.steer_word_stride, 3);
+    }
+
+    #[test]
+    fn provider_roundtrip() {
+        for p in ProviderKind::all() {
+            assert_eq!(ProviderKind::from_id(p.id()), Some(p.clone()));
+        }
+    }
+}

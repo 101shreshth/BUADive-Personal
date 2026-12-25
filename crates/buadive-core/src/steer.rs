@@ -1,0 +1,155 @@
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use tokio::sync::broadcast;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SteerSource {
+    VoicePartial,
+    VoiceFinal,
+    TextPartial,
+    TextFinal,
+    DomChange,
+    SystemRecovery,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SteerEvent {
+    pub source: SteerSource,
+    /// Full cumulative user utterance (for voice/text) or concise DOM diff summary
+    pub text: String,
+    /// Incremental words newly added since last steer (if any)
+    pub delta: Option<String>,
+    pub word_count: usize,
+    pub is_final: bool,
+    pub timestamp: DateTime<Utc>,
+}
+
+impl SteerEvent {
+    pub fn voice_partial(full: impl Into<String>, delta: impl Into<String>, words: usize) -> Self {
+        Self {
+            source: SteerSource::VoicePartial,
+            text: full.into(),
+            delta: Some(delta.into()),
+            word_count: words,
+            is_final: false,
+            timestamp: Utc::now(),
+        }
+    }
+
+    pub fn voice_final(full: impl Into<String>, words: usize) -> Self {
+        Self {
+            source: SteerSource::VoiceFinal,
+            text: full.into(),
+            delta: None,
+            word_count: words,
+            is_final: true,
+            timestamp: Utc::now(),
+        }
+    }
+
+    pub fn text_partial(full: impl Into<String>, delta: impl Into<String>, words: usize) -> Self {
+        Self {
+            source: SteerSource::TextPartial,
+            text: full.into(),
+            delta: Some(delta.into()),
+            word_count: words,
+            is_final: false,
+            timestamp: Utc::now(),
+        }
+    }
+
+    pub fn text_final(full: impl Into<String>, words: usize) -> Self {
+        Self {
+            source: SteerSource::TextFinal,
+            text: full.into(),
+            delta: None,
+            word_count: words,
+            is_final: true,
+            timestamp: Utc::now(),
+        }
+    }
+
+    pub fn dom_change(diff: impl Into<String>) -> Self {
+        let text = diff.into();
+        let word_count = text.split_whitespace().count();
+        Self {
+            source: SteerSource::DomChange,
+            text,
+            delta: None,
+            word_count,
+            is_final: false,
+            timestamp: Utc::now(),
+        }
+    }
+
+    pub fn is_user_intent(&self) -> bool {
+        matches!(
+            self.source,
+            SteerSource::VoicePartial
+                | SteerSource::VoiceFinal
+                | SteerSource::TextPartial
+                | SteerSource::TextFinal
+        )
+    }
+}
+
+/// Coordinates real-time mid-flight steers and instant emergency abort across UI, Voice, UIA, and Agent.
+#[derive(Clone)]
+pub struct SteeringHub {
+    tx: broadcast::Sender<SteerEvent>,
+    cancel_flag: Arc<AtomicBool>,
+    paused_flag: Arc<AtomicBool>,
+}
+
+impl Default for SteeringHub {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SteeringHub {
+    pub fn new() -> Self {
+        let (tx, _) = broadcast::channel(256);
+        Self {
+            tx,
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+            paused_flag: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<SteerEvent> {
+        self.tx.subscribe()
+    }
+
+    pub fn send(&self, event: SteerEvent) {
+        let _ = self.tx.send(event);
+    }
+
+    pub fn reset_for_run(&self) {
+        self.cancel_flag.store(false, Ordering::SeqCst);
+        self.paused_flag.store(false, Ordering::SeqCst);
+    }
+
+    pub fn request_cancel(&self) {
+        self.cancel_flag.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel_flag.load(Ordering::SeqCst)
+    }
+
+    pub fn set_paused(&self, paused: bool) {
+        self.paused_flag.store(paused, Ordering::SeqCst);
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused_flag.load(Ordering::SeqCst)
+    }
+
+    pub fn cancel_handle(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancel_flag)
+    }
+}
