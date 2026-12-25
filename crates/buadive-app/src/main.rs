@@ -81,6 +81,13 @@ enum Commands {
         #[arg(long)]
         state_file: String,
     },
+    /// Render the Rune UI headlessly to a PNG screenshot for visual inspection
+    Snap {
+        #[arg(long, default_value = "buadive-ui.png")]
+        out: String,
+        #[arg(long, default_value = "timeline")]
+        tab: String,
+    },
 }
 
 fn main() -> Result<()> {
@@ -129,6 +136,16 @@ fn main() -> Result<()> {
         Commands::TestStt { wav } => run_test_stt(wav),
         Commands::TestSuite { mode, model } => rt.block_on(run_test_suite(mode, model)),
         Commands::SandboxWindow { state_file } => run_sandbox_window_process(Path::new(&state_file)),
+        Commands::Snap { out, tab } => {
+            let t = match tab.to_ascii_lowercase().as_str() {
+                "models" => companion::ActiveTab::Models,
+                "tests" => companion::ActiveTab::Tests,
+                _ => companion::ActiveTab::Timeline,
+            };
+            companion::render_headless_snap(&out, t)?;
+            println!("Rendered Rune UI snapshot to {}", out);
+            Ok(())
+        }
     }
 }
 
@@ -199,32 +216,16 @@ fn run_gui(rt: tokio::runtime::Runtime) -> Result<()> {
     });
     notch::spawn_dynamic_notch(notch_shared)?;
 
-    let native_options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("BUADive-Computer — Observability & Control")
-            .with_inner_size([1080.0, 680.0])
-            .with_min_inner_size([760.0, 480.0]),
-        ..Default::default()
-    };
-
-    let app = companion::CompanionApp::new(
+    let deps = Arc::new(companion::AppDeps {
         harness,
-        voice.clone(),
+        voice: voice.clone(),
         hub,
-        cfg,
-        rt.handle().clone(),
-        open_companion,
-    );
+        config: cfg,
+        runtime: rt.handle().clone(),
+        open_companion_signal: open_companion,
+    });
 
-    eframe::run_native(
-        "BUADive-Computer",
-        native_options,
-        Box::new(|cc| {
-            cc.egui_ctx.set_visuals(egui::Visuals::dark());
-            Ok(Box::new(app))
-        }),
-    )
-    .map_err(|e| anyhow::anyhow!("eframe error: {e}"))?;
+    companion::run_rune_companion(deps);
 
     voice.shutdown();
     rt.block_on(providers.shutdown_all());
