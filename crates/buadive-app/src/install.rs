@@ -18,11 +18,56 @@ pub fn folder() -> Result<PathBuf> {
         .join("BUADive-Computer").join("voice-0.6"))
 }
 
+pub fn models_folder() -> Result<PathBuf> {
+    Ok(PathBuf::from(std::env::var_os("LOCALAPPDATA").context("Missing local application folder")?)
+        .join("BUADive-Computer").join("models"))
+}
+
 pub fn configure(cfg: &mut VoiceConfig, dir: &Path) {
     cfg.enabled = true;
     cfg.transcribe_dll_path = dir.join("transcribe.dll").to_string_lossy().into_owned();
     cfg.stt_model_path = dir.join(MODEL).to_string_lossy().into_owned();
     cfg.vad_model_path = dir.join("silero_vad.onnx").to_string_lossy().into_owned();
+}
+
+/// Fast one-click download of just the pinned Moonshine Streaming Medium Q8_0 GGUF (282 MB)
+/// when `transcribe.dll` and Silero VAD are already available on this machine.
+pub async fn download_moonshine_only(mut progress: impl FnMut(u8)) -> Result<PathBuf> {
+    let dir = models_folder()?;
+    tokio::fs::create_dir_all(&dir).await?;
+    let (_, url, size, hash) = FILES[3];
+    let stage = dir.join(format!("{MODEL}.part"));
+    let dest = dir.join(MODEL);
+
+    let client = reqwest::Client::builder()
+        .https_only(true)
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .read_timeout(std::time::Duration::from_secs(45))
+        .build()?;
+    let mut response = client.get(url).send().await?.error_for_status()?;
+    let mut file = tokio::fs::File::create(&stage).await?;
+    let mut digest = Sha256::new();
+    let mut count = 0u64;
+    let mut percent = 0u8;
+    while let Some(bytes) = response.chunk().await? {
+        count += bytes.len() as u64;
+        ensure!(count <= size, "Unexpected size for {MODEL}");
+        digest.update(&bytes);
+        file.write_all(&bytes).await?;
+        let current = ((count * 100) / size) as u8;
+        if current != percent {
+            progress(current);
+            percent = current;
+        }
+    }
+    file.flush().await?;
+    drop(file);
+    ensure!(
+        count == size && format!("{:x}", digest.finalize()) == hash,
+        "Could not verify {MODEL}. Retry the download."
+    );
+    tokio::fs::rename(stage, &dest).await?;
+    Ok(dest)
 }
 
 fn unpack(archive: &Path, root: &Path) -> Result<()> {
