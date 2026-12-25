@@ -1,9 +1,10 @@
 use anyhow::{anyhow, Result};
 use buadive_core::{AppConfig, MemoryStore};
 use buadive_cursor::{
-    capture_screenshot, focus_window_by_hwnd, hover_point, manage_window_hwnd, mouse_click,
-    mouse_drag, mouse_scroll, send_hotkey, type_unicode_text, AppCatalog, BatchCursorScope,
-    CursorAnimator, ScreenResolution, ScreenshotResult, ScreenshotScope, WindowAction,
+    capture_cv_frame, capture_screenshot, focus_window_by_hwnd, hover_point, manage_window_hwnd,
+    mouse_click, mouse_drag, mouse_scroll, send_hotkey, type_unicode_text,
+    wait_for_visual_transition, AppCatalog, BatchCursorScope, CursorAnimator, ScreenResolution,
+    ScreenshotResult, ScreenshotScope, WindowAction,
 };
 use buadive_providers::ChatImage;
 use buadive_uia::{UiNode, UiSnapshot, UiaEngine};
@@ -60,9 +61,30 @@ impl ToolExecutor {
         let mut refresh_budget = 0;
         let mut aborted_by_user = false;
         let summary: String;
-        let output: String;
+        let mut output: String;
 
         let window = last_snap.map_or(0, |s| s.window.hwnd);
+        // Capture a 96x54 luma+edge baseline (~3-5ms) before visual UI actions so the pure-Rust
+        // temporal CV watcher can detect exact transition onset & settle immediately after!
+        let cv_baseline = if observe_after
+            && matches!(
+                tool,
+                "click"
+                    | "select"
+                    | "toggle"
+                    | "expand"
+                    | "hotkey"
+                    | "scroll"
+                    | "open_url"
+                    | "open_app"
+                    | "open_path"
+                    | "window_control"
+                    | "focus_window"
+            ) {
+            capture_cv_frame((window != 0).then_some(window)).ok()
+        } else {
+            None
+        };
         match tool {
             "open_url" => {
                 let url = args.get("url").and_then(|v| v.as_str()).unwrap_or("").trim();
@@ -608,12 +630,32 @@ impl ToolExecutor {
         }
 
         let new_snapshot = if need_dom_refresh && observe_after {
-            if settle_ms > 0 {
-                tokio::time::sleep(Duration::from_millis(settle_ms)).await;
+            // Pure-Rust temporal CV transition watcher: exits the INSTANT the new screen state
+            // paints and stabilizes instead of sleeping fixed multi-second delays!
+            let cv_report = if let Some(base) = cv_baseline {
+                let (onset_ms, settle_cap_ms, poll_ms) = match tool {
+                    "open_url" | "open_app" | "open_path" => (950, 550, 32),
+                    "window_control" | "focus_window" => (260, 220, 28),
+                    _ => (180, 380, 28),
+                };
+                tokio::task::spawn_blocking(move || {
+                    wait_for_visual_transition(&base, onset_ms, settle_cap_ms, poll_ms)
+                })
+                .await
+                .ok()
+            } else {
+                if settle_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(settle_ms)).await;
+                }
+                None
+            };
+            if let Some(ref rep) = cv_report {
+                output.push(' ');
+                output.push_str(&rep.summary_tag());
             }
             let mut fresh = self.uia.snapshot_foreground(90).await.ok();
             // Browser navigation and sorting can briefly expose the old results.
-            // Recheck locally instead of paying for another model turn just to wait.
+            // Recheck locally only when needed (CV already settled normal clicks!).
             let is_new_google_doc = tool == "open_url"
                 && args
                     .get("url")
@@ -626,11 +668,14 @@ impl ToolExecutor {
             } else {
                 None
             };
+            let cv_already_settled = cv_report.as_ref().is_some_and(|r| r.changed && r.settled);
             let budget = match tool {
-                "open_url" if is_new_google_doc => 3200,
-                "open_app" => 3600,
-                "open_url" | "open_path" => 1600,
-                "click" | "select" => 650,
+                "open_url" if is_new_google_doc => 2800,
+                "open_app" => 3200,
+                "open_url" | "open_path" if cv_already_settled => 350,
+                "open_url" | "open_path" => 1200,
+                "click" | "select" if cv_already_settled => 0,
+                "click" | "select" => 400,
                 _ => refresh_budget,
             };
             let mut tried_restore_existing = false;
