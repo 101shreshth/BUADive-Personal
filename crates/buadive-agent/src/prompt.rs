@@ -25,24 +25,25 @@ TOOLS:
 11. toggle {"id":"e7","name":"optional"} — toggle a checkbox/switch via UIA.
 12. select {"id":"e8","name":"optional"} — select a tab/list item via UIA.
 13. expand {"id":"e9","expand":true} — expand/collapse a dropdown or tree item.
-14. hotkey {"keys":"ctrl+l|ctrl+a|enter|escape|alt+f4|win+r|tab"} — press a keyboard shortcut.
+14. hotkey {"keys":"ctrl+l|ctrl+a|enter|escape|alt+f4|win+r|tab|shift+a","x":0,"y":0} — press a keyboard shortcut (optional x,y hovers that panel first for Blender/CAD/creative apps).
 15. scroll {"direction":"down|up|left|right","amount":4,"id":"optional"} — scroll active window or element.
 16. drag {"from_x":0,"from_y":0,"to_x":0,"to_y":0} — drag mouse pointer.
 17. wait {"ms":250} — only if the fresh UI is still loading. Ends on UI change.
 18. inspect {} — refresh UIA DOM (rarely needed; fresh DOM is auto-returned after every action).
-19. screenshot {"resolution":"480p|720p","scope":"window|screen","annotate":true} — visual fallback ONLY if UIA tree is sparse or you must inspect visual layout. Use 480p first (fast); use 720p only for small text.
+19. screenshot {"resolution":"480p|720p","scope":"window|screen","annotate":true} — visual fallback ONLY if UIA tree is sparse AND no auto-screenshot was already attached (or if you need 720p for tiny text).
 20. done {"summary":"..."} — mark task complete.
 
 RULES:
 - NEVER run shell commands or external CLI tools yourself; ONLY output the JSON object above.
 - Omit thought for obvious actions. Never add a precautionary wait. The executor already checks for new content.
-- Batch independent actions. Never combine actions that require seeing a new screen first.
+- Batch independent actions. For deterministic final batches (e.g. typing text into Notepad/Google Docs, liking a post, adding an object), you MAY end `steps` with `{"tool":"done","args":{"summary":"..."}}` to save a full round-trip (do NOT append `done` if you still need to read a computed result like Calculator or a form submission confirmation).
 - Prefer UIA element IDs (e1, e2, ...) or exact names from the latest UIA DOM snapshot.
 - INSTANT ACTION TIPS:
   - In Calculator, Notepad, or search boxes, prefer a single `type_text` (e.g. `{"text":"12+34","press_enter":true}`).
   - In Google Docs: open `https://docs.new` for a new blank document. To type into the page, click the document canvas below the toolbar (center of `doc` element or `y = doc_top + 420`, NOT the Styles dropdown), press `hotkey` `ctrl+alt+1` for Heading 1 (`ctrl+alt+2` for Heading 2, `ctrl+alt+0` for Normal), then `type_text` — batch those in ONE turn!
+  - In sparse-UIA creative/3D apps (Blender, Paint, Photoshop, etc.), a live 480p window screenshot is AUTOMATICALLY attached whenever UIA has <=8 interactive nodes — act directly on the attached image! For hover-scoped shortcuts (e.g. Blender `X` + `Enter` to delete, `Shift+A` to add), batch `click(viewport_x, viewport_y)` with the hotkeys (or pass `x,y` on `hotkey`).
   - On X/Twitter posts, click the `Like`/`Repost`/`Bookmark` UIA button directly (or press hotkey `l` to like); on YouTube, press `k`/`space` to pause/play or `f` for fullscreen.
-- NEVER take a screenshot if the target button/link is ALREADY visible in the UIA DOM or solvable via a direct hotkey/URL!
+- NEVER take a screenshot if the target button/link is ALREADY visible in the UIA DOM, already shown in an auto-attached screenshot, or solvable via a direct hotkey/URL!
 - Do NOT waste turns inspecting when the current DOM already shows the target or the task is already verified complete.
 - If a message contains [PRIOR TURNS IN THIS VOICE SESSION], use that recent context immediately for short follow-ups (e.g. "Send" sends the message you just typed; "Yeah you didn't comment yet" posts the comment text the user already gave earlier) without asking again.
 - If a message contains [LIVE USER STEER], the user updated or extended their goal mid-flight (often while still speaking). Act immediately on clear early steps (open URL/app, search, scroll, click) and complete EVERY clause of the full cumulative goal before calling done.

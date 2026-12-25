@@ -1,9 +1,9 @@
 use anyhow::{anyhow, Result};
 use buadive_core::AppConfig;
 use buadive_cursor::{
-    capture_screenshot, focus_window_by_hwnd, manage_window_hwnd, mouse_click, mouse_drag,
-    mouse_scroll, send_hotkey, type_unicode_text, AppCatalog, CursorAnimator, ScreenResolution,
-    ScreenshotResult, ScreenshotScope, WindowAction,
+    capture_screenshot, focus_window_by_hwnd, hover_point, manage_window_hwnd, mouse_click,
+    mouse_drag, mouse_scroll, send_hotkey, type_unicode_text, AppCatalog, BatchCursorScope,
+    CursorAnimator, ScreenResolution, ScreenshotResult, ScreenshotScope, WindowAction,
 };
 use buadive_providers::ChatImage;
 use buadive_uia::{UiNode, UiSnapshot, UiaEngine};
@@ -406,6 +406,13 @@ impl ToolExecutor {
                     .or_else(|| args.get("combo"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
+                let hover_xy = match (
+                    args.get("x").and_then(|v| v.as_i64()),
+                    args.get("y").and_then(|v| v.as_i64()),
+                ) {
+                    (Some(x), Some(y)) => Some((x.try_into()?, y.try_into()?)),
+                    _ => None,
+                };
                 summary = format!("Pressing {}", keys);
                 if let Some(ref c) = self.cursor {
                     c.set_label(&summary);
@@ -413,7 +420,13 @@ impl ToolExecutor {
                 if window != 0 {
                     let _ = focus_window_by_hwnd(window);
                 }
-                send_hotkey(keys)?;
+                if let Some((hx, hy)) = hover_xy {
+                    let _scope = BatchCursorScope::enter();
+                    let _ = hover_point(window, hx, hy);
+                    send_hotkey(keys)?;
+                } else {
+                    send_hotkey(keys)?;
+                }
                 output = format!("Sent hotkey '{}'", keys);
                 need_dom_refresh = true;
                 settle_ms = 24;
@@ -563,16 +576,59 @@ impl ToolExecutor {
                     .get("url")
                     .and_then(|v| v.as_str())
                     .is_some_and(|u| u.contains("docs.new") || u.contains("sheets.new") || u.contains("slides.new"));
+            let launched_app_q = if tool == "open_app" {
+                args.get("app")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_ascii_lowercase())
+            } else {
+                None
+            };
             let budget = match tool {
                 "open_url" if is_new_google_doc => 3200,
-                "open_url" | "open_app" | "open_path" => 1400,
+                "open_app" => 3600,
+                "open_url" | "open_path" => 1600,
                 "click" | "select" => 650,
                 _ => refresh_budget,
             };
+            let mut tried_restore_existing = false;
             while started.elapsed() < Duration::from_millis(budget) {
                 let Some(now) = fresh.as_ref() else { break; };
                 let still_self = matches!(tool, "open_url" | "open_app" | "open_path")
                     && now.window.process_name.eq_ignore_ascii_case("buadive.exe");
+                let app_ready = if let Some(ref q) = launched_app_q {
+                    let q_key = match q.as_str() {
+                        "calc" => "calculator",
+                        "wt" | "terminal" => "terminal",
+                        "vscode" | "vs code" => "visual studio code",
+                        other => other,
+                    };
+                    now.window.title.to_ascii_lowercase().contains(q_key)
+                        || now.window.process_name.to_ascii_lowercase().contains(q_key)
+                } else {
+                    true
+                };
+                // If an already-open minimized app (e.g. Notepad) didn't jump to foreground on launch,
+                // automatically restore & focus its window instead of wasting 3 LLM turns!
+                if !app_ready && !tried_restore_existing && started.elapsed() >= Duration::from_millis(450) {
+                    if let Some(ref q) = launched_app_q {
+                        let q_key = match q.as_str() {
+                            "calc" => "calculator",
+                            other => other,
+                        };
+                        if let Ok(wins) = self.uia.list_windows().await {
+                            if let Some(found) = wins.into_iter().find(|w| {
+                                w.title.to_ascii_lowercase().contains(q_key)
+                                    || w.process_name.to_ascii_lowercase().contains(q_key)
+                            }) {
+                                tried_restore_existing = true;
+                                if found.is_minimized {
+                                    let _ = manage_window_hwnd(found.hwnd, WindowAction::Restore);
+                                }
+                                let _ = manage_window_hwnd(found.hwnd, WindowAction::Focus);
+                            }
+                        }
+                    }
+                }
                 let doc_still_loading = is_new_google_doc
                     && !now.nodes.iter().any(|n| {
                         n.role == "doc"
@@ -582,7 +638,7 @@ impl ToolExecutor {
                                     || v.contains("docs.google.com/presentation/d/")
                             })
                     });
-                let pending = if still_self || doc_still_loading {
+                let pending = if still_self || doc_still_loading || !app_ready {
                     true
                 } else if let Some(prev) = last_snap {
                     match tool {
@@ -604,7 +660,7 @@ impl ToolExecutor {
                     false
                 };
                 if !pending { break; }
-                tokio::time::sleep(Duration::from_millis(55)).await;
+                tokio::time::sleep(Duration::from_millis(65)).await;
                 fresh = self.uia.snapshot_foreground(90).await.ok();
             }
             fresh

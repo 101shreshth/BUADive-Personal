@@ -1,6 +1,8 @@
 //! Deterministic shortcuts only for complete, unambiguous requests or clear
-//! multi-clause prefixes ("open docs and type ..."). Never infer account
-//! actions or arbitrary URLs from an ambiguous partial transcript.
+//! multi-clause prefixes ("open docs and type ...", "open blender, delete cube").
+//! Also resolves installed Windows apps via `AppCatalog` so ANY installed app
+//! launches in <25ms mid-sentence while the user is still speaking!
+use buadive_cursor::AppCatalog;
 use buadive_uia::UiSnapshot;
 use serde_json::{json, Value};
 
@@ -53,6 +55,22 @@ fn command(goal: &str) -> String {
 }
 
 pub fn launch(goal: &str) -> Option<(&'static str, Value)> {
+    launch_with_catalog(goal, None)
+}
+
+pub fn launch_with_catalog(goal: &str, apps: Option<&AppCatalog>) -> Option<(&'static str, Value)> {
+    // Preserve exact case for direct URLs (e.g. file:///C:/Users/... or https://...)
+    let trimmed = goal.trim().trim_end_matches(['.', '!', '?']);
+    let low = trimmed.to_ascii_lowercase();
+    for prefix in ["open ", "go to ", "launch ", "start "] {
+        if low.starts_with(prefix) {
+            let raw_target = trimmed[prefix.len()..].trim();
+            if raw_target.contains("://") && !raw_target.contains(char::is_whitespace) {
+                return Some(("open_url", json!({"url": raw_target})));
+            }
+        }
+    }
+
     let cmd = command(goal);
     let name = cmd
         .strip_prefix("open ")
@@ -80,33 +98,50 @@ pub fn launch(goal: &str) -> Option<(&'static str, Value)> {
         "gemini" => Some(("open_url", json!({"url":"https://gemini.google.com/"}))),
         "github" => Some(("open_url", json!({"url":"https://github.com/"}))),
         "google" => Some(("open_url", json!({"url":"https://www.google.com/"}))),
-        "calculator" | "notepad" | "spotify" | "discord" | "explorer" | "settings" | "paint" => {
+        "calculator" | "calc" | "notepad" | "spotify" | "discord" | "explorer" | "settings"
+        | "paint" | "blender" | "audacity" | "capcut" | "terminal" | "powershell" => {
             Some(("open_app", json!({"app": name})))
         }
-        _ => None,
+        _ => {
+            // Dynamically match any installed Windows app in AppCatalog (exact or clean prefix match, >= 4 chars)
+            if name.len() >= 4 && !name.contains('.') && !name.starts_with("my ") && !name.starts_with("the ") {
+                if let Some(catalog) = apps {
+                    if let Some(best) = catalog.search(Some(name), 1).into_iter().next() {
+                        let best_low = best.name.to_ascii_lowercase();
+                        let clean_prefix = best_low == name
+                            || best_low
+                                .strip_prefix(name)
+                                .is_some_and(|rest| rest.starts_with(' ') || rest.starts_with('-'));
+                        if clean_prefix {
+                            return Some(("open_app", json!({"app": best.name})));
+                        }
+                    }
+                }
+            }
+            None
+        }
     }
 }
 
 /// Dispatches unambiguous launches immediately — including mid-sentence prefixes like
-/// "open google docs and" or "open docs and type what's up" so the browser opens in <30ms
-/// WHILE the user keeps speaking the follow-up instruction!
-/// "Open YouTube Music", by contrast, has no clause delimiter and never dispatches YouTube home.
-pub fn early_launch(input: &buadive_core::SteerEvent) -> Option<LocalLaunch> {
-    if let Some((tool, args)) = launch(&input.text) {
+/// "open google docs and", "open calculator and", or "open blender, delete the cube"
+/// so the browser or desktop app opens in <25ms WHILE the user keeps speaking!
+pub fn early_launch(input: &buadive_core::SteerEvent, apps: Option<&AppCatalog>) -> Option<LocalLaunch> {
+    if let Some((tool, args)) = launch_with_catalog(&input.text, apps) {
         return Some(LocalLaunch {
             tool,
             args,
             has_trailing_clause: !input.is_final,
         });
     }
-    let cmd = command(&input.text);
-    // 1. Mid-sentence trailing conjunction: "open docs and" / "open youtube then"
-    if !input.is_final {
-        if let Some(start) = cmd
-            .strip_suffix(" and")
-            .or_else(|| cmd.strip_suffix(" then"))
-        {
-            if let Some((tool, args)) = launch(start.trim_end_matches(',')) {
+    let raw = input.text.trim().trim_end_matches(['.', '!', '?']);
+    let low = raw.to_ascii_lowercase();
+
+    // 1. Trailing conjunction (works even on a paused partial like "Open Calculator and")
+    for suffix in [" and", " then", ","] {
+        if let Some(head) = low.strip_suffix(suffix) {
+            let head_raw = &raw[..head.len()];
+            if let Some((tool, args)) = launch_with_catalog(head_raw.trim_end_matches(','), apps) {
                 return Some(LocalLaunch {
                     tool,
                     args,
@@ -115,11 +150,13 @@ pub fn early_launch(input: &buadive_core::SteerEvent) -> Option<LocalLaunch> {
             }
         }
     }
-    // 2. Multi-clause sentence: "open google docs and type what's up" / "open docs, type hello"
+    // 2. Multi-clause sentence: "open google docs and type what's up" / "open blender, dismiss splash"
     for sep in [" and ", " then ", ", "] {
-        if let Some((head, tail)) = cmd.split_once(sep) {
+        if let Some(pos) = low.find(sep) {
+            let head_raw = &raw[..pos];
+            let tail = &raw[pos + sep.len()..];
             if !tail.trim().is_empty() {
-                if let Some((tool, args)) = launch(head.trim_end_matches(',')) {
+                if let Some((tool, args)) = launch_with_catalog(head_raw.trim_end_matches(','), apps) {
                     return Some(LocalLaunch {
                         tool,
                         args,
@@ -155,23 +192,37 @@ mod tests {
         let partial = |text| SteerEvent::voice_partial(text, text, 3);
         let final_ev = |text| SteerEvent::voice_final(text, 6);
 
-        let yt = early_launch(&partial("Open YouTube and")).unwrap();
+        let yt = early_launch(&partial("Open YouTube and"), None).unwrap();
         assert_eq!((yt.tool, yt.args), launch("Open YouTube").unwrap());
         assert!(yt.has_trailing_clause);
 
-        let docs_mid = early_launch(&partial("Uh, can you open Google Docs and")).unwrap();
+        let docs_mid = early_launch(&partial("Uh, can you open Google Docs and"), None).unwrap();
         assert_eq!(docs_mid.tool, "open_url");
         assert_eq!(docs_mid.args["url"], "https://docs.new");
         assert!(docs_mid.has_trailing_clause);
 
-        let docs_full = early_launch(&final_ev("Open docs and type what's up")).unwrap();
+        let docs_full = early_launch(&final_ev("Open docs and type what's up"), None).unwrap();
         assert_eq!(docs_full.tool, "open_url");
         assert_eq!(docs_full.args["url"], "https://docs.new");
         assert!(docs_full.has_trailing_clause);
 
-        assert!(early_launch(&partial("Open YouTube Music")).is_none());
-        assert!(early_launch(&partial("Open my account")).is_none());
-        assert!(early_launch(&partial("Don't open YouTube")).is_none());
+        let blender_comma = early_launch(&final_ev("Open Blender, delete the cube"), None).unwrap();
+        assert_eq!(blender_comma.tool, "open_app");
+        assert_eq!(blender_comma.args["app"], "blender");
+        assert!(blender_comma.has_trailing_clause);
+
+        let file_url = early_launch(
+            &final_ev("Open file:///C:/Temp/Form.html and fill Full Name"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(file_url.tool, "open_url");
+        assert_eq!(file_url.args["url"], "file:///C:/Temp/Form.html");
+        assert!(file_url.has_trailing_clause);
+
+        assert!(early_launch(&partial("Open YouTube Music"), None).is_none());
+        assert!(early_launch(&partial("Open my account"), None).is_none());
+        assert!(early_launch(&partial("Don't open YouTube"), None).is_none());
     }
 
     #[test]

@@ -139,7 +139,7 @@ impl AgentHarness {
 
         // Capture initial foreground (or pinned sandbox) UIA DOM (high-signal, pruned!)
         let mut last_snap: Option<UiSnapshot> = match pinned_hwnd {
-            None if crate::local::early_launch(&input).is_some() => None,
+            None if crate::local::early_launch(&input, Some(&self.executor.apps)).is_some() => None,
             Some(hwnd) => {
                 let _ = self.executor.focus_hwnd(hwnd);
                 tokio::time::sleep(std::time::Duration::from_millis(80)).await;
@@ -191,7 +191,8 @@ impl AgentHarness {
             self.live_status.write().step = step;
 
             let pending_launch = if round == 1 && pinned_hwnd.is_none() {
-                crate::local::early_launch(&input).map(|action| (input.clone(), action))
+                crate::local::early_launch(&input, Some(&self.executor.apps))
+                    .map(|action| (input.clone(), action))
             } else { None };
             // Drain any queued 3-word user steers & coalesce DOM-change steers (keep latest 2!)
             let mut steer_notes = Vec::new();
@@ -213,7 +214,7 @@ impl AgentHarness {
                 let has_more = prefix.is_some();
                 let direct = prefix
                     .map(|(_, action)| action)
-                    .or_else(|| crate::local::early_launch(&input))
+                    .or_else(|| crate::local::early_launch(&input, Some(&self.executor.apps)))
                     .or_else(|| {
                         crate::local::playback(&input.text, last_snap.as_ref()?).map(|(tool, args)| {
                             crate::local::LocalLaunch {
@@ -268,6 +269,47 @@ impl AgentHarness {
             if last_snap.is_none() && pinned_hwnd.is_none() {
                 last_snap = self.executor.uia.snapshot_foreground(90).await.ok();
             }
+
+            // Skydive-style hybrid vision-DOM: whenever a foreground app exposes a sparse UIA tree
+            // (<= 8 interactive nodes, e.g. Blender 3D viewport, Paint canvas, Photoshop, Premiere, games),
+            // auto-attach a fast 480p window frame (~140ms) directly into this turn so the model NEVER
+            // wastes a 4-second round-trip calling `screenshot` after every click!
+            let mut auto_shot_note = String::new();
+            if pending_images.is_empty() {
+                if let Some(ref snap) = last_snap {
+                    let interactive_count = snap.nodes.iter().filter(|n| n.is_interactive()).count();
+                    let is_self = snap.window.process_name.eq_ignore_ascii_case("buadive.exe");
+                    if !is_self && interactive_count <= 8 {
+                        if let Ok(shot) = buadive_cursor::capture_screenshot(
+                            buadive_cursor::ScreenResolution::P480,
+                            buadive_cursor::ScreenshotScope::Window,
+                            &[],
+                        ) {
+                            auto_shot_note = format!(
+                                "[AUTO-VISION 480p FRAME ({}x{}, {}KB)]: Screen origin=({},{}), original size={}x{}. Convert image pixel (ix,iy) to screen coords: x = {} + ix*{}/{}, y = {} + iy*{}/{}.\n",
+                                shot.img_width,
+                                shot.img_height,
+                                shot.size_bytes / 1024,
+                                shot.orig_left,
+                                shot.orig_top,
+                                shot.orig_width,
+                                shot.orig_height,
+                                shot.orig_left,
+                                shot.orig_width,
+                                shot.img_width.max(1),
+                                shot.orig_top,
+                                shot.orig_height,
+                                shot.img_height.max(1),
+                            );
+                            pending_images.push(ChatImage {
+                                mime_type: shot.mime_type,
+                                base64_data: shot.base64_data,
+                            });
+                        }
+                    }
+                }
+            }
+
             // Build compact prompt for this step
             let mut turn_prompt = String::with_capacity(2048);
             if round == 1 {
@@ -305,6 +347,9 @@ impl AgentHarness {
             if !recovery_note.is_empty() {
                 turn_prompt.push_str(&format!("[RECOVERY]: {}\n", recovery_note));
                 recovery_note.clear();
+            }
+            if !auto_shot_note.is_empty() {
+                turn_prompt.push_str(&auto_shot_note);
             }
             if let Some(ref snap) = last_snap {
                 turn_prompt.push_str("\nCURRENT SCREEN UIA DOM:\n");
@@ -465,6 +510,32 @@ impl AgentHarness {
                         );
                         continue;
                     }
+                    // If the user is STILL mid-sentence (!is_final), wait briefly for the rest of
+                    // their sentence before concluding so mid-sentence execution never cuts off!
+                    if !input.is_final {
+                        if let Ok(Ok(ev)) = tokio::time::timeout(
+                            std::time::Duration::from_millis(900),
+                            steer_rx.recv(),
+                        )
+                        .await
+                        {
+                            if ev.is_user_intent() {
+                                self.apply_steer_event(
+                                    &run_id,
+                                    step,
+                                    &ev,
+                                    &mut input,
+                                    &mut committed_prefix,
+                                    &mut steer_notes,
+                                );
+                                recovery_note = format!(
+                                    "User finished speaking: \"{}\". Continue fulfilling the full goal.",
+                                    input.text
+                                );
+                                continue;
+                            }
+                        }
+                    }
                     final_success = !is_clarification_or_incomplete(&summary);
                     final_summary = summary;
                     self.traces.push_event(
@@ -525,6 +596,10 @@ impl AgentHarness {
                         })
                         .collect();
 
+                    // Keep user's physical cursor saved ONCE across the whole batch so hover-scoped
+                    // creative apps (like Blender `click(viewport)` -> `hotkey("x")` -> `hotkey("shift+a")`)
+                    // keep hover inside the clicked panel, then restore the user's cursor cleanly on drop!
+                    let _cursor_batch = buadive_cursor::BatchCursorScope::enter();
                     for (idx, mut planned) in batch_steps.into_iter().enumerate() {
                         let mut hard_redirect = false;
                         while let Ok(ev) = steer_rx.try_recv() {
