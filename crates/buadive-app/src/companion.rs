@@ -179,7 +179,7 @@ impl CompanionState {
         let mut demo_run = RunTrace::new(
             "open youtube and go to mrbeast",
             "antigravity",
-            "gemini-helium-low",
+            "gemini-helium",
             "low",
         );
         demo_run.events.push(
@@ -310,19 +310,22 @@ impl CompanionState {
                     supports_vision: true,
                     models: vec![
                         ModelInfo {
-                            id: "gemini-helium-low".into(),
-                            name: "Gemini Helium (Low)".into(),
+                            id: "gemini-helium".into(),
+                            name: "Gemini Helium".into(),
                             description: "Ultra-fast default".into(),
+                            supported_efforts: vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()],
                         },
                         ModelInfo {
                             id: "gemini-4-neon".into(),
-                            name: "Gemini 4 Neon".into(),
+                            name: "Gemini Neon".into(),
                             description: "Balanced reasoning".into(),
+                            supported_efforts: vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()],
                         },
                         ModelInfo {
                             id: "gemini-4-carbon".into(),
-                            name: "Gemini 4 Carbon".into(),
+                            name: "Gemini Carbon".into(),
                             description: "Deep reasoning".into(),
+                            supported_efforts: vec!["low".into(), "medium".into(), "high".into()],
                         },
                     ],
                     source: "live-acp".into(),
@@ -339,12 +342,13 @@ impl CompanionState {
                     protocol: "app-server".into(),
                     login_command: "codex login".into(),
                     supports_effort: true,
-                    effort_levels: vec!["low".into(), "medium".into(), "high".into()],
+                    effort_levels: vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()],
                     supports_vision: true,
                     models: vec![ModelInfo {
-                        id: "gpt-5.4".into(),
-                        name: "GPT-5.4".into(),
+                        id: "gpt-6.3-astra".into(),
+                        name: "GPT-6.3-Astra".into(),
                         description: "OpenAI Codex flagship".into(),
+                        supported_efforts: vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()],
                     }],
                     source: "live-rpc".into(),
                 },
@@ -363,9 +367,10 @@ impl CompanionState {
                     effort_levels: vec!["low".into(), "medium".into(), "high".into()],
                     supports_vision: true,
                     models: vec![ModelInfo {
-                        id: "claude-sonnet-4-6".into(),
-                        name: "Claude Sonnet 4.6".into(),
+                        id: "sonnet".into(),
+                        name: "Claude Sonnet".into(),
                         description: "Fast Claude model".into(),
+                        supported_efforts: vec!["low".into(), "medium".into(), "high".into()],
                     }],
                     source: "catalog".into(),
                 },
@@ -1165,17 +1170,37 @@ fn build_timeline_pane(s: &CompanionState, k: &Kit) -> El {
 
 fn provider_button(s: &CompanionState, p: &ProviderStatus, k: &Kit, prefix: &str) -> El {
     let kind = p.kind.clone();
-    if kind.is_byok() { return Button::new("API key").variant(ButtonVariant::GhostMuted)
-        .on_press(|s: &mut CompanionState| s.settings_page = 2).build(k).key(format!("{prefix}-{}", p.id)); }
+    if kind.is_byok() {
+        return Button::new("API key")
+            .variant(ButtonVariant::GhostMuted)
+            .on_press(|s: &mut CompanionState| s.settings_page = 2)
+            .build(k)
+            .key(format!("{prefix}-{}", p.id));
+    }
     let installed = p.installed;
+    let is_signed_in = p.signed_in == Some(true);
     let verb = if s.connecting.as_ref() == Some(&kind) {
         if installed { "Signing in…" } else { "Installing…" }
-    } else if installed { "Sign in" } else if crate::dependencies::package(&kind).is_some() { "Install" } else { "Setup guide" };
-    let label = if prefix == "welcome" {format!("{verb}  ·  {}", kind.short_name())} else {verb.to_string()};
-    Button::new(label).variant(ButtonVariant::Neutral)
-        .disabled(s.connecting.is_some() || s.discovering_providers)
+    } else if is_signed_in {
+        "Signed in"
+    } else if installed {
+        "Sign in"
+    } else if crate::dependencies::package(&kind).is_some() {
+        "Install"
+    } else {
+        "Setup guide"
+    };
+    let label = if prefix == "welcome" {
+        format!("{verb}  ·  {}", kind.short_name())
+    } else {
+        verb.to_string()
+    };
+    Button::new(label)
+        .variant(if is_signed_in { ButtonVariant::GhostMuted } else { ButtonVariant::Neutral })
+        .disabled(is_signed_in || s.connecting.is_some() || s.discovering_providers)
         .on_press(move |s: &mut CompanionState| s.connect_provider(kind.clone(), installed))
-        .build(k).key(format!("{prefix}-{}", p.id))
+        .build(k)
+        .key(format!("{prefix}-{}", p.id))
 }
 
 fn voice_setup(s: &CompanionState, k: &Kit) -> El {
@@ -1202,12 +1227,37 @@ fn voice_setup(s: &CompanionState, k: &Kit) -> El {
 }
 
 fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
-    let effort_idx = match s.cfg_snapshot.reasoning_effort {
-        ReasoningEffort::Low => 0,
-        ReasoningEffort::Medium => 1,
-        ReasoningEffort::High => 2,
-        ReasoningEffort::XHigh => 3,
-    };
+    let active_provider = s.providers.iter().find(|p| p.kind == s.cfg_snapshot.provider);
+    let supported_efforts: Vec<ReasoningEffort> = active_provider
+        .and_then(|p| p.models.iter().find(|m| m.id == s.cfg_snapshot.model))
+        .map(|m| {
+            m.supported_efforts
+                .iter()
+                .filter_map(|e| ReasoningEffort::from_str_loose(e))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_else(|| {
+            active_provider
+                .map(|p| {
+                    p.effort_levels
+                        .iter()
+                        .filter_map(|e| ReasoningEffort::from_str_loose(e))
+                        .collect()
+                })
+                .unwrap_or_else(|| {
+                    vec![
+                        ReasoningEffort::Low,
+                        ReasoningEffort::Medium,
+                        ReasoningEffort::High,
+                        ReasoningEffort::XHigh,
+                    ]
+                })
+        });
+    let effort_labels: Vec<&'static str> = supported_efforts.iter().map(|e| e.label()).collect();
+    let effort_idx = supported_efforts
+        .iter()
+        .position(|e| *e == s.cfg_snapshot.reasoning_effort)
+        .unwrap_or(0);
 
     let header = row()
         .w_full()
@@ -1302,6 +1352,7 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
         for m in active_st.models.iter().take(14) {
             let selected = s.cfg_snapshot.model == m.id;
             let mid = m.id.clone();
+            let sup_effs = m.supported_efforts.clone();
             model_chips = model_chips.child(
                 row()
                     .key(format!("mod-{}", m.id))
@@ -1321,6 +1372,18 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                     .on_press(move |s: &mut CompanionState| {
                         s.cfg_snapshot.model = mid.clone();
                         s.model_edit = TextEdit::new(&mid);
+                        if !sup_effs.is_empty()
+                            && !sup_effs
+                                .iter()
+                                .any(|e| e.eq_ignore_ascii_case(s.cfg_snapshot.reasoning_effort.as_str()))
+                        {
+                            if let Some(first) = sup_effs
+                                .first()
+                                .and_then(|e| ReasoningEffort::from_str_loose(e))
+                            {
+                                s.cfg_snapshot.reasoning_effort = first;
+                            }
+                        }
                         s.commit_config(false);
                     })
                     .child(
@@ -1359,32 +1422,34 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                                     .label("Model ID"),
                             ),
                     )
-                    .child(
+                    .child(if !effort_labels.is_empty() {
+                        let choices = supported_efforts.clone();
                         col()
                             .gap(4.0)
                             .child(field_label("Reasoning Effort"))
                             .child(
-                                SegmentedControl::new(&["Low", "Medium", "High", "XHigh"], Some(effort_idx))
+                                SegmentedControl::new(&effort_labels, Some(effort_idx))
                                     .key("seg-effort")
                                     .fit()
-                                    .on_pick(|s: &mut CompanionState, idx: usize, _| {
-                                        s.cfg_snapshot.reasoning_effort = match idx {
-                                            0 => ReasoningEffort::Low,
-                                            1 => ReasoningEffort::Medium,
-                                            2 => ReasoningEffort::High,
-                                            _ => ReasoningEffort::XHigh,
-                                        };
-                                        s.commit_config(false);
+                                    .on_pick(move |s: &mut CompanionState, idx: usize, _| {
+                                        if let Some(&eff) = choices.get(idx) {
+                                            s.cfg_snapshot.reasoning_effort = eff;
+                                            s.commit_config(false);
+                                        }
                                     })
                                     .build(k),
-                            ),
-                    ),
+                            )
+                    } else {
+                        el()
+                    }),
             )
             .child(model_chips)
             .child(if let Some(p) = s.providers.iter().find(|p| p.kind == s.cfg_snapshot.provider) {
                 row().gap(12.).items_center().child(provider_button(s,p,k,"selected"))
                     .child(field_label(s.connection_note.as_deref().unwrap_or(
-                        if p.kind.is_byok() { "Set your key in Controls." } else if p.installed { "Installed on this PC" }
+                        if p.kind.is_byok() { "Set your key in Controls." }
+                        else if p.signed_in == Some(true) { "Signed in and ready on this PC." }
+                        else if p.installed { "CLI installed — click Sign in to connect your account." }
                         else if crate::dependencies::package(&p.kind).is_some() { "Windows Package Manager will install the CLI and dependencies." }
                         else { "Follow the setup guide, then refresh models." })))
             } else {el()}),
@@ -1414,9 +1479,17 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                 )
                 .child(
                     row()
-                        .w(78.0)
+                        .w(86.0)
                         .child(pill_badge(
-                            if p.kind.is_byok() { "Built in" } else if p.installed { "Installed" } else { "Optional" },
+                            if p.kind.is_byok() {
+                                "Built in"
+                            } else if p.signed_in == Some(true) {
+                                "Signed in"
+                            } else if p.installed {
+                                "Installed"
+                            } else {
+                                "Optional"
+                            },
                             badge_color,
                         )),
                 )
@@ -2076,14 +2149,18 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
                     tokio::time::sleep(Duration::from_secs(6 * 60 * 60)).await;
                 }
             });
-            // 1. Initial fast CLI install probe (non-blocking)
+            // 1. Initial fast CLI probe + automatic background live model discovery
             let probe_handle = ready_handle.clone();
             let probe_deps = Arc::clone(&ready_deps);
             probe_deps.runtime.spawn(async move {
-                let list = probe_all_providers(false).await;
+                let quick = probe_all_providers(false).await;
                 probe_handle.update(move |s, _| {
-                    s.providers = list;
+                    s.providers = quick;
                     s.discovering_providers = false;
+                });
+                let live = probe_all_providers(true).await;
+                probe_handle.update(move |s, _| {
+                    s.providers = live;
                 });
             });
 
