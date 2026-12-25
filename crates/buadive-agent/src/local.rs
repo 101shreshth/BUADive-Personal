@@ -73,6 +73,9 @@ pub fn launch_with_catalog(goal: &str, apps: Option<&AppCatalog>) -> Option<(&'s
     }
 
     let cmd = command(goal);
+    if let Some(action) = instant_scroll(&cmd).or_else(|| instant_nav_hotkey(&cmd)) {
+        return Some(action);
+    }
     let name = cmd
         .strip_prefix("open ")
         .or_else(|| cmd.strip_prefix("go to "))
@@ -124,6 +127,139 @@ pub fn launch_with_catalog(goal: &str, apps: Option<&AppCatalog>) -> Option<(&'s
     }
 }
 
+/// Instant <20ms local fast-path for unambiguous scroll voice/text commands.
+fn instant_scroll(cmd: &str) -> Option<(&'static str, Value)> {
+    let normalized = cmd
+        .strip_prefix("keep ")
+        .unwrap_or(cmd)
+        .trim();
+    let rest = normalized.strip_prefix("scroll ")?.trim();
+    let (dir, amount) = match rest {
+        "down" | "down more" | "more down" | "further down" | "more" => ("down", 7),
+        "down a bit" | "down a little" | "a bit down" | "a little down" => ("down", 4),
+        "down a lot" | "way down" | "all the way down" | "to bottom" | "to the bottom" => ("down", 12),
+        "up" | "back up" | "up more" | "more up" | "further up" => ("up", 7),
+        "up a bit" | "up a little" | "a bit up" | "a little up" | "back up a bit" | "back up a little" => ("up", 4),
+        "up a lot" | "way up" | "all the way up" | "back up a lot" | "to top" | "to the top" => ("up", 12),
+        "left" | "more left" | "left more" => ("left", 6),
+        "right" | "more right" | "right more" => ("right", 6),
+        _ => return None,
+    };
+    Some(("scroll", json!({"direction": dir, "amount": amount})))
+}
+
+/// Instant <20ms local fast-path for standard browser/desktop navigation hotkeys.
+fn instant_nav_hotkey(cmd: &str) -> Option<(&'static str, Value)> {
+    match cmd {
+        "go back" | "navigate back" => Some(("hotkey", json!({"keys": "alt+left"}))),
+        "go forward" | "navigate forward" => Some(("hotkey", json!({"keys": "alt+right"}))),
+        "refresh" | "reload" | "refresh page" | "reload page" | "refresh this page" | "reload this page" => {
+            Some(("hotkey", json!({"keys": "ctrl+r"})))
+        }
+        "close tab" | "close this tab" => Some(("hotkey", json!({"keys": "ctrl+w"}))),
+        "new tab" | "open new tab" | "open a new tab" => Some(("hotkey", json!({"keys": "ctrl+t"}))),
+        _ => None,
+    }
+}
+
+/// Instant YouTube deep-search launcher: turns `"open skydive's launch video on youtube"`,
+/// `"play lofi beats on youtube"`, `"put a youtube video about rust"`, or `"search youtube for X"`
+/// directly into `open_url("https://www.youtube.com/results?search_query=...")` with zero wasted
+/// screenshot/list_apps turns. When the user asked to open/play/watch/put a video, sets
+/// `has_trailing_clause = true` so the LLM immediately clicks the matching `/watch?v=` result.
+fn youtube_search_launch(goal: &str, is_final: bool) -> Option<LocalLaunch> {
+    let cmd = command(goal);
+    let (query, should_open_video) = if let Some(q) = cmd
+        .strip_prefix("search youtube for ")
+        .or_else(|| cmd.strip_prefix("search on youtube for "))
+        .or_else(|| cmd.strip_prefix("search youtube "))
+    {
+        if !is_final {
+            return None;
+        }
+        (q.trim(), false)
+    } else if let Some(head) = cmd.strip_suffix(" on youtube") {
+        let q = head
+            .strip_prefix("open ")
+            .or_else(|| head.strip_prefix("play "))
+            .or_else(|| head.strip_prefix("watch "))
+            .or_else(|| head.strip_prefix("put on "))
+            .or_else(|| head.strip_prefix("put "))
+            .or_else(|| head.strip_prefix("find "))
+            .or_else(|| head.strip_prefix("look up "))
+            .or_else(|| head.strip_prefix("pull up "))?
+            .trim();
+        (q, true)
+    } else if is_final {
+        let rest = cmd
+            .strip_prefix("open ")
+            .or_else(|| cmd.strip_prefix("play "))
+            .or_else(|| cmd.strip_prefix("watch "))
+            .or_else(|| cmd.strip_prefix("put on "))
+            .or_else(|| cmd.strip_prefix("put "))?;
+        let after_yt = rest
+            .strip_prefix("a youtube video ")
+            .or_else(|| rest.strip_prefix("youtube video "))
+            .or_else(|| rest.strip_prefix("a yt video "))
+            .or_else(|| rest.strip_prefix("yt video "))?;
+        let q = after_yt
+            .strip_prefix("of ")
+            .or_else(|| after_yt.strip_prefix("about "))
+            .or_else(|| after_yt.strip_prefix("on "))
+            .or_else(|| after_yt.strip_prefix("for "))
+            .unwrap_or(after_yt)
+            .trim();
+        (q, true)
+    } else {
+        return None;
+    };
+
+    let clean = query
+        .trim_start_matches("a ")
+        .trim_start_matches("the ")
+        .trim();
+    if clean.len() < 2 || matches!(clean, "video" | "videos" | "music" | "something" | "this" | "that" | "it") {
+        return None;
+    }
+
+    let url = format!(
+        "https://www.youtube.com/results?search_query={}",
+        encode_query_param(clean)
+    );
+    Some(LocalLaunch {
+        tool: "open_url",
+        args: json!({"url": url}),
+        has_trailing_clause: should_open_video || !is_final,
+    })
+}
+
+fn encode_query_param(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 16);
+    let mut prev_space = false;
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+                prev_space = false;
+            }
+            b' ' | b'\t' | b'\n' | b'\r' => {
+                if !prev_space && !out.is_empty() {
+                    out.push('+');
+                    prev_space = true;
+                }
+            }
+            other => {
+                out.push_str(&format!("%{:02X}", other));
+                prev_space = false;
+            }
+        }
+    }
+    while out.ends_with('+') {
+        out.pop();
+    }
+    out
+}
+
 /// Dispatches unambiguous launches immediately — including mid-sentence prefixes like
 /// "open google docs and", "open calculator and", or "open blender, delete the cube"
 /// so the browser or desktop app opens in <25ms WHILE the user keeps speaking!
@@ -134,6 +270,9 @@ pub fn early_launch(input: &buadive_core::SteerEvent, apps: Option<&AppCatalog>)
             args,
             has_trailing_clause: !input.is_final,
         });
+    }
+    if let Some(yt) = youtube_search_launch(&input.text, input.is_final) {
+        return Some(yt);
     }
     let raw = input.text.trim().trim_end_matches(['.', '!', '?']);
     let low = raw.to_ascii_lowercase();
@@ -237,5 +376,52 @@ mod tests {
         assert!(launch("do not open YouTube").is_none());
         assert!(launch("open youtube.example").is_none());
         assert!(playback("pause it", &UiSnapshot::default()).is_none());
+    }
+
+    #[test]
+    fn fast_paths_scroll_nav_and_youtube_video_queries() {
+        use buadive_core::SteerEvent;
+        let final_ev = |text| SteerEvent::voice_final(text, 6);
+        let partial_ev = |text| SteerEvent::voice_partial(text, text, 4);
+
+        let sc = early_launch(&final_ev("Can you scroll down?"), None).unwrap();
+        assert_eq!(sc.tool, "scroll");
+        assert_eq!(sc.args["direction"], "down");
+        assert!(!sc.has_trailing_clause);
+
+        let sc_up = early_launch(&final_ev("Please scroll back up."), None).unwrap();
+        assert_eq!(sc_up.tool, "scroll");
+        assert_eq!(sc_up.args["direction"], "up");
+        assert_eq!(sc_up.args["amount"], 7);
+
+        let sc_lot = early_launch(&final_ev("Scroll back up a lot"), None).unwrap();
+        assert_eq!(sc_lot.args["amount"], 12);
+
+        let yt = early_launch(&final_ev("Can you open sky dive's launch video on youtube?"), None).unwrap();
+        assert_eq!(yt.tool, "open_url");
+        assert_eq!(
+            yt.args["url"],
+            "https://www.youtube.com/results?search_query=sky+dive%27s+launch+video"
+        );
+        assert!(yt.has_trailing_clause);
+
+        let yt_put = early_launch(&final_ev("Put a youtube video about rust async"), None).unwrap();
+        assert_eq!(yt_put.tool, "open_url");
+        assert_eq!(
+            yt_put.args["url"],
+            "https://www.youtube.com/results?search_query=rust+async"
+        );
+        assert!(yt_put.has_trailing_clause);
+
+        let yt_search = early_launch(&final_ev("Search youtube for blender donut"), None).unwrap();
+        assert_eq!(yt_search.tool, "open_url");
+        assert!(!yt_search.has_trailing_clause);
+
+        // Partial "Search youtube for..." waits until utterance finishes so query isn't cut off
+        assert!(early_launch(&partial_ev("Search youtube for blender"), None).is_none());
+
+        let back = early_launch(&final_ev("Go back"), None).unwrap();
+        assert_eq!(back.tool, "hotkey");
+        assert_eq!(back.args["keys"], "alt+left");
     }
 }
