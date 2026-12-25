@@ -434,13 +434,19 @@ impl ToolExecutor {
                     .or_else(|| args.get("combo"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
-                let hover_xy = match (
+                let explicit_hover = match (
                     args.get("x").and_then(|v| v.as_i64()),
                     args.get("y").and_then(|v| v.as_i64()),
                 ) {
                     (Some(x), Some(y)) => Some((x.try_into()?, y.try_into()?)),
                     _ => None,
                 };
+                // Hover-routed apps (Blender GHOST 3D viewport, Krita, Excalidraw, Figma, etc.)
+                // route shortcuts to whichever panel the pointer is hovering over — automatically
+                // hover the active viewport center inside BatchCursorScope if no explicit (x,y) was given.
+                let hover_xy = explicit_hover.or_else(|| {
+                    last_snap.and_then(|snap| viewport_hover_point(snap))
+                });
                 summary = format!("Pressing {}", keys);
                 if let Some(ref c) = self.cursor {
                     c.set_label(&summary);
@@ -465,7 +471,7 @@ impl ToolExecutor {
                     .get("direction")
                     .and_then(|v| v.as_str())
                     .unwrap_or("down");
-                let amount = args.get("amount").and_then(|v| v.as_i64()).unwrap_or(4) as i32;
+                let amount = args.get("amount").and_then(|v| v.as_i64()).unwrap_or(6) as i32;
                 let id = args.get("id").and_then(|v| v.as_str());
                 summary = format!("Scrolling {}", dir);
                 let snap = last_snap.ok_or_else(|| anyhow!("Scroll requires an observed window"))?;
@@ -474,13 +480,22 @@ impl ToolExecutor {
                 } else {
                     snap.window.rect.center()
                 };
-                if let Some(elem_id) = id {
-                    match self.uia.scroll(elem_id, dir).await {
-                        Ok(res) if res.used_pattern => output = res.message,
-                        _ => {
-                            mouse_scroll(window, point, dir, amount)?;
-                            output = format!("Sent scroll {} x{}", dir, amount);
+                // Chromium/Electron UIA ScrollPattern frequently reports success without moving
+                // web scrollers (e.g. LinkedIn/YouTube/Dia). Use hardware SendInput wheel at target
+                // directly for browser/Electron hosts, and UIA ScrollPattern for native Win32 lists.
+                let use_hw_wheel = id.is_none() || is_chromium_or_browser(&snap.window.process_name);
+                if !use_hw_wheel {
+                    if let Some(elem_id) = id {
+                        match self.uia.scroll(elem_id, dir).await {
+                            Ok(res) if res.used_pattern => output = res.message,
+                            _ => {
+                                mouse_scroll(window, point, dir, amount)?;
+                                output = format!("Sent scroll {} x{}", dir, amount);
+                            }
                         }
+                    } else {
+                        mouse_scroll(window, point, dir, amount)?;
+                        output = format!("Sent scroll {} x{}", dir, amount);
                     }
                 } else {
                     mouse_scroll(window, point, dir, amount)?;
@@ -656,11 +671,15 @@ impl ToolExecutor {
             let mut fresh = self.uia.snapshot_foreground(90).await.ok();
             // Browser navigation and sorting can briefly expose the old results.
             // Recheck locally only when needed (CV already settled normal clicks!).
-            let is_new_google_doc = tool == "open_url"
-                && args
-                    .get("url")
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|u| u.contains("docs.new") || u.contains("sheets.new") || u.contains("slides.new"));
+            let opened_url = if tool == "open_url" {
+                args.get("url").and_then(|v| v.as_str()).unwrap_or("")
+            } else {
+                ""
+            };
+            let is_new_google_doc = opened_url.contains("docs.new")
+                || opened_url.contains("sheets.new")
+                || opened_url.contains("slides.new");
+            let is_youtube_results = opened_url.contains("youtube.com/results?");
             let launched_app_q = if tool == "open_app" {
                 args.get("app")
                     .and_then(|v| v.as_str())
@@ -671,6 +690,7 @@ impl ToolExecutor {
             let cv_already_settled = cv_report.as_ref().is_some_and(|r| r.changed && r.settled);
             let budget = match tool {
                 "open_url" if is_new_google_doc => 2800,
+                "open_url" if is_youtube_results => 2200,
                 "open_app" => 3200,
                 "open_url" | "open_path" if cv_already_settled => 350,
                 "open_url" | "open_path" => 1200,
@@ -726,7 +746,9 @@ impl ToolExecutor {
                                     || v.contains("docs.google.com/presentation/d/")
                             })
                     });
-                let pending = if still_self || doc_still_loading || !app_ready {
+                let yt_results_loading =
+                    (is_youtube_results || is_youtube_search(now)) && first_video(now).is_none();
+                let pending = if still_self || doc_still_loading || yt_results_loading || !app_ready {
                     true
                 } else if let Some(prev) = last_snap {
                     match tool {
@@ -786,6 +808,15 @@ fn is_channel(snap: &UiSnapshot) -> bool {
         url.starts_with("https://www.youtube.com/@") && url.contains("/videos")))
 }
 
+fn is_youtube_search(snap: &UiSnapshot) -> bool {
+    snap.nodes.iter().any(|n| {
+        n.role == "doc"
+            && n.value
+                .as_deref()
+                .is_some_and(|url| url.contains("youtube.com/results?"))
+    })
+}
+
 fn first_video(snap: &UiSnapshot) -> Option<&str> {
     snap.nodes.iter().find(|n| n.role == "link" && n.value.as_deref().is_some_and(|v|
         v.starts_with("https://www.youtube.com/watch?"))).map(|n| n.name.as_str())
@@ -793,4 +824,80 @@ fn first_video(snap: &UiSnapshot) -> Option<&str> {
 
 fn channel_loading(snap: &UiSnapshot) -> bool {
     is_channel(snap) && first_video(snap).is_none()
+}
+
+fn is_chromium_or_browser(process_name: &str) -> bool {
+    let p = process_name.to_ascii_lowercase();
+    [
+        "chrome", "msedge", "dia", "arc", "brave", "firefox", "opera", "vivaldi", "electron",
+        "t3 code", "code.exe", "discord", "spotify", "slack", "notion", "obsidian", "figma",
+    ]
+    .iter()
+    .any(|k| p.contains(k))
+}
+
+/// For hover-routed creative / 3D apps (Blender GHOST 3D viewport, Krita, Figma, Excalidraw),
+/// return the main viewport center so keyboard shortcuts route reliably into the canvas
+/// even when the user's physical cursor is on another monitor or near the Dynamic Notch.
+fn viewport_hover_point(snap: &UiSnapshot) -> Option<(i32, i32)> {
+    let r = snap.window.rect;
+    let w = r.right - r.left;
+    let h = r.bottom - r.top;
+    if w < 120 || h < 120 {
+        return None;
+    }
+    let proc = snap.window.process_name.to_ascii_lowercase();
+    let title = snap.window.title.to_ascii_lowercase();
+    if proc.contains("blender") || title.contains("blender") {
+        // Blender's 3D Viewport sits slightly left-of-center because Outliner + Properties sit on the right.
+        return Some((r.left + (w * 42) / 100, r.top + (h * 46) / 100));
+    }
+    let hover_canvas = [
+        "excalidraw", "figma", "tldraw", "miro", "canva", "whiteboard", "krita", "photoshop",
+        "photopea", "gimp", "illustrator", "maya", "houdini", "cinema", "unity", "unreal",
+        "godot", "mspaint", "paint", "draw.io", "diagrams.net",
+    ]
+    .iter()
+    .any(|k| proc.contains(k) || title.contains(k));
+    if hover_canvas {
+        Some(r.center())
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use buadive_uia::{Rect, WindowInfo};
+
+    #[test]
+    fn blender_and_canvas_apps_compute_viewport_hover_center() {
+        let mut snap = UiSnapshot::default();
+        snap.window = WindowInfo {
+            hwnd: 1,
+            title: "Blender 4.2".into(),
+            process_name: "blender.exe".into(),
+            rect: Rect { left: 0, top: 0, right: 2000, bottom: 1000 },
+            is_foreground: true,
+            ..Default::default()
+        };
+        assert_eq!(viewport_hover_point(&snap), Some((840, 460)));
+
+        snap.window.title = "Main: Excalidraw Whiteboard".into();
+        snap.window.process_name = "Dia.exe".into();
+        assert_eq!(viewport_hover_point(&snap), Some((1000, 500)));
+
+        snap.window.title = "Untitled - Notepad".into();
+        snap.window.process_name = "Notepad.exe".into();
+        assert_eq!(viewport_hover_point(&snap), None);
+    }
+
+    #[test]
+    fn recognizes_chromium_and_electron_scroll_hosts() {
+        assert!(is_chromium_or_browser("Dia.exe"));
+        assert!(is_chromium_or_browser("chrome.exe"));
+        assert!(is_chromium_or_browser("T3 Code.exe"));
+        assert!(!is_chromium_or_browser("explorer.exe"));
+    }
 }
