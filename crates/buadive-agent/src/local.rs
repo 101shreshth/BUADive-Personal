@@ -82,6 +82,17 @@ pub fn launch_with_catalog(goal: &str, apps: Option<&AppCatalog>) -> Option<(&'s
         .or_else(|| cmd.strip_prefix("launch "))
         .or_else(|| cmd.strip_prefix("start "))?
         .trim();
+    let (name, explicit_browser) = [
+        " on my browser",
+        " in my browser",
+        " on browser",
+        " in browser",
+        " on the browser",
+        " in the browser",
+    ]
+    .iter()
+    .find_map(|sfx| name.strip_suffix(sfx).map(|s| (s.trim(), true)))
+    .unwrap_or((name, false));
     match name {
         "youtube" | "you tube" => Some(("open_url", json!({"url":"https://www.youtube.com/"}))),
         "google docs" | "docs" | "google doc" | "a google doc" | "new doc" | "new google doc"
@@ -102,11 +113,44 @@ pub fn launch_with_catalog(goal: &str, apps: Option<&AppCatalog>) -> Option<(&'s
         "gemini" => Some(("open_url", json!({"url":"https://gemini.google.com/"}))),
         "github" => Some(("open_url", json!({"url":"https://github.com/"}))),
         "google" => Some(("open_url", json!({"url":"https://www.google.com/"}))),
+        "excalidraw" | "excaliber draw" | "excalibur draw" => {
+            Some(("open_url", json!({"url":"https://excalidraw.com/"})))
+        }
+        "figma" => Some(("open_url", json!({"url":"https://www.figma.com/"}))),
+        "krea" | "krea ai" => Some(("open_url", json!({"url":"https://www.krea.ai/"}))),
+        "reddit" => Some(("open_url", json!({"url":"https://www.reddit.com/"}))),
+        "linkedin" | "linked in" => Some(("open_url", json!({"url":"https://www.linkedin.com/"}))),
+        "notion" => Some(("open_url", json!({"url":"https://www.notion.so/"}))),
+        "vercel" => Some(("open_url", json!({"url":"https://vercel.com/"}))),
+        "perplexity" => Some(("open_url", json!({"url":"https://www.perplexity.ai/"}))),
+        "netflix" => Some(("open_url", json!({"url":"https://www.netflix.com/"}))),
+        "twitch" => Some(("open_url", json!({"url":"https://www.twitch.tv/"}))),
+        "instagram" => Some(("open_url", json!({"url":"https://www.instagram.com/"}))),
+        "amazon" => Some(("open_url", json!({"url":"https://www.amazon.com/"}))),
+        "wikipedia" => Some(("open_url", json!({"url":"https://www.wikipedia.org/"}))),
+        "google drive" | "drive" => Some(("open_url", json!({"url":"https://drive.google.com/"}))),
+        "google calendar" | "calendar" => Some(("open_url", json!({"url":"https://calendar.google.com/"}))),
+        "google maps" | "maps" => Some(("open_url", json!({"url":"https://maps.google.com/"}))),
         "calculator" | "calc" | "notepad" | "spotify" | "discord" | "explorer" | "settings"
         | "paint" | "blender" | "audacity" | "capcut" | "terminal" | "powershell" => {
             Some(("open_app", json!({"app": name})))
         }
         _ => {
+            // Direct bare domain like "excalidraw.com", "krea.ai", "rust-lang.org"
+            if !name.contains(char::is_whitespace)
+                && [".com", ".ai", ".io", ".org", ".dev", ".app", ".net", ".co", ".gg", ".tv", ".so"]
+                    .iter()
+                    .any(|tld| name.ends_with(tld) && name.len() > tld.len() + 1)
+            {
+                return Some(("open_url", json!({"url": format!("https://{name}")})));
+            }
+            // Explicit "open <X> on my browser" -> instant Google search with 0 LLM turns!
+            if explicit_browser && name.len() >= 2 && !name.starts_with("my ") {
+                return Some((
+                    "open_url",
+                    json!({"url": format!("https://www.google.com/search?q={}", encode_query_param(name))}),
+                ));
+            }
             // Dynamically match any installed Windows app in AppCatalog (exact or clean prefix match, >= 4 chars)
             if name.len() >= 4 && !name.contains('.') && !name.starts_with("my ") && !name.starts_with("the ") {
                 if let Some(catalog) = apps {
@@ -423,5 +467,16 @@ mod tests {
         let back = early_launch(&final_ev("Go back"), None).unwrap();
         assert_eq!(back.tool, "hotkey");
         assert_eq!(back.args["keys"], "alt+left");
+
+        let browser_q = early_launch(&final_ev("Can you open Krillian on my browser?"), None).unwrap();
+        assert_eq!(browser_q.tool, "open_url");
+        assert_eq!(browser_q.args["url"], "https://www.google.com/search?q=krillian");
+        assert!(!browser_q.has_trailing_clause);
+
+        let excal = early_launch(&final_ev("Open excalidraw"), None).unwrap();
+        assert_eq!(excal.args["url"], "https://excalidraw.com/");
+
+        let bare = early_launch(&final_ev("Open krea.ai"), None).unwrap();
+        assert_eq!(bare.args["url"], "https://krea.ai");
     }
 }
