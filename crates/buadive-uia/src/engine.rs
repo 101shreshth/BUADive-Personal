@@ -6,7 +6,7 @@ use std::sync::mpsc;
 use std::time::Instant;
 use tokio::sync::oneshot;
 use windows::core::{BSTR, Interface, PWSTR};
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
     COINIT_MULTITHREADED,
@@ -41,8 +41,8 @@ use windows::Win32::UI::Accessibility::{
     UIA_WindowControlTypeId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, GetForegroundWindow, GetWindowRect, GetWindowTextLengthW,
-    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed,
+    EnumWindows, GetClassNameW, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId,
+    IsIconic, IsWindowVisible, IsZoomed, SendMessageTimeoutW, SMTO_ABORTIFHUNG, WM_GETTEXT,
 };
 
 #[derive(Debug, Clone)]
@@ -884,11 +884,21 @@ pub fn window_info_from_hwnd(hwnd: HWND, is_foreground: bool) -> WindowInfo {
         return WindowInfo::default();
     }
     unsafe {
-        let title_len = GetWindowTextLengthW(hwnd);
-        let title = if title_len > 0 {
-            let mut buf = vec![0u16; (title_len + 1) as usize];
-            let read = GetWindowTextW(hwnd, &mut buf) as usize;
-            String::from_utf16_lossy(&buf[..read])
+        // Non-blocking SMTO_ABORTIFHUNG WM_GETTEXT so a busy/hung window can NEVER hang BUADive!
+        let mut title_buf = [0u16; 256];
+        let mut copied: usize = 0;
+        let ok = SendMessageTimeoutW(
+            hwnd,
+            WM_GETTEXT,
+            WPARAM(title_buf.len()),
+            LPARAM(title_buf.as_mut_ptr() as isize),
+            SMTO_ABORTIFHUNG,
+            30,
+            Some(&mut copied),
+        );
+        let title = if ok.0 != 0 && copied > 0 {
+            let n = copied.min(title_buf.len() - 1);
+            String::from_utf16_lossy(&title_buf[..n])
         } else {
             String::new()
         };

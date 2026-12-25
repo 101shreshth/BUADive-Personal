@@ -39,6 +39,7 @@ pub struct AgentHarness {
     pub traces: TraceStore,
     pub hub: SteeringHub,
     pub live_status: Arc<RwLock<LiveStatus>>,
+    pub dom_watch_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl AgentHarness {
@@ -54,7 +55,13 @@ impl AgentHarness {
             traces,
             hub,
             live_status: Arc::new(RwLock::new(LiveStatus::default())),
+            dom_watch_flag: None,
         }
+    }
+
+    pub fn with_dom_watch_flag(mut self, flag: Arc<std::sync::atomic::AtomicBool>) -> Self {
+        self.dom_watch_flag = Some(flag);
+        self
     }
 
     pub fn status(&self) -> LiveStatus {
@@ -76,6 +83,9 @@ impl AgentHarness {
         let started = Instant::now();
         let mut goal = initial_goal.into().trim().to_string();
         self.hub.reset_for_run();
+        if let Some(ref flag) = self.dom_watch_flag {
+            flag.store(cfg.dom_event_steering, std::sync::atomic::Ordering::SeqCst);
+        }
 
         let run_id = self.traces.start_run(RunTrace::new(
             &goal,
@@ -484,6 +494,9 @@ impl AgentHarness {
 
         if let Some(ref c) = self.executor.cursor {
             c.hide();
+        }
+        if let Some(ref flag) = self.dom_watch_flag {
+            flag.store(false, std::sync::atomic::Ordering::SeqCst);
         }
 
         let total_ms = started.elapsed().as_millis() as u64;

@@ -64,8 +64,11 @@ enum Commands {
         #[arg(long)]
         discover: bool,
     },
-    /// Verify local Nemotron 3.5 streaming STT (`transcribe.dll` + GGUF)
-    TestStt,
+    /// Verify local Nemotron 3.5 streaming STT (`transcribe.dll` + GGUF, optional --wav real speech test)
+    TestStt {
+        #[arg(long)]
+        wav: Option<String>,
+    },
     /// Run built-in Sandbox & Live Computer benchmark suite
     TestSuite {
         #[arg(long, default_value = "sandbox")]
@@ -123,7 +126,7 @@ fn main() -> Result<()> {
         )),
         Commands::UiaDump { max_nodes } => rt.block_on(run_uia_dump(max_nodes)),
         Commands::Providers { discover } => rt.block_on(run_providers_probe(discover)),
-        Commands::TestStt => run_test_stt(),
+        Commands::TestStt { wav } => run_test_stt(wav),
         Commands::TestSuite { mode, model } => rt.block_on(run_test_suite(mode, model)),
         Commands::SandboxWindow { state_file } => run_sandbox_window_process(Path::new(&state_file)),
     }
@@ -137,16 +140,18 @@ fn run_gui(rt: tokio::runtime::Runtime) -> Result<()> {
     let apps = AppCatalog::new_indexed();
     let cursor = CursorAnimator::start(hub.clone(), cfg.read().human_override_enabled).ok();
     let providers = ProviderEngine::new();
-    let executor = ToolExecutor::new(uia.clone(), cursor, apps);
-    let harness = AgentHarness::new(providers.clone(), executor, traces, hub.clone());
-
-    let _watcher = UiaEventWatcher::start(
-        uia,
+    let watcher = UiaEventWatcher::start(
+        uia.clone(),
         hub.clone(),
         cfg.read().dom_debounce_ms,
         rt.handle().clone(),
     )
     .ok();
+    let executor = ToolExecutor::new(uia, cursor, apps);
+    let mut harness = AgentHarness::new(providers.clone(), executor, traces, hub.clone());
+    if let Some(ref w) = watcher {
+        harness = harness.with_dom_watch_flag(w.active_flag());
+    }
 
     let voice = VoiceEngine::start(cfg.read().voice.clone(), hub.clone());
 
@@ -350,7 +355,7 @@ async fn run_providers_probe(discover: bool) -> Result<()> {
     Ok(())
 }
 
-fn run_test_stt() -> Result<()> {
+fn run_test_stt(wav_path: Option<String>) -> Result<()> {
     let cfg = AppConfig::load();
     println!("Loading transcribe.dll: {}", cfg.voice.transcribe_dll_path);
     println!("Loading STT model:      {}", cfg.voice.stt_model_path);
@@ -366,6 +371,53 @@ fn run_test_stt() -> Result<()> {
         eng.version(),
         started.elapsed().as_millis()
     );
+
+    if let Some(path) = wav_path {
+        let (samples_16k, orig_rate, channels) = load_pcm16_wav_resampled(&path)?;
+        println!(
+            "Streaming WAV '{}' ({}Hz {}ch -> {} samples @ 16kHz, {:.2}s) in 32ms (512-sample) chunks...",
+            path,
+            orig_rate,
+            channels,
+            samples_16k.len(),
+            samples_16k.len() as f32 / 16000.0
+        );
+        let mut steerer = buadive_voice::IncrementalWordSteerer::new(cfg.voice.steer_word_stride);
+        eng.begin_stream()?;
+        let t0 = std::time::Instant::now();
+        let mut last = String::new();
+        for (idx, chunk) in samples_16k.chunks(512).enumerate() {
+            let text = eng.feed(chunk)?;
+            if !text.is_empty() && text != last {
+                let audio_ms = (idx + 1) * 32;
+                println!("  [@{:>4}ms audio] partial: \"{}\"", audio_ms, text);
+                if let buadive_voice::SteerDecision::EmitPartial {
+                    full,
+                    delta,
+                    word_count,
+                    is_initial,
+                } = steerer.on_partial(&text, false)
+                {
+                    println!(
+                        "  >>> [3-WORD STEER {} | {} words]: full=\"{}\" | new=\"{}\"",
+                        if is_initial { "START" } else { "UPDATE" },
+                        word_count,
+                        full,
+                        delta
+                    );
+                }
+                last = text;
+            }
+        }
+        let final_txt = eng.finalize()?;
+        println!(
+            "Finalized in {}ms wall-clock | FINAL: \"{}\"",
+            t0.elapsed().as_millis(),
+            final_txt
+        );
+        return Ok(());
+    }
+
     eng.begin_stream()?;
     let silence = vec![0.0f32; 1600]; // 100ms @ 16kHz
     let t1 = std::time::Instant::now();
@@ -377,6 +429,50 @@ fn run_test_stt() -> Result<()> {
         feed_ms, partial, final_txt
     );
     Ok(())
+}
+
+/// Minimal RIFF/WAVE PCM16 loader piped through our exact `Resampler16k` (simulating 10ms WASAPI callbacks).
+fn load_pcm16_wav_resampled(path: &str) -> Result<(Vec<f32>, u32, usize)> {
+    let data = std::fs::read(path)?;
+    if data.len() < 44 || &data[0..4] != b"RIFF" || &data[8..12] != b"WAVE" {
+        anyhow::bail!("not a valid RIFF/WAVE file: {}", path);
+    }
+    let mut pos = 12usize;
+    let mut sample_rate = 16000u32;
+    let mut channels = 1usize;
+    let mut bits_per_sample = 16u16;
+    let mut pcm_bytes: &[u8] = &[];
+    while pos + 8 <= data.len() {
+        let id = &data[pos..pos + 4];
+        let size = u32::from_le_bytes(data[pos + 4..pos + 8].try_into()?) as usize;
+        pos += 8;
+        if pos + size > data.len() {
+            break;
+        }
+        if id == b"fmt " && size >= 16 {
+            channels = u16::from_le_bytes(data[pos + 2..pos + 4].try_into()?) as usize;
+            sample_rate = u32::from_le_bytes(data[pos + 4..pos + 8].try_into()?);
+            bits_per_sample = u16::from_le_bytes(data[pos + 14..pos + 16].try_into()?);
+        } else if id == b"data" {
+            pcm_bytes = &data[pos..pos + size];
+            break;
+        }
+        pos += size + (size % 2);
+    }
+    if bits_per_sample != 16 || pcm_bytes.is_empty() {
+        anyhow::bail!("expected 16-bit PCM WAV (got {} bits)", bits_per_sample);
+    }
+    let floats: Vec<f32> = pcm_bytes
+        .chunks_exact(2)
+        .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0)
+        .collect();
+    let mut resampler = buadive_voice::Resampler16k::new(sample_rate, channels);
+    let callback_elems = ((sample_rate as usize / 100) * channels).max(channels);
+    let mut out = Vec::new();
+    for chunk in floats.chunks(callback_elems) {
+        out.extend(resampler.push_interleaved(chunk));
+    }
+    Ok((out, sample_rate, channels))
 }
 
 async fn run_test_suite(mode: String, model: Option<String>) -> Result<()> {
