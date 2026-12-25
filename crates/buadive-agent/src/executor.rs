@@ -263,6 +263,7 @@ impl ToolExecutor {
                 summary = format!("Typing \"{}\"", short_label(text, 18));
                 let matched_node = last_snap.and_then(|s| s.find_node(id, name));
 
+                let mut value_set = false;
                 if let Some(node) = matched_node {
                     let (cx, cy) = node.center();
                     if cfg.animate_cursor {
@@ -274,7 +275,10 @@ impl ToolExecutor {
                         }
                     }
                     if !aborted_by_user {
-                        self.uia.focus(&node.id).await?;
+                        if clear && node.role == "edit" && !press_enter {
+                            value_set = self.uia.set_value(&node.id, text).await?.used_pattern;
+                        }
+                        if !value_set { self.uia.focus(&node.id).await?; }
                     }
                 } else if id.is_some() || name.is_some() {
                     return Err(anyhow!("Typing target missing from the observed window"));
@@ -285,11 +289,11 @@ impl ToolExecutor {
                 if aborted_by_user {
                     output = "Aborted by user override.".into();
                 } else {
-                    if clear {
+                    if clear && !value_set {
                         send_hotkey("ctrl+a")?;
                         if text.is_empty() { send_hotkey("backspace")?; }
                     }
-                    if !text.is_empty() {
+                    if !value_set && !text.is_empty() {
                         type_unicode_text(text)?;
                     }
                     if press_enter {
