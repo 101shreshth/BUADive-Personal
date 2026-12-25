@@ -487,6 +487,32 @@ pub async fn run_sandbox_deterministic_tests(
         run_id: None,
     });
 
+    // Exercise the fallback directly, without a UIA ID. Verify the actual button
+    // received it and observe the cursor without moving it, even to restore it.
+    let pointer = || {
+        let mut point = windows::Win32::Foundation::POINT::default();
+        unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut point).ok()?; }
+        Some((point.x, point.y))
+    };
+    let begin = Instant::now();
+    let before = pointer();
+    let pressed = current_snap.find_node(None, Some("Increment Counter")).is_some_and(|n| {
+        let (x,y) = n.center();
+        buadive_cursor::mouse_click(sandbox.hwnd, x, y, false, false).is_ok()
+    });
+    while pressed && begin.elapsed() < Duration::from_millis(350) && sandbox.state().counter <= st.counter {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let after = pointer();
+    let clicked = sandbox.state().counter == st.counter + 1;
+    let stationary = before.is_some() && before == after;
+    results.push(TestCaseResult {
+        name: "Targeted click without moving the Windows pointer".into(),
+        mode: TestMode::Sandbox, passed: pressed && clicked && stationary, steps: 1,
+        duration_ms: begin.elapsed().as_millis() as u64,
+        details: format!("Counter advanced: {clicked}. Pointer unchanged: {stationary}."),
+        run_id: None,
+    });
     sandbox.close();
     results
 }

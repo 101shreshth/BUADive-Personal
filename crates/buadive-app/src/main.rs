@@ -565,8 +565,10 @@ async fn run_test_suite(mode: String, model: Option<String>) -> Result<()> {
     let harness = AgentHarness::new(providers.clone(), executor, traces, hub);
 
     let mut results = Vec::new();
-    if mode == "sandbox" || mode == "all" {
+    if matches!(mode.as_str(), "native" | "sandbox" | "all") {
         results.extend(run_sandbox_deterministic_tests(&harness, &cfg).await);
+    }
+    if mode == "sandbox" || mode == "all" {
         results.push(
             run_test_case(
                 &harness,
