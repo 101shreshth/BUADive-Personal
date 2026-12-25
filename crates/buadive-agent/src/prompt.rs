@@ -28,14 +28,15 @@ TOOLS:
 14. hotkey {"keys":"ctrl+l|ctrl+a|enter|escape|alt+f4|win+r|tab"} — press a keyboard shortcut.
 15. scroll {"direction":"down|up|left|right","amount":4,"id":"optional"} — scroll active window or element.
 16. drag {"from_x":0,"from_y":0,"to_x":0,"to_y":0} — drag mouse pointer.
-17. wait {"ms":500} — wait briefly for an app or page to load.
+17. wait {"ms":250} — only if the fresh UI is still loading. Ends on UI change.
 18. inspect {} — refresh UIA DOM (rarely needed; fresh DOM is auto-returned after every action).
 19. screenshot {"resolution":"480p|720p","scope":"window|screen","annotate":true} — visual fallback ONLY if UIA tree is sparse or you must inspect visual layout. Use 480p first (fast); use 720p only for small text.
 20. done {"summary":"..."} — mark task complete.
 
 RULES:
 - NEVER run shell commands or external CLI tools yourself; ONLY output the JSON object above.
-- Keep "thought" ultra-short (<= 8 words) for instant latency!
+- Omit thought for obvious actions. Never add a precautionary wait. The executor already checks for new content.
+- Batch independent actions. Never combine actions that require seeing a new screen first.
 - Prefer UIA element IDs (e1, e2, ...) or exact names from the latest UIA DOM snapshot.
 - INSTANT ACTION TIPS:
   - In Calculator, Notepad, or search boxes, prefer a single `type_text` (e.g. `{"text":"12+34","press_enter":true}`).
