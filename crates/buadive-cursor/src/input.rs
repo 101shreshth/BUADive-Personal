@@ -22,9 +22,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, BringWindowToTop, GetAncestor, GetCursorPos, GetForegroundWindow,
     GetSystemMetrics, GetWindowRect, GetWindowThreadProcessId, IsIconic, PostMessageW,
     SetCursorPos, SetForegroundWindow, SetWindowPos, ShowWindow, WindowFromPoint, ASFW_ANY,
-    GA_ROOT, HWND_NOTOPMOST, HWND_TOPMOST, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_MAXIMIZE,
-    SW_MINIMIZE, SW_RESTORE, SW_SHOW, WM_CLOSE,
+    GA_ROOT, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+    SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, WM_CLOSE,
 };
 
 static SYNTHETIC_POINTER_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -312,6 +312,116 @@ pub fn mouse_drag(window: isize, fx: i32, fy: i32, tx: i32, ty: i32) -> Result<(
     }
     send_inputs(&[mouse_abs_input(tx, ty, MOUSEEVENTF_LEFTUP)])?;
     std::thread::sleep(Duration::from_millis(12));
+    if have_saved {
+        unsafe {
+            let _ = SetCursorPos(saved.x, saved.y);
+        }
+    }
+    Ok(())
+}
+
+/// Full Windows OLE-compatible drag-and-drop across the same window OR two different windows
+/// (e.g. grabbing a document from File Explorer and dropping it into Google Drive / Discord in
+/// Chrome/Dia — even when both windows are overlapping/maximized!).
+///
+/// Raises `dst_hwnd` with `SWP_NOACTIVATE` *after* crossing Windows' `SM_CXDRAG` threshold so
+/// Explorer keeps OLE `DoDragDrop` capture active while the destination window receives clean
+/// `DragEnter`/`DragOver`/`Drop` events!
+pub fn mouse_drag_drop(
+    src_hwnd: isize,
+    fx: i32,
+    fy: i32,
+    dst_hwnd: Option<isize>,
+    tx: i32,
+    ty: i32,
+) -> Result<()> {
+    if src_hwnd != 0 {
+        let _ = focus_window_by_hwnd(src_hwnd);
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let in_batch = BATCH_CURSOR_STATE.lock().is_some();
+    let _guard = SyntheticPointerGuard::enter();
+    let mut saved = POINT::default();
+    let have_saved = !in_batch && unsafe { GetCursorPos(&mut saved).is_ok() };
+
+    // 1. Hover & grab the item cleanly
+    send_inputs(&[mouse_abs_input(fx, fy, Default::default())])?;
+    std::thread::sleep(Duration::from_millis(14));
+    send_inputs(&[mouse_abs_input(fx, fy, MOUSEEVENTF_LEFTDOWN)])?;
+    std::thread::sleep(Duration::from_millis(65));
+
+    // 2. Break Windows' SM_CXDRAG / SM_CYDRAG threshold (~14px) so File Explorer starts OLE DoDragDrop!
+    let dx = (tx - fx) as f64;
+    let dy = (ty - fy) as f64;
+    let dist = dx.hypot(dy).max(1.0);
+    let ux = dx / dist;
+    let uy = dy / dist;
+    let kick = 16.0f64.min(dist * 0.25).max(8.0);
+    let mut cur_x = fx;
+    let mut cur_y = fy;
+    for i in 1..=3 {
+        let step_d = kick * (i as f64 / 3.0);
+        cur_x = (fx as f64 + ux * step_d).round() as i32;
+        cur_y = (fy as f64 + uy * step_d).round() as i32;
+        send_inputs(&[mouse_abs_input(cur_x, cur_y, Default::default())])?;
+        std::thread::sleep(Duration::from_millis(12));
+    }
+
+    // 3. For cross-window drops, raise destination window to top WITHOUT breaking OLE drag capture!
+    if let Some(dh_raw) = dst_hwnd.filter(|&h| h != 0 && h != src_hwnd) {
+        let dh = HWND(dh_raw as *mut core::ffi::c_void);
+        unsafe {
+            if IsIconic(dh).as_bool() {
+                let _ = ShowWindow(dh, SW_RESTORE);
+            } else {
+                let _ = ShowWindow(dh, SW_SHOWNOACTIVATE);
+            }
+            let _ = SetWindowPos(
+                dh,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+            let _ = SetWindowPos(
+                dh,
+                HWND_NOTOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+            let _ = SetWindowPos(
+                dh,
+                HWND_TOP,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+        std::thread::sleep(Duration::from_millis(55));
+    }
+
+    // 4. Smooth glide into destination so HTML5 / OLE DragEnter + DragOver fire cleanly
+    let glide_steps = ((dist / 36.0).ceil() as i32).clamp(16, 32);
+    for i in 1..=glide_steps {
+        let t = i as f64 / glide_steps as f64;
+        let ix = (cur_x as f64 + (tx - cur_x) as f64 * t).round() as i32;
+        let iy = (cur_y as f64 + (ty - cur_y) as f64 * t).round() as i32;
+        send_inputs(&[mouse_abs_input(ix, iy, Default::default())])?;
+        std::thread::sleep(Duration::from_millis(6));
+    }
+
+    // 5. Dwell briefly over drop zone (lets Google Drive / Chromium activate its upload overlay!)
+    std::thread::sleep(Duration::from_millis(130));
+    send_inputs(&[mouse_abs_input(tx, ty, MOUSEEVENTF_LEFTUP)])?;
+    std::thread::sleep(Duration::from_millis(30));
+
     if have_saved {
         unsafe {
             let _ = SetCursorPos(saved.x, saved.y);
