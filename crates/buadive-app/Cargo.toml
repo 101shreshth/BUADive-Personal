@@ -33,3 +33,7 @@ windows.workspace = true
 reqwest.workspace = true
 sha2 = "0.10"
 zip = { version = "6", default-features = false, features = ["deflate"] }
+
+[build-dependencies]
+image = { version = "0.25", default-features = false, features = ["ico", "png"] }
+winresource = "0.1"
