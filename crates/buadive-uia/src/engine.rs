@@ -17,27 +17,28 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, ExpandCollapseState_Collapsed, ExpandCollapseState_Expanded, IUIAutomation,
     IUIAutomationCacheRequest, IUIAutomationElement, IUIAutomationExpandCollapsePattern,
-    IUIAutomationInvokePattern, IUIAutomationScrollPattern, IUIAutomationSelectionItemPattern,
-    IUIAutomationTogglePattern, IUIAutomationValuePattern, ScrollAmount_LargeDecrement,
-    ScrollAmount_LargeIncrement, ScrollAmount_NoAmount, ToggleState_On, TreeScope_Element,
-    TreeScope_Subtree, UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId,
-    UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId,
-    UIA_ControlTypePropertyId, UIA_DataItemControlTypeId, UIA_DocumentControlTypeId,
-    UIA_EditControlTypeId, UIA_ExpandCollapseExpandCollapseStatePropertyId,
-    UIA_ExpandCollapsePatternId, UIA_GroupControlTypeId, UIA_HasKeyboardFocusPropertyId,
-    UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId, UIA_InvokePatternId,
-    UIA_IsEnabledPropertyId, UIA_IsExpandCollapsePatternAvailablePropertyId,
-    UIA_IsInvokePatternAvailablePropertyId, UIA_IsOffscreenPropertyId,
-    UIA_IsScrollPatternAvailablePropertyId, UIA_IsSelectionItemPatternAvailablePropertyId,
-    UIA_IsTogglePatternAvailablePropertyId, UIA_IsValuePatternAvailablePropertyId,
-    UIA_ListControlTypeId, UIA_ListItemControlTypeId, UIA_MenuBarControlTypeId,
-    UIA_MenuControlTypeId, UIA_MenuItemControlTypeId, UIA_NamePropertyId, UIA_PaneControlTypeId,
+    IUIAutomationInvokePattern, IUIAutomationLegacyIAccessiblePattern, IUIAutomationScrollPattern,
+    IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, IUIAutomationValuePattern,
+    ScrollAmount_LargeDecrement, ScrollAmount_LargeIncrement, ScrollAmount_NoAmount,
+    ToggleState_On, TreeScope_Element, TreeScope_Subtree, UIA_AutomationIdPropertyId,
+    UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId,
+    UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId, UIA_DataItemControlTypeId,
+    UIA_DocumentControlTypeId, UIA_EditControlTypeId,
+    UIA_ExpandCollapseExpandCollapseStatePropertyId, UIA_ExpandCollapsePatternId,
+    UIA_GroupControlTypeId, UIA_HasKeyboardFocusPropertyId, UIA_HyperlinkControlTypeId,
+    UIA_ImageControlTypeId, UIA_InvokePatternId, UIA_IsEnabledPropertyId,
+    UIA_IsExpandCollapsePatternAvailablePropertyId, UIA_IsInvokePatternAvailablePropertyId,
+    UIA_IsOffscreenPropertyId, UIA_IsScrollPatternAvailablePropertyId,
+    UIA_IsSelectionItemPatternAvailablePropertyId, UIA_IsTogglePatternAvailablePropertyId,
+    UIA_IsValuePatternAvailablePropertyId, UIA_LegacyIAccessiblePatternId, UIA_ListControlTypeId,
+    UIA_ListItemControlTypeId, UIA_MenuBarControlTypeId, UIA_MenuControlTypeId,
+    UIA_MenuItemControlTypeId, UIA_NamePropertyId, UIA_PaneControlTypeId,
     UIA_RadioButtonControlTypeId, UIA_ScrollPatternId, UIA_SelectionItemIsSelectedPropertyId,
     UIA_SelectionItemPatternId, UIA_SliderControlTypeId, UIA_SplitButtonControlTypeId,
-    UIA_TabControlTypeId, UIA_TabItemControlTypeId, UIA_TextControlTypeId,
-    UIA_TogglePatternId, UIA_ToggleToggleStatePropertyId, UIA_ToolBarControlTypeId,
-    UIA_TreeControlTypeId, UIA_TreeItemControlTypeId, UIA_ValuePatternId,
-    UIA_ValueValuePropertyId, UIA_WindowControlTypeId,
+    UIA_TabControlTypeId, UIA_TabItemControlTypeId, UIA_TextControlTypeId, UIA_TogglePatternId,
+    UIA_ToggleToggleStatePropertyId, UIA_ToolBarControlTypeId, UIA_TreeControlTypeId,
+    UIA_TreeItemControlTypeId, UIA_ValuePatternId, UIA_ValueValuePropertyId,
+    UIA_WindowControlTypeId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetForegroundWindow, GetWindowRect, GetWindowTextLengthW,
@@ -642,32 +643,68 @@ fn exec_invoke(
     unsafe {
         if let Ok(unk) = elem.GetCurrentPattern(UIA_InvokePatternId) {
             if let Ok(pat) = unk.cast::<IUIAutomationInvokePattern>() {
-                pat.Invoke()?;
-                return Ok(UiaActionResult {
-                    used_pattern: true,
-                    message: format!("Invoked {} via UIA InvokePattern", id),
-                    center: Some(rect.center()),
-                });
+                // Bounded modal-safe invoke (inspired by vercel-labs/agent-desktop):
+                // if a button opens a blocking modal dialog, return cleanly after 450ms!
+                struct SendInvoke(IUIAutomationInvokePattern);
+                unsafe impl Send for SendInvoke {}
+                let wrapped = SendInvoke(pat);
+                let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                let _ = std::thread::Builder::new()
+                    .name("buadive-uia-invoke".into())
+                    .spawn(move || {
+                        let w = wrapped;
+                        let _ = tx.send(w.0.Invoke());
+                    });
+                match rx.recv_timeout(std::time::Duration::from_millis(450)) {
+                    Ok(Ok(())) => {
+                        return Ok(UiaActionResult {
+                            used_pattern: true,
+                            message: format!("Invoked {} via UIA InvokePattern", id),
+                            center: Some(rect.center()),
+                        });
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        return Ok(UiaActionResult {
+                            used_pattern: true,
+                            message: format!("Dispatched {} via UIA InvokePattern (dialog/async)", id),
+                            center: Some(rect.center()),
+                        });
+                    }
+                    _ => {}
+                }
             }
         }
         if let Ok(unk) = elem.GetCurrentPattern(UIA_SelectionItemPatternId) {
             if let Ok(pat) = unk.cast::<IUIAutomationSelectionItemPattern>() {
-                pat.Select()?;
-                return Ok(UiaActionResult {
-                    used_pattern: true,
-                    message: format!("Selected {} via UIA SelectionItemPattern", id),
-                    center: Some(rect.center()),
-                });
+                if pat.Select().is_ok() {
+                    return Ok(UiaActionResult {
+                        used_pattern: true,
+                        message: format!("Selected {} via UIA SelectionItemPattern", id),
+                        center: Some(rect.center()),
+                    });
+                }
             }
         }
         if let Ok(unk) = elem.GetCurrentPattern(UIA_TogglePatternId) {
             if let Ok(pat) = unk.cast::<IUIAutomationTogglePattern>() {
-                pat.Toggle()?;
-                return Ok(UiaActionResult {
-                    used_pattern: true,
-                    message: format!("Toggled {} via UIA TogglePattern", id),
-                    center: Some(rect.center()),
-                });
+                if pat.Toggle().is_ok() {
+                    return Ok(UiaActionResult {
+                        used_pattern: true,
+                        message: format!("Toggled {} via UIA TogglePattern", id),
+                        center: Some(rect.center()),
+                    });
+                }
+            }
+        }
+        if let Ok(unk) = elem.GetCurrentPattern(UIA_LegacyIAccessiblePatternId) {
+            if let Ok(pat) = unk.cast::<IUIAutomationLegacyIAccessiblePattern>() {
+                if pat.DoDefaultAction().is_ok() {
+                    return Ok(UiaActionResult {
+                        used_pattern: true,
+                        message: format!("Activated {} via LegacyIAccessible.DoDefaultAction", id),
+                        center: Some(rect.center()),
+                    });
+                }
             }
         }
     }
