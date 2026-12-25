@@ -210,9 +210,7 @@ impl ToolExecutor {
                 if let Some((cx, cy)) = coords {
                     if cfg.animate_cursor {
                         if let Some(ref animator) = self.cursor {
-                            let ok = animator
-                                .glide_to(cx, cy, cfg.cursor_glide_ms, &summary, true)
-                                .await;
+                            let ok = animator.glide_to(cx, cy, cfg.cursor_glide_ms, &summary, true);
                             if !ok {
                                 aborted_by_user = true;
                             }
@@ -268,9 +266,7 @@ impl ToolExecutor {
                     let (cx, cy) = node.center();
                     if cfg.animate_cursor {
                         if let Some(ref animator) = self.cursor {
-                            let ok = animator
-                                .glide_to(cx, cy, cfg.cursor_glide_ms, &summary, false)
-                                .await;
+                            let ok = animator.glide_to(cx, cy, cfg.cursor_glide_ms, &summary, false);
                             if !ok {
                                 aborted_by_user = true;
                             }
@@ -321,7 +317,7 @@ impl ToolExecutor {
                 if cfg.animate_cursor {
                     if let Some(ref animator) = self.cursor {
                         let (cx, cy) = node.center();
-                        if !animator.glide_to(cx, cy, cfg.cursor_glide_ms, &summary, true).await {
+                        if !animator.glide_to(cx, cy, cfg.cursor_glide_ms, &summary, true) {
                             aborted_by_user = true;
                         }
                     }

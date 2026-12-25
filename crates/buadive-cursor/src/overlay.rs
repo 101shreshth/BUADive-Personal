@@ -40,7 +40,6 @@ enum CursorCmd {
         duration_ms: u64,
         label: String,
         ripple: bool,
-        done: Option<tokio::sync::oneshot::Sender<bool>>,
     },
     ShowLabel {
         label: String,
@@ -54,49 +53,33 @@ enum CursorCmd {
 #[derive(Clone)]
 pub struct CursorAnimator {
     tx: mpsc::Sender<CursorCmd>,
+    hub: SteeringHub,
 }
 
 impl CursorAnimator {
     pub fn start(hub: SteeringHub, human_override: bool) -> Result<Self> {
         let (tx, rx) = mpsc::channel::<CursorCmd>();
 
+        let worker = hub.clone();
         std::thread::Builder::new()
             .name("buadive-cursor-overlay".into())
             .spawn(move || {
-                if let Err(e) = run_overlay_loop(rx, hub, human_override) {
+                if let Err(e) = run_overlay_loop(rx, worker, human_override) {
                     tracing::warn!("Cursor overlay thread ended: {e:#}");
                 }
             })?;
 
-        Ok(Self { tx })
+        Ok(Self { tx, hub })
     }
 
-    /// Smoothly glides the visual agent cursor along an eased curve to `(x, y)` with a micro pill.
-    /// Returns `false` if interrupted by human override or `Esc`.
-    pub async fn glide_to(
-        &self,
-        x: i32,
-        y: i32,
-        duration_ms: u64,
-        label: impl Into<String>,
-        ripple: bool,
-    ) -> bool {
-        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-        if self
-            .tx
-            .send(CursorCmd::GlideTo {
-                x,
-                y,
-                duration_ms,
-                label: label.into(),
-                ripple,
-                done: Some(done_tx),
-            })
-            .is_err()
-        {
-            return true;
+    /// Presentation runs independently. Never put animation on the input path.
+    pub fn glide_to(&self, x: i32, y: i32, duration_ms: u64, label: impl Into<String>, ripple: bool) -> bool {
+        if self.hub.is_cancelled() || is_escape_pressed() {
+            self.hub.request_cancel();
+            return false;
         }
-        done_rx.await.unwrap_or(true)
+        let _ = self.tx.send(CursorCmd::GlideTo { x, y, duration_ms, label: label.into(), ripple });
+        true
     }
 
     pub fn set_label(&self, label: impl Into<String>) {
@@ -145,135 +128,67 @@ fn run_overlay_loop(
 ) -> Result<()> {
     let font = load_ui_font();
     let hwnd = create_cursor_window()?;
-    let mut current_pos = get_mouse_pos();
+    let mut pos = (0.0f32, 0.0f32);
     let mut visible = false;
+    let mut motion = None;
+    let mut hide_after = false;
+    let mut origin = (0, 0);
 
     loop {
         pump_messages();
-        let cmd = match rx.recv_timeout(Duration::from_millis(25)) {
-            Ok(c) => c,
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
-        };
-        match cmd {
-            CursorCmd::Shutdown => break,
-            CursorCmd::Hide => {
-                if visible {
-                    unsafe {
-                        let _ = ShowWindow(hwnd, SW_HIDE);
-                    }
-                    visible = false;
-                }
-            }
-            CursorCmd::ShowLabel { label } => {
-                render_cursor_frame(hwnd, current_pos.0, current_pos.1, &label, 0.0, font.as_ref());
+        let tick = if motion.is_some() { 10 } else { 50 };
+        match rx.recv_timeout(Duration::from_millis(tick)) {
+            Err(mpsc::RecvTimeoutError::Disconnected) | Ok(CursorCmd::Shutdown) => break,
+            Ok(CursorCmd::GlideTo { x, y, duration_ms, label, ripple }) => {
+                let end = (x as f32, y as f32);
                 if !visible {
-                    unsafe {
-                        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                    }
-                    visible = true;
+                    // Arrive near the target, independent of the user's pointer.
+                    pos = (end.0 - 38.0, end.1 - 22.0);
+                }
+                origin = get_mouse_pos();
+                motion = Some((Instant::now(), pos, end, duration_ms.clamp(70, 210), label, ripple));
+                hide_after = false;
+            }
+            Ok(CursorCmd::ShowLabel { label }) => {
+                if let Some((_, _, _, _, ref mut current, _)) = motion {
+                    *current = label;
+                } else if visible {
+                    render_cursor_frame(hwnd, pos.0 as i32, pos.1 as i32, &label, 0.0, font.as_ref());
                 }
             }
-            CursorCmd::GlideTo {
-                x,
-                y,
-                duration_ms,
-                label,
-                ripple,
-                done,
-            } => {
-                if !visible {
-                    current_pos = get_mouse_pos();
-                    unsafe {
-                        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                    }
-                    visible = true;
-                }
-
-                let start_pos = current_pos;
-                let dx = (x - start_pos.0) as f32;
-                let dy = (y - start_pos.1) as f32;
-                let dist = (dx * dx + dy * dy).sqrt();
-                let dur = Duration::from_millis(if dist < 8.0 { 40 } else { duration_ms.clamp(60, 450) });
-
-                // Gentle quadratic Bezier arc control point for organic Skydive-style glide
-                let mid_x = (start_pos.0 + x) as f32 * 0.5;
-                let mid_y = (start_pos.1 + y) as f32 * 0.5;
-                let perp_scale = (dist * 0.10).min(42.0);
-                let ctrl_x = mid_x - (dy / dist.max(1.0)) * perp_scale;
-                let ctrl_y = mid_y + (dx / dist.max(1.0)) * perp_scale;
-
-                let initial_physical_mouse = get_mouse_pos();
-                let started = Instant::now();
-                let mut aborted = false;
-
-                loop {
-                    pump_messages();
-                    if hub.is_cancelled() || is_escape_pressed() {
-                        hub.request_cancel();
-                        aborted = true;
-                        break;
-                    }
-                    if human_override {
-                        let now_mouse = get_mouse_pos();
-                        let moved = ((now_mouse.0 - initial_physical_mouse.0).pow(2)
-                            + (now_mouse.1 - initial_physical_mouse.1).pow(2))
-                            as f32;
-                        if moved > 130.0 * 130.0 {
-                            tracing::info!("Human mouse override detected — pausing/cancelling automation");
-                            hub.request_cancel();
-                            aborted = true;
-                            break;
-                        }
-                    }
-
-                    let t = (started.elapsed().as_secs_f32() / dur.as_secs_f32()).clamp(0.0, 1.0);
-                    // Ease-out cubic
-                    let e = 1.0 - (1.0 - t).powi(3);
-                    let inv = 1.0 - e;
-                    let px = (inv * inv * start_pos.0 as f32
-                        + 2.0 * inv * e * ctrl_x
-                        + e * e * x as f32)
-                        .round() as i32;
-                    let py = (inv * inv * start_pos.1 as f32
-                        + 2.0 * inv * e * ctrl_y
-                        + e * e * y as f32)
-                        .round() as i32;
-
-                    current_pos = (px, py);
-                    render_cursor_frame(hwnd, px, py, &label, 0.0, font.as_ref());
-
-                    if t >= 1.0 {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(12));
-                }
-
-                if !aborted && ripple {
-                    let ripple_start = Instant::now();
-                    let ripple_dur = Duration::from_millis(150);
-                    while ripple_start.elapsed() < ripple_dur {
-                        pump_messages();
-                        let rt = (ripple_start.elapsed().as_secs_f32()
-                            / ripple_dur.as_secs_f32())
-                        .clamp(0.0, 1.0);
-                        render_cursor_frame(hwnd, x, y, &label, rt, font.as_ref());
-                        std::thread::sleep(Duration::from_millis(14));
-                    }
-                    render_cursor_frame(hwnd, x, y, &label, 0.0, font.as_ref());
-                }
-
-                if aborted && visible {
-                    unsafe {
-                        let _ = ShowWindow(hwnd, SW_HIDE);
-                    }
-                    visible = false;
-                }
-
-                if let Some(ch) = done {
-                    let _ = ch.send(!aborted);
+            Ok(CursorCmd::Hide) => hide_after = true,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        if visible && is_escape_pressed() {
+            hub.request_cancel();
+        }
+        if let Some((start, from, to, duration, ref label, ripple)) = motion {
+            let elapsed = start.elapsed().as_secs_f32() * 1000.0;
+            let t = (elapsed / duration as f32).min(1.0);
+            if human_override && t < 1.0 {
+                let m = get_mouse_pos();
+                if ((m.0 - origin.0) as f32).hypot((m.1 - origin.1) as f32) > 130.0 {
+                    hub.request_cancel();
                 }
             }
+            let u = t * t * (3.0 - 2.0 * t);
+            let (dx, dy) = (to.0 - from.0, to.1 - from.1);
+            let arc = 4.0 * u * (1.0 - u) * (0.09f32).min(42.0 / dx.hypot(dy).max(1.0));
+            pos = (from.0 + dx * u - dy * arc, from.1 + dy * u + dx * arc);
+            let pulse = ((elapsed - duration as f32) / 230.0).clamp(0.0, 1.0);
+            render_cursor_frame(hwnd, pos.0.round() as i32, pos.1.round() as i32,
+                label, if ripple { pulse } else { 0.0 }, font.as_ref());
+            if !visible {
+                unsafe { let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE); }
+                visible = true;
+            }
+            if t >= 1.0 && (!ripple || pulse >= 1.0) { motion = None; }
+        }
+        if hub.is_cancelled() || (hide_after && motion.is_none()) {
+            if visible { unsafe { let _ = ShowWindow(hwnd, SW_HIDE); } }
+            visible = false;
+            motion = None;
+            hide_after = false;
         }
     }
 
