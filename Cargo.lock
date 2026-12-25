@@ -288,6 +288,7 @@ name = "buadive-cursor"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "arboard",
  "base64 0.22.1",
  "buadive-core",
  "fontdue",
