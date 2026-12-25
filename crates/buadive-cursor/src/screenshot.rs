@@ -261,7 +261,7 @@ pub fn capture_screenshot(
 
 /// Hardware/GDI downscale directly from the DWM desktop DC into a compact `out_w x out_h` DIB.
 /// Falls back to `PrintWindow` + `StretchBlt` only if the window is minimized or desktop capture fails.
-fn capture_scaled_bgra(
+pub(crate) fn capture_scaled_bgra(
     target_hwnd: Option<HWND>,
     left: i32,
     top: i32,
