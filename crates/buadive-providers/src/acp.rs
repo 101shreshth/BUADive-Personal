@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin};
-use tokio::sync::{mpsc, oneshot, Mutex};
+use tokio::sync::{mpsc, oneshot, Mutex, Notify};
 
 #[derive(Debug, Clone)]
 struct StandbySession {
@@ -29,6 +29,11 @@ pub struct WarmAcpClient {
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>>,
     active_stream: Arc<Mutex<Option<mpsc::UnboundedSender<TurnDelta>>>>,
     next_id: AtomicU64,
+    /// Tracks the JSON-RPC request ID of an in-flight `session/prompt` (0 = none).
+    /// Cleared by the stdout reader thread when its response arrives — even if the caller dropped
+    /// the turn future on user cancel/steer — so the next prompt never collides with a cancelling turn.
+    inflight_prompt_id: Arc<AtomicU64>,
+    prompt_done_notify: Arc<Notify>,
     child: Arc<Mutex<Option<Child>>>,
     active_session_id: Arc<Mutex<Option<String>>>,
     standby_session: Arc<Mutex<Option<StandbySession>>>,
@@ -65,12 +70,16 @@ impl WarmAcpClient {
             Arc::new(Mutex::new(HashMap::new()));
         let active_stream: Arc<Mutex<Option<mpsc::UnboundedSender<TurnDelta>>>> =
             Arc::new(Mutex::new(None));
+        let inflight_prompt_id = Arc::new(AtomicU64::new(0));
+        let prompt_done_notify = Arc::new(Notify::new());
 
         // Background stdout reader dispatching JSON-RPC responses, streaming session/updates,
         // and auto-rejecting any unsolicited native tool permissions so the planner stays pure!
         let pending_bg = Arc::clone(&pending);
         let stream_bg = Arc::clone(&active_stream);
         let stdin_bg = Arc::clone(&stdin);
+        let inflight_bg = Arc::clone(&inflight_prompt_id);
+        let notify_bg = Arc::clone(&prompt_done_notify);
         tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = lines.next_line().await {
@@ -110,6 +119,12 @@ impl WarmAcpClient {
 
                 // Response to our request
                 if let Some(id) = msg.get("id").and_then(|v| v.as_u64()) {
+                    if inflight_bg
+                        .compare_exchange(id, 0, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_ok()
+                    {
+                        notify_bg.notify_waiters();
+                    }
                     if let Some(tx) = pending_bg.lock().await.remove(&id) {
                         if let Some(err) = msg.get("error") {
                             let emsg = err
@@ -154,6 +169,8 @@ impl WarmAcpClient {
             }
 
             // Fail any remaining waiters if child exited
+            inflight_bg.store(0, Ordering::SeqCst);
+            notify_bg.notify_waiters();
             let mut guard = pending_bg.lock().await;
             for (_, tx) in guard.drain() {
                 let _ = tx.send(Err(anyhow!("ACP process exited")));
@@ -167,6 +184,8 @@ impl WarmAcpClient {
             pending,
             active_stream,
             next_id: AtomicU64::new(1),
+            inflight_prompt_id,
+            prompt_done_notify,
             child: Arc::new(Mutex::new(Some(child))),
             active_session_id: Arc::new(Mutex::new(None)),
             standby_session: Arc::new(Mutex::new(None)),
@@ -217,6 +236,10 @@ impl WarmAcpClient {
 
     pub async fn request(&self, method: &str, params: Value, timeout: Duration) -> Result<Value> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let is_prompt = method == "session/prompt";
+        if is_prompt {
+            self.inflight_prompt_id.store(id, Ordering::SeqCst);
+        }
         let (tx, rx) = oneshot::channel();
         self.pending.lock().await.insert(id, tx);
 
@@ -228,8 +251,22 @@ impl WarmAcpClient {
         });
         {
             let mut guard = self.stdin.lock().await;
-            guard.write_all(format!("{}\n", payload).as_bytes()).await?;
-            guard.flush().await?;
+            if let Err(e) = guard.write_all(format!("{}\n", payload).as_bytes()).await {
+                if is_prompt {
+                    let _ = self.inflight_prompt_id.compare_exchange(id, 0, Ordering::SeqCst, Ordering::SeqCst);
+                    self.prompt_done_notify.notify_waiters();
+                }
+                self.pending.lock().await.remove(&id);
+                return Err(e.into());
+            }
+            if let Err(e) = guard.flush().await {
+                if is_prompt {
+                    let _ = self.inflight_prompt_id.compare_exchange(id, 0, Ordering::SeqCst, Ordering::SeqCst);
+                    self.prompt_done_notify.notify_waiters();
+                }
+                self.pending.lock().await.remove(&id);
+                return Err(e.into());
+            }
         }
 
         match tokio::time::timeout(timeout, rx).await {
@@ -237,6 +274,12 @@ impl WarmAcpClient {
             Ok(Err(_)) => Err(anyhow!("ACP waiter dropped for {}", method)),
             Err(_) => {
                 self.pending.lock().await.remove(&id);
+                if is_prompt {
+                    // Inform the server to cancel the timed-out prompt too
+                    if let Some(sid) = self.active_session_id.lock().await.clone() {
+                        let _ = self.notify("session/cancel", json!({ "sessionId": sid })).await;
+                    }
+                }
                 Err(anyhow!("ACP request '{}' timed out after {:?}", method, timeout))
             }
         }
@@ -259,7 +302,27 @@ impl WarmAcpClient {
             let _ = self
                 .notify("session/cancel", json!({ "sessionId": session_id }))
                 .await;
+            // Briefly wait for the server's cancel response so an immediate follow-up prompt
+            // doesn't race with the cancelling session.
+            let _ = self.wait_for_inflight_drain(Duration::from_millis(450)).await;
         }
+    }
+
+    async fn wait_for_inflight_drain(&self, max_wait: Duration) -> bool {
+        let deadline = Instant::now() + max_wait;
+        while self.inflight_prompt_id.load(Ordering::SeqCst) != 0 {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            let notified = self.prompt_done_notify.notified();
+            if self.inflight_prompt_id.load(Ordering::SeqCst) == 0 {
+                return true;
+            }
+            if tokio::time::timeout(rem, notified).await.is_err() {
+                return self.inflight_prompt_id.load(Ordering::SeqCst) == 0;
+            }
+        }
+        true
     }
 
     /// Pre-creates and configures a fresh ACP session while idle so the next voice/text command
@@ -328,106 +391,145 @@ impl WarmAcpClient {
     ) -> Result<TurnResponse> {
         let started = Instant::now();
 
-        let need_new = req.new_session || self.active_session_id.lock().await.is_none();
-        let session_id = if need_new {
-            let inferred = infer_effort_from_model(&req.model).unwrap_or(req.effort);
-            let popped = {
-                let mut guard = self.standby_session.lock().await;
-                if guard
-                    .as_ref()
-                    .is_some_and(|st| st.model == req.model && st.effort == inferred)
-                {
-                    guard.take().map(|st| st.session_id)
-                } else {
-                    None
-                }
-            };
+        // If a previous prompt is still cancelling on the active session, wait briefly for it to
+        // drain. If it still hasn't settled, seamlessly rotate to a fresh/standby session instead
+        // of hitting "the running prompt is being cancelled; wait for it to finish".
+        let mut force_new_session = req.new_session;
+        if !force_new_session && self.inflight_prompt_id.load(Ordering::SeqCst) != 0 {
+            let drained = self.wait_for_inflight_drain(Duration::from_millis(850)).await;
+            if !drained {
+                tracing::info!("Previous ACP prompt still cancelling after 850ms; rotating to fresh session cleanly");
+                force_new_session = true;
+            }
+        }
 
-            let sid = if let Some(ready_sid) = popped {
-                tracing::debug!("Using pre-warmed standby ACP session {} (0ms setup!)", ready_sid);
-                *self.current_model.lock().await = req.model.clone();
-                *self.current_effort.lock().await = inferred;
-                ready_sid
+        let mut attempts = 0usize;
+        loop {
+            attempts += 1;
+            let need_new = force_new_session || self.active_session_id.lock().await.is_none();
+            let session_id = if need_new {
+                let inferred = infer_effort_from_model(&req.model).unwrap_or(req.effort);
+                let popped = {
+                    let mut guard = self.standby_session.lock().await;
+                    if guard
+                        .as_ref()
+                        .is_some_and(|st| st.model == req.model && st.effort == inferred)
+                    {
+                        guard.take().map(|st| st.session_id)
+                    } else {
+                        None
+                    }
+                };
+
+                let sid = if let Some(ready_sid) = popped {
+                    tracing::debug!("Using pre-warmed standby ACP session {} (0ms setup!)", ready_sid);
+                    *self.current_model.lock().await = req.model.clone();
+                    *self.current_effort.lock().await = inferred;
+                    ready_sid
+                } else {
+                    let (sid, _) = self
+                        .create_configured_session(&req.model, req.effort, &req.system_prompt)
+                        .await?;
+                    sid
+                };
+                *self.active_session_id.lock().await = Some(sid.clone());
+                sid
             } else {
-                let (sid, _) = self
-                    .create_configured_session(&req.model, req.effort, &req.system_prompt)
-                    .await?;
+                let sid = self.active_session_id.lock().await.clone().unwrap();
+                let model_changed = *self.current_model.lock().await != req.model;
+                let effort_changed = *self.current_effort.lock().await != req.effort;
+                if model_changed || effort_changed {
+                    self.apply_model_and_effort(&sid, &req.model, req.effort, &Value::Null)
+                        .await;
+                }
                 sid
             };
-            *self.active_session_id.lock().await = Some(sid.clone());
-            sid
-        } else {
-            let sid = self.active_session_id.lock().await.clone().unwrap();
-            let model_changed = *self.current_model.lock().await != req.model;
-            let effort_changed = *self.current_effort.lock().await != req.effort;
-            if model_changed || effort_changed {
-                self.apply_model_and_effort(&sid, &req.model, req.effort, &Value::Null)
-                    .await;
+
+            let mut content_blocks = Vec::new();
+            let prompt_text = if need_new && !self.supports_sys_prompt_append && !req.system_prompt.is_empty() {
+                format!("{}\n\n{}", req.system_prompt, req.prompt)
+            } else {
+                req.prompt.clone()
+            };
+            content_blocks.push(json!({ "type": "text", "text": prompt_text }));
+
+            for img in &req.images {
+                content_blocks.push(json!({
+                    "type": "image",
+                    "mimeType": img.mime_type,
+                    "data": img.base64_data
+                }));
             }
-            sid
-        };
 
-        let mut content_blocks = Vec::new();
-        let prompt_text = if need_new && !self.supports_sys_prompt_append && !req.system_prompt.is_empty() {
-            format!("{}\n\n{}", req.system_prompt, req.prompt)
-        } else {
-            req.prompt.clone()
-        };
-        content_blocks.push(json!({ "type": "text", "text": prompt_text }));
+            let (local_tx, mut local_rx) = mpsc::unbounded_channel::<TurnDelta>();
+            *self.active_stream.lock().await = Some(local_tx);
+            let delta_fwd = delta_tx.clone();
 
-        for img in &req.images {
-            content_blocks.push(json!({
-                "type": "image",
-                "mimeType": img.mime_type,
-                "data": img.base64_data
-            }));
-        }
-
-        let (local_tx, mut local_rx) = mpsc::unbounded_channel::<TurnDelta>();
-        *self.active_stream.lock().await = Some(local_tx);
-
-        let collector = tokio::spawn(async move {
-            let mut text = String::new();
-            let mut thoughts = String::new();
-            while let Some(d) = local_rx.recv().await {
-                match &d {
-                    TurnDelta::Thought(t) => thoughts.push_str(t),
-                    TurnDelta::Text(t) => text.push_str(t),
+            let collector = tokio::spawn(async move {
+                let mut text = String::new();
+                let mut thoughts = String::new();
+                while let Some(d) = local_rx.recv().await {
+                    match &d {
+                        TurnDelta::Thought(t) => thoughts.push_str(t),
+                        TurnDelta::Text(t) => text.push_str(t),
+                    }
+                    if let Some(ref ext) = delta_fwd {
+                        let _ = ext.send(d);
+                    }
                 }
-                if let Some(ref ext) = delta_tx {
-                    let _ = ext.send(d);
+                (text, thoughts)
+            });
+
+            let turn_res = self
+                .request(
+                    "session/prompt",
+                    json!({
+                        "sessionId": session_id,
+                        "prompt": content_blocks
+                    }),
+                    Duration::from_secs(90),
+                )
+                .await;
+
+            // Close local stream so collector finishes cleanly
+            *self.active_stream.lock().await = None;
+            let (mut text, thoughts) = collector.await.unwrap_or_default();
+
+            match turn_res {
+                Ok(res_val) => {
+                    if text.trim().is_empty() {
+                        if let Some(fallback) = res_val.get("text").and_then(|v| v.as_str()) {
+                            text = fallback.to_string();
+                        }
+                    }
+                    return Ok(TurnResponse {
+                        raw_text: text,
+                        thoughts,
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                    });
                 }
-            }
-            (text, thoughts)
-        });
-
-        let turn_res = self
-            .request(
-                "session/prompt",
-                json!({
-                    "sessionId": session_id,
-                    "prompt": content_blocks
-                }),
-                Duration::from_secs(90),
-            )
-            .await;
-
-        // Close local stream so collector finishes cleanly
-        *self.active_stream.lock().await = None;
-        let (mut text, thoughts) = collector.await.unwrap_or_default();
-
-        let res_val = turn_res?;
-        if text.trim().is_empty() {
-            if let Some(fallback) = res_val.get("text").and_then(|v| v.as_str()) {
-                text = fallback.to_string();
+                Err(err) if attempts < 3 && is_session_busy_or_cancelling(&err) => {
+                    tracing::warn!(
+                        "ACP session busy/cancelling on attempt {} ({}); recovering cleanly",
+                        attempts,
+                        err
+                    );
+                    if attempts == 1 {
+                        // First retry: briefly wait for cancellation to settle on same session
+                        let drained = self.wait_for_inflight_drain(Duration::from_millis(350)).await;
+                        if !drained {
+                            tokio::time::sleep(Duration::from_millis(200)).await;
+                        }
+                    } else {
+                        // Second retry: switch seamlessly to a fresh/standby ACP session
+                        force_new_session = true;
+                        self.inflight_prompt_id.store(0, Ordering::SeqCst);
+                    }
+                    continue;
+                }
+                Err(err) => return Err(err),
             }
         }
-
-        Ok(TurnResponse {
-            raw_text: text,
-            thoughts,
-            elapsed_ms: started.elapsed().as_millis() as u64,
-        })
     }
 
     async fn apply_model_and_effort(
@@ -537,6 +639,16 @@ impl WarmAcpClient {
             let _ = child.kill().await;
         }
     }
+}
+
+fn is_session_busy_or_cancelling(err: &anyhow::Error) -> bool {
+    let msg = format!("{err:#}").to_ascii_lowercase();
+    msg.contains("being cancelled")
+        || msg.contains("being canceled")
+        || msg.contains("wait for it to finish")
+        || msg.contains("already running")
+        || msg.contains("prompt in progress")
+        || msg.contains("can't add this prompt")
 }
 
 fn strip_effort_suffix(model: &str) -> &str {
