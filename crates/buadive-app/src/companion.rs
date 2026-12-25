@@ -111,6 +111,8 @@ pub struct CompanionState {
     settings_page: usize,
     installing: Option<u8>,
     setup_error: Option<String>,
+    setup_page: Option<usize>,
+    intro_seconds: f32,
     toast: Option<String>,
 
     // Cached snapshots updated from background events / sync tick
@@ -145,6 +147,8 @@ impl CompanionState {
             settings_page: 0,
             installing: None,
             setup_error: None,
+            setup_page: (!welcome_marker().is_file()).then_some(0),
+            intro_seconds: 0.,
             selected_run_id: None,
             toast: None,
             live_status: deps.harness.status(),
@@ -250,6 +254,8 @@ impl CompanionState {
             settings_page: 0,
             installing: None,
             setup_error: None,
+            setup_page: None,
+            intro_seconds: 3.,
             selected_run_id: Some(rid.clone()),
             toast: None,
             live_status: LiveStatus {
@@ -421,6 +427,16 @@ impl CompanionState {
         self.tab = ActiveTab::Timeline;
         self.text_session = buadive_voice::next_session();
         self.goal_edit = TextEdit::new("");
+    }
+
+    fn finish_setup(&mut self, settings: bool) {
+        let path = welcome_marker();
+        if let Err(err) = std::fs::create_dir_all(path.parent().unwrap()).and_then(|_| std::fs::write(path, "1")) {
+            self.toast = Some(format!("Could not remember setup: {err}"));
+        }
+        self.setup_page = None;
+        self.tab = if settings { ActiveTab::Models } else { ActiveTab::Timeline };
+        self.settings_page = 0;
     }
 
     fn install_voice(&mut self) {
@@ -595,9 +611,74 @@ fn zinc_kit() -> Kit {
     k
 }
 
+fn welcome_marker() -> std::path::PathBuf {
+    AppConfig::config_path().with_file_name("welcome-v1")
+}
+
+fn welcome(s: &CompanionState, page: usize, k: &Kit) -> El {
+    let mut center = col().w_full().grow(1.).center().gap(14.);
+    let heading = |title: &str| text(title.to_owned()).font(TextStyle::new(34., 600.).lh(46.)).color(text_primary());
+    let note = |line: &str| text(line.to_owned()).font(TextStyle::new(14., 420.).lh(21.)).color(text_muted());
+    let next = |label: &'static str, id: &'static str, page| Button::new(label)
+        .control_size(ControlSize::Large).variant(ButtonVariant::Contrast)
+        .on_press(move |s: &mut CompanionState| s.setup_page = Some(page)).build(k).key(id);
+    match page {
+        0 => {
+            let t = s.intro_seconds;
+            let light = 1. - (1. - (t / 1.25).clamp(0., 1.)).powi(4);
+            let write = ((t - 0.16) / 1.18).clamp(0., 1.);
+            let fade = ((t - 0.84) / 0.52).clamp(0., 1.);
+            center = center.child(crate::art::light(770., light))
+                .child(crate::art::signature(write))
+                .child(text("BUA Dive").font(TextStyle::new(60., 630.).lh(72.).tracking(-2.4)).color(text_primary()).opacity(fade))
+                .child(note("Speak a task. Watch it happen. Change your mind as you go.").opacity(fade))
+                .child(el().h(16.))
+                .child(next("Get started", "intro-go", 1));
+        }
+        1 => {
+            center = center.child(crate::art::light(470., 1.))
+                .child(heading("Give your computer a voice command."))
+                .child(note("Speech is transcribed on this PC. Your microphone stays off until you turn it on."))
+                .child(note("Commands and screen context go to your chosen model for planning."))
+                .child(el().h(12.))
+                .child(voice_setup(s, k))
+                .child(el().h(8.))
+                .child(next(if s.voice_ui.ready { "Continue" } else { "Continue with text" }, "voice-next", 2));
+        }
+        _ => {
+            let available = s.providers.iter().any(|p| p.kind == s.cfg_snapshot.provider && p.installed);
+            center = center.child(logo(84.)).child(heading("You’re in control."))
+                .child(note(&format!("{} toggles the microphone. Stop on the notch ends the task.", s.cfg_snapshot.hotkeys.toggle_notch)))
+                .child(note("Try saying “Open YouTube” or type a command below the timeline."))
+                .child(el().h(12.))
+                .child(note(&format!("{}  ·  {}", s.cfg_snapshot.model_pill_label(),
+                    if available { "Provider detected" } else { "Choose a provider in Settings" })))
+                .child(row().gap(12.).items_center()
+                    .child(Button::new("Choose model").variant(ButtonVariant::Neutral).control_size(ControlSize::Large)
+                        .on_press(|s: &mut CompanionState| s.finish_setup(true)).build(k).key("choose-model"))
+                    .child(Button::new("Open BUA Dive").variant(ButtonVariant::Contrast).control_size(ControlSize::Large)
+                        .on_press(|s: &mut CompanionState| s.finish_setup(false)).build(k).key("finish")));
+        }
+    }
+    let mut dots = row().w_full().h(68.).center().gap(6.);
+    for i in 0..3 {
+        dots = dots.child(el().size(if page == i { 20. } else { 6. }, 6.).radius(3.)
+            .fill(if page == i { text_primary() } else { border_strong() }));
+    }
+    col().w_full().h_full().fill(bg_void())
+        .child(row().w_full().h(68.).px(24.).justify_between().items_center()
+            .child(Button::new("Back").variant(ButtonVariant::GhostMuted).disabled(page == 0)
+                .on_press(move |s: &mut CompanionState| s.setup_page = Some(page.saturating_sub(1)))
+                .build(k).key("intro-back").opacity(if page == 0 { 0. } else { 1. }))
+            .child(Button::new("Skip setup").variant(ButtonVariant::GhostMuted)
+                .on_press(|s: &mut CompanionState| s.finish_setup(false)).build(k).key("intro-skip")))
+        .child(center).child(dots)
+}
+
 pub fn view(s: &CompanionState, _cx: &mut Cx<CompanionState>) -> El {
     let k = zinc_kit();
 
+    if let Some(page) = s.setup_page { return welcome(s, page, &k); }
     let body = row()
         .w_full()
         .h_full()
@@ -1522,7 +1603,10 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
         .child(SegmentedControl::new(&["Model", "Voice", "Controls", "Providers"], Some(s.settings_page))
             .key("settings-section").fit().on_pick(|s: &mut CompanionState, page, _| s.settings_page = page).build(k))
         .child(match s.settings_page {
-            1 => col().w_full().gap(16.).child(voice_card).child(voice_setup(s,k)),
+            1 => col().w_full().gap(16.).child(voice_card).child(voice_setup(s,k))
+                .child(Button::new("Review setup").variant(ButtonVariant::GhostMuted)
+                    .on_press(|s: &mut CompanionState| {s.intro_seconds = 3.; s.setup_page = Some(0);})
+                    .build(k).key("review-setup")),
             2 => toggles_card,
             3 => roster_card,
             _ => active_card,
@@ -1862,6 +1946,18 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
 
     app.init(move || CompanionState::from_deps(Arc::clone(&init_deps), Some(init_handle.clone())))
         .on_ready(move |_| {
+            if !welcome_marker().is_file() {
+                let intro = ready_handle.clone();
+                ready_deps.runtime.spawn(async move {
+                    let start = std::time::Instant::now();
+                    loop {
+                        let seconds = start.elapsed().as_secs_f32();
+                        intro.update(move |s, _| s.intro_seconds = seconds);
+                        if seconds >= 1.45 { break; }
+                        tokio::time::sleep(Duration::from_millis(16)).await;
+                    }
+                });
+            }
             // 1. Initial fast CLI install probe (non-blocking)
             let probe_handle = ready_handle.clone();
             let probe_deps = Arc::clone(&ready_deps);
@@ -1920,11 +2016,20 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
 }
 
 /// Renders the Rune UI headlessly to a PNG file (zero display required!) so we can visually inspect it.
-pub fn render_headless_snap(out_path: &str, tab: ActiveTab) -> anyhow::Result<()> {
+pub fn render_headless_snap(out_path: &str, tab: ActiveTab, screen: &str) -> anyhow::Result<()> {
     use rune::render::cpu_boot::{CpuPainter, Scene, Target};
 
     let mut state = CompanionState::preview_demo();
     state.tab = tab;
+    match screen {
+        "welcome" => state.setup_page = Some(0),
+        "setup" => {state.setup_page = Some(1); state.voice_ui.ready = false;}
+        "ready" => state.setup_page = Some(2),
+        "home" => state.runs.clear(),
+        "details" => state.details = true,
+        "voice" => { state.tab = ActiveTab::Models; state.settings_page = 1; }
+        _ => {}
+    }
     let w_pt = 1180.0f32;
     let h_pt = 740.0f32;
     let scale = 1.5f32;

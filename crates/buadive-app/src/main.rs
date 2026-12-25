@@ -153,7 +153,7 @@ fn main() -> Result<()> {
                 "tests" => companion::ActiveTab::Tests,
                 _ => companion::ActiveTab::Timeline,
             };
-            companion::render_headless_snap(&out, t)?;
+            companion::render_headless_snap(&out, t, &tab)?;
             println!("Rendered Rune UI snapshot to {}", out);
             Ok(())
         }
