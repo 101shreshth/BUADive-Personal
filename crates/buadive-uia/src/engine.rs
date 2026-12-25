@@ -1,0 +1,957 @@
+use crate::chromium::wake_chromium_accessibility;
+use crate::types::{Rect, UiAction, UiNode, UiSnapshot, WindowInfo};
+use anyhow::{anyhow, Context, Result};
+use std::collections::HashMap;
+use std::sync::mpsc;
+use std::time::Instant;
+use tokio::sync::oneshot;
+use windows::core::{BSTR, Interface, PWSTR};
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+    COINIT_MULTITHREADED,
+};
+use windows::Win32::System::Threading::{
+    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+};
+use windows::Win32::UI::Accessibility::{
+    CUIAutomation, ExpandCollapseState_Collapsed, ExpandCollapseState_Expanded, IUIAutomation,
+    IUIAutomationCacheRequest, IUIAutomationElement, IUIAutomationExpandCollapsePattern,
+    IUIAutomationInvokePattern, IUIAutomationScrollPattern, IUIAutomationSelectionItemPattern,
+    IUIAutomationTogglePattern, IUIAutomationValuePattern, ScrollAmount_LargeDecrement,
+    ScrollAmount_LargeIncrement, ScrollAmount_NoAmount, ToggleState_On, TreeScope_Element,
+    TreeScope_Subtree, UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId,
+    UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId,
+    UIA_ControlTypePropertyId, UIA_DataItemControlTypeId, UIA_DocumentControlTypeId,
+    UIA_EditControlTypeId, UIA_ExpandCollapseExpandCollapseStatePropertyId,
+    UIA_ExpandCollapsePatternId, UIA_GroupControlTypeId, UIA_HasKeyboardFocusPropertyId,
+    UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId, UIA_InvokePatternId,
+    UIA_IsEnabledPropertyId, UIA_IsExpandCollapsePatternAvailablePropertyId,
+    UIA_IsInvokePatternAvailablePropertyId, UIA_IsOffscreenPropertyId,
+    UIA_IsScrollPatternAvailablePropertyId, UIA_IsSelectionItemPatternAvailablePropertyId,
+    UIA_IsTogglePatternAvailablePropertyId, UIA_IsValuePatternAvailablePropertyId,
+    UIA_ListControlTypeId, UIA_ListItemControlTypeId, UIA_MenuBarControlTypeId,
+    UIA_MenuControlTypeId, UIA_MenuItemControlTypeId, UIA_NamePropertyId, UIA_PaneControlTypeId,
+    UIA_RadioButtonControlTypeId, UIA_ScrollPatternId, UIA_SelectionItemIsSelectedPropertyId,
+    UIA_SelectionItemPatternId, UIA_SliderControlTypeId, UIA_SplitButtonControlTypeId,
+    UIA_TabControlTypeId, UIA_TabItemControlTypeId, UIA_TextControlTypeId,
+    UIA_TogglePatternId, UIA_ToggleToggleStatePropertyId, UIA_ToolBarControlTypeId,
+    UIA_TreeControlTypeId, UIA_TreeItemControlTypeId, UIA_ValuePatternId,
+    UIA_ValueValuePropertyId, UIA_WindowControlTypeId,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetClassNameW, GetForegroundWindow, GetWindowRect, GetWindowTextLengthW,
+    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed,
+};
+
+#[derive(Debug, Clone)]
+pub struct UiaActionResult {
+    pub used_pattern: bool,
+    pub message: String,
+    pub center: Option<(i32, i32)>,
+}
+
+enum UiaCommand {
+    SnapshotForeground {
+        max_nodes: usize,
+        reply: oneshot::Sender<Result<UiSnapshot>>,
+    },
+    SnapshotWindow {
+        hwnd: isize,
+        max_nodes: usize,
+        reply: oneshot::Sender<Result<UiSnapshot>>,
+    },
+    ListWindows {
+        reply: oneshot::Sender<Result<Vec<WindowInfo>>>,
+    },
+    Invoke {
+        element_id: String,
+        reply: oneshot::Sender<Result<UiaActionResult>>,
+    },
+    SetValue {
+        element_id: String,
+        value: String,
+        reply: oneshot::Sender<Result<UiaActionResult>>,
+    },
+    Toggle {
+        element_id: String,
+        reply: oneshot::Sender<Result<UiaActionResult>>,
+    },
+    Select {
+        element_id: String,
+        reply: oneshot::Sender<Result<UiaActionResult>>,
+    },
+    Expand {
+        element_id: String,
+        expand: bool,
+        reply: oneshot::Sender<Result<UiaActionResult>>,
+    },
+    Focus {
+        element_id: String,
+        reply: oneshot::Sender<Result<UiaActionResult>>,
+    },
+    Scroll {
+        element_id: String,
+        direction: String,
+        reply: oneshot::Sender<Result<UiaActionResult>>,
+    },
+}
+
+/// Thread-safe handle to a dedicated COM MTA Windows UI Automation worker.
+#[derive(Clone)]
+pub struct UiaEngine {
+    tx: mpsc::Sender<UiaCommand>,
+}
+
+impl UiaEngine {
+    pub fn start() -> Result<Self> {
+        let (tx, rx) = mpsc::channel::<UiaCommand>();
+        let (ready_tx, ready_rx) = mpsc::channel::<Result<()>>();
+
+        std::thread::Builder::new()
+            .name("buadive-uia-worker".into())
+            .spawn(move || {
+                unsafe {
+                    let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+                    if hr.is_err() {
+                        let _ = ready_tx.send(Err(anyhow!("CoInitializeEx failed: {:?}", hr)));
+                        return;
+                    }
+                }
+
+                let init_res = (|| -> Result<(IUIAutomation, IUIAutomationCacheRequest)> {
+                    let automation: IUIAutomation = unsafe {
+                        CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
+                            .context("CoCreateInstance(CUIAutomation) failed")?
+                    };
+                    let cache_req = build_cache_request(&automation)?;
+                    Ok((automation, cache_req))
+                })();
+
+                let (automation, cache_req) = match init_res {
+                    Ok(v) => {
+                        let _ = ready_tx.send(Ok(()));
+                        v
+                    }
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e));
+                        unsafe { CoUninitialize() };
+                        return;
+                    }
+                };
+
+                let mut element_cache: HashMap<String, (IUIAutomationElement, Rect)> = HashMap::new();
+
+                while let Ok(cmd) = rx.recv() {
+                    match cmd {
+                        UiaCommand::SnapshotForeground { max_nodes, reply } => {
+                            let hwnd = unsafe { GetForegroundWindow() };
+                            let res = capture_window_snapshot(
+                                &automation,
+                                &cache_req,
+                                hwnd,
+                                max_nodes,
+                                &mut element_cache,
+                            );
+                            let _ = reply.send(res);
+                        }
+                        UiaCommand::SnapshotWindow {
+                            hwnd,
+                            max_nodes,
+                            reply,
+                        } => {
+                            let h = HWND(hwnd as *mut core::ffi::c_void);
+                            let res = capture_window_snapshot(
+                                &automation,
+                                &cache_req,
+                                h,
+                                max_nodes,
+                                &mut element_cache,
+                            );
+                            let _ = reply.send(res);
+                        }
+                        UiaCommand::ListWindows { reply } => {
+                            let _ = reply.send(Ok(enumerate_visible_windows()));
+                        }
+                        UiaCommand::Invoke { element_id, reply } => {
+                            let res = exec_invoke(&element_cache, &element_id);
+                            let _ = reply.send(res);
+                        }
+                        UiaCommand::SetValue {
+                            element_id,
+                            value,
+                            reply,
+                        } => {
+                            let res = exec_set_value(&element_cache, &element_id, &value);
+                            let _ = reply.send(res);
+                        }
+                        UiaCommand::Toggle { element_id, reply } => {
+                            let res = exec_toggle(&element_cache, &element_id);
+                            let _ = reply.send(res);
+                        }
+                        UiaCommand::Select { element_id, reply } => {
+                            let res = exec_select(&element_cache, &element_id);
+                            let _ = reply.send(res);
+                        }
+                        UiaCommand::Expand {
+                            element_id,
+                            expand,
+                            reply,
+                        } => {
+                            let res = exec_expand(&element_cache, &element_id, expand);
+                            let _ = reply.send(res);
+                        }
+                        UiaCommand::Focus { element_id, reply } => {
+                            let res = exec_focus(&element_cache, &element_id);
+                            let _ = reply.send(res);
+                        }
+                        UiaCommand::Scroll {
+                            element_id,
+                            direction,
+                            reply,
+                        } => {
+                            let res = exec_scroll(&element_cache, &element_id, &direction);
+                            let _ = reply.send(res);
+                        }
+                    }
+                }
+
+                drop(element_cache);
+                drop(cache_req);
+                drop(automation);
+                unsafe { CoUninitialize() };
+            })?;
+
+        ready_rx
+            .recv()
+            .map_err(|_| anyhow!("UIA worker failed during startup"))??;
+
+        Ok(Self { tx })
+    }
+
+    pub async fn snapshot_foreground(&self, max_nodes: usize) -> Result<UiSnapshot> {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send(UiaCommand::SnapshotForeground {
+                max_nodes,
+                reply: tx,
+            })
+            .map_err(|_| anyhow!("UIA worker disconnected"))?;
+        rx.await.map_err(|_| anyhow!("UIA snapshot cancelled"))?
+    }
+
+    pub async fn snapshot_window(&self, hwnd: isize, max_nodes: usize) -> Result<UiSnapshot> {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send(UiaCommand::SnapshotWindow {
+                hwnd,
+                max_nodes,
+                reply: tx,
+            })
+            .map_err(|_| anyhow!("UIA worker disconnected"))?;
+        rx.await.map_err(|_| anyhow!("UIA snapshot cancelled"))?
+    }
+
+    pub async fn list_windows(&self) -> Result<Vec<WindowInfo>> {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send(UiaCommand::ListWindows { reply: tx })
+            .map_err(|_| anyhow!("UIA worker disconnected"))?;
+        rx.await.map_err(|_| anyhow!("UIA list_windows cancelled"))?
+    }
+
+    pub async fn invoke(&self, element_id: &str) -> Result<UiaActionResult> {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send(UiaCommand::Invoke {
+                element_id: element_id.to_string(),
+                reply: tx,
+            })
+            .map_err(|_| anyhow!("UIA worker disconnected"))?;
+        rx.await.map_err(|_| anyhow!("UIA invoke cancelled"))?
+    }
+
+    pub async fn set_value(&self, element_id: &str, value: &str) -> Result<UiaActionResult> {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send(UiaCommand::SetValue {
+                element_id: element_id.to_string(),
+                value: value.to_string(),
+                reply: tx,
+            })
+            .map_err(|_| anyhow!("UIA worker disconnected"))?;
+        rx.await.map_err(|_| anyhow!("UIA set_value cancelled"))?
+    }
+
+    pub async fn toggle(&self, element_id: &str) -> Result<UiaActionResult> {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send(UiaCommand::Toggle {
+                element_id: element_id.to_string(),
+                reply: tx,
+            })
+            .map_err(|_| anyhow!("UIA worker disconnected"))?;
+        rx.await.map_err(|_| anyhow!("UIA toggle cancelled"))?
+    }
+
+    pub async fn select(&self, element_id: &str) -> Result<UiaActionResult> {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send(UiaCommand::Select {
+                element_id: element_id.to_string(),
+                reply: tx,
+            })
+            .map_err(|_| anyhow!("UIA worker disconnected"))?;
+        rx.await.map_err(|_| anyhow!("UIA select cancelled"))?
+    }
+
+    pub async fn expand(&self, element_id: &str, expand: bool) -> Result<UiaActionResult> {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send(UiaCommand::Expand {
+                element_id: element_id.to_string(),
+                expand,
+                reply: tx,
+            })
+            .map_err(|_| anyhow!("UIA worker disconnected"))?;
+        rx.await.map_err(|_| anyhow!("UIA expand cancelled"))?
+    }
+
+    pub async fn focus(&self, element_id: &str) -> Result<UiaActionResult> {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send(UiaCommand::Focus {
+                element_id: element_id.to_string(),
+                reply: tx,
+            })
+            .map_err(|_| anyhow!("UIA worker disconnected"))?;
+        rx.await.map_err(|_| anyhow!("UIA focus cancelled"))?
+    }
+
+    pub async fn scroll(&self, element_id: &str, direction: &str) -> Result<UiaActionResult> {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send(UiaCommand::Scroll {
+                element_id: element_id.to_string(),
+                direction: direction.to_string(),
+                reply: tx,
+            })
+            .map_err(|_| anyhow!("UIA worker disconnected"))?;
+        rx.await.map_err(|_| anyhow!("UIA scroll cancelled"))?
+    }
+}
+
+fn build_cache_request(automation: &IUIAutomation) -> Result<IUIAutomationCacheRequest> {
+    unsafe {
+        let req = automation.CreateCacheRequest()?;
+        req.SetTreeScope(TreeScope_Element)?;
+        for prop in [
+            UIA_NamePropertyId,
+            UIA_ControlTypePropertyId,
+            UIA_AutomationIdPropertyId,
+            UIA_BoundingRectanglePropertyId,
+            UIA_IsEnabledPropertyId,
+            UIA_IsOffscreenPropertyId,
+            UIA_HasKeyboardFocusPropertyId,
+            UIA_ValueValuePropertyId,
+            UIA_ToggleToggleStatePropertyId,
+            UIA_SelectionItemIsSelectedPropertyId,
+            UIA_ExpandCollapseExpandCollapseStatePropertyId,
+            UIA_IsInvokePatternAvailablePropertyId,
+            UIA_IsValuePatternAvailablePropertyId,
+            UIA_IsTogglePatternAvailablePropertyId,
+            UIA_IsSelectionItemPatternAvailablePropertyId,
+            UIA_IsExpandCollapsePatternAvailablePropertyId,
+            UIA_IsScrollPatternAvailablePropertyId,
+        ] {
+            let _ = req.AddProperty(prop);
+        }
+        Ok(req)
+    }
+}
+
+fn capture_window_snapshot(
+    automation: &IUIAutomation,
+    cache_req: &IUIAutomationCacheRequest,
+    hwnd: HWND,
+    max_nodes: usize,
+    element_cache: &mut HashMap<String, (IUIAutomationElement, Rect)>,
+) -> Result<UiSnapshot> {
+    let start = Instant::now();
+    let open_windows = enumerate_visible_windows();
+    let win_info = window_info_from_hwnd(hwnd, true);
+
+    if hwnd.0.is_null() {
+        return Ok(UiSnapshot {
+            window: win_info,
+            open_windows,
+            nodes: Vec::new(),
+            captured_ms: start.elapsed().as_millis() as u64,
+            is_sparse: true,
+        });
+    }
+
+    // Wake Chromium / Electron / WebView2 renderer accessibility before traversing.
+    wake_chromium_accessibility(hwnd, &win_info.class_name, &win_info.process_name);
+
+    let root = unsafe {
+        automation
+            .ElementFromHandleBuildCache(hwnd, cache_req)
+            .or_else(|_| automation.ElementFromHandle(hwnd))
+            .context("ElementFromHandle failed")?
+    };
+
+    let cond = unsafe { automation.CreateTrueCondition()? };
+    let all_elements = unsafe { root.FindAllBuildCache(TreeScope_Subtree, &cond, cache_req) };
+
+    let mut nodes = Vec::new();
+    element_cache.clear();
+
+    if let Ok(arr) = all_elements {
+        let len = unsafe { arr.Length().unwrap_or(0) }.min(900);
+        let mut idx = 1usize;
+
+        for i in 0..len {
+            if nodes.len() >= max_nodes {
+                break;
+            }
+            let Ok(elem) = (unsafe { arr.GetElement(i) }) else {
+                continue;
+            };
+            if let Some((node, rect)) = extract_node(&elem, idx) {
+                element_cache.insert(node.id.clone(), (elem, rect));
+                nodes.push(node);
+                idx += 1;
+            }
+        }
+    }
+
+    let interactive_count = nodes.iter().filter(|n| n.is_interactive()).count();
+    Ok(UiSnapshot {
+        window: win_info,
+        open_windows,
+        nodes,
+        captured_ms: start.elapsed().as_millis() as u64,
+        is_sparse: interactive_count < 3,
+    })
+}
+
+fn extract_node(elem: &IUIAutomationElement, idx: usize) -> Option<(UiNode, Rect)> {
+    unsafe {
+        let is_offscreen = elem.CachedIsOffscreen().map(|b| b.as_bool()).unwrap_or(false);
+        if is_offscreen {
+            return None;
+        }
+
+        let rect_raw = elem.CachedBoundingRectangle().ok()?;
+        let rect = Rect {
+            left: rect_raw.left,
+            top: rect_raw.top,
+            right: rect_raw.right,
+            bottom: rect_raw.bottom,
+        };
+        if rect.is_empty() || rect.width() < 2 || rect.height() < 2 {
+            return None;
+        }
+
+        let ctrl_type = elem.CachedControlType().ok()?;
+        let role = control_type_to_short_role(ctrl_type.0);
+        let name = elem
+            .CachedName()
+            .map(|b| b.to_string())
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let automation_id = elem
+            .CachedAutomationId()
+            .map(|b| b.to_string())
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let is_enabled = elem.CachedIsEnabled().map(|b| b.as_bool()).unwrap_or(true);
+        let has_focus = elem
+            .CachedHasKeyboardFocus()
+            .map(|b| b.as_bool())
+            .unwrap_or(false);
+
+        let mut actions = Vec::new();
+        if get_cached_bool(elem, UIA_IsInvokePatternAvailablePropertyId) {
+            actions.push(UiAction::Invoke);
+        }
+        if get_cached_bool(elem, UIA_IsValuePatternAvailablePropertyId) {
+            actions.push(UiAction::Value);
+        }
+        if get_cached_bool(elem, UIA_IsTogglePatternAvailablePropertyId) {
+            actions.push(UiAction::Toggle);
+        }
+        if get_cached_bool(elem, UIA_IsSelectionItemPatternAvailablePropertyId) {
+            actions.push(UiAction::Select);
+        }
+        if get_cached_bool(elem, UIA_IsExpandCollapsePatternAvailablePropertyId) {
+            actions.push(UiAction::Expand);
+        }
+        if get_cached_bool(elem, UIA_IsScrollPatternAvailablePropertyId) && matches!(role, "list" | "tree" | "doc" | "pane") {
+            actions.push(UiAction::Scroll);
+        }
+
+        let value = get_cached_string(elem, UIA_ValueValuePropertyId).filter(|s| !s.is_empty());
+
+        let mut states = Vec::new();
+        if !is_enabled {
+            states.push("disabled");
+        }
+        if actions.contains(&UiAction::Toggle) {
+            if let Some(t) = get_cached_i32(elem, UIA_ToggleToggleStatePropertyId) {
+                states.push(if t == ToggleState_On.0 { "checked" } else { "unchecked" });
+            }
+        }
+        if actions.contains(&UiAction::Select)
+            && get_cached_bool(elem, UIA_SelectionItemIsSelectedPropertyId)
+        {
+            states.push("selected");
+        }
+        if actions.contains(&UiAction::Expand) {
+            if let Some(e) = get_cached_i32(elem, UIA_ExpandCollapseExpandCollapseStatePropertyId) {
+                if e == ExpandCollapseState_Expanded.0 {
+                    states.push("expanded");
+                } else if e == ExpandCollapseState_Collapsed.0 {
+                    states.push("collapsed");
+                }
+            }
+        }
+        let state = if states.is_empty() {
+            None
+        } else {
+            Some(states.join(","))
+        };
+
+        // Prune noisy decorative containers with no actions and no meaningful text
+        let is_container = matches!(role, "pane" | "group" | "win" | "toolbar" | "custom");
+        if is_container && actions.is_empty() && value.is_none() && !has_focus {
+            return None;
+        }
+        if role == "text" && name.is_empty() && value.is_none() {
+            return None;
+        }
+        if role == "img" && name.is_empty() && actions.is_empty() {
+            return None;
+        }
+        if name.is_empty() && automation_id.is_empty() && value.is_none() && actions.is_empty() {
+            return None;
+        }
+
+        let node = UiNode {
+            id: format!("e{}", idx),
+            role: role.to_string(),
+            name,
+            automation_id,
+            value,
+            state,
+            rect,
+            actions,
+            has_focus,
+            is_enabled,
+            runtime_id: Vec::new(),
+        };
+        Some((node, rect))
+    }
+}
+
+fn get_cached_bool(elem: &IUIAutomationElement, prop: windows::Win32::UI::Accessibility::UIA_PROPERTY_ID) -> bool {
+    unsafe {
+        elem.GetCachedPropertyValue(prop)
+            .ok()
+            .and_then(|v| bool::try_from(&v).ok())
+            .unwrap_or(false)
+    }
+}
+
+fn get_cached_i32(elem: &IUIAutomationElement, prop: windows::Win32::UI::Accessibility::UIA_PROPERTY_ID) -> Option<i32> {
+    unsafe {
+        elem.GetCachedPropertyValue(prop)
+            .ok()
+            .and_then(|v| i32::try_from(&v).ok())
+    }
+}
+
+fn get_cached_string(elem: &IUIAutomationElement, prop: windows::Win32::UI::Accessibility::UIA_PROPERTY_ID) -> Option<String> {
+    unsafe {
+        elem.GetCachedPropertyValue(prop)
+            .ok()
+            .and_then(|v| BSTR::try_from(&v).ok())
+            .map(|b| b.to_string().trim().to_string())
+    }
+}
+
+fn control_type_to_short_role(ct: i32) -> &'static str {
+    if ct == UIA_ButtonControlTypeId.0 || ct == UIA_SplitButtonControlTypeId.0 {
+        "btn"
+    } else if ct == UIA_EditControlTypeId.0 {
+        "edit"
+    } else if ct == UIA_HyperlinkControlTypeId.0 {
+        "link"
+    } else if ct == UIA_CheckBoxControlTypeId.0 {
+        "chk"
+    } else if ct == UIA_RadioButtonControlTypeId.0 {
+        "rad"
+    } else if ct == UIA_TabControlTypeId.0 || ct == UIA_TabItemControlTypeId.0 {
+        "tab"
+    } else if ct == UIA_MenuControlTypeId.0
+        || ct == UIA_MenuBarControlTypeId.0
+        || ct == UIA_MenuItemControlTypeId.0
+    {
+        "menu"
+    } else if ct == UIA_ComboBoxControlTypeId.0 {
+        "combo"
+    } else if ct == UIA_ListControlTypeId.0 {
+        "list"
+    } else if ct == UIA_ListItemControlTypeId.0 || ct == UIA_DataItemControlTypeId.0 {
+        "item"
+    } else if ct == UIA_TreeControlTypeId.0 {
+        "tree"
+    } else if ct == UIA_TreeItemControlTypeId.0 {
+        "item"
+    } else if ct == UIA_TextControlTypeId.0 {
+        "text"
+    } else if ct == UIA_ImageControlTypeId.0 {
+        "img"
+    } else if ct == UIA_DocumentControlTypeId.0 {
+        "doc"
+    } else if ct == UIA_SliderControlTypeId.0 {
+        "slider"
+    } else if ct == UIA_WindowControlTypeId.0 {
+        "win"
+    } else if ct == UIA_PaneControlTypeId.0 {
+        "pane"
+    } else if ct == UIA_GroupControlTypeId.0 {
+        "group"
+    } else if ct == UIA_ToolBarControlTypeId.0 {
+        "toolbar"
+    } else {
+        "custom"
+    }
+}
+
+fn exec_invoke(
+    cache: &HashMap<String, (IUIAutomationElement, Rect)>,
+    id: &str,
+) -> Result<UiaActionResult> {
+    let (elem, rect) = cache
+        .get(id)
+        .ok_or_else(|| anyhow!("element '{}' not in latest UIA snapshot", id))?;
+    unsafe {
+        if let Ok(unk) = elem.GetCurrentPattern(UIA_InvokePatternId) {
+            if let Ok(pat) = unk.cast::<IUIAutomationInvokePattern>() {
+                pat.Invoke()?;
+                return Ok(UiaActionResult {
+                    used_pattern: true,
+                    message: format!("Invoked {} via UIA InvokePattern", id),
+                    center: Some(rect.center()),
+                });
+            }
+        }
+        if let Ok(unk) = elem.GetCurrentPattern(UIA_SelectionItemPatternId) {
+            if let Ok(pat) = unk.cast::<IUIAutomationSelectionItemPattern>() {
+                pat.Select()?;
+                return Ok(UiaActionResult {
+                    used_pattern: true,
+                    message: format!("Selected {} via UIA SelectionItemPattern", id),
+                    center: Some(rect.center()),
+                });
+            }
+        }
+        if let Ok(unk) = elem.GetCurrentPattern(UIA_TogglePatternId) {
+            if let Ok(pat) = unk.cast::<IUIAutomationTogglePattern>() {
+                pat.Toggle()?;
+                return Ok(UiaActionResult {
+                    used_pattern: true,
+                    message: format!("Toggled {} via UIA TogglePattern", id),
+                    center: Some(rect.center()),
+                });
+            }
+        }
+    }
+    Ok(UiaActionResult {
+        used_pattern: false,
+        message: format!("Element {} has no direct invoke pattern; use coordinate click", id),
+        center: Some(rect.center()),
+    })
+}
+
+fn exec_set_value(
+    cache: &HashMap<String, (IUIAutomationElement, Rect)>,
+    id: &str,
+    value: &str,
+) -> Result<UiaActionResult> {
+    let (elem, rect) = cache
+        .get(id)
+        .ok_or_else(|| anyhow!("element '{}' not in latest UIA snapshot", id))?;
+    unsafe {
+        let _ = elem.SetFocus();
+        if let Ok(unk) = elem.GetCurrentPattern(UIA_ValuePatternId) {
+            if let Ok(pat) = unk.cast::<IUIAutomationValuePattern>() {
+                let bstr = BSTR::from(value);
+                if pat.SetValue(&bstr).is_ok() {
+                    return Ok(UiaActionResult {
+                        used_pattern: true,
+                        message: format!("Set value on {} via UIA ValuePattern", id),
+                        center: Some(rect.center()),
+                    });
+                }
+            }
+        }
+    }
+    Ok(UiaActionResult {
+        used_pattern: false,
+        message: format!("Focused {} (ValuePattern unavailable; use keyboard typing)", id),
+        center: Some(rect.center()),
+    })
+}
+
+fn exec_toggle(
+    cache: &HashMap<String, (IUIAutomationElement, Rect)>,
+    id: &str,
+) -> Result<UiaActionResult> {
+    let (elem, rect) = cache
+        .get(id)
+        .ok_or_else(|| anyhow!("element '{}' not in latest UIA snapshot", id))?;
+    unsafe {
+        if let Ok(unk) = elem.GetCurrentPattern(UIA_TogglePatternId) {
+            if let Ok(pat) = unk.cast::<IUIAutomationTogglePattern>() {
+                pat.Toggle()?;
+                return Ok(UiaActionResult {
+                    used_pattern: true,
+                    message: format!("Toggled {}", id),
+                    center: Some(rect.center()),
+                });
+            }
+        }
+    }
+    Ok(UiaActionResult {
+        used_pattern: false,
+        message: format!("TogglePattern unavailable on {}", id),
+        center: Some(rect.center()),
+    })
+}
+
+fn exec_select(
+    cache: &HashMap<String, (IUIAutomationElement, Rect)>,
+    id: &str,
+) -> Result<UiaActionResult> {
+    let (elem, rect) = cache
+        .get(id)
+        .ok_or_else(|| anyhow!("element '{}' not in latest UIA snapshot", id))?;
+    unsafe {
+        if let Ok(unk) = elem.GetCurrentPattern(UIA_SelectionItemPatternId) {
+            if let Ok(pat) = unk.cast::<IUIAutomationSelectionItemPattern>() {
+                pat.Select()?;
+                return Ok(UiaActionResult {
+                    used_pattern: true,
+                    message: format!("Selected {}", id),
+                    center: Some(rect.center()),
+                });
+            }
+        }
+    }
+    Ok(UiaActionResult {
+        used_pattern: false,
+        message: format!("SelectionItemPattern unavailable on {}", id),
+        center: Some(rect.center()),
+    })
+}
+
+fn exec_expand(
+    cache: &HashMap<String, (IUIAutomationElement, Rect)>,
+    id: &str,
+    expand: bool,
+) -> Result<UiaActionResult> {
+    let (elem, rect) = cache
+        .get(id)
+        .ok_or_else(|| anyhow!("element '{}' not in latest UIA snapshot", id))?;
+    unsafe {
+        if let Ok(unk) = elem.GetCurrentPattern(UIA_ExpandCollapsePatternId) {
+            if let Ok(pat) = unk.cast::<IUIAutomationExpandCollapsePattern>() {
+                if expand {
+                    pat.Expand()?;
+                } else {
+                    pat.Collapse()?;
+                }
+                return Ok(UiaActionResult {
+                    used_pattern: true,
+                    message: format!("{} {}", if expand { "Expanded" } else { "Collapsed" }, id),
+                    center: Some(rect.center()),
+                });
+            }
+        }
+    }
+    Ok(UiaActionResult {
+        used_pattern: false,
+        message: format!("ExpandCollapsePattern unavailable on {}", id),
+        center: Some(rect.center()),
+    })
+}
+
+fn exec_focus(
+    cache: &HashMap<String, (IUIAutomationElement, Rect)>,
+    id: &str,
+) -> Result<UiaActionResult> {
+    let (elem, rect) = cache
+        .get(id)
+        .ok_or_else(|| anyhow!("element '{}' not in latest UIA snapshot", id))?;
+    unsafe {
+        let _ = elem.SetFocus();
+    }
+    Ok(UiaActionResult {
+        used_pattern: true,
+        message: format!("Focused {}", id),
+        center: Some(rect.center()),
+    })
+}
+
+fn exec_scroll(
+    cache: &HashMap<String, (IUIAutomationElement, Rect)>,
+    id: &str,
+    direction: &str,
+) -> Result<UiaActionResult> {
+    let (elem, rect) = cache
+        .get(id)
+        .ok_or_else(|| anyhow!("element '{}' not in latest UIA snapshot", id))?;
+    let (h, v) = match direction.to_ascii_lowercase().as_str() {
+        "up" => (ScrollAmount_NoAmount, ScrollAmount_LargeDecrement),
+        "down" => (ScrollAmount_NoAmount, ScrollAmount_LargeIncrement),
+        "left" => (ScrollAmount_LargeDecrement, ScrollAmount_NoAmount),
+        "right" => (ScrollAmount_LargeIncrement, ScrollAmount_NoAmount),
+        _ => (ScrollAmount_NoAmount, ScrollAmount_LargeIncrement),
+    };
+    unsafe {
+        if let Ok(unk) = elem.GetCurrentPattern(UIA_ScrollPatternId) {
+            if let Ok(pat) = unk.cast::<IUIAutomationScrollPattern>() {
+                pat.Scroll(h, v)?;
+                return Ok(UiaActionResult {
+                    used_pattern: true,
+                    message: format!("Scrolled {} {}", id, direction),
+                    center: Some(rect.center()),
+                });
+            }
+        }
+    }
+    Ok(UiaActionResult {
+        used_pattern: false,
+        message: format!("ScrollPattern unavailable on {}", id),
+        center: Some(rect.center()),
+    })
+}
+
+pub fn window_info_from_hwnd(hwnd: HWND, is_foreground: bool) -> WindowInfo {
+    if hwnd.0.is_null() {
+        return WindowInfo::default();
+    }
+    unsafe {
+        let title_len = GetWindowTextLengthW(hwnd);
+        let title = if title_len > 0 {
+            let mut buf = vec![0u16; (title_len + 1) as usize];
+            let read = GetWindowTextW(hwnd, &mut buf) as usize;
+            String::from_utf16_lossy(&buf[..read])
+        } else {
+            String::new()
+        };
+
+        let mut class_buf = [0u16; 128];
+        let class_len = GetClassNameW(hwnd, &mut class_buf) as usize;
+        let class_name = String::from_utf16_lossy(&class_buf[..class_len]);
+
+        let mut rect_raw = RECT::default();
+        let _ = GetWindowRect(hwnd, &mut rect_raw);
+        let rect = Rect {
+            left: rect_raw.left,
+            top: rect_raw.top,
+            right: rect_raw.right,
+            bottom: rect_raw.bottom,
+        };
+
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        let process_name = process_name_from_pid(pid);
+
+        WindowInfo {
+            hwnd: hwnd.0 as isize,
+            title,
+            process_name,
+            class_name,
+            rect,
+            is_minimized: IsIconic(hwnd).as_bool(),
+            is_maximized: IsZoomed(hwnd).as_bool(),
+            is_foreground,
+        }
+    }
+}
+
+fn process_name_from_pid(pid: u32) -> String {
+    if pid == 0 {
+        return String::new();
+    }
+    unsafe {
+        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return String::new();
+        };
+        let mut buf = [0u16; 512];
+        let mut size = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut size,
+        )
+        .is_ok();
+        let _ = windows::Win32::Foundation::CloseHandle(handle);
+        if !ok || size == 0 {
+            return String::new();
+        }
+        let full = String::from_utf16_lossy(&buf[..size as usize]);
+        std::path::Path::new(&full)
+            .file_name()
+            .and_then(|f| f.to_str())
+            .unwrap_or("")
+            .to_string()
+    }
+}
+
+pub fn enumerate_visible_windows() -> Vec<WindowInfo> {
+    struct Ctx {
+        fg: HWND,
+        list: Vec<WindowInfo>,
+    }
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = unsafe { &mut *(lparam.0 as *mut Ctx) };
+        if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+            return BOOL(1);
+        }
+        let info = window_info_from_hwnd(hwnd, hwnd == ctx.fg);
+        if info.title.trim().is_empty() {
+            return BOOL(1);
+        }
+        if info.class_name == "Progman"
+            || info.class_name == "WorkerW"
+            || info.title == "BUADive Cursor"
+            || info.title == "BUADive Dynamic Notch"
+        {
+            return BOOL(1);
+        }
+        if info.rect.width() < 60 && !info.is_minimized {
+            return BOOL(1);
+        }
+        ctx.list.push(info);
+        BOOL(1)
+    }
+
+    let fg = unsafe { GetForegroundWindow() };
+    let mut ctx = Ctx {
+        fg,
+        list: Vec::new(),
+    };
+    unsafe {
+        let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut Ctx as isize));
+    }
+    ctx.list
+}
