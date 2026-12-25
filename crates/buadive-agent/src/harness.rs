@@ -150,9 +150,18 @@ impl AgentHarness {
             steps_taken = step;
             self.live_status.write().step = step;
 
-            // Drain any queued 3-word user steers & DOM-change steers!
+            // Drain any queued 3-word user steers & coalesce DOM-change steers (keep latest 2!)
             let mut steer_notes = Vec::new();
+            let mut dom_steers = Vec::new();
             while let Ok(ev) = steer_rx.try_recv() {
+                if ev.source == SteerSource::DomChange {
+                    dom_steers.push(ev);
+                } else {
+                    self.apply_steer_event(&run_id, step, &ev, &mut goal, &mut steer_notes);
+                }
+            }
+            let dom_len = dom_steers.len();
+            for ev in dom_steers.into_iter().skip(dom_len.saturating_sub(2)) {
                 self.apply_steer_event(&run_id, step, &ev, &mut goal, &mut steer_notes);
             }
 
@@ -331,7 +340,13 @@ impl AgentHarness {
                     let mut batch_reports = Vec::new();
                     let mut aborted = false;
 
-                    for planned in steps.into_iter().take(6) {
+                    // Pre-resolve IDs against the snapshot this batch was planned on so mid-batch
+                    // DOM insertions (like Calculator's Expression label) never cause ID shifts!
+                    let pre_batch_snap = last_snap.clone();
+                    let batch_steps: Vec<_> = steps.into_iter().take(6).collect();
+                    let batch_len = batch_steps.len();
+
+                    for (idx, mut planned) in batch_steps.into_iter().enumerate() {
                         if self.hub.is_cancelled() {
                             aborted = true;
                             break;
@@ -350,6 +365,23 @@ impl AgentHarness {
                             );
                             aborted = true;
                             break;
+                        }
+
+                        // If this is step 2+ of a batch and references an ID from pre_batch_snap,
+                        // enrich with its exact element name so re-lookup survives DOM shifts!
+                        if idx > 0 {
+                            if let (Some(pre), Some(obj)) = (&pre_batch_snap, planned.args.as_object_mut()) {
+                                if !obj.contains_key("name") {
+                                    if let Some(id_str) = obj.get("id").and_then(|v| v.as_str()).map(|s| s.to_string()) {
+                                        if let Some(orig) = pre.find_node(Some(&id_str), None) {
+                                            if !orig.name.is_empty() {
+                                                obj.insert("name".into(), serde_json::Value::String(orig.name.clone()));
+                                                obj.remove("id");
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
 
                         // Loop guard check
@@ -402,18 +434,20 @@ impl AgentHarness {
                                     pending_images.push(img);
                                 }
                                 if let Some(new_snap) = exec.new_snapshot {
-                                    if let Some(ref prev) = last_snap {
-                                        if let Some(diff) = new_snap.diff_from(prev) {
-                                            self.traces.push_event(
-                                                &run_id,
-                                                TraceEvent::new(
-                                                    step,
-                                                    TraceEventKind::DomSnapshot,
-                                                    format!("Post-action DOM Diff ({} nodes)", new_snap.nodes.len()),
-                                                    diff,
-                                                )
-                                                .with_duration(new_snap.captured_ms),
-                                            );
+                                    if idx + 1 == batch_len {
+                                        if let Some(ref prev) = last_snap {
+                                            if let Some(diff) = new_snap.diff_from(prev) {
+                                                self.traces.push_event(
+                                                    &run_id,
+                                                    TraceEvent::new(
+                                                        step,
+                                                        TraceEventKind::DomSnapshot,
+                                                        format!("Post-action DOM Diff ({} nodes)", new_snap.nodes.len()),
+                                                        diff,
+                                                    )
+                                                    .with_duration(new_snap.captured_ms),
+                                                );
+                                            }
                                         }
                                     }
                                     last_snap = Some(new_snap);

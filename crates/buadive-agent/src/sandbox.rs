@@ -11,7 +11,7 @@ use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowW, GetMessageW, GetWindowTextW,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, GetWindowTextW,
     PostQuitMessage, RegisterClassW, SendMessageW, SetWindowTextW, ShowWindow, TranslateMessage,
     BM_GETCHECK, CS_HREDRAW, CS_VREDRAW, HMENU, MSG, SW_SHOWNORMAL, WM_COMMAND, WM_DESTROY,
     WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
@@ -28,6 +28,8 @@ const ES_AUTOHSCROLL_U32: u32 = 0x0080;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SandboxState {
+    #[serde(default)]
+    pub hwnd: isize,
     pub query_text: String,
     pub submitted_text: String,
     pub turbo_enabled: bool,
@@ -78,13 +80,15 @@ impl SandboxHandle {
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut hwnd_found = 0isize;
         while Instant::now() < deadline {
-            if let Ok(hwnd) = unsafe { FindWindowW(w!("BUADiveSandboxWindowClass"), None) } {
-                if !hwnd.0.is_null() {
-                    hwnd_found = hwnd.0 as isize;
-                    break;
+            if let Ok(raw) = std::fs::read_to_string(&state_file) {
+                if let Ok(st) = serde_json::from_str::<SandboxState>(&raw) {
+                    if st.hwnd != 0 {
+                        hwnd_found = st.hwnd;
+                        break;
+                    }
                 }
             }
-            std::thread::sleep(Duration::from_millis(40));
+            std::thread::sleep(Duration::from_millis(30));
         }
 
         if hwnd_found == 0 {
@@ -127,9 +131,11 @@ impl Drop for SandboxHandle {
 /// Entry point invoked by `buadive sandbox-window --state-file <path>`.
 pub fn run_sandbox_window_process(state_file: &Path) -> Result<()> {
     *shared_state_file().lock() = Some(state_file.to_path_buf());
+    let hwnd = create_sandbox_window()?;
     {
         let mut st = shared_state().lock();
         *st = SandboxState {
+            hwnd: hwnd.0 as isize,
             query_text: String::new(),
             submitted_text: String::new(),
             turbo_enabled: false,
@@ -139,7 +145,6 @@ pub fn run_sandbox_window_process(state_file: &Path) -> Result<()> {
         persist_sandbox_state(&st);
     }
 
-    let _hwnd = create_sandbox_window()?;
     let mut msg = MSG::default();
     unsafe {
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {

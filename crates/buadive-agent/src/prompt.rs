@@ -35,7 +35,8 @@ TOOLS:
 
 RULES:
 - NEVER run shell commands or external CLI tools yourself; ONLY output the JSON object above.
-- Prefer UIA element IDs (e1, e2, ...) from the latest UIA DOM snapshot.
+- Prefer UIA element IDs (e1, e2, ...) or exact names from the latest UIA DOM snapshot.
+- FAST KEYBOARD TIP: In Calculator, Notepad, or search boxes, prefer a single `type_text` (e.g. `{"text":"12+34","press_enter":true}`) instead of clicking buttons one by one!
 - Do NOT waste turns inspecting when the current DOM already shows the target or the task is already verified complete.
 - If a message contains [LIVE USER STEER], the user updated or extended their goal mid-flight (often while still speaking). Immediately pivot to fulfill the full updated goal without restarting completed work.
 - If a message contains [DOM CHANGED], use that live change immediately.
