@@ -26,6 +26,7 @@ pub struct VoiceUiState {
 }
 
 enum VoiceCmd {
+    Reload(VoiceConfig),
     StartListening,
     StopListening,
     SetDevice(Option<String>),
@@ -108,6 +109,10 @@ impl VoiceEngine {
         }
     }
 
+    pub fn reload(&self, config: VoiceConfig) {
+        let _ = self.tx.send(VoiceCmd::Reload(config));
+    }
+
     pub fn start_listening(&self) {
         self.listening_flag.store(true, Ordering::SeqCst);
         let _ = self.tx.send(VoiceCmd::StartListening);
@@ -155,6 +160,17 @@ fn run_voice_worker(
     ui: Arc<RwLock<VoiceUiState>>,
     listening_flag: Arc<AtomicBool>,
 ) {
+    let mut cfg = cfg;
+    loop {
+        let Some(next) = run_with_config(&cfg, &hub, &cmd_rx, &ui, &listening_flag) else { break; };
+        cfg = next;
+    }
+}
+
+fn run_with_config(
+    cfg: &VoiceConfig, hub: &SteeringHub, cmd_rx: &mpsc::Receiver<VoiceCmd>,
+    ui: &Arc<RwLock<VoiceUiState>>, listening_flag: &Arc<AtomicBool>
+) -> Option<VoiceConfig> {
     let mut engine: Option<TranscribeEngine> = None;
     if cfg.enabled {
         match TranscribeEngine::load(
@@ -228,6 +244,7 @@ fn run_voice_worker(
 
             stt.reset();
             match res {
+                Ok(ListenExit::Reload(cfg)) => return Some(cfg),
                 Ok(ListenExit::Shutdown) => {
                     let mut st = ui.write();
                     st.listening = false;
@@ -265,6 +282,7 @@ fn run_voice_worker(
 
         // Idle / muted: block on commands with 0% CPU usage
         match cmd_rx.recv() {
+            Ok(VoiceCmd::Reload(cfg)) => return Some(cfg),
             Ok(VoiceCmd::Shutdown) | Err(_) => break,
             Ok(VoiceCmd::StartListening) => {
                 if engine.is_some() {
@@ -288,9 +306,11 @@ fn run_voice_worker(
             }
         }
     }
+    None
 }
 
 enum ListenExit {
+    Reload(VoiceConfig),
     Muted,
     SwitchDevice,
     Shutdown,
@@ -416,6 +436,7 @@ fn run_continuous_listening(
         let mut switch_now = false;
         while let Ok(c) = cmd_rx.try_recv() {
             match c {
+                VoiceCmd::Reload(cfg) => return Ok(ListenExit::Reload(cfg)),
                 VoiceCmd::Shutdown => {
                     exit_reason = ListenExit::Shutdown;
                     listening_flag.store(false, Ordering::SeqCst);

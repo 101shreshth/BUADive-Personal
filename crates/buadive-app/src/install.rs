@@ -93,5 +93,7 @@ async fn verify_voice_pack() -> Result<()> {
         Path::new(&cfg.stt_model_path), 2, false)?;
     println!("Loaded transcribe {}", engine.version());
     drop(engine);
+    let vad = buadive_voice::VadEngine::load_or_fallback(Path::new(&cfg.vad_model_path), 512, 32);
+    assert_eq!(vad.label(), "Silero Neural VAD");
     Ok(())
 }
