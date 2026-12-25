@@ -128,6 +128,7 @@ impl AgentHarness {
 
         // Capture initial foreground (or pinned sandbox) UIA DOM (high-signal, pruned!)
         let mut last_snap: Option<UiSnapshot> = match pinned_hwnd {
+            None if crate::local::launch(&goal).is_some() => None,
             Some(hwnd) => {
                 let _ = self.executor.focus_hwnd(hwnd);
                 tokio::time::sleep(std::time::Duration::from_millis(80)).await;
@@ -158,6 +159,7 @@ impl AgentHarness {
         let mut final_summary = String::new();
         let mut steps_taken = 0usize;
 
+        let mut needs_session = true;
         for round in 1..=cfg.max_steps {
             let step = offset + round;
             if self.hub.is_cancelled() {
@@ -185,6 +187,46 @@ impl AgentHarness {
             let dom_len = dom_steers.len();
             for ev in dom_steers.into_iter().skip(dom_len.saturating_sub(2)) {
                 self.apply_steer_event(&run_id, step, &ev, &mut goal, &mut steer_notes);
+            }
+
+            if round == 1 && pinned_hwnd.is_none() {
+                let direct = crate::local::launch(&goal).or_else(|| {
+                    crate::local::playback(&goal, last_snap.as_ref()?)
+                });
+                if let Some((tool, args)) = direct {
+                    self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::ToolCall,
+                        format!("Local · {tool}"), "").with_tool(tool, args.clone()));
+                    match self.executor.execute(tool, &args, last_snap.as_ref(), &cfg).await {
+                        Ok(action) => {
+                            self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::ToolResult,
+                                &action.summary, &action.output).with_duration(action.duration_ms));
+                            last_action_report = action.output;
+                            last_snap = action.new_snapshot;
+                            if self.hub.is_cancelled() || action.aborted_by_user {
+                                final_summary = "Cancelled by user.".into();
+                                break;
+                            }
+                            let mut redirected = false;
+                            while let Ok(ev) = steer_rx.try_recv() {
+                                if ev.is_user_intent() {
+                                    self.apply_steer_event(&run_id, step, &ev, &mut goal, &mut steer_notes);
+                                    redirected = true;
+                                }
+                            }
+                            if redirected { continue; }
+                            final_success = true;
+                            final_summary = last_action_report;
+                            self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::RunCompleted,
+                                "Done", &final_summary).with_duration(started.elapsed().as_millis() as u64));
+                            break;
+                        }
+                        Err(e) => {
+                            self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::Error,
+                                "Local action failed", e.to_string()));
+                            last_snap = self.executor.uia.snapshot_foreground(90).await.ok();
+                        }
+                    }
+                }
             }
 
             // Build compact prompt for this step
@@ -219,9 +261,10 @@ impl AgentHarness {
                 images: std::mem::take(&mut pending_images),
                 model: cfg.model.clone(),
                 effort: cfg.reasoning_effort,
-                new_session: round == 1,
+                new_session: needs_session,
             };
 
+            needs_session = false;
             let (delta_tx, mut delta_rx) = mpsc::unbounded_channel::<TurnDelta>();
             let status_arc = Arc::clone(&self.live_status);
             let stream_watcher = tokio::spawn(async move {

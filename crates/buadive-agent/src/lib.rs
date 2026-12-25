@@ -1,3 +1,4 @@
+mod local;
 pub mod executor;
 pub mod harness;
 pub mod prompt;
