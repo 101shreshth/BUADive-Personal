@@ -200,7 +200,7 @@ impl WarmAcpClient {
                     Duration::from_secs(15),
                 )
                 .await
-                .context("Antigravity ACP authenticate failed — run `agy acp --login`")?;
+                .context("Antigravity ACP authenticate failed — run `agy login`")?;
         }
 
         Ok(client)
