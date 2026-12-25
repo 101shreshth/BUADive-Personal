@@ -18,6 +18,8 @@ pub enum SteerSource {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SteerEvent {
     pub source: SteerSource,
+    #[serde(default)]
+    pub session: Option<u64>,
     /// Full cumulative user utterance (for voice/text) or concise DOM diff summary
     pub text: String,
     /// Incremental words newly added since last steer (if any)
@@ -30,6 +32,7 @@ pub struct SteerEvent {
 impl SteerEvent {
     pub fn voice_partial(full: impl Into<String>, delta: impl Into<String>, words: usize) -> Self {
         Self {
+            session: None,
             source: SteerSource::VoicePartial,
             text: full.into(),
             delta: Some(delta.into()),
@@ -41,6 +44,7 @@ impl SteerEvent {
 
     pub fn voice_final(full: impl Into<String>, words: usize) -> Self {
         Self {
+            session: None,
             source: SteerSource::VoiceFinal,
             text: full.into(),
             delta: None,
@@ -52,6 +56,7 @@ impl SteerEvent {
 
     pub fn text_partial(full: impl Into<String>, delta: impl Into<String>, words: usize) -> Self {
         Self {
+            session: None,
             source: SteerSource::TextPartial,
             text: full.into(),
             delta: Some(delta.into()),
@@ -63,6 +68,7 @@ impl SteerEvent {
 
     pub fn text_final(full: impl Into<String>, words: usize) -> Self {
         Self {
+            session: None,
             source: SteerSource::TextFinal,
             text: full.into(),
             delta: None,
@@ -76,6 +82,7 @@ impl SteerEvent {
         let text = diff.into();
         let word_count = text.split_whitespace().count();
         Self {
+            session: None,
             source: SteerSource::DomChange,
             text,
             delta: None,
@@ -83,6 +90,11 @@ impl SteerEvent {
             is_final: false,
             timestamp: Utc::now(),
         }
+    }
+
+    pub fn in_session(mut self, session: u64) -> Self {
+        self.session = Some(session);
+        self
     }
 
     pub fn is_user_intent(&self) -> bool {
@@ -134,7 +146,12 @@ impl SteeringHub {
     }
 
     pub fn request_cancel(&self) {
-        self.cancel_flag.store(true, Ordering::SeqCst);
+        if !self.cancel_flag.swap(true, Ordering::SeqCst) {
+            // Wake model and tool waits immediately, even without a new transcript.
+            let mut wake = SteerEvent::dom_change("");
+            wake.source = SteerSource::SystemRecovery;
+            self.send(wake);
+        }
     }
 
     pub fn is_cancelled(&self) -> bool {
