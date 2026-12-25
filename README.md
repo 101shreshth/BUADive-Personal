@@ -64,6 +64,12 @@ cargo test --locked --workspace
 .\target\release\buadive.exe snap --out timeline.png --tab timeline
 ```
 
+## Packaging and releases
+
+Run `.\scripts\package.ps1` from the repository root to create `target\release\BUA-Dive-Setup.exe`. Keep that filename when distributing it. Running `buadive.exe` directly starts the portable version.
+
+For a stable release, update the workspace version and lockfile, push to main, then run [Publish BUA Dive for Windows](https://github.com/AliSharjeell/BUADive-Computer/actions/workflows/windows-release.yml) from main. This manual workflow tests the workspace, builds the installer and creates a GitHub release tagged with the executable version. Pushing commits alone does not publish anything. The public updater needs a stable release with that exact asset name and GitHub's SHA-256 digest. A private repository or an empty release list shows “No public release yet”.
+
 ## Historical benchmarks before 0.2.0 (`Antigravity · Gemini Helium (Low)`)
 
 These Windows 11 runs used the earlier implementation. They are not current latency targets.
