@@ -1,14 +1,16 @@
 use crate::ffi::TranscribeEngine;
+use crate::resampler::Resampler16k;
 use crate::steerer::{IncrementalWordSteerer, SteerDecision};
 use crate::vad::SimpleVad;
 use anyhow::{anyhow, Result};
 use buadive_core::{SteerEvent, SteeringHub, VoiceConfig};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use parking_lot::RwLock;
+use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Default)]
 pub struct VoiceUiState {
@@ -27,8 +29,9 @@ enum VoiceCmd {
     Shutdown,
 }
 
-/// Manages local WASAPI microphone capture, Nemotron 3.5 streaming STT (`transcribe.dll`),
-/// VAD silence finalization, and live ~3-word mid-flight steering into `SteeringHub`.
+/// Manages local WASAPI microphone capture, anti-aliased 16 kHz resampling,
+/// Nemotron 3.5 streaming STT (`transcribe.dll`), pre-speech buffered VAD,
+/// and live ~3-word mid-flight steering into `SteeringHub`.
 #[derive(Clone)]
 pub struct VoiceEngine {
     tx: mpsc::Sender<VoiceCmd>,
@@ -133,7 +136,7 @@ fn run_voice_worker(
     }
 
     let mut steerer = IncrementalWordSteerer::new(cfg.steer_word_stride);
-    let mut vad = SimpleVad::new(cfg.vad_silence_ms, 32);
+    let mut vad = SimpleVad::new(cfg.vad_silence_ms.clamp(450, 1200), 32);
 
     while let Ok(cmd) = cmd_rx.recv() {
         match cmd {
@@ -169,6 +172,7 @@ fn run_voice_worker(
                     &cmd_rx,
                 ) {
                     tracing::warn!("Voice capture ended with error: {e:#}");
+                    stt.reset();
                     ui.write().last_error = Some(format!("{e:#}"));
                 }
 
@@ -180,6 +184,25 @@ fn run_voice_worker(
             }
         }
     }
+}
+
+fn select_best_input_config(device: &cpal::Device) -> Result<(cpal::StreamConfig, cpal::SampleFormat)> {
+    // Prefer native 16 kHz mono f32 if exposed by the audio driver (zero resampling needed!)
+    if let Ok(ranges) = device.supported_input_configs() {
+        for range in ranges {
+            if range.channels() == 1
+                && range.sample_format() == cpal::SampleFormat::F32
+                && range.min_sample_rate().0 <= 16000
+                && range.max_sample_rate().0 >= 16000
+            {
+                let cfg = range.with_sample_rate(cpal::SampleRate(16000));
+                return Ok((cfg.into(), cpal::SampleFormat::F32));
+            }
+        }
+    }
+    let def = device.default_input_config()?;
+    let fmt = def.sample_format();
+    Ok((def.into(), fmt))
 }
 
 fn capture_and_stream_utterance(
@@ -195,58 +218,85 @@ fn capture_and_stream_utterance(
     let device = host
         .default_input_device()
         .ok_or_else(|| anyhow!("no default microphone found"))?;
-    let default_cfg = device.default_input_config()?;
-    let src_rate = default_cfg.sample_rate().0;
-    let channels = default_cfg.channels() as usize;
+    let dev_name = device.name().unwrap_or_else(|_| "Default Mic".into());
+    let (stream_cfg, sample_fmt) = select_best_input_config(&device)?;
+    let src_rate = stream_cfg.sample_rate.0;
+    let channels = stream_cfg.channels as usize;
 
-    let (pcm_tx, pcm_rx) = mpsc::sync_channel::<Vec<f32>>(64);
+    tracing::info!(
+        "Mic capture started: {} ({}Hz, {}ch, {:?})",
+        dev_name,
+        src_rate,
+        channels,
+        sample_fmt
+    );
+
+    let (pcm_tx, pcm_rx) = mpsc::sync_channel::<Vec<f32>>(128);
     let err_fn = |err| tracing::warn!("cpal audio input error: {err}");
 
-    let stream = match default_cfg.sample_format() {
-        cpal::SampleFormat::F32 => device.build_input_stream(
-            &default_cfg.into(),
-            move |data: &[f32], _| {
-                let mono = downsample_to_16k_mono(data, channels, src_rate);
-                let _ = pcm_tx.try_send(mono);
-            },
-            err_fn,
-            None,
-        )?,
-        cpal::SampleFormat::I16 => device.build_input_stream(
-            &default_cfg.into(),
-            move |data: &[i16], _| {
-                let f32s: Vec<f32> = data.iter().map(|&s| s as f32 / 32768.0).collect();
-                let mono = downsample_to_16k_mono(&f32s, channels, src_rate);
-                let _ = pcm_tx.try_send(mono);
-            },
-            err_fn,
-            None,
-        )?,
-        cpal::SampleFormat::U16 => device.build_input_stream(
-            &default_cfg.into(),
-            move |data: &[u16], _| {
-                let f32s: Vec<f32> = data
-                    .iter()
-                    .map(|&s| (s as f32 - 32768.0) / 32768.0)
-                    .collect();
-                let mono = downsample_to_16k_mono(&f32s, channels, src_rate);
-                let _ = pcm_tx.try_send(mono);
-            },
-            err_fn,
-            None,
-        )?,
+    let stream = match sample_fmt {
+        cpal::SampleFormat::F32 => {
+            let mut resampler = Resampler16k::new(src_rate, channels);
+            device.build_input_stream(
+                &stream_cfg,
+                move |data: &[f32], _| {
+                    let mono16 = resampler.push_interleaved(data);
+                    if !mono16.is_empty() {
+                        let _ = pcm_tx.try_send(mono16);
+                    }
+                },
+                err_fn,
+                None,
+            )?
+        }
+        cpal::SampleFormat::I16 => {
+            let mut resampler = Resampler16k::new(src_rate, channels);
+            device.build_input_stream(
+                &stream_cfg,
+                move |data: &[i16], _| {
+                    let f32s: Vec<f32> = data.iter().map(|&s| s as f32 / 32768.0).collect();
+                    let mono16 = resampler.push_interleaved(&f32s);
+                    if !mono16.is_empty() {
+                        let _ = pcm_tx.try_send(mono16);
+                    }
+                },
+                err_fn,
+                None,
+            )?
+        }
+        cpal::SampleFormat::U16 => {
+            let mut resampler = Resampler16k::new(src_rate, channels);
+            device.build_input_stream(
+                &stream_cfg,
+                move |data: &[u16], _| {
+                    let f32s: Vec<f32> = data
+                        .iter()
+                        .map(|&s| (s as f32 - 32768.0) / 32768.0)
+                        .collect();
+                    let mono16 = resampler.push_interleaved(&f32s);
+                    if !mono16.is_empty() {
+                        let _ = pcm_tx.try_send(mono16);
+                    }
+                },
+                err_fn,
+                None,
+            )?
+        }
         other => return Err(anyhow!("unsupported mic sample format {:?}", other)),
     };
 
-    stt.begin_stream()?;
     stream.play()?;
 
-    let mut acc: Vec<f32> = Vec::with_capacity(2048);
+    let mut acc: Vec<f32> = Vec::with_capacity(4096);
+    // Keep 12 frames (~384 ms) of pre-speech audio so the very first syllable is NEVER clipped!
+    let mut pre_speech: VecDeque<Vec<f32>> = VecDeque::with_capacity(14);
+    let mut stream_started = false;
     let mut last_partial = String::new();
     let mut wave_idx = 0usize;
+    let started_at = Instant::now();
+    let mut total_speech_frames = 0usize;
 
     while listening_flag.load(Ordering::SeqCst) {
-        // Check if StopListening/Shutdown arrived
         while let Ok(c) = cmd_rx.try_recv() {
             if matches!(c, VoiceCmd::StopListening | VoiceCmd::Shutdown) {
                 listening_flag.store(false, Ordering::SeqCst);
@@ -256,7 +306,12 @@ fn capture_and_stream_utterance(
             break;
         }
 
-        let chunk = match pcm_rx.recv_timeout(Duration::from_millis(40)) {
+        // Stop waiting if user activated mic and stayed silent for >8s without speaking
+        if !stream_started && started_at.elapsed() > Duration::from_secs(8) {
+            break;
+        }
+
+        let chunk = match pcm_rx.recv_timeout(Duration::from_millis(35)) {
             Ok(c) => c,
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -265,15 +320,37 @@ fn capture_and_stream_utterance(
         acc.extend_from_slice(&chunk);
         while acc.len() >= 512 {
             let frame: Vec<f32> = acc.drain(..512).collect();
-            let (_voiced, rms, ended) = vad.process(&frame);
+            let (voiced, rms, ended) = vad.process(&frame);
 
             {
                 let mut st = ui.write();
                 st.rms_level = rms;
-                st.waveform[wave_idx % 16] = (rms * 14.0).clamp(0.08, 1.0);
+                st.waveform[wave_idx % 16] = (rms * 24.0).clamp(0.08, 1.0);
                 wave_idx += 1;
             }
 
+            if !stream_started {
+                if voiced || vad.is_in_speech() {
+                    stt.begin_stream()?;
+                    stream_started = true;
+                    // Flush pre-speech ring buffer as one clean contiguous slice
+                    if !pre_speech.is_empty() {
+                        let mut lead = Vec::with_capacity(pre_speech.len() * 512);
+                        while let Some(f) = pre_speech.pop_front() {
+                            lead.extend_from_slice(&f);
+                        }
+                        let _ = stt.feed(&lead);
+                    }
+                } else {
+                    if pre_speech.len() >= 12 {
+                        pre_speech.pop_front();
+                    }
+                    pre_speech.push_back(frame);
+                    continue;
+                }
+            }
+
+            total_speech_frames += 1;
             if let Ok(text) = stt.feed(&frame) {
                 if !text.is_empty() && text != last_partial {
                     last_partial = text.clone();
@@ -291,7 +368,8 @@ fn capture_and_stream_utterance(
                 }
             }
 
-            if ended && !last_partial.is_empty() {
+            // End utterance on post-speech VAD silence (or max 25s utterance safety cap)
+            if (ended && total_speech_frames >= 8) || total_speech_frames > 780 {
                 listening_flag.store(false, Ordering::SeqCst);
                 break;
             }
@@ -300,7 +378,10 @@ fn capture_and_stream_utterance(
 
     drop(stream);
 
-    // Finalize Nemotron stream and emit final utterance steer
+    if !stream_started {
+        return Ok(());
+    }
+
     let final_text = stt.finalize().unwrap_or_else(|_| last_partial.clone());
     let chosen = if final_text.trim().is_empty() {
         last_partial
@@ -317,33 +398,4 @@ fn capture_and_stream_utterance(
     }
 
     Ok(())
-}
-
-fn downsample_to_16k_mono(interleaved: &[f32], channels: usize, src_rate: u32) -> Vec<f32> {
-    let ch = channels.max(1);
-    let frames = interleaved.len() / ch;
-    let mut mono = Vec::with_capacity(frames);
-    for i in 0..frames {
-        let mut sum = 0.0f32;
-        for c in 0..ch {
-            sum += interleaved[i * ch + c];
-        }
-        mono.push(sum / ch as f32);
-    }
-
-    if src_rate == 16000 || mono.is_empty() {
-        return mono;
-    }
-
-    let ratio = src_rate as f64 / 16000.0;
-    let out_len = ((mono.len() as f64) / ratio).max(1.0) as usize;
-    let mut out = Vec::with_capacity(out_len);
-    for i in 0..out_len {
-        let pos = i as f64 * ratio;
-        let idx = (pos.floor() as usize).min(mono.len() - 1);
-        let next = (idx + 1).min(mono.len() - 1);
-        let frac = (pos - idx as f64) as f32;
-        out.push(mono[idx] * (1.0 - frac) + mono[next] * frac);
-    }
-    out
 }

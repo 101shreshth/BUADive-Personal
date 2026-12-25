@@ -211,7 +211,7 @@ impl Default for VoiceConfig {
                 .to_string(),
             vad_model_path: r"C:\AppsNew\LocalJarvis\models\silero_vad.onnx".to_string(),
             steer_word_stride: 3,
-            vad_silence_ms: 850,
+            vad_silence_ms: 650,
             n_threads: 4,
             use_vulkan: false,
         }

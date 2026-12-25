@@ -272,7 +272,7 @@ impl TranscribeEngine {
                 fn_stream_finalize,
                 fn_stream_get_text,
                 fn_stream_reset,
-                _lang_cstr: CString::new("en").unwrap(),
+                _lang_cstr: CString::new("en-US").unwrap(),
                 stream_active: false,
             })
         }
@@ -283,6 +283,9 @@ impl TranscribeEngine {
     }
 
     pub fn begin_stream(&mut self) -> Result<()> {
+        if self.stream_active {
+            self.reset();
+        }
         unsafe {
             let mut run_params = std::mem::zeroed::<TranscribeRunParams>();
             (self.fn_run_params_init)(&mut run_params);
@@ -290,7 +293,8 @@ impl TranscribeEngine {
 
             let mut pk_ext = std::mem::zeroed::<TranscribeParakeetStreamExt>();
             (self.fn_parakeet_ext_init)(&mut pk_ext);
-            pk_ext.att_context_right = 6; // Low-latency streaming lookahead
+            // Match LocalJarvis's Nemotron 3.5 streaming preset (att_right = 3 -> fast ~560ms streaming chunks!)
+            pk_ext.att_context_right = 3;
 
             let mut stream_params = std::mem::zeroed::<TranscribeStreamParams>();
             (self.fn_stream_params_init)(&mut stream_params);
@@ -374,10 +378,17 @@ impl TranscribeEngine {
             if st.full_text.is_null() {
                 return Ok(String::new());
             }
-            Ok(CStr::from_ptr(st.full_text)
-                .to_string_lossy()
-                .trim()
-                .to_string())
+            let text = if st.full_text_bytes > 0 {
+                let slice =
+                    std::slice::from_raw_parts(st.full_text as *const u8, st.full_text_bytes as usize);
+                String::from_utf8_lossy(slice).trim().to_string()
+            } else {
+                CStr::from_ptr(st.full_text)
+                    .to_string_lossy()
+                    .trim()
+                    .to_string()
+            };
+            Ok(text)
         }
     }
 }
