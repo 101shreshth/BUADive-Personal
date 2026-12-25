@@ -111,6 +111,8 @@ pub struct CompanionState {
     settings_page: usize,
     update_status: String,
     checking: bool,
+    connecting: Option<ProviderKind>,
+    connection_note: Option<String>,
     installing: Option<u8>,
     setup_error: Option<String>,
     setup_page: Option<usize>,
@@ -149,6 +151,8 @@ impl CompanionState {
             settings_page: 0,
             update_status: "Automatic updates enabled".into(),
             checking: false,
+            connecting: None,
+            connection_note: None,
             installing: None,
             setup_error: None,
             setup_page: (!welcome_marker().is_file()).then_some(0),
@@ -258,6 +262,8 @@ impl CompanionState {
             settings_page: 0,
             update_status: "Automatic updates enabled".into(),
             checking: false,
+            connecting: None,
+            connection_note: None,
             installing: None,
             setup_error: None,
             setup_page: None,
@@ -446,6 +452,30 @@ impl CompanionState {
         self.settings_page = 0;
     }
 
+    fn connect_provider(&mut self, kind: ProviderKind, installed: bool) {
+        let (Some(deps), Some(handle)) = (self.deps.clone(), self.app_handle.clone()) else { return };
+        if self.connecting.is_some() { return; }
+        self.connection_note = None;
+        self.connecting = Some(kind.clone());
+        let onboarding = self.setup_page.is_some();
+        deps.runtime.spawn(async move {
+            let result = crate::dependencies::setup(&kind, installed).await;
+            let list = probe_all_providers(false).await;
+            handle.update(move |s, _| {
+                s.connecting = None;
+                s.providers = list;
+                if onboarding && result.is_ok() && s.setup_page.is_some() {
+                    if let Some(p) = s.providers.iter().find(|p| p.kind == kind && p.installed) {
+                        s.cfg_snapshot.provider = kind;
+                        if let Some(model) = p.models.first() { s.model_edit = TextEdit::new(&model.id); }
+                        s.commit_config(true);
+                    }
+                }
+                s.connection_note = Some(result.unwrap_or_else(|e| format!("{e:#}")));
+            });
+        });
+    }
+
     fn check_updates(&mut self) {
         let (Some(deps), Some(handle)) = (self.deps.clone(), self.app_handle.clone()) else { return };
         if self.checking { return; }
@@ -461,7 +491,7 @@ impl CompanionState {
 
     fn restart_for_update(&mut self) {
         if let (Some(deps), Some(app)) = (&self.deps, &self.app_handle) {
-            if deps.harness.status().running || deps.voice.is_listening() || self.test_running || self.installing.is_some() {return;}
+            if deps.harness.status().running || deps.voice.is_listening() || self.test_running || self.connecting.is_some() || self.installing.is_some() {return;}
             crate::updates::restart();
             app.quit();
         }
@@ -1122,6 +1152,21 @@ fn build_timeline_pane(s: &CompanionState, k: &Kit) -> El {
         )
 }
 
+fn provider_button(s: &CompanionState, p: &ProviderStatus, k: &Kit, prefix: &str) -> El {
+    let kind = p.kind.clone();
+    if kind.is_byok() { return Button::new("API key").variant(ButtonVariant::GhostMuted)
+        .on_press(|s: &mut CompanionState| s.settings_page = 2).build(k).key(format!("{prefix}-{}", p.id)); }
+    let installed = p.installed;
+    let verb = if s.connecting.as_ref() == Some(&kind) {
+        if installed { "Signing in…" } else { "Installing…" }
+    } else if installed { "Sign in" } else if crate::dependencies::package(&kind).is_some() { "Install" } else { "Setup guide" };
+    let label = if prefix == "welcome" {format!("{verb}  ·  {}", kind.short_name())} else {verb.to_string()};
+    Button::new(label).variant(ButtonVariant::Neutral)
+        .disabled(s.connecting.is_some() || s.discovering_providers)
+        .on_press(move |s: &mut CompanionState| s.connect_provider(kind.clone(), installed))
+        .build(k).key(format!("{prefix}-{}", p.id))
+}
+
 fn voice_setup(s: &CompanionState, k: &Kit) -> El {
     let mut panel = col().w_full().gap(12.).items_center();
     if s.voice_ui.ready {
@@ -1324,7 +1369,14 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                             ),
                     ),
             )
-            .child(model_chips),
+            .child(model_chips)
+            .child(if let Some(p) = s.providers.iter().find(|p| p.kind == s.cfg_snapshot.provider) {
+                row().gap(12.).items_center().child(provider_button(s,p,k,"selected"))
+                    .child(field_label(s.connection_note.as_deref().unwrap_or(
+                        if p.kind.is_byok() { "Set your key in Controls." } else if p.installed { "Installed on this PC" }
+                        else if crate::dependencies::package(&p.kind).is_some() { "Windows Package Manager will install the CLI and dependencies." }
+                        else { "Follow the setup guide, then refresh models." })))
+            } else {el()}),
     );
 
     // Subscription CLI roster table (aligned fixed columns, zero overlap)
@@ -1353,34 +1405,19 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                     row()
                         .w(78.0)
                         .child(pill_badge(
-                            if p.installed { "Ready" } else { "Not Found" },
+                            if p.kind.is_byok() { "Built in" } else if p.installed { "Installed" } else { "Optional" },
                             badge_color,
                         )),
                 )
-                .child(
-                    text(format!("{} · {} models ({})", p.protocol, p.models.len(), p.source))
-                        .font(TextStyle::new(11.5, 400.0).lh(15.0).mono())
-                        .color(text_muted())
-                        .w(265.0)
-                        .truncate(),
-                )
-                .child(
-                    text(
-                        p.executable_path
-                            .clone()
-                            .unwrap_or_else(|| p.login_command.clone()),
-                    )
-                    .font(TextStyle::new(11.0, 400.0).lh(14.0).mono())
-                    .color(text_dim())
-                    .truncate()
-                    .grow(1.0)
-                    .shrink()
-                    .min_w(0.0),
-                ),
+                .child(text(format!("{}  ·  {} models", p.protocol, p.models.len()))
+                    .font(TextStyle::new(11.5, 400.).lh(15.)).color(text_muted())
+                    .truncate().grow(1.).shrink().min_w(0.))
+                .child(provider_button(s, p, k, "roster")),
         );
     }
-
-    let roster_card = section_card("Provider availability", roster);
+    let roster_card = section_card("Provider availability", col().w_full().gap(10.)
+        .child(field_label(s.connection_note.as_deref().unwrap_or("Install one provider, then sign in. Windows handles package dependencies.")))
+        .child(roster));
 
     // Microphone & Always-On Voice selector card
     let mut mic_chips = row().w_full().flex_wrap().gap(6.0);
@@ -1662,7 +1699,7 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
             3 => roster_card,
             4 => {
                 let ready = crate::updates::ready();
-                let busy = s.live_status.running || s.voice_ui.listening || s.test_running || s.installing.is_some();
+                let busy = s.live_status.running || s.voice_ui.listening || s.test_running || s.connecting.is_some() || s.installing.is_some();
                 section_card(concat!("BUA Dive  ·  ", env!("CARGO_PKG_VERSION")), col().gap(14.)
                     .child(field_label(if s.checking { "Checking GitHub…" } else { &s.update_status }))
                     .child(field_label(if ready && busy { "Finish your task and turn off the microphone to restart." }
