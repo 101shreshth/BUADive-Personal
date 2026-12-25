@@ -174,7 +174,7 @@ impl UiaEventWatcher {
                     }
 
                     // Take a bounded foreground UIA snapshot and emit only meaningful structural diffs
-                    if let Ok(curr) = runtime.block_on(uia.snapshot_foreground(55)) {
+                    if let Ok(curr) = runtime.block_on(uia.capture_foreground(55, true)) {
                         let diff = last_snap.as_ref().and_then(|prev| curr.diff_from(prev));
                         last_snap = Some(curr);
                         if let Some(d) = diff {

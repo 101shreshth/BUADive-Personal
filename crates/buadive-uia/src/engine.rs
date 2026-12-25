@@ -54,6 +54,7 @@ pub struct UiaActionResult {
 
 enum UiaCommand {
     SnapshotForeground {
+        observe_only: bool,
         max_nodes: usize,
         reply: oneshot::Sender<Result<UiSnapshot>>,
     },
@@ -146,14 +147,15 @@ impl UiaEngine {
 
                 while let Ok(cmd) = rx.recv() {
                     match cmd {
-                        UiaCommand::SnapshotForeground { max_nodes, reply } => {
+                        UiaCommand::SnapshotForeground { observe_only, max_nodes, reply } => {
                             let hwnd = unsafe { GetForegroundWindow() };
+                            let mut scratch = HashMap::new();
                             let res = capture_window_snapshot(
                                 &automation,
                                 &cache_req,
                                 hwnd,
                                 max_nodes,
-                                &mut element_cache,
+                                if observe_only { &mut scratch } else { &mut element_cache },
                                 &mut woken_hwnds,
                             );
                             let _ = reply.send(res);
@@ -234,9 +236,15 @@ impl UiaEngine {
     }
 
     pub async fn snapshot_foreground(&self, max_nodes: usize) -> Result<UiSnapshot> {
+        self.capture_foreground(max_nodes, false).await
+    }
+
+    // Watcher snapshots must never replace the agent's ID -> element bindings.
+    pub(crate) async fn capture_foreground(&self, max_nodes: usize, observe_only: bool) -> Result<UiSnapshot> {
         let (tx, rx) = oneshot::channel();
         self.tx
             .send(UiaCommand::SnapshotForeground {
+                observe_only,
                 max_nodes,
                 reply: tx,
             })
