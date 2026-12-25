@@ -23,14 +23,16 @@ use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    GetSystemMetrics, KillTimer, LoadIconW, PostQuitMessage, RegisterClassW, WS_EX_NOACTIVATE, WM_MOUSEACTIVATE, MA_NOACTIVATE,
-    SetTimer, SetWindowPos, ShowWindow, TranslateMessage, UpdateLayeredWindow, CS_HREDRAW,
-    CS_VREDRAW, HWND_TOPMOST, IDI_APPLICATION, MSG, SM_CXSCREEN, SWP_NOACTIVATE, SWP_NOSIZE,
-    SW_SHOWNOACTIVATE, ULW_ALPHA, WM_APP, WM_DESTROY, WM_HOTKEY,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
+    GetSystemMetrics, KillTimer, LoadCursorW, LoadIconW, PostQuitMessage, RegisterClassW,
+    SetCursor, SetTimer, SetWindowPos, ShowWindow, TranslateMessage, UpdateLayeredWindow,
+    CS_HREDRAW, CS_VREDRAW, HTCLIENT, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDI_APPLICATION,
+    MA_NOACTIVATE, MSG, SM_CXSCREEN, SWP_NOACTIVATE, SWP_NOSIZE, SW_SHOWNOACTIVATE, ULW_ALPHA,
+    WM_APP, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_NCHITTEST,
+    WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
+use windows::Win32::Graphics::Gdi::ScreenToClient;
 
 const HOTKEY_TOGGLE_ID: i32 = 0xBD01;
 const TIMER_ANIM_ID: usize = 1;
@@ -83,6 +85,7 @@ struct NotchWindowState {
     scale: f32,
     wave: [f32; 16],
     timer_running: bool,
+    stop_flash_until: Option<Instant>,
 }
 
 static NOTCH_STATE: std::sync::OnceLock<Arc<parking_lot::Mutex<Option<NotchWindowState>>>> =
@@ -106,6 +109,7 @@ pub fn spawn_dynamic_notch(shared: Arc<NotchShared>) -> Result<()> {
         scale: 1.0,
         wave: [0.0; 16],
         timer_running: false,
+        stop_flash_until: None,
     });
 
     std::thread::Builder::new()
@@ -283,6 +287,15 @@ unsafe extern "system" fn notch_wnd_proc(
             handle_notch_click(hwnd, x, y);
             LRESULT(0)
         }
+        WM_NCHITTEST => LRESULT(HTCLIENT as isize),
+        WM_SETCURSOR => {
+            let hand = is_cursor_over_stop(hwnd);
+            if let Ok(cur) = unsafe { LoadCursorW(None, if hand { IDC_HAND } else { IDC_ARROW }) } {
+                unsafe { SetCursor(cur) };
+                return LRESULT(1);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WAKE => {
             if let Some(st) = state_slot().lock().as_mut() {
@@ -327,13 +340,58 @@ fn toggle_mic(hwnd: HWND) {
     }
 }
 
-fn handle_notch_click(hwnd: HWND, x: i32, y: i32) {
+fn stop_button_bounds(anim_progress: f32) -> (f32, f32, f32, f32) {
+    let w = IDLE_W as f32 + (EXP_W - IDLE_W) as f32 * anim_progress;
+    let h = IDLE_H as f32 + (EXP_H - IDLE_H) as f32 * anim_progress;
+    let right = w - 24.0;
+    // Generous hit area covering the full Stop pill with comfortable margin
+    (right - 118.0, 12.0, right + 16.0, h - 12.0)
+}
+
+fn point_in_stop_button(st: &NotchWindowState, client_x: i32, client_y: i32) -> bool {
+    if st.anim_progress < 0.75 {
+        return false;
+    }
+    let lx = client_x as f32 / st.scale.max(0.5);
+    let ly = client_y as f32 / st.scale.max(0.5);
+    let (x0, y0, x1, y1) = stop_button_bounds(st.anim_progress);
+    lx >= x0 && lx <= x1 && ly >= y0 && ly <= y1
+}
+
+fn is_cursor_over_stop(hwnd: HWND) -> bool {
     let guard = state_slot().lock();
-    let Some(st) = guard.as_ref() else { return };
+    let Some(st) = guard.as_ref() else { return false };
+    if !st.expanded {
+        return true; // Idle pill is clickable to toggle mic
+    }
+    let mut pt = POINT::default();
+    unsafe {
+        if GetCursorPos(&mut pt).is_err() {
+            return false;
+        }
+        if !ScreenToClient(hwnd, &mut pt).as_bool() {
+            return false;
+        }
+    }
+    point_in_stop_button(st, pt.x, pt.y)
+}
+
+fn handle_notch_click(hwnd: HWND, x: i32, y: i32) {
+    let mut guard = state_slot().lock();
+    let Some(st) = guard.as_mut() else { return };
     if st.expanded {
-        let (x, y) = (x as f32 / st.scale, y as f32 / st.scale);
-        if (630.0..=744.0).contains(&x) && (26.0..=86.0).contains(&y) {
+        if point_in_stop_button(st, x, y) {
+            let was_running = st.shared.harness.status().running;
             st.shared.hub.request_cancel();
+            // If no CUA task was running (only mic was open), Stop also turns off the mic so the button always responds!
+            if !was_running && st.shared.voice.is_listening() {
+                st.shared.voice.stop_listening();
+            }
+            st.stop_flash_until = Some(Instant::now() + std::time::Duration::from_millis(260));
+            st.last_tick = Instant::now();
+            ensure_timer(hwnd, st, true);
+            drop(guard);
+            render_and_present(hwnd);
         }
     } else {
         drop(guard);
@@ -378,16 +436,24 @@ fn render_and_present(hwnd: HWND) {
     let Some(st) = guard.as_ref() else { return };
     let voice = st.shared.voice.ui_state();
     let live = st.shared.harness.status();
-    let caption = if !voice.partial_transcript.is_empty() { &voice.partial_transcript }
-        else if live.running { &live.goal } else { &voice.last_heard };
-    if let Some(frame) = paint_notch(st.anim_progress, st.scale, &st.wave, caption,
+    let caption = if st.stop_flash_until.is_some_and(|until| Instant::now() < until) {
+        "Stopped"
+    } else if !voice.partial_transcript.is_empty() {
+        &voice.partial_transcript
+    } else if live.running {
+        &live.goal
+    } else {
+        &voice.last_heard
+    };
+    let flashing = st.stop_flash_until.is_some_and(|until| Instant::now() < until);
+    if let Some(frame) = paint_notch(st.anim_progress, st.scale, &st.wave, caption, flashing,
         st.font_reg.as_ref(), st.font_bold.as_ref()) {
         let x = (unsafe { GetSystemMetrics(SM_CXSCREEN) } - frame.width() as i32) / 2;
         present_layered(hwnd, x, 0, &frame);
     }
 }
 
-fn paint_notch(t: f32, scale: f32, wave: &[f32; 16], caption: &str, regular: Option<&Font>, bold: Option<&Font>) -> Option<Pixmap> {
+fn paint_notch(t: f32, scale: f32, wave: &[f32; 16], caption: &str, stop_flashing: bool, regular: Option<&Font>, bold: Option<&Font>) -> Option<Pixmap> {
     let w = (IDLE_W as f32 + (EXP_W - IDLE_W) as f32 * t) * scale;
     let h = (IDLE_H as f32 + (EXP_H - IDLE_H) as f32 * t) * scale;
     let mut frame = Pixmap::new(w.round() as u32, h.round() as u32)?;
@@ -422,12 +488,18 @@ fn paint_notch(t: f32, scale: f32, wave: &[f32; 16], caption: &str, regular: Opt
         let right = w / scale - 24.;
         let center = h / scale * 0.5;
         let pill = rounded_rect(right - 102., center - 23., 102., 46., 23.)?;
-        paint.set_color(Color::from_rgba8(248, 248, 249, alpha));
+        if stop_flashing {
+            paint.set_color(Color::from_rgba8(239, 68, 68, alpha));
+        } else {
+            paint.set_color(Color::from_rgba8(248, 248, 249, alpha));
+        }
         frame.fill_path(&pill, &paint, FillRule::Winding, transform, None);
-        paint.set_color(Color::BLACK);
+        let ink = if stop_flashing { Color::WHITE } else { Color::BLACK };
+        let ink_rgb = if stop_flashing { (255, 255, 255) } else { (5, 5, 5) };
+        paint.set_color(ink);
         frame.fill_path(&rounded_rect(right - 82., center - 6., 12., 12., 3.)?, &paint, FillRule::Winding, transform, None);
         if let Some(f) = bold {
-            draw_text(&mut frame, f, "Stop", 17. * scale, ((right - 60.) * scale) as i32, ((center + 6.) * scale) as i32, (5,5,5));
+            draw_text(&mut frame, f, "Stop", 17. * scale, ((right - 60.) * scale) as i32, ((center + 6.) * scale) as i32, ink_rgb);
         }
         if let Some(f) = regular {
             let mut width = 0.;
@@ -640,7 +712,7 @@ pub fn preview(path: &str) -> Result<()> {
     let regular = load_font(r"C:\Windows\Fonts\segoeui.ttf");
     let bold = load_font(r"C:\Windows\Fonts\segoeuib.ttf");
     let levels = [0.1,0.2,0.45,0.32,0.9,0.62,0.25,0.15,0.72,0.9,0.52,0.2,0.16,0.36,0.21,0.1];
-    paint_notch(1., 1.5, &levels, "Open YouTube and play his oldest video", regular.as_ref(), bold.as_ref())
+    paint_notch(1., 1.5, &levels, "Open YouTube and play his oldest video", false, regular.as_ref(), bold.as_ref())
         .ok_or_else(|| anyhow!("Could not paint notch"))?.save_png(path)?;
     Ok(())
 }
