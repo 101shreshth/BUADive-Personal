@@ -4,14 +4,23 @@ use image::imageops::FilterType;
 use image::{ImageBuffer, Rgba};
 use serde::{Deserialize, Serialize};
 use std::io::Cursor;
-use windows::Win32::Foundation::RECT;
+use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
-    ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, SRCCOPY,
+    HDC, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, SRCCOPY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetSystemMetrics, GetWindowRect, SM_CXSCREEN, SM_CYSCREEN,
 };
+
+/// PW_RENDERFULLCONTENT (Windows 8.1+): asks DWM for the full composited window frame
+/// (adopted from trycua/cua & vercel-labs/agent-desktop).
+const PW_RENDERFULLCONTENT: u32 = 0x0000_0002;
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn PrintWindow(hwnd: HWND, hdc_blt: HDC, n_flags: u32) -> i32;
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -72,19 +81,19 @@ pub fn capture_screenshot(
     scope: ScreenshotScope,
     annotate_rects: &[(i32, i32, i32, i32)],
 ) -> Result<ScreenshotResult> {
-    let (left, top, width, height) = unsafe {
+    let (target_hwnd, left, top, width, height) = unsafe {
         match scope {
             ScreenshotScope::Window => {
                 let fg = GetForegroundWindow();
                 let mut r = RECT::default();
                 if !fg.0.is_null() && GetWindowRect(fg, &mut r).is_ok() && (r.right - r.left) > 40 && (r.bottom - r.top) > 40 {
-                    (r.left, r.top, r.right - r.left, r.bottom - r.top)
+                    (Some(fg), r.left, r.top, r.right - r.left, r.bottom - r.top)
                 } else {
-                    (0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN))
+                    (None, 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN))
                 }
             }
             ScreenshotScope::Screen => {
-                (0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN))
+                (None, 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN))
             }
         }
     };
@@ -93,7 +102,7 @@ pub fn capture_screenshot(
         return Err(anyhow!("invalid capture dimensions {}x{}", width, height));
     }
 
-    let bgra = capture_region_bgra(left, top, width, height)?;
+    let bgra = capture_region_bgra(target_hwnd, left, top, width, height)?;
 
     // Convert BGRA -> RGBA ImageBuffer
     let mut rgba_bytes = vec![0u8; (width * height * 4) as usize];
@@ -165,7 +174,13 @@ pub fn capture_screenshot(
     })
 }
 
-fn capture_region_bgra(left: i32, top: i32, width: i32, height: i32) -> Result<Vec<u8>> {
+fn capture_region_bgra(
+    target_hwnd: Option<HWND>,
+    left: i32,
+    top: i32,
+    width: i32,
+    height: i32,
+) -> Result<Vec<u8>> {
     unsafe {
         let screen_dc = GetDC(None);
         if screen_dc.is_invalid() {
@@ -185,7 +200,15 @@ fn capture_region_bgra(left: i32, top: i32, width: i32, height: i32) -> Result<V
         }
 
         let old = SelectObject(mem_dc, bmp);
-        let blt_ok = BitBlt(mem_dc, 0, 0, width, height, screen_dc, left, top, SRCCOPY);
+        let mut captured = false;
+        if let Some(hwnd) = target_hwnd {
+            if PrintWindow(hwnd, mem_dc, PW_RENDERFULLCONTENT) != 0 {
+                captured = true;
+            }
+        }
+        if !captured {
+            captured = BitBlt(mem_dc, 0, 0, width, height, screen_dc, left, top, SRCCOPY).is_ok();
+        }
 
         let mut bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
@@ -216,8 +239,8 @@ fn capture_region_bgra(left: i32, top: i32, width: i32, height: i32) -> Result<V
         let _ = DeleteDC(mem_dc);
         ReleaseDC(None, screen_dc);
 
-        if blt_ok.is_err() || lines == 0 {
-            return Err(anyhow!("BitBlt / GetDIBits capture failed"));
+        if !captured || lines == 0 {
+            return Err(anyhow!("PrintWindow / BitBlt / GetDIBits capture failed"));
         }
         Ok(pixels)
     }
