@@ -402,10 +402,11 @@ fn run_continuous_listening(
     let mut acc: Vec<f32> = Vec::with_capacity(4096);
     // Keep 12 frames (~384 ms) of pre-speech audio so the very first syllable is NEVER clipped!
     let mut pre_speech: VecDeque<Vec<f32>> = VecDeque::with_capacity(14);
+    let session = crate::steerer::next_session();
+    let mut sent_partial = String::new();
     let mut stream_active = false;
     let mut last_partial = String::new();
     let mut last_text_change = Instant::now();
-    let mut wave_idx = 0usize;
     let mut speech_frames = 0usize;
     let mut quiet_frames = 0usize;
     let mut exit_reason = ListenExit::Muted;
@@ -449,14 +450,15 @@ fn run_continuous_listening(
             {
                 let mut st = ui.write();
                 st.rms_level = rms;
-                st.waveform[wave_idx % 16] = (rms * 32.0).clamp(0.06, 1.0);
-                wave_idx += 1;
+                st.waveform.rotate_left(1);
+                st.waveform[15] = (rms * 32.0).clamp(0.06, 1.0);
             }
 
             if !stream_active {
                 if voiced {
                     stt.begin_stream()?;
                     stream_active = true;
+                    sent_partial.clear();
                     steerer.reset();
                     last_partial.clear();
                     last_text_change = Instant::now();
@@ -510,7 +512,8 @@ fn run_continuous_listening(
                             full,
                             delta
                         );
-                        hub.send(SteerEvent::voice_partial(full, delta, word_count));
+                        sent_partial = full.clone();
+                        hub.send(SteerEvent::voice_partial(full, delta, word_count).in_session(session));
                     }
                 }
             }
@@ -544,11 +547,14 @@ fn run_continuous_listening(
                     }
                     if is_cancel_command(&chosen) {
                         hub.request_cancel();
+                    } else if !sent_partial.is_empty() && (hub.is_cancelled()
+                        || same_transcript(&chosen, &sent_partial)) {
+                        // Stop must also suppress a late confirmation after cancellation.
                     } else if let SteerDecision::Finalize {
                         full, word_count, ..
                     } = steerer.on_final(&chosen)
                     {
-                        hub.send(SteerEvent::voice_final(full, word_count));
+                        hub.send(SteerEvent::voice_final(full, word_count).in_session(session));
                     }
                 } else {
                     ui.write().partial_transcript.clear();
@@ -581,6 +587,19 @@ fn is_cancel_command(text: &str) -> bool {
     matches!(clean.as_str(), "stop" | "cancel" | "abort" | "stop now" | "cancel that")
 }
 
+fn same_transcript(a: &str, b: &str) -> bool {
+    let normalized = |s: &str| s.trim().trim_end_matches(['.', '?', '!', ',']).to_lowercase();
+    normalized(a) == normalized(b)
+}
+
+#[test]
+fn confirmation_and_stray_speech_do_not_redirect_a_command() {
+    assert!(same_transcript("Like this video.", "like this video"));
+    assert!(!same_transcript("play this video", "pause this video"));
+    assert!(is_filler_noise("I."));
+    assert!(!is_filler_noise("Pause."));
+}
+
 fn is_filler_noise(text: &str) -> bool {
     let clean: String = text
         .chars()
@@ -591,7 +610,7 @@ fn is_filler_noise(text: &str) -> bool {
     clean.is_empty()
         || matches!(
             clean.as_str(),
-            "uh" | "um" | "erm" | "ah" | "hmm" | "hm" | "mm" | "oh" | "huh"
+            "i" | "a" | "uh" | "um" | "erm" | "ah" | "hmm" | "hm" | "mm" | "oh" | "huh"
         )
 }
 
