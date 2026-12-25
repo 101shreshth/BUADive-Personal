@@ -383,10 +383,11 @@ impl CompanionState {
 
     fn sync_from_live(&mut self) {
         let Some(ref deps) = self.deps else { return };
+        let prior = self.runs.last().map(|r| r.run_id.clone());
         self.live_status = deps.harness.status();
         self.voice_ui = deps.voice.ui_state();
         self.runs = deps.harness.traces.runs();
-        if self.selected_run_id.is_none() || self.live_status.running || self.runs.last().map(|r| &r.run_id) == self.live_status.last_run_id.as_ref() {
+        if self.selected_run_id.is_none() || self.live_status.running || self.runs.last().map(|r| &r.run_id) != prior.as_ref() {
             if let Some(last) = self.runs.last() {
                 self.selected_run_id = Some(last.run_id.clone());
             }
@@ -753,12 +754,13 @@ fn build_sidebar(s: &CompanionState, k: &Kit) -> El {
         for run in s.runs.iter().rev().take(24) {
             let rid = run.run_id.clone();
             let selected = s.selected_run_id.as_deref() == Some(run.run_id.as_str());
-            let dot = match run.success {
-                Some(true) => text_primary(),
-                Some(false) => text_primary(),
-                None => text_primary(),
+            let dot = if run.success.is_none() { text_primary() } else { text_dim() };
+            let commands = run.events.iter().filter(|e| e.kind == TraceEventKind::RunStarted).count();
+            let meta = if commands > 1 {
+                format!("{commands} commands  ·  {:.1} s", run.total_ms.unwrap_or(0) as f64 / 1000.)
+            } else {
+                format!("{}  ·  {:.1} s", short_model(&run.model), run.total_ms.unwrap_or(0) as f64 / 1000.)
             };
-            let meta = format!("{} · {}ms", short_model(&run.model), run.total_ms.unwrap_or(0));
             runs_list = runs_list.child(
                 col()
                     .key(format!("run-{}", run.run_id))
@@ -951,7 +953,8 @@ fn build_timeline_pane(s: &CompanionState, k: &Kit) -> El {
         if !s.details {
             let (label, body) = match ev.kind {
                 TraceEventKind::RunStarted => ("You", ev.content.trim_start_matches("Goal: ")),
-                TraceEventKind::WordSteer => ("Update", ev.content.as_str()),
+                TraceEventKind::WordSteer => ("Update", ev.content.split(" | New:").next()
+                    .unwrap_or_default().trim_start_matches("Full: ").trim_matches('"')),
                 TraceEventKind::ToolResult => ("Action", ev.content.as_str()),
                 TraceEventKind::Error => ("Error", ev.content.as_str()),
                 TraceEventKind::RunCompleted => ("Done", ev.content.as_str()),
