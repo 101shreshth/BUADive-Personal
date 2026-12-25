@@ -123,9 +123,8 @@ impl VoiceEngine {
         let _ = self.tx.send(VoiceCmd::StopListening);
     }
 
-    /// Switches the active microphone live and keeps always-listening running immediately!
+    /// Preserve the current listening state when selecting an input device.
     pub fn set_input_device(&self, device_name: Option<String>) {
-        self.listening_flag.store(true, Ordering::SeqCst);
         let _ = self.tx.send(VoiceCmd::SetDevice(device_name));
     }
 
@@ -293,9 +292,6 @@ fn run_with_config(
             }
             Ok(VoiceCmd::SetDevice(dev)) => {
                 selected_device = dev;
-                if engine.is_some() {
-                    listening_flag.store(true, Ordering::SeqCst);
-                }
             }
             Ok(VoiceCmd::StopListening) => {
                 listening_flag.store(false, Ordering::SeqCst);

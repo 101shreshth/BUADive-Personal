@@ -493,7 +493,7 @@ impl CompanionState {
         }
         self.commit_config(true);
         self.toast = Some(format!(
-            "Switched mic -> {} (listening)",
+            "Microphone · {}",
             device.as_deref().unwrap_or("System default")
         ));
     }
