@@ -41,6 +41,8 @@ const IDLE_W: i32 = 248;
 const IDLE_H: i32 = 36;
 const EXP_W: i32 = 760;
 const EXP_H: i32 = 112;
+const REBIND: u32 = WM_APP + 19;
+static ACTIVE_KEY: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 const WAKE: u32 = WM_APP + 18;
 static NOTCH_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
@@ -148,14 +150,12 @@ fn run_notch_window(shared: Arc<NotchShared>) -> Result<()> {
 
         // Register global configurable hotkey (default: Alt+Shift+Space, non-conflicting with Handy!)
         let hotkey_str = shared.config.read().hotkeys.toggle_notch.clone();
-        let (mods, vk) = parse_hotkey(&hotkey_str);
-        if RegisterHotKey(hwnd, HOTKEY_TOGGLE_ID, mods | MOD_NOREPEAT, vk).is_err() {
-            tracing::warn!(
-                "Could not register global hotkey '{}' — fallback clicking notch pill works anytime",
-                hotkey_str
-            );
-        } else {
-            tracing::info!("Registered Dynamic Notch global hotkey: {}", hotkey_str);
+        if let Ok((mods, vk)) = parse_hotkey(&hotkey_str) {
+            if RegisterHotKey(hwnd, HOTKEY_TOGGLE_ID, mods | MOD_NOREPEAT, vk).is_ok() {
+                ACTIVE_KEY.store(HOTKEY_TOGGLE_ID, Ordering::Release);
+            } else {
+                tracing::warn!("Shortcut {hotkey_str} unavailable. Click the notch or change it in Controls.");
+            }
         }
 
         let _ = SetWindowPos(
@@ -189,7 +189,7 @@ fn run_notch_window(shared: Arc<NotchShared>) -> Result<()> {
             DispatchMessageW(&msg);
         }
         remove_tray_icon(hwnd);
-        let _ = UnregisterHotKey(hwnd, HOTKEY_TOGGLE_ID);
+        let _ = UnregisterHotKey(hwnd, ACTIVE_KEY.swap(0, Ordering::AcqRel));
         let _ = DestroyWindow(hwnd);
     }
     Ok(())
@@ -233,8 +233,19 @@ unsafe extern "system" fn notch_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        REBIND => {
+            let previous = ACTIVE_KEY.load(Ordering::Acquire);
+            let new = if previous == HOTKEY_TOGGLE_ID { HOTKEY_TOGGLE_ID + 1 } else { HOTKEY_TOGGLE_ID };
+            let mods = HOT_KEY_MODIFIERS(wparam.0 as u32);
+            if RegisterHotKey(hwnd, new, mods | MOD_NOREPEAT, lparam.0 as u32).is_err() {
+                return LRESULT(0);
+            }
+            ACTIVE_KEY.store(new, Ordering::Release);
+            if previous != 0 { let _ = UnregisterHotKey(hwnd, previous); }
+            LRESULT(1)
+        }
         WM_HOTKEY => {
-            if wparam.0 as i32 == HOTKEY_TOGGLE_ID {
+            if wparam.0 as i32 == ACTIVE_KEY.load(Ordering::Acquire) {
                 toggle_mic(hwnd);
             }
             LRESULT(0)
@@ -557,26 +568,56 @@ fn present_layered(hwnd: HWND, screen_x: i32, screen_y: i32, pixmap: &Pixmap) {
     }
 }
 
-fn parse_hotkey(spec: &str) -> (HOT_KEY_MODIFIERS, u32) {
+fn parse_hotkey(spec: &str) -> Result<(HOT_KEY_MODIFIERS, u32)> {
     let mut mods = HOT_KEY_MODIFIERS(0);
-    let mut vk = VK_SPACE.0 as u32;
-    for part in spec.split('+').map(|s| s.trim().to_ascii_lowercase()) {
-        match part.as_str() {
-            "alt" => mods |= MOD_ALT,
-            "ctrl" | "control" => mods |= MOD_CONTROL,
-            "shift" => mods |= MOD_SHIFT,
-            "space" => vk = VK_SPACE.0 as u32,
-            s if s.len() == 1 => {
-                let b = s.as_bytes()[0].to_ascii_uppercase();
-                vk = b as u32;
+    let mut key = None;
+    for part in spec.split('+').map(|s| s.trim().to_ascii_uppercase()) {
+        let modifier = match part.as_str() {
+            "ALT" => MOD_ALT,
+            "CTRL" | "CONTROL" => MOD_CONTROL,
+            "SHIFT" => MOD_SHIFT,
+            s => {
+                anyhow::ensure!(key.is_none(), "Use only one key with the modifiers");
+                key = Some(match s {
+                    "SPACE" => VK_SPACE.0 as u32,
+                    s if s.len() == 1 && s.as_bytes()[0].is_ascii_alphanumeric() => s.as_bytes()[0] as u32,
+                    s if s.starts_with('F') => {
+                        let f = s[1..].parse::<u32>().unwrap_or_default();
+                        anyhow::ensure!((1..=24).contains(&f) && f != 12, "Choose F1–F11 or F13–F24");
+                        0x70 + f - 1
+                    }
+                    _ => return Err(anyhow!("Use Ctrl, Shift or Alt with Space, a letter, number or function key")),
+                });
+                continue;
             }
-            _ => {}
-        }
+        };
+        anyhow::ensure!(mods.0 & modifier.0 == 0, "Remove the duplicate modifier");
+        mods |= modifier;
     }
-    if mods.0 == 0 {
-        mods = MOD_ALT | MOD_SHIFT;
+    anyhow::ensure!(mods.0 != 0, "Include Ctrl, Alt or Shift");
+    Ok((mods, key.ok_or_else(|| anyhow!("Add a key such as Space"))?))
+}
+
+pub fn registered() -> bool { ACTIVE_KEY.load(Ordering::Acquire) != 0 }
+
+pub fn rebind(previous: &str, requested: &str) -> Result<()> {
+    let (mods, key) = parse_hotkey(requested)?;
+    if registered() && parse_hotkey(previous).ok() == Some((mods, key)) { return Ok(()); }
+    let raw = NOTCH_HWND.load(Ordering::Acquire);
+    anyhow::ensure!(raw != 0, "The notch is still starting");
+    let result = unsafe { windows::Win32::UI::WindowsAndMessaging::SendMessageW(
+        HWND(raw as *mut _), REBIND, WPARAM(mods.0 as usize), LPARAM(key as isize)) };
+    anyhow::ensure!(result.0 == 1, "Shortcut unavailable. Try a different combination.");
+    Ok(())
+}
+
+#[test]
+fn validate_shortcuts_without_silent_fallbacks() {
+    assert_eq!(parse_hotkey(" Ctrl + alt + k ").unwrap(), (MOD_ALT | MOD_CONTROL, 75));
+    assert_eq!(parse_hotkey("Shift+F9").unwrap().1, 0x78);
+    for invalid in ["", "Alt", "A", "Alt+Shift+X+Y", "Ctrl+Ctrl+K", "Ctrl+F12", "Alt+Unknown"] {
+        assert!(parse_hotkey(invalid).is_err());
     }
-    (mods, vk)
 }
 
 pub fn preview(path: &str) -> Result<()> {
