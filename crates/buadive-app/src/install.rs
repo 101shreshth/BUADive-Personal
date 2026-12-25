@@ -1,0 +1,97 @@
+//! Per-user, pinned voice pack. Download to staging and verify before publishing.
+use anyhow::{Context, Result, ensure};
+use buadive_core::VoiceConfig;
+use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
+use tokio::io::AsyncWriteExt;
+
+const MODEL: &str = "nemotron-3.5-asr-streaming-0.6b-Q5_K_M.gguf";
+const FILES: [(&str, &str, u64, &str); 4] = [
+    ("speech.whl", "https://files.pythonhosted.org/packages/c1/f5/ec28c26e2b922bf108620beff7526b222820f6ed9608ab3216de38f7cb8f/transcribe_cpp_native-0.6.0-py3-none-win_amd64.whl", 18283895, "962831b15077339d2b2fbf3a70d8ade163e67941577f5ffbee3797e5a7d20d4f"),
+    ("runtime.whl", "https://files.pythonhosted.org/packages/a9/3e/27039badc39a1b01628b6b40b1ff1bf4a886e6dfb2f311c483606b7c86f7/onnxruntime-1.32.0-cp312-cp312-win_amd64.whl", 16698767, "efe7456952c243a05a53d5b8732953625144642c2f3989094277f6217f0c0c40"),
+    ("silero_vad.onnx", "https://raw.githubusercontent.com/snakers4/silero-vad/v6.3/src/silero_vad/data/silero_vad.onnx", 2204103, "f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31"),
+    (MODEL, "https://huggingface.co/handy-computer/nemotron-3.5-asr-streaming-0.6b-gguf/resolve/53ce288f69326b415aeef030cfcb02a08a8096dd/nemotron-3.5-asr-streaming-0.6b-Q5_K_M.gguf", 559647200, "86429e8c4f7fdcf9b3312269ad1ca6669478ba7805331c4aea7a2e33e9910d65"),
+];
+
+pub fn folder() -> Result<PathBuf> {
+    Ok(PathBuf::from(std::env::var_os("LOCALAPPDATA").context("Missing local application folder")?)
+        .join("BUADive-Computer").join("voice-0.6"))
+}
+
+pub fn configure(cfg: &mut VoiceConfig, dir: &Path) {
+    cfg.enabled = true;
+    cfg.transcribe_dll_path = dir.join("transcribe.dll").to_string_lossy().into_owned();
+    cfg.stt_model_path = dir.join(MODEL).to_string_lossy().into_owned();
+    cfg.vad_model_path = dir.join("silero_vad.onnx").to_string_lossy().into_owned();
+}
+
+fn unpack(archive: &Path, root: &Path) -> Result<()> {
+    let mut zip = zip::ZipArchive::new(std::fs::File::open(archive)?)?;
+    for i in 0..zip.len() {
+        let mut file = zip.by_index(i)?;
+        let Some(path) = file.enclosed_name() else { continue };
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+        if name == "onnxruntime.dll" || name == "transcribe.dll"
+            || (name.starts_with("ggml") && name.ends_with(".dll")) {
+            std::io::copy(&mut file, &mut std::fs::File::create(root.join(name))?)?;
+        }
+    }
+    Ok(())
+}
+
+pub async fn download(dir: &Path, mut progress: impl FnMut(u8)) -> Result<()> {
+    let client = reqwest::Client::builder().https_only(true)
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .read_timeout(std::time::Duration::from_secs(45)).build()?;
+    tokio::fs::create_dir_all(dir).await?;
+    let total = FILES.iter().map(|f| f.2).sum::<u64>();
+    let mut received = 0;
+    let mut percent = 0;
+    for (name, url, size, hash) in FILES {
+        let stage = dir.join(format!("{name}.part"));
+        let dest = dir.join(name);
+        let mut response = client.get(url).send().await?.error_for_status()?;
+        let mut file = tokio::fs::File::create(&stage).await?;
+        let mut digest = Sha256::new();
+        let mut count = 0;
+        while let Some(bytes) = response.chunk().await? {
+            count += bytes.len() as u64;
+            ensure!(count <= size, "Unexpected size for {name}");
+            digest.update(&bytes);
+            file.write_all(&bytes).await?;
+            let current = ((received + count) * 100 / total) as u8;
+            if current != percent { progress(current); percent = current; }
+        }
+        file.flush().await?;
+        drop(file);
+        ensure!(count == size && format!("{:x}", digest.finalize()) == hash,
+            "Could not verify {name}. Retry the download.");
+        if name.ends_with(".whl") {
+            let (source, root) = (stage.clone(), dir.to_owned());
+            tokio::task::spawn_blocking(move || unpack(&source, &root)).await??;
+            tokio::fs::remove_file(stage).await?;
+        } else {
+            tokio::fs::rename(stage, dest).await?;
+        }
+        received += size;
+    }
+    for name in ["transcribe.dll", "onnxruntime.dll", "ggml.dll", "ggml-cpu-x64.dll"] {
+        ensure!(dir.join(name).is_file(), "Missing {name} in voice pack");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "Downloads the pinned Windows voice pack (597 MB)"]
+async fn verify_voice_pack() -> Result<()> {
+    let path = std::env::temp_dir().join(format!("buadive-voice-test-{}", std::process::id()));
+    std::fs::create_dir(&path)?;
+    download(&path, |p| if p % 10 == 0 { println!("{p}%"); }).await?;
+    let mut cfg = VoiceConfig::default();
+    configure(&mut cfg, &path);
+    let engine = buadive_voice::TranscribeEngine::load(Path::new(&cfg.transcribe_dll_path),
+        Path::new(&cfg.stt_model_path), 2, false)?;
+    println!("Loaded transcribe {}", engine.version());
+    drop(engine);
+    Ok(())
+}
