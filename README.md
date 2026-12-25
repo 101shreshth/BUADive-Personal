@@ -1,14 +1,14 @@
 # BUADive-Computer
 
-An ultra-fast, **100% pure-Rust Windows computer-use agent** (`~11.2 MB` single standalone release binary, zero Electron/WebView2 bloat) combining:
+An ultra-fast, **100% pure-Rust Windows computer-use agent** (single standalone GPU-rendered native binary, zero Electron/WebView2 bloat) combining:
 
 - **OpenBUA DOM-First Agent Harness** — compact Windows UI Automation (UIA) DOM snapshots (<500 tokens), speculative multi-action batching with DOM-shift-safe ID resolution, automatic post-action DOM diffs, loop recovery, and real-time mid-flight steering.
 - **BUABot / T3 Code Multi-Subscription BYOS Engine** — persistent warm `agy acp` (Antigravity / Gemini), `codex app-server`, `claude -p --output-format stream-json`, `cursor`, `opencode`, `grok`, `kiro`, `pi`, plus direct BYOK (OpenAI / Anthropic / Gemini) with live CLI install detection, model discovery, and reasoning effort controls.
 - **Skydive-Style Animated Agent Cursor** — click-through always-on-top Win32 layered overlay (`WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST`) with glowing cobalt/cyan cursor, eased Bezier glide, click ripple, floating micro action pill, and instant human-override / `Esc` emergency stop.
 - **Instant Installed-Apps, Files/Folders & Adaptive 480p/720p Screenshots** — indexes Start Menu `.lnk` shortcuts, Windows built-ins, and UWP Store AUMIDs (`Get-StartApps`) for instant launching, direct file/folder browsing & opening, Chromium/Electron UIA accessibility wake-up (`WM_GETOBJECT` honeypot), bounded modal-safe `InvokePattern` + `LegacyIAccessible.DoDefaultAction`, and `PrintWindow(PW_RENDERFULLCONTENT)` / `BitBlt` fallback screenshots at `480p` (fast default) or `720p` (dense text).
-- **Real-Time UIA DOM-Change Event Steering** — dedicated COM MTA watcher subscribing to `FocusChanged`, `StructureChanged`, `WindowOpened`, `WindowClosed`, and `PropertyChanged` with debounced structural diffs steered live into the running agent.
-- **Local Streaming Voice + 3-Word Incremental Steering** — zero-cloud local Nemotron 3.5 ASR streaming (`nemotron-3.5-asr-streaming-0.6b-Q5_K_M.gguf` via native `transcribe.dll` FFI with ABI verification + `cpal` WASAPI capture + VAD), firing and steering intent every ~3 words while you are still speaking or typing.
-- **MacBook Pro–Style Dynamic Notch + Full Companion Observability App** — zero-idle-spin native Win32 Dynamic Notch at top-center of primary monitor (`Alt+Shift+Space`, non-conflicting with Handy's `Alt+Space` / `Ctrl+Shift+Space`) + System Tray icon + full `egui` Companion App featuring a copyable Markdown/JSON Observability Timeline, BYOS/BYOK Model Settings, and Sandbox & Live Desktop Test Runner.
+- **Real-Time UIA DOM-Change Event Steering** — safe on-demand out-of-context `SetWinEventHook` watcher (`WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS`, attached only while a task runs — zero idle desktop overhead!) with debounced structural UIA diffs steered live into the running agent.
+- **Local Streaming Voice + 3-Word Incremental Steering** — zero-cloud local Nemotron 3.5 ASR streaming (`nemotron-3.5-asr-streaming-0.6b-Q5_K_M.gguf` via native `transcribe.dll` FFI with ABI verification + `cpal` WASAPI capture + stateful 17-tap Hann-windowed sinc 16 kHz resampler + VAD with 384 ms pre-speech ring buffer), firing and steering intent every ~3 words while you are still speaking or typing.
+- **MacBook Pro–Style Dynamic Notch + GPU-Rendered Rune Companion App** — zero-idle-spin native Win32 pitch-black Dynamic Notch at top-center of primary monitor (`Alt+Shift+Space`, non-conflicting with Handy's `Alt+Space` / `Ctrl+Shift+Space`) + System Tray icon + ultra-dark OLED Obsidian Companion App built in pure Rust with **[Rune (`anomalyco/rune`)](https://github.com/anomalyco/rune)** featuring a copyable Markdown/JSON Observability Timeline, BYOS/BYOK Model Settings, and Sandbox & Live Desktop Test Runner.
 
 ## Workspace Crates
 
@@ -25,7 +25,7 @@ An ultra-fast, **100% pure-Rust Windows computer-use agent** (`~11.2 MB` single 
 ## Quick Start
 
 ```powershell
-# Build optimized standalone release binary (~11.2 MB)
+# Build optimized standalone release binary
 cargo build --release --workspace
 
 # Launch MacBook Pro Dynamic Notch + System Tray + Companion Observability App
@@ -45,6 +45,9 @@ cargo build --release --workspace
 
 # Verify local Nemotron 3.5 streaming STT (`transcribe.dll` ABI + streaming feed)
 .\target\release\buadive.exe test-stt
+
+# Render headless PNG screenshots of the Rune Companion UI (`timeline`, `models`, `tests`)
+.\target\release\buadive.exe snap --out timeline.png --tab timeline
 ```
 
 ## Real-World Benchmarks (`Antigravity · Gemini Helium (Low)`)
