@@ -440,7 +440,7 @@ impl CompanionState {
         self.commit_config(true);
         self.toast = Some(format!(
             "Switched mic -> {} (listening)",
-            device.as_deref().unwrap_or("System Default")
+            device.as_deref().unwrap_or("System default")
         ));
     }
 
@@ -996,12 +996,12 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
             col()
                 .gap(2.0)
                 .child(
-                    text("Models, Subscriptions & Steering")
+                    text("Settings")
                         .font(TextStyle::new(17.0, 600.0).lh(22.0))
                         .color(text_primary()),
                 )
                 .child(
-                    text("BUABot / T3 Code multi-subscription BYOS roster with persistent warm ACP sessions.")
+                    text("Choose how BUA Dive works on this computer.")
                         .font(TextStyle::new(12.5, 400.0).lh(17.0))
                         .color(text_muted()),
                 ),
@@ -1013,7 +1013,7 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                     Button::new(if s.discovering_providers {
                         "Discovering..."
                     } else {
-                        "Discover Live Models"
+                        "Refresh models"
                     })
                     .disabled(s.discovering_providers)
                     .variant(ButtonVariant::Neutral)
@@ -1023,7 +1023,7 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                     .key("btn-discover"),
                 )
                 .child(
-                    Button::new("Save Settings")
+                    Button::new("Save")
                         .variant(ButtonVariant::Contrast)
                         .control_size(ControlSize::Regular)
                         .on_press(|s: &mut CompanionState| s.commit_config(true))
@@ -1112,7 +1112,7 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
     }
 
     let active_card = section_card(
-        "Active Model & Reasoning Effort",
+        "Model",
         col()
             .w_full()
             .gap(12.0)
@@ -1215,7 +1215,7 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
         );
     }
 
-    let roster_card = section_card("Installed Subscription CLIs (BYOS)", roster);
+    let roster_card = section_card("Provider availability", roster);
 
     // Microphone & Always-On Voice selector card
     let mut mic_chips = row().w_full().flex_wrap().gap(6.0);
@@ -1242,7 +1242,7 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
             .hover(bg_hover())
             .on_press(|s: &mut CompanionState| s.select_microphone(None))
             .child(
-                text("System Default")
+                text("System default")
                     .font(TextStyle::new(12.0, if default_selected { 600.0 } else { 400.0 }).lh(15.0))
                     .color(if default_selected { text_primary() } else { text_muted() }),
             ),
@@ -1281,7 +1281,7 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
 
     let mic_level_pct = (s.voice_ui.rms_level * 1800.0).clamp(4.0, 140.0);
     let voice_card = section_card(
-        "Microphone & Always-On Voice (Nemotron 3.5 + Silero Neural VAD)",
+        "Microphone",
         col()
             .w_full()
             .gap(10.0)
@@ -1321,7 +1321,7 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                             ),
                     )
                     .child(
-                        Button::new("Refresh Mics")
+                        Button::new("Refresh")
                             .variant(ButtonVariant::GhostMuted)
                             .control_size(ControlSize::Small)
                             .on_press(|s: &mut CompanionState| s.refresh_microphones())
@@ -1331,8 +1331,8 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
             )
             .child(mic_chips)
             .child(toggle_row(
-                "Auto-Start Mic on App Launch",
-                "Press Alt+Shift+Space anytime to toggle Always-On Mic ON/OFF (CUA keeps running until you press Stop on the Notch)",
+                "Listen on startup",
+                "The shortcut toggles listening. Stop cancels the task.",
                 s.cfg_snapshot.voice.always_listening,
                 "sw-always-listen",
                 |s: &mut CompanionState| {
@@ -1359,8 +1359,8 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
             .child(toggle_row("Live typing", "Start after three words while typing", s.live_word_steer,
                 "sw-3word", |s| s.live_word_steer = !s.live_word_steer, k))
             .child(toggle_row(
-                "Animated Skydive Agent Cursor Overlay",
-                "Glowing cobalt cursor glide, click ripple, and floating action pill",
+                "Show agent cursor",
+                "Clicks never move your own pointer.",
                 s.cfg_snapshot.animate_cursor,
                 "sw-cursor",
                 |s: &mut CompanionState| {
@@ -1370,8 +1370,8 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                 k,
             ))
             .child(toggle_row(
-                "Real-Time Windows DOM-Change Steering",
-                "Safe out-of-context WinEvent hooks attached only while a task runs",
+                "Follow screen changes",
+                "Watch for changes during a task.",
                 s.cfg_snapshot.dom_event_steering,
                 "sw-dom",
                 |s: &mut CompanionState| {
@@ -1381,8 +1381,8 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                 k,
             ))
             .child(toggle_row(
-                "Human Mouse Override & Esc Emergency Stop",
-                "Immediately aborts automation if you move the mouse decisively or press Esc",
+                "Mouse override",
+                "Cancel when you move the mouse quickly during a glide.",
                 s.cfg_snapshot.human_override_enabled,
                 "sw-override",
                 |s: &mut CompanionState| {
@@ -1402,7 +1402,7 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                             .shrink()
                             .min_w(0.0)
                             .gap(4.0)
-                            .child(field_label("Dynamic Notch Global Hotkey"))
+                            .child(field_label("Microphone shortcut"))
                             .child(
                                 TextInput::new(&s.hotkey_edit)
                                     .width(None)
@@ -1484,10 +1484,15 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
         .gap(16.0)
         .scroll(ScrollSpec::default())
         .child(header)
-        .child(voice_card)
-        .child(active_card)
-        .child(roster_card)
-        .child(toggles_card)
+        .child(SegmentedControl::new(&["Model", "Voice", "Controls", "Providers"], Some(s.settings_page))
+            .key("settings-section").fit().on_pick(|s: &mut CompanionState, page, _| s.settings_page = page).build(k))
+        .child(match s.settings_page {
+            1 => voice_card,
+            2 => toggles_card,
+            3 => roster_card,
+            _ => active_card,
+        })
+        .child(field_label(s.toast.as_deref().unwrap_or("")))
 }
 
 fn build_tests_pane(s: &CompanionState, k: &Kit) -> El {
@@ -1500,12 +1505,12 @@ fn build_tests_pane(s: &CompanionState, k: &Kit) -> El {
             col()
                 .gap(2.0)
                 .child(
-                    text("Tests & Benchmarks")
+                    text("Tests")
                         .font(TextStyle::new(17.0, 600.0).lh(22.0))
                         .color(text_primary()),
                 )
                 .child(
-                    text("Verify native UIA extraction, animated cursor, 480p/720p screenshots, and Gemini Helium (Low) latency.")
+                    text("Sandbox tests use a temporary window. Live tests control your desktop.")
                         .font(TextStyle::new(12.5, 400.0).lh(17.0))
                         .color(text_muted()),
                 ),
@@ -1524,7 +1529,7 @@ fn build_tests_pane(s: &CompanionState, k: &Kit) -> El {
         .flex_wrap()
         .gap(8.0)
         .child(
-            Button::new("1. Sandbox UIA (Deterministic)")
+            Button::new("Sandbox controls")
                 .disabled(busy)
                 .variant(ButtonVariant::Neutral)
                 .control_size(ControlSize::Large)
@@ -1533,7 +1538,7 @@ fn build_tests_pane(s: &CompanionState, k: &Kit) -> El {
                 .key("btn-t1"),
         )
         .child(
-            Button::new("2. Sandbox End-to-End (LLM)")
+            Button::new("Sandbox agent")
                 .disabled(busy)
                 .variant(ButtonVariant::Neutral)
                 .control_size(ControlSize::Large)
@@ -1548,7 +1553,7 @@ fn build_tests_pane(s: &CompanionState, k: &Kit) -> El {
                 .key("btn-t2"),
         )
         .child(
-            Button::new("3. Live: Calculator (57 * 8)")
+            Button::new("Live calculator")
                 .disabled(busy)
                 .variant(ButtonVariant::Neutral)
                 .control_size(ControlSize::Large)
@@ -1563,7 +1568,7 @@ fn build_tests_pane(s: &CompanionState, k: &Kit) -> El {
                 .key("btn-t3"),
         )
         .child(
-            Button::new("4. Live: YouTube -> MrBeast")
+            Button::new("Live YouTube")
                 .disabled(busy)
                 .variant(ButtonVariant::Neutral)
                 .control_size(ControlSize::Large)
@@ -1586,21 +1591,21 @@ fn build_tests_pane(s: &CompanionState, k: &Kit) -> El {
             el().grow(1.0).shrink().min_w(0.0).child(
                 TextInput::new(&s.custom_test_edit)
                     .width(None)
-                    .placeholder("Custom live desktop benchmark prompt...")
+                    .placeholder("Enter a desktop task")
                     .on_edit(|s: &mut CompanionState| &mut s.custom_test_edit)
                     .build(k)
                     .label("Custom benchmark prompt"),
             ),
         )
         .child(
-            Button::new("Run Live Benchmark")
+            Button::new("Run on desktop")
                 .disabled(busy)
                 .variant(ButtonVariant::Contrast)
                 .control_size(ControlSize::Regular)
                 .on_press(|s: &mut CompanionState| {
                     let p = s.custom_test_edit.text.trim().to_string();
                     if !p.is_empty() {
-                        s.run_single_test("Custom Live Task", p, TestMode::Live);
+                        s.run_single_test("Desktop task", p, TestMode::Live);
                     }
                 })
                 .build(k)
@@ -1610,7 +1615,7 @@ fn build_tests_pane(s: &CompanionState, k: &Kit) -> El {
     let mut results_col = col().w_full().gap(8.0);
     if s.test_results.is_empty() {
         results_col = results_col.child(
-            text("No test runs yet. Click any benchmark above to verify live performance.")
+            text("Your results will appear here.")
                 .font(TextStyle::new(12.5, 400.0).lh(17.0))
                 .color(text_dim())
                 .py(10.0),
@@ -1681,7 +1686,7 @@ fn build_tests_pane(s: &CompanionState, k: &Kit) -> El {
         .gap(16.0)
         .scroll(ScrollSpec::default())
         .child(header)
-        .child(section_card("Benchmark Presets", col().w_full().gap(10.0).child(suite_row).child(custom_bar)))
+        .child(section_card("Choose a test", col().w_full().gap(10.0).child(suite_row).child(custom_bar)))
         .child(section_card("Results", results_col))
 }
 
@@ -1713,8 +1718,8 @@ fn pill_badge(label: &str, color: Color) -> El {
         .px(7.0)
         .py(2.0)
         .radius(5.0)
-        .fill(color.alpha(0.11))
-        .border(1.0, color.alpha(0.28))
+        .fill(bg_elevated())
+        .border(1.0, border_subtle())
         .child(
             text(label.to_string())
                 .font(TextStyle::new(10.5, 600.0).lh(13.0).mono())
