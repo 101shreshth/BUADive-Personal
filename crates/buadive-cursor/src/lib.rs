@@ -13,7 +13,8 @@ pub use clipboard::{
     ClipboardContent,
 };
 pub use cv_watch::{
-    capture_cv_frame, wait_for_visual_transition, CvTransitionReport, FrameDelta, LumaFrame,
+    capture_cv_frame, wait_for_visual_transition, wait_for_visual_transition_cancellable,
+    CvTransitionReport, FrameDelta, LumaFrame,
 };
 pub use input::{
     catmull_rom_resample, focus_window_by_hwnd, foreground_window_rect, generate_arc_points,

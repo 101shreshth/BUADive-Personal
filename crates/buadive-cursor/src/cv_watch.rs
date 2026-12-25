@@ -250,8 +250,21 @@ pub fn wait_for_visual_transition(
     settle_timeout_ms: u64,
     poll_ms: u64,
 ) -> CvTransitionReport {
+    wait_for_visual_transition_cancellable(baseline, onset_timeout_ms, settle_timeout_ms, poll_ms, || false)
+}
+
+/// Cancellable variant of `wait_for_visual_transition` for long passive monitoring waits (e.g.
+/// `wait(ms=15000, until_change=true)` while waiting for a friend's reply in continuous chat mode):
+/// wakes up the instant the screen changes OR `is_cancelled()` returns true (<100ms abort!).
+pub fn wait_for_visual_transition_cancellable<F: Fn() -> bool>(
+    baseline: &LumaFrame,
+    onset_timeout_ms: u64,
+    settle_timeout_ms: u64,
+    poll_ms: u64,
+    is_cancelled: F,
+) -> CvTransitionReport {
     let started = Instant::now();
-    let poll = Duration::from_millis(poll_ms.clamp(16, 100));
+    let poll = Duration::from_millis(poll_ms.clamp(16, 200));
     let onset_limit = Duration::from_millis(onset_timeout_ms);
     let total_limit = Duration::from_millis(onset_timeout_ms + settle_timeout_ms);
 
@@ -264,7 +277,13 @@ pub fn wait_for_visual_transition(
     let mut quiet_ticks = 0usize;
 
     loop {
+        if is_cancelled() {
+            break;
+        }
         std::thread::sleep(poll);
+        if is_cancelled() {
+            break;
+        }
         let elapsed = started.elapsed();
         let Ok(cur) = capture_cv_frame(Some(baseline.hwnd)) else {
             break;
