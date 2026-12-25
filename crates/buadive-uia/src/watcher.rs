@@ -9,15 +9,13 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, PeekMessageW, TranslateMessage, EVENT_OBJECT_FOCUS,
-    EVENT_OBJECT_VALUECHANGE, EVENT_SYSTEM_FOREGROUND, MSG, PM_REMOVE, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS,
+    EVENT_SYSTEM_FOREGROUND, MSG, PM_REMOVE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
 };
 
 #[derive(Debug, Clone)]
 enum RawWinSignal {
     ForegroundChanged,
     FocusChanged,
-    ValueChanged,
 }
 
 static HOOK_TX: OnceLock<parking_lot::Mutex<Option<mpsc::Sender<RawWinSignal>>>> = OnceLock::new();
@@ -46,8 +44,6 @@ unsafe extern "system" fn win_event_proc(
         RawWinSignal::ForegroundChanged
     } else if event == EVENT_OBJECT_FOCUS {
         RawWinSignal::FocusChanged
-    } else if event == EVENT_OBJECT_VALUECHANGE {
-        RawWinSignal::ValueChanged
     } else {
         return;
     };
@@ -95,10 +91,11 @@ impl UiaEventWatcher {
                     HOOK_ACTIVE.store(want_active, Ordering::Relaxed);
 
                     if want_active && hooks.is_empty() {
+                        // Watch real window/focus transitions only — never hook EVENT_OBJECT_VALUECHANGE
+                        // (countdown timers & our own typing fire it 10x/s and saturate Chromium's UIA thread!).
                         for &(min_ev, max_ev) in &[
                             (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
                             (EVENT_OBJECT_FOCUS, EVENT_OBJECT_FOCUS),
-                            (EVENT_OBJECT_VALUECHANGE, EVENT_OBJECT_VALUECHANGE),
                         ] {
                             let h = SetWinEventHook(
                                 min_ev,

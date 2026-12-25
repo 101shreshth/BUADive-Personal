@@ -721,6 +721,11 @@ impl AgentHarness {
                         })
                         .collect();
 
+                    // Pause background DOM event snapshots while tools execute so they NEVER queue
+                    // ahead of `uia.invoke`/`uia.focus`/`snapshot_foreground` on Chromium's STA thread!
+                    if let Some(ref flag) = self.dom_watch_flag {
+                        flag.store(false, std::sync::atomic::Ordering::SeqCst);
+                    }
                     // Keep user's physical cursor saved ONCE across the whole batch so hover-scoped
                     // creative apps (like Blender `click(viewport)` -> `hotkey("x")` -> `hotkey("shift+a")`)
                     // keep hover inside the clicked panel, then restore the user's cursor cleanly on drop!
@@ -927,6 +932,9 @@ impl AgentHarness {
                         }
                     }
 
+                    if let Some(ref flag) = self.dom_watch_flag {
+                        flag.store(cfg.dom_event_steering, std::sync::atomic::Ordering::SeqCst);
+                    }
                     if !batch_reports.is_empty() {
                         last_action_report = batch_reports.join("\n");
                     }
