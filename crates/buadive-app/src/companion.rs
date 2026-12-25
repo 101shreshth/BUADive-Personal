@@ -3,16 +3,19 @@ use buadive_agent::{
     TestMode,
 };
 use buadive_core::{
-    AppConfig, ProviderKind, ReasoningEffort, RunTrace, SteerEvent, SteeringHub, TraceEventKind,
+    moonshine_medium_installed, AppConfig, ProviderKind, ReasoningEffort, RunTrace, SteerEvent,
+    SteeringHub, TraceEventKind,
 };
-use buadive_providers::{probe_all_providers, ModelInfo, ProviderStatus};
+use buadive_providers::{
+    discovery::fallback_models, probe_all_providers, test_byok_connection, ModelInfo, ProviderStatus,
+};
 use buadive_voice::{
     list_input_devices, IncrementalWordSteerer, SteerDecision, VoiceEngine, VoiceUiState,
 };
 use parking_lot::RwLock;
 use rune::{
-    col, el, icon, row, text, App, AppHandle, AppSpec, Color, ColorScheme, Cx, El, Icon,
-    ScrollSpec, TextEdit, TextStyle,
+    col, el, icon, row, text, App, AppHandle, AppSpec, Color, ColorScheme, Cx, El, Icon, Key,
+    KeyEvent, ScrollSpec, TextEdit, TextStyle, Titlebar, Tx,
 };
 use rune_kit::{
     Button, ButtonSkin, ButtonVariant, ControlSize, Kit, SegmentedControl, Switch,
@@ -33,6 +36,7 @@ static ICON_MODELS: Icon = Icon {
     view: 16.0,
     body: r#"<rect x="2.5" y="2.5" width="4.5" height="4.5" rx="1.2" stroke="currentColor" stroke-width="1.25" fill="none"/><rect x="9" y="2.5" width="4.5" height="4.5" rx="1.2" stroke="currentColor" stroke-width="1.25" fill="none"/><rect x="2.5" y="9" width="4.5" height="4.5" rx="1.2" stroke="currentColor" stroke-width="1.25" fill="none"/><rect x="9" y="9" width="4.5" height="4.5" rx="1.2" stroke="currentColor" stroke-width="1.25" fill="none"/>"#,
 };
+#[allow(dead_code)]
 static ICON_TESTS: Icon = Icon {
     name: "buadive-tests",
     view: 16.0,
@@ -53,19 +57,34 @@ static ICON_STOP: Icon = Icon {
     view: 16.0,
     body: r#"<rect x="4" y="4" width="8" height="8" rx="1.6" fill="currentColor"/>"#,
 };
+static ICON_WIN_MIN: Icon = Icon {
+    name: "buadive-win-min",
+    view: 16.0,
+    body: r#"<path d="M3.5 8.5H12.5" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/>"#,
+};
+static ICON_WIN_MAX: Icon = Icon {
+    name: "buadive-win-max",
+    view: 16.0,
+    body: r#"<rect x="4" y="4" width="8" height="8" rx="1.2" stroke="currentColor" stroke-width="1.2" fill="none"/>"#,
+};
+static ICON_WIN_CLOSE: Icon = Icon {
+    name: "buadive-win-close",
+    view: 16.0,
+    body: r#"<path d="M4.2 4.2L11.8 11.8M11.8 4.2L4.2 11.8" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/>"#,
+};
 
-// Zinc surfaces keep attention on the current command.
-fn bg_void() -> Color { Color::srgb(0x0A0A0B) }
-fn bg_sidebar() -> Color { Color::srgb(0x101011) }
-fn bg_surface() -> Color { Color::srgb(0x131315) }
-fn bg_elevated() -> Color { Color::srgb(0x222225) }
-fn bg_hover() -> Color { Color::srgb(0x29292C) }
-fn bg_code() -> Color { Color::srgb(0x09090A) }
-fn border_subtle() -> Color { Color::srgb(0x262629) }
-fn border_strong() -> Color { Color::srgb(0x404043) }
+// Extra-dark pure black canvas with a slightly lighter charcoal sidebar.
+fn bg_void() -> Color { Color::srgb(0x000000) }
+fn bg_sidebar() -> Color { Color::srgb(0x0C0C0E) }
+fn bg_surface() -> Color { Color::srgb(0x09090B) }
+fn bg_elevated() -> Color { Color::srgb(0x141417) }
+fn bg_hover() -> Color { Color::srgb(0x1E1E22) }
+fn bg_code() -> Color { Color::srgb(0x050507) }
+fn border_subtle() -> Color { Color::srgb(0x1B1B1F) }
+fn border_strong() -> Color { Color::srgb(0x2C2C32) }
 fn text_primary() -> Color { Color::srgb(0xFAFAFA) }
-fn text_muted() -> Color { Color::srgb(0xB0B0B5) }
-fn text_dim() -> Color { Color::srgb(0x909097) }
+fn text_muted() -> Color { Color::srgb(0xA4A4AC) }
+fn text_dim() -> Color { Color::srgb(0x73737C) }
 
 fn logo(size: f32) -> El {
     static IMAGE: std::sync::OnceLock<rune::Pixels> = std::sync::OnceLock::new();
@@ -101,8 +120,17 @@ pub struct CompanionState {
     model_edit: TextEdit,
     hotkey_edit: TextEdit,
     openai_key_edit: TextEdit,
+    openai_url_edit: TextEdit,
     anthropic_key_edit: TextEdit,
+    anthropic_url_edit: TextEdit,
     gemini_key_edit: TextEdit,
+    gemini_url_edit: TextEdit,
+
+    recording_hotkey: bool,
+    hotkey_error: Option<String>,
+    byok_testing: bool,
+    byok_test_status: Option<(bool, String)>,
+    moonshine_installed: bool,
 
     live_word_steer: bool,
     text_steerer: IncrementalWordSteerer,
@@ -143,8 +171,16 @@ impl CompanionState {
             model_edit: TextEdit::new(&cfg.model),
             hotkey_edit: TextEdit::new(&cfg.hotkeys.toggle_notch),
             openai_key_edit: TextEdit::new(&cfg.byok.openai_api_key),
+            openai_url_edit: TextEdit::new(&cfg.byok.openai_base_url),
             anthropic_key_edit: TextEdit::new(&cfg.byok.anthropic_api_key),
+            anthropic_url_edit: TextEdit::new(&cfg.byok.anthropic_base_url),
             gemini_key_edit: TextEdit::new(&cfg.byok.gemini_api_key),
+            gemini_url_edit: TextEdit::new(&cfg.byok.gemini_base_url),
+            recording_hotkey: false,
+            hotkey_error: None,
+            byok_testing: false,
+            byok_test_status: None,
+            moonshine_installed: moonshine_medium_installed(),
             live_word_steer: true,
             text_session: buadive_voice::next_session(),
             text_steerer: IncrementalWordSteerer::new(stride),
@@ -254,8 +290,16 @@ impl CompanionState {
             model_edit: TextEdit::new(&cfg.model),
             hotkey_edit: TextEdit::new(&cfg.hotkeys.toggle_notch),
             openai_key_edit: TextEdit::new(""),
+            openai_url_edit: TextEdit::new(""),
             anthropic_key_edit: TextEdit::new(""),
+            anthropic_url_edit: TextEdit::new(""),
             gemini_key_edit: TextEdit::new(""),
+            gemini_url_edit: TextEdit::new(""),
+            recording_hotkey: false,
+            hotkey_error: None,
+            byok_testing: false,
+            byok_test_status: None,
+            moonshine_installed: true,
             live_word_steer: true,
             text_session: buadive_voice::next_session(),
             text_steerer: IncrementalWordSteerer::new(3),
@@ -513,33 +557,123 @@ impl CompanionState {
 
     fn install_voice(&mut self) {
         let (Some(deps), Some(handle)) = (self.deps.clone(), self.app_handle.clone()) else { return };
-        if self.installing.is_some() || self.voice_ui.ready { return; }
+        if self.installing.is_some() { return; }
+        let runtime_ready = std::path::Path::new(&self.cfg_snapshot.voice.transcribe_dll_path).is_file()
+            && std::path::Path::new(&self.cfg_snapshot.voice.vad_model_path).is_file();
         self.installing = Some(0);
         self.setup_error = None;
         deps.runtime.spawn(async move {
-            let result = async {
-                crate::dependencies::speech_runtime().await?;
-                let dir = crate::install::folder()?;
-                crate::install::download(&dir, |percent| {
+            let result = if runtime_ready {
+                let p = crate::install::download_moonshine_only(|percent| {
                     handle.update(move |s, _| { s.installing = Some(percent); });
-                }).await?;
-                Ok::<_, anyhow::Error>(dir)
-            }.await;
+                }).await;
+                p.map(|model_path| (None, Some(model_path)))
+            } else {
+                async {
+                    crate::dependencies::speech_runtime().await?;
+                    let dir = crate::install::folder()?;
+                    crate::install::download(&dir, |percent| {
+                        handle.update(move |s, _| { s.installing = Some(percent); });
+                    }).await?;
+                    Ok::<_, anyhow::Error>((Some(dir), None))
+                }.await
+            };
             handle.update(move |s, _| {
                 s.installing = None;
                 match result {
-                    Ok(dir) => {
+                    Ok((Some(dir), _)) => {
                         crate::install::configure(&mut s.cfg_snapshot.voice, &dir);
+                        s.moonshine_installed = true;
                         s.commit_config(true);
                         if let Some(d) = &s.deps {
                             d.voice.reload(s.cfg_snapshot.voice.clone());
                             s.voice_ui.last_error = None;
-                            s.voice_ui.backend_label = "Loading voice".into();
+                            s.voice_ui.backend_label = "Loading Moonshine Medium…".into();
                         }
+                        s.toast = Some("Moonshine Medium Streaming installed and active".into());
                     }
+                    Ok((None, Some(model_path))) => {
+                        s.cfg_snapshot.voice.enabled = true;
+                        s.cfg_snapshot.voice.stt_model_path = model_path.to_string_lossy().into_owned();
+                        s.moonshine_installed = true;
+                        s.commit_config(true);
+                        if let Some(d) = &s.deps {
+                            d.voice.reload(s.cfg_snapshot.voice.clone());
+                            s.voice_ui.last_error = None;
+                            s.voice_ui.backend_label = "Loading Moonshine Medium…".into();
+                        }
+                        s.toast = Some("Moonshine Medium Streaming installed and active".into());
+                    }
+                    Ok((None, None)) => {}
                     Err(e) => s.setup_error = Some(format!("{e:#}")),
                 }
             });
+        });
+    }
+
+    fn test_current_byok(&mut self) {
+        let (Some(deps), Some(handle)) = (self.deps.clone(), self.app_handle.clone()) else { return };
+        if self.byok_testing { return; }
+        self.commit_config(true);
+        let kind = self.cfg_snapshot.provider.clone();
+        let byok = self.cfg_snapshot.byok.clone();
+        let model = self.cfg_snapshot.model.clone();
+        self.byok_testing = true;
+        self.byok_test_status = None;
+        deps.runtime.spawn(async move {
+            let res = test_byok_connection(&kind, &byok, &model).await;
+            handle.update(move |s, _| {
+                s.byok_testing = false;
+                match res {
+                    Ok(msg) => {
+                        s.byok_test_status = Some((true, msg.clone()));
+                        s.toast = Some(msg);
+                    }
+                    Err(e) => {
+                        let emsg = format!("{e:#}");
+                        s.byok_test_status = Some((false, emsg.clone()));
+                        s.toast = Some(emsg);
+                    }
+                }
+            });
+        });
+    }
+
+    fn start_recording_hotkey(&mut self) {
+        self.recording_hotkey = !self.recording_hotkey;
+        self.hotkey_error = None;
+        if self.recording_hotkey {
+            self.toast = Some("Press your new shortcut combination (Esc to cancel)".into());
+        }
+    }
+
+    fn apply_recorded_hotkey(&mut self, chord: String) {
+        self.recording_hotkey = false;
+        self.hotkey_error = None;
+        if self.deps.is_some() {
+            if let Err(e) = crate::notch::rebind(&self.cfg_snapshot.hotkeys.toggle_notch, &chord) {
+                let msg = e.to_string();
+                self.hotkey_error = Some(msg.clone());
+                self.toast = Some(msg);
+                return;
+            }
+        }
+        self.cfg_snapshot.hotkeys.toggle_notch = chord.clone();
+        self.hotkey_edit = TextEdit::new(&chord);
+        self.commit_config(true);
+        self.toast = Some(format!("Shortcut updated · {}", chord));
+    }
+
+    fn prewarm_selected_provider(&self) {
+        let Some(ref deps) = self.deps else { return };
+        let providers = deps.harness.providers.clone();
+        let kind = self.cfg_snapshot.provider.clone();
+        let model = self.cfg_snapshot.model.clone();
+        let effort = self.cfg_snapshot.reasoning_effort;
+        deps.runtime.spawn(async move {
+            let _ = providers
+                .warm_up_session(kind, &model, effort, buadive_agent::SYSTEM_PROMPT)
+                .await;
         });
     }
 
@@ -584,26 +718,21 @@ impl CompanionState {
 
     fn commit_config(&mut self, save_to_disk: bool) {
         self.cfg_snapshot.model = self.model_edit.text.trim().to_string();
-        if save_to_disk {
-            let requested = self.hotkey_edit.text.trim();
-            if self.deps.is_some() && (requested != self.cfg_snapshot.hotkeys.toggle_notch || !crate::notch::registered()) {
-                if let Err(e) = crate::notch::rebind(&self.cfg_snapshot.hotkeys.toggle_notch, requested) {
-                    self.toast = Some(e.to_string());
-                    if requested != self.cfg_snapshot.hotkeys.toggle_notch { return; }
-                }
-                self.cfg_snapshot.hotkeys.toggle_notch = requested.to_string();
-            }
-        }
+        self.cfg_snapshot.normalize_model_variant();
+        self.model_edit = TextEdit::new(&self.cfg_snapshot.model);
         self.cfg_snapshot.byok.openai_api_key = self.openai_key_edit.text.trim().to_string();
+        self.cfg_snapshot.byok.openai_base_url = self.openai_url_edit.text.trim().to_string();
         self.cfg_snapshot.byok.anthropic_api_key = self.anthropic_key_edit.text.trim().to_string();
+        self.cfg_snapshot.byok.anthropic_base_url = self.anthropic_url_edit.text.trim().to_string();
         self.cfg_snapshot.byok.gemini_api_key = self.gemini_key_edit.text.trim().to_string();
+        self.cfg_snapshot.byok.gemini_base_url = self.gemini_url_edit.text.trim().to_string();
 
         if let Some(ref deps) = self.deps {
             *deps.config.write() = self.cfg_snapshot.clone();
         }
         if save_to_disk {
             match self.cfg_snapshot.save() {
-                Ok(_) => self.toast = Some("Saved settings to AppData".into()),
+                Ok(_) => self.toast = Some("Saved settings".into()),
                 Err(e) => self.toast = Some(format!("Save error: {}", e)),
             }
         }
@@ -766,37 +895,226 @@ fn welcome(s: &CompanionState, page: usize, k: &Kit) -> El {
         .child(center).child(dots)
 }
 
+fn build_custom_titlebar(s: &CompanionState) -> El {
+    let win_btn = |key: &'static str, ic: &'static Icon, hover_bg: Color, label: &'static str| {
+        row()
+            .key(key)
+            .w(42.0)
+            .h(34.0)
+            .center()
+            .fill(Color::TRANSPARENT)
+            .hover(hover_bg)
+            .role("button")
+            .label(label)
+            .child(icon(ic, 12.5).color(text_muted()))
+    };
+
+    let status_pill = if s.recording_hotkey {
+        row()
+            .px(8.0)
+            .py(2.0)
+            .radius(5.0)
+            .fill(text_primary().alpha(0.14))
+            .border(1.0, text_primary().alpha(0.55))
+            .child(
+                text("Recording shortcut · Press keys (Esc to cancel)")
+                    .font(TextStyle::new(10.5, 500.0).lh(13.0))
+                    .color(text_primary()),
+            )
+    } else {
+        el()
+    };
+
+    row()
+        .key("custom-titlebar")
+        .w_full()
+        .h(34.0)
+        .fill(bg_void())
+        .border_sides([0.0, 0.0, 1.0, 0.0], border_subtle())
+        .items_center()
+        .child(
+            row()
+                .grow(1.0)
+                .h_full()
+                .px(12.0)
+                .gap(8.0)
+                .items_center()
+                .window_drag()
+                .child(logo(16.0))
+                .child(
+                    text("BUA Dive")
+                        .font(TextStyle::new(11.5, 550.0).lh(14.0))
+                        .color(text_muted()),
+                )
+                .child(el().w(8.0))
+                .child(status_pill)
+                .child(el().grow(1.0)),
+        )
+        .child(
+            win_btn("win-min", &ICON_WIN_MIN, bg_hover(), "Minimize")
+                .on_press(|_: &mut CompanionState, tx: &mut Tx| tx.minimize()),
+        )
+        .child(
+            win_btn("win-max", &ICON_WIN_MAX, bg_hover(), "Maximize")
+                .on_press(|_: &mut CompanionState, tx: &mut Tx| tx.toggle_maximized()),
+        )
+        .child(
+            win_btn("win-close", &ICON_WIN_CLOSE, Color::srgb(0xB91C1C), "Close")
+                .on_press(|_: &mut CompanionState, tx: &mut Tx| tx.close_window()),
+        )
+}
+
+fn moonshine_prompt_banner(s: &CompanionState, k: &Kit) -> Option<El> {
+    if s.moonshine_installed && s.installing.is_none() {
+        return None;
+    }
+    let content = if let Some(p) = s.installing {
+        row()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .gap(12.0)
+            .child(
+                text(format!("Installing Moonshine Medium STT · {p}%"))
+                    .font(TextStyle::new(12.0, 500.0).lh(15.0))
+                    .color(text_primary()),
+            )
+            .child(
+                row()
+                    .w(160.0)
+                    .h(5.0)
+                    .radius(2.5)
+                    .fill(bg_hover())
+                    .child(el().w(1.6 * p as f32).h(5.0).radius(2.5).fill(text_primary())),
+            )
+    } else {
+        row()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .gap(12.0)
+            .child(
+                col()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .gap(2.0)
+                    .child(
+                        text("Moonshine Medium voice model not installed")
+                            .font(TextStyle::new(12.5, 600.0).lh(16.0))
+                            .color(text_primary()),
+                    )
+                    .child(
+                        text(
+                            s.setup_error
+                                .clone()
+                                .unwrap_or_else(|| "Higher accuracy & 2× lighter local streaming STT (282 MB).".into()),
+                        )
+                        .font(TextStyle::new(11.5, 400.0).lh(15.0))
+                        .color(text_muted())
+                        .truncate(),
+                    ),
+            )
+            .child(
+                Button::new("Install Moonshine Medium")
+                    .variant(ButtonVariant::Contrast)
+                    .control_size(ControlSize::Small)
+                    .on_press(|s: &mut CompanionState| s.install_voice())
+                    .build(k)
+                    .key("banner-install-moonshine"),
+            )
+    };
+
+    Some(
+        row()
+            .w_full()
+            .px(24.0)
+            .pt(12.0)
+            .child(
+                row()
+                    .w_full()
+                    .px(14.0)
+                    .py(10.0)
+                    .radius(10.0)
+                    .fill(bg_surface())
+                    .border(1.0, border_strong())
+                    .child(content),
+            ),
+    )
+}
+
 pub fn view(s: &CompanionState, _cx: &mut Cx<CompanionState>) -> El {
     let k = zinc_kit();
 
-    if let Some(page) = s.setup_page { return welcome(s, page, &k); }
-    let body = row()
+    let inner = if let Some(page) = s.setup_page {
+        welcome(s, page, &k)
+    } else {
+        let mut main_col = col().grow(1.0).shrink().min_w(0.0).h_full().fill(bg_void());
+        if let Some(banner) = moonshine_prompt_banner(s, &k) {
+            main_col = main_col.child(banner);
+        }
+        main_col = main_col.child(match s.tab {
+            ActiveTab::Timeline => col()
+                .w_full()
+                .grow(1.0)
+                .shrink()
+                .min_h(0.0)
+                .child(build_timeline_pane(s, &k))
+                .child(build_top_composer(s, &k)),
+            ActiveTab::Models => build_models_pane(s, &k),
+            ActiveTab::Tests => build_timeline_pane(s, &k),
+        });
+        row()
+            .w_full()
+            .grow(1.0)
+            .shrink()
+            .min_h(0.0)
+            .fill(bg_void())
+            .child(build_sidebar(s, &k))
+            .child(main_col)
+    };
+
+    col()
         .w_full()
         .h_full()
         .fill(bg_void())
-        .child(build_sidebar(s, &k))
+        .child(build_custom_titlebar(s))
+        .child(inner.grow(1.0).shrink().min_h(0.0))
+}
+
+fn build_sidebar(s: &CompanionState, k: &Kit) -> El {
+    // Brand header: BUA PNG logo + BUA Dive, then Model · Effort on row 1 and Provider on row 2
+    let brand = row()
+        .w_full()
+        .px(16.0)
+        .py(18.0)
+        .gap(11.0)
+        .items_center()
+        .child(logo(36.0))
         .child(
             col()
                 .grow(1.0)
                 .shrink()
                 .min_w(0.0)
-                .h_full()
-                .child(match s.tab {
-                    ActiveTab::Timeline => col().w_full().h_full().child(build_timeline_pane(s, &k)).child(build_top_composer(s, &k)),
-                    ActiveTab::Models => build_models_pane(s, &k),
-                    ActiveTab::Tests => build_tests_pane(s, &k),
-                }),
+                .gap(2.0)
+                .child(
+                    text("BUA Dive")
+                        .font(TextStyle::new(15.5, 640.0).lh(19.0))
+                        .color(text_primary()),
+                )
+                .child(
+                    text(s.cfg_snapshot.model_effort_label())
+                        .font(TextStyle::new(11.5, 500.0).lh(14.0))
+                        .color(text_muted())
+                        .truncate(),
+                )
+                .child(
+                    text(s.cfg_snapshot.provider.short_name())
+                        .font(TextStyle::new(10.5, 450.0).lh(13.0))
+                        .color(text_dim())
+                        .truncate(),
+                ),
         );
-
-    body
-}
-
-fn build_sidebar(s: &CompanionState, k: &Kit) -> El {
-    let brand = row().w_full().px(18.).py(24.).gap(10.).items_center()
-        .child(logo(36.))
-        .child(col().gap(3.)
-            .child(text("BUA Dive").font(TextStyle::new(16., 620.)).color(text_primary()))
-            .child(text(s.cfg_snapshot.model_pill_label()).font(TextStyle::new(11., 450.)).color(text_dim()).truncate()));
 
     let nav_item = |label: &'static str, ic: &'static Icon, tab: ActiveTab, key: &'static str| {
         let active = s.tab == tab;
@@ -820,13 +1138,13 @@ fn build_sidebar(s: &CompanionState, k: &Kit) -> El {
             )
     };
 
+    // Clean focused navigation (Tests tab hidden)
     let nav = col()
         .w_full()
         .px(10.0)
         .gap(3.0)
         .child(nav_item("Timeline", &ICON_TIMELINE, ActiveTab::Timeline, "nav-timeline"))
-        .child(nav_item("Settings", &ICON_MODELS, ActiveTab::Models, "nav-models"))
-        .child(nav_item("Tests", &ICON_TESTS, ActiveTab::Tests, "nav-tests"));
+        .child(nav_item("Settings", &ICON_MODELS, ActiveTab::Models, "nav-models"));
 
     // Recent Runs list
     let mut runs_list = col().w_full().gap(4.0);
@@ -899,13 +1217,85 @@ fn build_sidebar(s: &CompanionState, k: &Kit) -> El {
         }
     }
 
+    // Bottom nav bar: clickable shortcut recorder right from the sidebar footer!
+    let shortcut_pill = row()
+        .key("footer-hotkey-recorder")
+        .w_full()
+        .px(10.0)
+        .py(8.0)
+        .gap(8.0)
+        .items_center()
+        .radius(8.0)
+        .fill(if s.recording_hotkey {
+            text_primary().alpha(0.14)
+        } else {
+            bg_elevated()
+        })
+        .border(
+            1.0,
+            if s.recording_hotkey {
+                text_primary().alpha(0.75)
+            } else {
+                border_subtle()
+            },
+        )
+        .hover(bg_hover())
+        .on_press(|s: &mut CompanionState| s.start_recording_hotkey())
+        .child(icon(&ICON_MIC, 14.0).color(if s.recording_hotkey {
+            text_primary()
+        } else {
+            text_muted()
+        }))
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(1.0)
+                .child(
+                    text(if s.recording_hotkey {
+                        "Press keys…".to_string()
+                    } else {
+                        s.cfg_snapshot.hotkeys.toggle_notch.clone()
+                    })
+                    .font(TextStyle::new(11.5, 550.0).lh(14.0))
+                    .color(if s.recording_hotkey {
+                        text_primary()
+                    } else {
+                        text_muted()
+                    })
+                    .truncate(),
+                )
+                .child(
+                    text(if s.recording_hotkey {
+                        "Esc to cancel"
+                    } else {
+                        "Click to change shortcut"
+                    })
+                    .font(TextStyle::new(9.5, 450.0).lh(12.0))
+                    .color(text_dim()),
+                ),
+        );
+
     let footer = if crate::updates::ready() {
-        row().w_full().px(18.).py(16.).child(Button::new("Update ready")
-            .on_press(|s: &mut CompanionState| {s.tab = ActiveTab::Models; s.settings_page = 4;})
-            .build(k).key("show-updates"))
-    } else { row().w_full().px(18.).py(20.).gap(10.).items_center()
-        .child(icon(&ICON_MIC, 16.).color(text_muted()))
-        .child(text(s.cfg_snapshot.hotkeys.toggle_notch.clone()).font(TextStyle::new(12., 500.)).color(text_muted())) };
+        col()
+            .w_full()
+            .px(12.0)
+            .py(12.0)
+            .gap(8.0)
+            .child(
+                Button::new("Update ready")
+                    .on_press(|s: &mut CompanionState| {
+                        s.tab = ActiveTab::Models;
+                        s.settings_page = 4;
+                    })
+                    .build(k)
+                    .key("show-updates"),
+            )
+            .child(shortcut_pill)
+    } else {
+        row().w_full().px(12.0).py(12.0).child(shortcut_pill)
+    };
 
     let _ = k;
     col()
@@ -1050,10 +1440,16 @@ fn build_timeline_pane(s: &CompanionState, k: &Kit) -> El {
     let run_id = run.run_id.clone();
     let json_id = run_id.clone();
     let state = match run.success { Some(true) => "Completed", Some(false) => "Stopped", None => "Running" };
-    let header = row().w_full().px(28.).py(24.).gap(8.).items_center()
+    let is_latest = s.runs.last().is_some_and(|l| l.run_id == run.run_id);
+    let shown_model = if is_latest && run.model != s.cfg_snapshot.model {
+        format!("{} (next: {})", short_model(&run.model), s.cfg_snapshot.model_display_name())
+    } else {
+        short_model(&run.model)
+    };
+    let header = row().w_full().px(28.).py(20.).gap(8.).items_center()
         .child(col().grow(1.).shrink().min_w(0.).gap(6.)
-            .child(text(run.goal.clone()).font(TextStyle::new(21., 600.).lh(28.)).color(text_primary()).truncate())
-            .child(text(format!("{}   ·   {}   ·   {:.2} s", state, short_model(&run.model), run.total_ms.unwrap_or(0) as f64 / 1000.))
+            .child(text(run.goal.clone()).font(TextStyle::new(20., 600.).lh(26.)).color(text_primary()).truncate())
+            .child(text(format!("{}   ·   {}   ·   {:.2} s", state, shown_model, run.total_ms.unwrap_or(0) as f64 / 1000.))
                 .font(TextStyle::new(12., 450.)).color(text_dim())))
         .child(Button::new(if s.details {"Summary"} else {"Details"})
             .variant(ButtonVariant::Neutral).on_press(|s: &mut CompanionState| s.details = !s.details).build(k).key("details"))
@@ -1071,6 +1467,7 @@ fn build_timeline_pane(s: &CompanionState, k: &Kit) -> El {
         if !s.details {
             let (label, body) = match ev.kind {
                 TraceEventKind::RunStarted => ("You", ev.content.trim_start_matches("Goal: ")),
+                TraceEventKind::ContextHandoff => ("Handoff", ev.content.as_str()),
                 TraceEventKind::WordSteer => ("Update", ev.content.split(" | New:").next()
                     .unwrap_or_default().trim_start_matches("Full: ").trim_matches('"')),
                 TraceEventKind::ToolResult => ("Action", ev.content.as_str()),
@@ -1091,6 +1488,7 @@ fn build_timeline_pane(s: &CompanionState, k: &Kit) -> El {
             continue;
         }
         let (accent, tag) = match ev.kind {
+            TraceEventKind::ContextHandoff => (text_primary(), "HANDOFF"),
             TraceEventKind::WordSteer | TraceEventKind::UserUtterance => (text_primary(), "3-WORD STEER"),
             TraceEventKind::DomChangeSteer => (text_primary(), "DOM EVENT"),
             TraceEventKind::DomSnapshot => (text_muted(), "UIA DOM"),
@@ -1202,9 +1600,25 @@ fn build_timeline_pane(s: &CompanionState, k: &Kit) -> El {
 fn provider_button(s: &CompanionState, p: &ProviderStatus, k: &Kit, prefix: &str) -> El {
     let kind = p.kind.clone();
     if kind.is_byok() {
-        return Button::new("API key")
-            .variant(ButtonVariant::GhostMuted)
-            .on_press(|s: &mut CompanionState| s.settings_page = 2)
+        let pk = kind.clone();
+        return Button::new("Configure API")
+            .variant(ButtonVariant::Neutral)
+            .on_press(move |s: &mut CompanionState| {
+                s.cfg_snapshot.provider = pk.clone();
+                if let Some(first) = s
+                    .providers
+                    .iter()
+                    .find(|st| st.kind == pk)
+                    .and_then(|st| st.models.first().cloned())
+                    .or_else(|| fallback_models(&pk).into_iter().next())
+                {
+                    s.cfg_snapshot.model = first.id.clone();
+                    s.model_edit = TextEdit::new(&first.id);
+                }
+                s.byok_test_status = None;
+                s.settings_page = 0;
+                s.commit_config(true);
+            })
             .build(k)
             .key(format!("{prefix}-{}", p.id));
     }
@@ -1236,25 +1650,34 @@ fn provider_button(s: &CompanionState, p: &ProviderStatus, k: &Kit, prefix: &str
 
 fn voice_setup(s: &CompanionState, k: &Kit) -> El {
     let mut panel = col().w_full().gap(12.).items_center();
-    if s.voice_ui.ready {
-        return panel.child(field_label(&format!("{} is ready on this computer.", s.voice_ui.backend_label)));
-    }
     if let Some(p) = s.installing {
-        return panel.child(field_label(&format!("Installing voice  ·  {p}%")))
+        return panel.child(field_label(&format!("Installing Moonshine Medium  ·  {p}%")))
             .child(row().w(280.).h(5.).radius(2.5).fill(bg_hover())
                 .child(el().w(2.8 * p as f32).h(5.).radius(2.5).fill(text_primary())));
     }
+    if s.voice_ui.ready && s.moonshine_installed {
+        return panel.child(field_label(&format!("{} is ready on this computer.", s.voice_ui.backend_label)));
+    }
     if s.voice_ui.last_error.is_none() && (s.voice_ui.backend_label.starts_with("Initializing")
-        || s.voice_ui.backend_label == "Loading voice") {
+        || s.voice_ui.backend_label.starts_with("Loading")) {
         return panel.child(field_label("Checking speech files…"));
     }
     if let Some(error) = &s.setup_error {
         panel = panel.child(text(error.clone()).w(440.).wrap().color(text_muted()));
     }
-    panel.child(Button::new(if s.setup_error.is_some() { "Retry download" } else { "Install voice  ·  333 MB" })
+    let runtime_ready = std::path::Path::new(&s.cfg_snapshot.voice.transcribe_dll_path).is_file()
+        && std::path::Path::new(&s.cfg_snapshot.voice.vad_model_path).is_file();
+    let label = if s.setup_error.is_some() {
+        "Retry Moonshine download"
+    } else if runtime_ready {
+        "Install Moonshine Medium  ·  282 MB"
+    } else {
+        "Install Moonshine Medium  ·  333 MB"
+    };
+    panel.child(Button::new(label)
         .variant(ButtonVariant::Contrast).control_size(ControlSize::Large)
         .on_press(|s: &mut CompanionState| s.install_voice()).build(k).key("install-voice"))
-        .child(field_label("Moonshine Medium Streaming, Silero VAD and Windows speech libraries"))
+        .child(field_label("Moonshine Medium Streaming (Q8_0), Silero VAD and Windows speech libraries"))
 }
 
 fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
@@ -1361,13 +1784,33 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                 .hover(bg_hover())
                 .on_press(move |s: &mut CompanionState| {
                     s.cfg_snapshot.provider = pk.clone();
-                    if let Some(found) = s.providers.iter().find(|st| st.kind == pk) {
-                        if let Some(first) = found.models.first() {
-                            s.cfg_snapshot.model = first.id.clone();
-                            s.model_edit = TextEdit::new(&first.id);
+                    let first_model = s
+                        .providers
+                        .iter()
+                        .find(|st| st.kind == pk)
+                        .and_then(|st| st.models.first().cloned())
+                        .or_else(|| fallback_models(&pk).into_iter().next());
+                    if let Some(first) = first_model {
+                        s.cfg_snapshot.model = first.id.clone();
+                        s.model_edit = TextEdit::new(&first.id);
+                        if !first.supported_efforts.is_empty()
+                            && !first
+                                .supported_efforts
+                                .iter()
+                                .any(|e| e.eq_ignore_ascii_case(s.cfg_snapshot.reasoning_effort.as_str()))
+                        {
+                            if let Some(eff) = first
+                                .supported_efforts
+                                .first()
+                                .and_then(|e| ReasoningEffort::from_str_loose(e))
+                            {
+                                s.cfg_snapshot.reasoning_effort = eff;
+                            }
                         }
                     }
-                    s.commit_config(false);
+                    s.byok_test_status = None;
+                    s.commit_config(true);
+                    s.prewarm_selected_provider();
                 })
                 .child(
                     text(p.short_name())
@@ -1415,7 +1858,8 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                                 s.cfg_snapshot.reasoning_effort = first;
                             }
                         }
-                        s.commit_config(false);
+                        s.commit_config(true);
+                        s.prewarm_selected_provider();
                     })
                     .child(
                         text(m.name.clone())
@@ -1448,7 +1892,10 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                                 TextInput::new(&s.model_edit)
                                     .width(None)
                                     .on_edit(|s: &mut CompanionState| &mut s.model_edit)
-                                    .on_blur(|s: &mut CompanionState, _| s.commit_config(false))
+                                    .on_blur(|s: &mut CompanionState, _| {
+                                        s.commit_config(true);
+                                        s.prewarm_selected_provider();
+                                    })
                                     .build(k)
                                     .label("Model ID"),
                             ),
@@ -1465,7 +1912,8 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                                     .on_pick(move |s: &mut CompanionState, idx: usize, _| {
                                         if let Some(&eff) = choices.get(idx) {
                                             s.cfg_snapshot.reasoning_effort = eff;
-                                            s.commit_config(false);
+                                            s.commit_config(true);
+                                            s.prewarm_selected_provider();
                                         }
                                     })
                                     .build(k),
@@ -1475,11 +1923,12 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                     }),
             )
             .child(model_chips)
-            .child(if let Some(p) = s.providers.iter().find(|p| p.kind == s.cfg_snapshot.provider) {
+            .child(if s.cfg_snapshot.provider.is_byok() {
+                build_byok_config_section(s, k)
+            } else if let Some(p) = s.providers.iter().find(|p| p.kind == s.cfg_snapshot.provider) {
                 row().gap(12.).items_center().child(provider_button(s,p,k,"selected"))
                     .child(field_label(s.connection_note.as_deref().unwrap_or(
-                        if p.kind.is_byok() { "Set your key in Controls." }
-                        else if p.signed_in == Some(true) { "Signed in and ready on this PC." }
+                        if p.signed_in == Some(true) { "Signed in and ready on this PC." }
                         else if p.installed { "CLI installed — click Sign in to connect your account." }
                         else if crate::dependencies::package(&p.kind).is_some() { "Windows Package Manager will install the CLI and dependencies." }
                         else { "Follow the setup guide, then refresh models." })))
@@ -1667,9 +2116,9 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
             )),
     );
 
-    // Runtime Toggles + Hotkey + BYOK card
+    // Clean Controls card (NO BYOK keys here — BYOK lives in OpenAI / Anthropic / Gemini under Model!)
     let toggles_card = section_card(
-        "Controls and API keys",
+        "Controls",
         col()
             .w_full()
             .gap(10.0)
@@ -1682,7 +2131,7 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                 "sw-cursor",
                 |s: &mut CompanionState| {
                     s.cfg_snapshot.animate_cursor = !s.cfg_snapshot.animate_cursor;
-                    s.commit_config(false);
+                    s.commit_config(true);
                 },
                 k,
             ))
@@ -1693,7 +2142,7 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                 "sw-dom",
                 |s: &mut CompanionState| {
                     s.cfg_snapshot.dom_event_steering = !s.cfg_snapshot.dom_event_steering;
-                    s.commit_config(false);
+                    s.commit_config(true);
                 },
                 k,
             ))
@@ -1704,90 +2153,69 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                 "sw-override",
                 |s: &mut CompanionState| {
                     s.cfg_snapshot.human_override_enabled = !s.cfg_snapshot.human_override_enabled;
-                    s.commit_config(false);
+                    s.commit_config(true);
                 },
                 k,
             ))
             .child(
                 row()
                     .w_full()
+                    .pt(8.0)
+                    .items_center()
+                    .justify_between()
                     .gap(12.0)
-                    .pt(6.0)
                     .child(
                         col()
                             .grow(1.0)
                             .shrink()
                             .min_w(0.0)
-                            .gap(4.0)
-                            .child(field_label("Microphone shortcut"))
+                            .gap(2.0)
                             .child(
-                                TextInput::new(&s.hotkey_edit)
-                                    .width(None)
-                                    .on_edit(|s: &mut CompanionState| &mut s.hotkey_edit)
-                                    .build(k)
-                                    .label("Dynamic Notch Hotkey"),
+                                text("Microphone shortcut")
+                                    .font(TextStyle::new(13.0, 500.0).lh(16.0))
+                                    .color(text_primary()),
                             )
-                            .child(field_label(if s.deps.is_some() && !crate::notch::registered() {
-                                "Unavailable · choose another shortcut"
-                            } else { "Try Ctrl+Shift+K, then Save" })),
-                    )
-                    .child(
-                        col()
-                            .grow(1.0)
-                            .shrink()
-                            .min_w(0.0)
-                            .gap(4.0)
-                            .child(field_label("OpenAI BYOK Key (Optional)"))
                             .child(
-                                TextInput::new(&s.openai_key_edit)
-                                    .secure()
-                                    .width(None)
-                                    .placeholder("sk-...")
-                                    .on_edit(|s: &mut CompanionState| &mut s.openai_key_edit)
-                                    .on_blur(|s: &mut CompanionState, _| s.commit_config(false))
-                                    .build(k)
-                                    .label("OpenAI BYOK Key"),
-                            ),
-                    ),
-            )
-            .child(
-                row()
-                    .w_full()
-                    .gap(12.0)
-                    .child(
-                        col()
-                            .grow(1.0)
-                            .shrink()
-                            .min_w(0.0)
-                            .gap(4.0)
-                            .child(field_label("Anthropic BYOK Key (Optional)"))
-                            .child(
-                                TextInput::new(&s.anthropic_key_edit)
-                                    .secure()
-                                    .width(None)
-                                    .placeholder("sk-ant-...")
-                                    .on_edit(|s: &mut CompanionState| &mut s.anthropic_key_edit)
-                                    .on_blur(|s: &mut CompanionState, _| s.commit_config(false))
-                                    .build(k)
-                                    .label("Anthropic BYOK Key"),
+                                text(
+                                    s.hotkey_error
+                                        .clone()
+                                        .unwrap_or_else(|| {
+                                            if s.recording_hotkey {
+                                                "Press Ctrl/Alt/Shift + key now (Esc to cancel)".into()
+                                            } else if s.deps.is_some() && !crate::notch::registered() {
+                                                "Current shortcut unavailable — record a new one".into()
+                                            } else {
+                                                "Click Record or click the bottom-left shortcut badge anytime".into()
+                                            }
+                                        }),
+                                )
+                                .font(TextStyle::new(11.5, 400.0).lh(15.0))
+                                .color(text_dim()),
                             ),
                     )
                     .child(
-                        col()
-                            .grow(1.0)
-                            .shrink()
-                            .min_w(0.0)
-                            .gap(4.0)
-                            .child(field_label("Gemini BYOK Key (Optional)"))
+                        row()
+                            .gap(8.0)
+                            .items_center()
+                            .child(pill_badge(
+                                if s.recording_hotkey {
+                                    "Listening for keys…"
+                                } else {
+                                    &s.cfg_snapshot.hotkeys.toggle_notch
+                                },
+                                text_primary(),
+                            ))
                             .child(
-                                TextInput::new(&s.gemini_key_edit)
-                                    .secure()
-                                    .width(None)
-                                    .placeholder("AIza...")
-                                    .on_edit(|s: &mut CompanionState| &mut s.gemini_key_edit)
-                                    .on_blur(|s: &mut CompanionState, _| s.commit_config(false))
+                                Button::new(if s.recording_hotkey { "Cancel" } else { "Record shortcut" })
+                                    .variant(if s.recording_hotkey {
+                                        ButtonVariant::Contrast
+                                    } else {
+                                        ButtonVariant::Neutral
+                                    })
+                                    .control_size(ControlSize::Regular)
+                                    .on_press(|s: &mut CompanionState| s.start_recording_hotkey())
                                     .build(k)
-                                    .label("Gemini BYOK Key"),
+                                    .key("btn-record-hotkey"),
                             ),
                     ),
             ),
@@ -1829,6 +2257,7 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
         .child(field_label(s.toast.as_deref().unwrap_or("")))
 }
 
+#[allow(dead_code)]
 fn build_tests_pane(s: &CompanionState, k: &Kit) -> El {
     let busy = s.test_running;
     let header = row()
@@ -2139,6 +2568,232 @@ fn short_model(m: &str) -> String {
     m.replace("gemini-4-", "").replace("gemini-", "")
 }
 
+/// Inline BYOK API Key + Base URL override + live "Test API" card rendered right inside
+/// the OpenAI / Anthropic / Gemini provider area in Settings → Model.
+fn build_byok_config_section(s: &CompanionState, k: &Kit) -> El {
+    let (key_label, key_placeholder, url_placeholder, key_edit, url_edit, kind) =
+        match s.cfg_snapshot.provider {
+            ProviderKind::OpenAiByok => (
+                "OpenAI API Key",
+                "sk-...",
+                "https://api.openai.com/v1 (optional proxy/compatible endpoint)",
+                &s.openai_key_edit,
+                &s.openai_url_edit,
+                ProviderKind::OpenAiByok,
+            ),
+            ProviderKind::AnthropicByok => (
+                "Anthropic API Key",
+                "sk-ant-...",
+                "https://api.anthropic.com (optional proxy/gateway URL)",
+                &s.anthropic_key_edit,
+                &s.anthropic_url_edit,
+                ProviderKind::AnthropicByok,
+            ),
+            _ => (
+                "Gemini API Key",
+                "AIza...",
+                "https://generativelanguage.googleapis.com (optional URL override)",
+                &s.gemini_key_edit,
+                &s.gemini_url_edit,
+                ProviderKind::GeminiByok,
+            ),
+        };
+
+    let key_input = match kind {
+        ProviderKind::OpenAiByok => TextInput::new(key_edit)
+            .secure()
+            .width(None)
+            .placeholder(key_placeholder)
+            .on_edit(|s: &mut CompanionState| &mut s.openai_key_edit)
+            .on_blur(|s: &mut CompanionState, _| s.commit_config(true))
+            .build(k)
+            .label(key_label),
+        ProviderKind::AnthropicByok => TextInput::new(key_edit)
+            .secure()
+            .width(None)
+            .placeholder(key_placeholder)
+            .on_edit(|s: &mut CompanionState| &mut s.anthropic_key_edit)
+            .on_blur(|s: &mut CompanionState, _| s.commit_config(true))
+            .build(k)
+            .label(key_label),
+        _ => TextInput::new(key_edit)
+            .secure()
+            .width(None)
+            .placeholder(key_placeholder)
+            .on_edit(|s: &mut CompanionState| &mut s.gemini_key_edit)
+            .on_blur(|s: &mut CompanionState, _| s.commit_config(true))
+            .build(k)
+            .label(key_label),
+    };
+
+    let url_input = match kind {
+        ProviderKind::OpenAiByok => TextInput::new(url_edit)
+            .width(None)
+            .placeholder(url_placeholder)
+            .on_edit(|s: &mut CompanionState| &mut s.openai_url_edit)
+            .on_blur(|s: &mut CompanionState, _| s.commit_config(true))
+            .build(k)
+            .label("Base URL override"),
+        ProviderKind::AnthropicByok => TextInput::new(url_edit)
+            .width(None)
+            .placeholder(url_placeholder)
+            .on_edit(|s: &mut CompanionState| &mut s.anthropic_url_edit)
+            .on_blur(|s: &mut CompanionState, _| s.commit_config(true))
+            .build(k)
+            .label("Base URL override"),
+        _ => TextInput::new(url_edit)
+            .width(None)
+            .placeholder(url_placeholder)
+            .on_edit(|s: &mut CompanionState| &mut s.gemini_url_edit)
+            .on_blur(|s: &mut CompanionState, _| s.commit_config(true))
+            .build(k)
+            .label("Base URL override"),
+    };
+
+    let status_el = if let Some((ok, ref msg)) = s.byok_test_status {
+        text(msg.clone())
+            .font(TextStyle::new(11.5, 500.0).lh(15.0))
+            .color(if ok { Color::srgb(0x4ADE80) } else { Color::srgb(0xF87171) })
+            .truncate()
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+    } else {
+        field_label("Keys and URL overrides save automatically on blur or Save.")
+    };
+
+    col()
+        .w_full()
+        .mt(4.0)
+        .px(12.0)
+        .py(12.0)
+        .gap(10.0)
+        .radius(8.0)
+        .fill(bg_code())
+        .border(1.0, border_subtle())
+        .child(
+            row()
+                .w_full()
+                .gap(12.0)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .gap(4.0)
+                        .child(field_label(key_label))
+                        .child(key_input),
+                )
+                .child(
+                    col()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .gap(4.0)
+                        .child(field_label("Base URL Override (Optional)"))
+                        .child(url_input),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(10.0)
+                .items_center()
+                .child(
+                    Button::new(if s.byok_testing { "Testing…" } else { "Test API" })
+                        .disabled(s.byok_testing)
+                        .variant(ButtonVariant::Contrast)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut CompanionState| s.test_current_byok())
+                        .build(k)
+                        .key("btn-test-byok"),
+                )
+                .child(status_el),
+        )
+}
+
+/// Captures a live key chord when interactive shortcut recording is active.
+fn handle_key_capture(s: &mut CompanionState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
+    if !s.recording_hotkey {
+        return false;
+    }
+    if ev.key == Key::Escape {
+        s.recording_hotkey = false;
+        s.hotkey_error = None;
+        s.toast = Some("Shortcut recording cancelled".into());
+        return true;
+    }
+    if matches!(ev.key, Key::Modifier { .. }) {
+        return true;
+    }
+
+    let key_part = match &ev.key {
+        Key::Text(t) if t == " " => Some("Space".to_string()),
+        Key::Text(t) if t.len() == 1 && t.as_bytes()[0].is_ascii_alphanumeric() => {
+            Some(t.to_ascii_uppercase())
+        }
+        Key::Command(' ') => Some("Space".to_string()),
+        Key::Command(c) if c.is_ascii_alphanumeric() => Some(c.to_ascii_uppercase().to_string()),
+        Key::Function(n) if (1..=24).contains(n) && *n != 12 => Some(format!("F{}", n)),
+        _ => None,
+    };
+
+    let Some(key_name) = key_part else {
+        s.hotkey_error = Some("Use Ctrl, Alt, or Shift + Space, letter, digit, or F1–F11".into());
+        return true;
+    };
+
+    let mut parts = Vec::new();
+    if ev.mods.ctrl || ev.mods.cmd {
+        parts.push("Ctrl".to_string());
+    }
+    if ev.mods.alt {
+        parts.push("Alt".to_string());
+    }
+    if ev.mods.shift {
+        parts.push("Shift".to_string());
+    }
+    if parts.is_empty() {
+        s.hotkey_error = Some("Hold at least one modifier (Ctrl, Alt, or Shift) with the key".into());
+        return true;
+    }
+    parts.push(key_name);
+    let chord = parts.join("+");
+    s.apply_recorded_hotkey(chord);
+    true
+}
+
+/// Applies the executable's embedded BUA PNG icon (`buadive.ico` resource #1) to our Win32 window
+/// so the Windows taskbar and Alt-Tab switcher show the crisp BUA Dive logo instead of a generic exe icon.
+#[cfg(windows)]
+fn apply_window_icon_from_exe() {
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, LoadImageW, SendMessageW, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTCOLOR,
+        WM_SETICON,
+    };
+    unsafe {
+        let hwnd = FindWindowW(PCWSTR::null(), w!("BUA Dive")).unwrap_or_default();
+        if hwnd.0.is_null() {
+            return;
+        }
+        let Ok(hmod) = GetModuleHandleW(None) else { return };
+        let res_id = PCWSTR(1usize as *const u16);
+        if let Ok(sm) = LoadImageW(hmod, res_id, IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR) {
+            if !sm.is_invalid() {
+                let _ = SendMessageW(hwnd, WM_SETICON, WPARAM(ICON_SMALL as usize), LPARAM(sm.0 as isize));
+            }
+        }
+        if let Ok(lg) = LoadImageW(hmod, res_id, IMAGE_ICON, 64, 64, LR_DEFAULTCOLOR) {
+            if !lg.is_invalid() {
+                let _ = SendMessageW(hwnd, WM_SETICON, WPARAM(ICON_BIG as usize), LPARAM(lg.0 as isize));
+            }
+        }
+    }
+}
+
 /// Launches the pure-Rust GPU-rendered Rune Companion App window.
 pub fn run_rune_companion(deps: Arc<AppDeps>) {
     let spec = AppSpec::<CompanionState> {
@@ -2152,7 +2807,10 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
         )
     };
 
-    let app = App::new(spec).color_scheme(ColorScheme::Dark);
+    let app = App::new(spec)
+        .color_scheme(ColorScheme::Dark)
+        .titlebar(Titlebar::new(34.0).controls(false))
+        .on_key_capture(handle_key_capture);
     let handle = app.handle();
     let ready_handle = handle.clone();
     let init_handle = handle.clone();
@@ -2161,6 +2819,8 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
 
     app.init(move || CompanionState::from_deps(Arc::clone(&init_deps), Some(init_handle.clone())))
         .on_ready(move |_| {
+            #[cfg(windows)]
+            apply_window_icon_from_exe();
             if !welcome_marker().is_file() {
                 let intro = ready_handle.clone();
                 ready_deps.runtime.spawn(async move {
@@ -2264,6 +2924,13 @@ pub fn render_headless_snap(out_path: &str, tab: ActiveTab, screen: &str) -> any
         "providers" => { state.tab = ActiveTab::Models; state.settings_page = 3; }
         "updates" => { state.tab = ActiveTab::Models; state.settings_page = 4; }
         "controls" => { state.tab = ActiveTab::Models; state.settings_page = 2; }
+        "byok" => {
+            state.tab = ActiveTab::Models;
+            state.settings_page = 0;
+            state.cfg_snapshot.provider = ProviderKind::OpenAiByok;
+            state.cfg_snapshot.model = "gpt-5.4-mini".into();
+            state.model_edit = TextEdit::new("gpt-5.4-mini");
+        }
         "voice" => { state.tab = ActiveTab::Models; state.settings_page = 1; }
         _ => {}
     }
