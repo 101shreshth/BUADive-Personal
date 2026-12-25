@@ -232,7 +232,7 @@ fn run_gui(rt: tokio::runtime::Runtime) -> Result<()> {
     let runner = harness.clone();
     let settings = Arc::clone(&cfg);
     rt.spawn(async move {
-        let mut previous = None;
+        let mut previous: Option<((Option<u64>, ProviderKind, String, ReasoningEffort), std::time::Instant, buadive_agent::AgentRunOutcome)> = None;
         loop {
             let ev = match events.recv().await {
                 Ok(ev) if ev.is_user_intent() => ev,
@@ -242,11 +242,17 @@ fn run_gui(rt: tokio::runtime::Runtime) -> Result<()> {
             if runner.status().running { continue; }
             let config = settings.read().clone();
             let key = (ev.session, config.provider.clone(), config.model.clone(), config.reasoning_effort);
-            let resume = previous.as_ref().and_then(|(old, prior): &(_, buadive_agent::AgentRunOutcome)| {
-                (key.0.is_some() && old == &key && !runner.hub.is_cancelled()).then_some(prior)
+            let resume = previous.as_ref().and_then(|(old, finished_at, prior)| {
+                let same_model = old.1 == key.1 && old.2 == key.2 && old.3 == key.3;
+                let same_session = key.0.is_some() && old.0 == key.0;
+                let recent_followup = finished_at.elapsed() < Duration::from_secs(90);
+                (same_model && (same_session || recent_followup) && !runner.hub.is_cancelled())
+                    .then_some(prior)
             });
             match runner.run_with_events(ev, config, None, resume, &mut events).await {
-                Ok(outcome) if !runner.hub.is_cancelled() => previous = Some((key, outcome)),
+                Ok(outcome) if !runner.hub.is_cancelled() => {
+                    previous = Some((key, std::time::Instant::now(), outcome));
+                }
                 Ok(_) => previous = None,
                 Err(e) => runner.set_status_text(format!("Error: {e:#}")),
             }
