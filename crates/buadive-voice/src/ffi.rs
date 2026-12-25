@@ -608,10 +608,18 @@ impl TranscribeEngine {
                 return Ok(self.moonshine_window.committed.clone());
             }
 
-            // Incremental mid-clause partial decode every 800ms (or 1100ms once >4.5s) once >=500ms voiced
-            let cadence = if cur_len <= 72_000 { 12_800 } else { 17_600 };
+            // Incremental mid-clause partial decode: ultra-fast 420ms cadence during the first
+            // 3s of speech so 3-word mid-sentence actions trigger WHILE the user is still speaking,
+            // scaling to 700ms (3-5s) and 1000ms (>5s) to stay well faster than real-time on CPU.
+            let cadence = if cur_len <= 48_000 {
+                6_720 // 420ms @ 16kHz
+            } else if cur_len <= 80_000 {
+                11_200 // 700ms @ 16kHz
+            } else {
+                16_000 // 1000ms @ 16kHz
+            };
             let since_last = cur_len.saturating_sub(self.moonshine_window.last_decoded_len);
-            if voiced_len >= 8_000 && since_last >= cadence {
+            if voiced_len >= 5_120 && since_last >= cadence {
                 let pcm = self.moonshine_window.window_pcm.clone();
                 let decoded = self.run_oneshot(&pcm)?;
                 self.moonshine_window.active_text = decoded;
