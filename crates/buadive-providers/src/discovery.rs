@@ -142,6 +142,9 @@ pub fn resolve_executable(command: &str) -> Option<PathBuf> {
     let userprofile = std::env::var("USERPROFILE").unwrap_or_default();
 
     let extra_dirs = [
+        PathBuf::from(&local_app).join(r"Microsoft\WinGet\Links"),
+        PathBuf::from(&local_app).join(r"Microsoft\WindowsApps"),
+        PathBuf::from(std::env::var_os("ProgramFiles").unwrap_or_default()).join(r"WinGet\Links"),
         PathBuf::from(&local_app).join("agy").join("bin"),
         PathBuf::from(&appdata).join("npm"),
         PathBuf::from(&userprofile).join(".grok").join("bin"),
