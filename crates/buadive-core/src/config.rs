@@ -263,7 +263,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             provider: ProviderKind::Antigravity,
-            model: "gemini-helium-low".to_string(),
+            model: "gemini-helium".to_string(),
             reasoning_effort: ReasoningEffort::Low,
             max_steps: 24,
             animate_cursor: true,
@@ -289,11 +289,32 @@ impl AppConfig {
     pub fn load() -> Self {
         let path = Self::config_path();
         if let Ok(raw) = std::fs::read_to_string(&path) {
-            if let Ok(cfg) = serde_json::from_str::<Self>(&raw) {
+            if let Ok(mut cfg) = serde_json::from_str::<Self>(&raw) {
+                cfg.normalize_model_variant();
                 return cfg;
             }
         }
         Self::default()
+    }
+
+    /// Migrates legacy combined Antigravity IDs like `"gemini-helium-low"` into clean base model
+    /// `"gemini-helium"` + `reasoning_effort = Low` so effort is never duplicated in the UI.
+    pub fn normalize_model_variant(&mut self) {
+        if self.provider != ProviderKind::Antigravity {
+            return;
+        }
+        for (suf, eff) in [
+            ("-xhigh", ReasoningEffort::XHigh),
+            ("-high", ReasoningEffort::High),
+            ("-medium", ReasoningEffort::Medium),
+            ("-low", ReasoningEffort::Low),
+        ] {
+            if let Some(base) = self.model.strip_suffix(suf) {
+                self.model = base.to_string();
+                self.reasoning_effort = eff;
+                break;
+            }
+        }
     }
 
     pub fn save(&self) -> Result<()> {
@@ -309,12 +330,30 @@ impl AppConfig {
     }
 
     pub fn model_pill_label(&self) -> String {
-        let model_short = self
-            .model
-            .replace("gemini-4-", "")
-            .replace("gemini-", "")
-            .replace('-', " ");
-        format!("{} · {}", self.provider.short_name(), model_short)
+        let model_name = match self.model.as_str() {
+            "gemini-helium" => "Gemini Helium".to_string(),
+            "gemini-4-neon" => "Gemini Neon".to_string(),
+            "gemini-4-carbon" => "Gemini Carbon".to_string(),
+            "gemini-4-hydrogen" => "Gemini Hydrogen".to_string(),
+            "gemini-pro-orchestrator-neon" => "Orchestrator (Neon)".to_string(),
+            "gemini-pro-orchestrator" => "Orchestrator (Carbon)".to_string(),
+            "claude-opus-5-5" => "Claude Opus 5.5".to_string(),
+            "claude-sonnet-5-5" => "Claude Sonnet 5.5".to_string(),
+            other => other
+                .replace("gemini-4-", "")
+                .replace("gemini-", "")
+                .replace('-', " "),
+        };
+        if self.model.contains("orchestrator") {
+            format!("{} · {}", self.provider.short_name(), model_name)
+        } else {
+            format!(
+                "{} · {} · {}",
+                self.provider.short_name(),
+                model_name,
+                self.reasoning_effort.label()
+            )
+        }
     }
 }
 
@@ -324,12 +363,16 @@ mod tests {
 
     #[test]
     fn default_config_uses_helium_low_and_safe_hotkey() {
-        let cfg = AppConfig::default();
+        let mut cfg = AppConfig::default();
         assert_eq!(cfg.provider, ProviderKind::Antigravity);
-        assert_eq!(cfg.model, "gemini-helium-low");
+        assert_eq!(cfg.model, "gemini-helium");
         assert_eq!(cfg.reasoning_effort, ReasoningEffort::Low);
         assert_eq!(cfg.hotkeys.toggle_notch, "Alt+Shift+Space");
         assert_eq!(cfg.voice.steer_word_stride, 3);
+        cfg.model = "gemini-4-neon-high".into();
+        cfg.normalize_model_variant();
+        assert_eq!(cfg.model, "gemini-4-neon");
+        assert_eq!(cfg.reasoning_effort, ReasoningEffort::High);
     }
 
     #[test]

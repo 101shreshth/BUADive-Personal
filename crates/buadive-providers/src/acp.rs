@@ -437,31 +437,56 @@ impl WarmAcpClient {
         effort: ReasoningEffort,
         sess_info: &Value,
     ) {
+        let base_family = strip_effort_suffix(model);
+        let inferred_effort = infer_effort_from_model(model).unwrap_or(effort);
+
+        // Build candidate combined modelId when the caller passed a clean base model like "gemini-helium"
+        let has_explicit_suffix = infer_effort_from_model(model).is_some();
+        let combined_id = if !has_explicit_suffix
+            && matches!(self.kind, ProviderKind::Antigravity)
+            && !base_family.contains("orchestrator")
+        {
+            format!("{}-{}", base_family, inferred_effort.as_str())
+        } else {
+            model.to_string()
+        };
+
         let current_model_in_sess = sess_info
             .pointer("/models/currentModelId")
             .and_then(|v| v.as_str())
             .unwrap_or("");
 
-        if !model.is_empty() && model != "default" && current_model_in_sess != model {
-            // Try direct modelId (e.g. "gemini-helium-low") first
+        if !model.is_empty() && model != "default" && current_model_in_sess != combined_id {
+            // Try combined variant modelId first (e.g. "gemini-helium-low" / "gemini-4-neon-medium")
             let direct = self
                 .request(
                     "session/set_model",
-                    json!({ "sessionId": session_id, "modelId": model }),
+                    json!({ "sessionId": session_id, "modelId": combined_id }),
                     Duration::from_secs(8),
                 )
                 .await;
 
-            // If Antigravity 1.6 separates base family + thought_level config option, also align thought_level
+            // Fall back to base modelId or config option `model` (e.g. Orchestrator or newer ACP schemas)
             if direct.is_err() {
-                let base_family = strip_effort_suffix(model);
-                let _ = self
-                    .request(
-                        "session/set_config_option",
-                        json!({ "sessionId": session_id, "configId": "model", "value": base_family }),
+                let base_direct = if combined_id != base_family {
+                    self.request(
+                        "session/set_model",
+                        json!({ "sessionId": session_id, "modelId": base_family }),
                         Duration::from_secs(6),
                     )
-                    .await;
+                    .await
+                } else {
+                    Err(anyhow!("skip"))
+                };
+                if base_direct.is_err() {
+                    let _ = self
+                        .request(
+                            "session/set_config_option",
+                            json!({ "sessionId": session_id, "configId": "model", "value": base_family }),
+                            Duration::from_secs(6),
+                        )
+                        .await;
+                }
             }
         }
 
@@ -487,8 +512,9 @@ impl WarmAcpClient {
             })
             .unwrap_or_else(|| ("thought_level".to_string(), String::new()));
 
-        let inferred_effort = infer_effort_from_model(model).unwrap_or(effort);
-        if !current_effort_val.eq_ignore_ascii_case(inferred_effort.as_str()) {
+        if !base_family.contains("orchestrator")
+            && !current_effort_val.eq_ignore_ascii_case(inferred_effort.as_str())
+        {
             let _ = self
                 .request(
                     "session/set_config_option",
@@ -502,7 +528,7 @@ impl WarmAcpClient {
                 .await;
         }
 
-        *self.current_model.lock().await = model.to_string();
+        *self.current_model.lock().await = base_family.to_string();
         *self.current_effort.lock().await = inferred_effort;
     }
 
