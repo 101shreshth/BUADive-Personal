@@ -24,6 +24,18 @@ pub fn launch(goal: &str) -> Option<(&'static str, Value)> {
     }
 }
 
+/// Only an explicit conjunction may delimit an early launch. "Open YouTube
+/// Music", for example, must never dispatch a YouTube home page instead.
+pub fn early_launch(input: &buadive_core::SteerEvent) -> Option<(&'static str, Value)> {
+    if !input.is_final {
+        let cmd = command(&input.text);
+        if let Some(start) = cmd.strip_suffix(" and").or_else(|| cmd.strip_suffix(" then")) {
+            return launch(start.trim_end_matches(','));
+        }
+    }
+    launch(&input.text)
+}
+
 pub fn playback(goal: &str, snap: &UiSnapshot) -> Option<(&'static str, Value)> {
     let verb = match command(goal).as_str() {
         "pause" | "pause it" | "pause video" | "pause the video" | "pause this video" => "Pause",
@@ -41,6 +53,16 @@ pub fn playback(goal: &str, snap: &UiSnapshot) -> Option<(&'static str, Value)> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn launch_at_a_clear_clause_boundary() {
+        use buadive_core::SteerEvent;
+        let partial = |text| SteerEvent::voice_partial(text, text, 3);
+        assert_eq!(early_launch(&partial("Open YouTube and")), launch("Open YouTube"));
+        assert!(early_launch(&partial("Open YouTube Music")).is_none());
+        assert!(early_launch(&partial("Open my account")).is_none());
+        assert!(early_launch(&partial("Don't open YouTube")).is_none());
+    }
+
     #[test]
     fn launch_only_exact_goals() {
         assert!(launch("Uh again you open Youtube.").is_some());

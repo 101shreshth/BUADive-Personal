@@ -131,7 +131,7 @@ impl AgentHarness {
 
         // Capture initial foreground (or pinned sandbox) UIA DOM (high-signal, pruned!)
         let mut last_snap: Option<UiSnapshot> = match pinned_hwnd {
-            None if crate::local::launch(&input.text).is_some() => None,
+            None if crate::local::early_launch(&input).is_some() => None,
             Some(hwnd) => {
                 let _ = self.executor.focus_hwnd(hwnd);
                 tokio::time::sleep(std::time::Duration::from_millis(80)).await;
@@ -178,6 +178,9 @@ impl AgentHarness {
             steps_taken = round;
             self.live_status.write().step = step;
 
+            let pending_launch = if round == 1 && pinned_hwnd.is_none() {
+                crate::local::early_launch(&input).map(|action| (input.clone(), action))
+            } else { None };
             // Drain any queued 3-word user steers & coalesce DOM-change steers (keep latest 2!)
             let mut steer_notes = Vec::new();
             let mut dom_steers = Vec::new();
@@ -194,7 +197,9 @@ impl AgentHarness {
             }
 
             if last_action_report.is_empty() && pinned_hwnd.is_none() {
-                let direct = crate::local::launch(&input.text).or_else(|| {
+                let prefix = pending_launch.filter(|(first, _)| input.extends(first));
+                let has_more = prefix.is_some();
+                let direct = prefix.map(|(_, action)| action).or_else(|| crate::local::early_launch(&input)).or_else(|| {
                     crate::local::playback(&input.text, last_snap.as_ref()?)
                 });
                 if let Some((tool, args)) = direct {
@@ -210,7 +215,7 @@ impl AgentHarness {
                                 final_summary = "Cancelled by user.".into();
                                 break;
                             }
-                            let mut redirected = false;
+                            let mut redirected = has_more;
                             while let Ok(ev) = steer_rx.try_recv() {
                                 if ev.is_user_intent() {
                                     self.apply_steer_event(&run_id, step, &ev, &mut input, &mut steer_notes);
@@ -236,6 +241,9 @@ impl AgentHarness {
                 }
             }
 
+            if last_snap.is_none() && pinned_hwnd.is_none() {
+                last_snap = self.executor.uia.snapshot_foreground(90).await.ok();
+            }
             // Build compact prompt for this step
             let mut turn_prompt = String::with_capacity(2048);
             if round == 1 {
