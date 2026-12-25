@@ -564,3 +564,12 @@ fn parse_hotkey(spec: &str) -> (HOT_KEY_MODIFIERS, u32) {
     }
     (mods, vk)
 }
+
+pub fn preview(path: &str) -> Result<()> {
+    let regular = load_font(r"C:\Windows\Fonts\segoeui.ttf");
+    let bold = load_font(r"C:\Windows\Fonts\segoeuib.ttf");
+    let levels = [0.1,0.2,0.45,0.32,0.9,0.62,0.25,0.15,0.72,0.9,0.52,0.2,0.16,0.36,0.21,0.1];
+    paint_notch(1., 1.5, &levels, "Open YouTube and play his oldest video", regular.as_ref(), bold.as_ref())
+        .ok_or_else(|| anyhow!("Could not paint notch"))?.save_png(path)?;
+    Ok(())
+}
