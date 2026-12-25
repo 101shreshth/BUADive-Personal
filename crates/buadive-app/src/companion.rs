@@ -1682,31 +1682,40 @@ fn voice_setup(s: &CompanionState, k: &Kit) -> El {
 
 fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
     let active_provider = s.providers.iter().find(|p| p.kind == s.cfg_snapshot.provider);
-    let supported_efforts: Vec<ReasoningEffort> = active_provider
-        .and_then(|p| p.models.iter().find(|m| m.id == s.cfg_snapshot.model))
-        .map(|m| {
-            m.supported_efforts
-                .iter()
-                .filter_map(|e| ReasoningEffort::from_str_loose(e))
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_else(|| {
-            active_provider
-                .map(|p| {
-                    p.effort_levels
-                        .iter()
-                        .filter_map(|e| ReasoningEffort::from_str_loose(e))
-                        .collect()
-                })
-                .unwrap_or_else(|| {
-                    vec![
-                        ReasoningEffort::Low,
-                        ReasoningEffort::Medium,
-                        ReasoningEffort::High,
-                        ReasoningEffort::XHigh,
-                    ]
-                })
-        });
+    let provider_models: Vec<ModelInfo> = active_provider
+        .map(|p| p.models.clone())
+        .filter(|m| !m.is_empty())
+        .unwrap_or_else(|| fallback_models(&s.cfg_snapshot.provider));
+    let supported_efforts: Vec<ReasoningEffort> = if s.cfg_snapshot.provider.is_byok() {
+        Vec::new()
+    } else {
+        provider_models
+            .iter()
+            .find(|m| m.id == s.cfg_snapshot.model)
+            .map(|m| {
+                m.supported_efforts
+                    .iter()
+                    .filter_map(|e| ReasoningEffort::from_str_loose(e))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_else(|| {
+                active_provider
+                    .map(|p| {
+                        p.effort_levels
+                            .iter()
+                            .filter_map(|e| ReasoningEffort::from_str_loose(e))
+                            .collect()
+                    })
+                    .unwrap_or_else(|| {
+                        vec![
+                            ReasoningEffort::Low,
+                            ReasoningEffort::Medium,
+                            ReasoningEffort::High,
+                            ReasoningEffort::XHigh,
+                        ]
+                    })
+            })
+    };
     let effort_labels: Vec<&'static str> = supported_efforts.iter().map(|e| e.label()).collect();
     let effort_idx = supported_efforts
         .iter()
@@ -1820,10 +1829,9 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
         );
     }
 
-    // Quick-pick models for active provider
+    // Quick-pick models for active provider (always populated from live catalog or fallback)
     let mut model_chips = row().w_full().flex_wrap().gap(6.0);
-    if let Some(active_st) = s.providers.iter().find(|p| p.kind == s.cfg_snapshot.provider) {
-        for m in active_st.models.iter().take(14) {
+    for m in provider_models.iter().take(14) {
             let selected = s.cfg_snapshot.model == m.id;
             let mid = m.id.clone();
             let sup_effs = m.supported_efforts.clone();
@@ -1868,7 +1876,6 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                     ),
             );
         }
-    }
 
     let active_card = section_card(
         "Model",
