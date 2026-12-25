@@ -1,13 +1,14 @@
 use anyhow::{anyhow, Result};
-use buadive_core::{AppConfig, MemoryStore};
+use buadive_core::{AppConfig, MemoryStore, SteeringHub};
 use buadive_cursor::{
     capture_cv_frame, capture_screenshot, capture_snippet, clear_screen_annotations,
     clipboard_read, clipboard_write_files, clipboard_write_text, focus_window_by_hwnd,
     foreground_window_rect, generate_arc_points, generate_ellipse_points, generate_star_points,
     hover_point, manage_window_hwnd, mouse_click, mouse_drag, mouse_drag_drop, mouse_draw_strokes,
     mouse_scroll, send_hotkey, show_screen_annotations, type_unicode_text,
-    wait_for_visual_transition, AnnotationItem, AppCatalog, BatchCursorScope, ClipboardContent,
-    CursorAnimator, ScreenResolution, ScreenshotScope, WindowAction,
+    wait_for_visual_transition, wait_for_visual_transition_cancellable, AnnotationItem, AppCatalog,
+    BatchCursorScope, ClipboardContent, CursorAnimator, ScreenResolution, ScreenshotScope,
+    WindowAction,
 };
 use buadive_providers::ChatImage;
 use buadive_uia::{UiNode, UiSnapshot, UiaEngine};
@@ -50,18 +51,19 @@ impl ToolExecutor {
         last_snap: Option<&UiSnapshot>,
         cfg: &AppConfig,
     ) -> Result<ExecutedAction> {
-        self.execute_observed(tool, args, last_snap, cfg, true).await
+        self.execute_observed(tool, args, last_snap, cfg, true, None).await
     }
 
     pub(crate) async fn execute_observed(
         &self, tool: &str, args: &Value, last_snap: Option<&UiSnapshot>, cfg: &AppConfig,
-        observe_after: bool,
+        observe_after: bool, cancel_hub: Option<SteeringHub>,
     ) -> Result<ExecutedAction> {
         let started = Instant::now();
         let mut attached_image: Option<ChatImage> = None;
         let mut need_dom_refresh = false;
         let mut settle_ms: u64 = 24;
         let mut refresh_budget = 0;
+        let mut wait_until_change = false;
         let mut aborted_by_user = false;
         let summary: String;
         let mut output: String;
@@ -779,16 +781,30 @@ impl ToolExecutor {
             }
 
             "wait" => {
+                wait_until_change = args
+                    .get("until_change")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let default_ms = if wait_until_change { 15_000 } else { 500 };
+                let max_ms = if wait_until_change { 30_000 } else { 4_000 };
                 let ms = args
                     .get("ms")
                     .and_then(|v| v.as_u64())
                     .or_else(|| args.get("seconds").and_then(|v| v.as_u64()).map(|s| s * 1000))
-                    .unwrap_or(500)
-                    .clamp(16, 4000);
-                summary = "Waiting for state settle".into();
+                    .unwrap_or(default_ms)
+                    .clamp(16, max_ms);
+                summary = if wait_until_change {
+                    "Watching for next reply/update".into()
+                } else {
+                    "Waiting for state settle".into()
+                };
                 need_dom_refresh = true;
                 settle_ms = ms.min(60);
-                output = format!("Waited for visual settle (budget {ms}ms)");
+                output = if wait_until_change {
+                    format!("Monitored screen for new message/change (window {ms}ms)")
+                } else {
+                    format!("Waited for visual settle (budget {ms}ms)")
+                };
                 refresh_budget = ms;
             }
 
@@ -931,11 +947,23 @@ impl ToolExecutor {
                 let (onset_ms, settle_cap_ms, poll_ms) = match tool {
                     "open_url" | "open_app" | "open_path" => (850, 480, 30),
                     "window_control" | "focus_window" => (220, 180, 24),
+                    "wait" if wait_until_change => (refresh_budget, 420, 110),
                     "wait" => (refresh_budget.clamp(250, 1200), refresh_budget, 40),
                     _ => (110, 240, 24),
                 };
+                let hub_for_cv = cancel_hub.clone();
                 tokio::task::spawn_blocking(move || {
-                    wait_for_visual_transition(&base, onset_ms, settle_cap_ms, poll_ms)
+                    if let Some(hub) = hub_for_cv {
+                        wait_for_visual_transition_cancellable(
+                            &base,
+                            onset_ms,
+                            settle_cap_ms,
+                            poll_ms,
+                            move || hub.is_cancelled(),
+                        )
+                    } else {
+                        wait_for_visual_transition(&base, onset_ms, settle_cap_ms, poll_ms)
+                    }
                 })
                 .await
                 .ok()
@@ -945,6 +973,9 @@ impl ToolExecutor {
                 }
                 None
             };
+            if cancel_hub.as_ref().is_some_and(|h| h.is_cancelled()) {
+                aborted_by_user = true;
+            }
             if let Some(ref rep) = cv_report {
                 output.push(' ');
                 output.push_str(&rep.summary_tag());
@@ -983,7 +1014,7 @@ impl ToolExecutor {
                 "open_url" | "open_path" if cv_already_settled => 350,
                 "open_url" | "open_path" => 1100,
                 "click" | "select" if is_yt_sort_tab => 700,
-                "wait" if cv_already_settled => 0,
+                "wait" if wait_until_change || cv_already_settled => 0,
                 "wait" => refresh_budget.min(600),
                 _ => 0,
             };

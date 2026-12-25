@@ -263,7 +263,13 @@ impl AgentHarness {
             );
             handoff_packet = Some(packet);
         }
-        for round in 1..=cfg.max_steps {
+        let mut round = 0usize;
+        loop {
+            round += 1;
+            let continuous_mode = is_continuous_until_stop_goal(&input.text);
+            if !continuous_mode && round > cfg.max_steps {
+                break;
+            }
             let step = offset + round;
             if self.hub.is_cancelled() {
                 final_summary = "Cancelled by user.".into();
@@ -272,6 +278,14 @@ impl AgentHarness {
                     TraceEvent::new(step, TraceEventKind::RunCancelled, "Run Cancelled", &final_summary),
                 );
                 break;
+            }
+
+            // In long-running continuous tasks ("hold a convo until I say stop"), automatically
+            // roll over the underlying ACP session every 12 turns so turn #100 stays just as fast
+            // (~2s) as turn #1 without overflowing provider context!
+            if provider_turns_in_session >= MAX_ACP_TURNS_BEFORE_ROLLOVER {
+                needs_session = true;
+                provider_turns_in_session = 0;
             }
 
             steps_taken = round;
@@ -325,7 +339,7 @@ impl AgentHarness {
                     }
                     self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::ToolCall,
                         format!("Local · {tool}"), "").with_tool(tool, args.clone()));
-                    match self.executor.execute_observed(tool, &args, last_snap.as_ref(), &cfg, tool == "click" || has_trailing).await {
+                    match self.executor.execute_observed(tool, &args, last_snap.as_ref(), &cfg, tool == "click" || has_trailing, Some(self.hub.clone())).await {
                         Ok(action) => {
                             {
                                 let mut st = self.live_status.write();
@@ -451,6 +465,15 @@ impl AgentHarness {
             }
             if !input.is_final {
                 turn_prompt.push_str("[LIVE PARTIAL SPEECH — USER IS STILL SPEAKING MID-SENTENCE]: Break what they've said so far into chunks, infer the immediate prerequisite action, and ACT IMMEDIATELY RIGHT NOW. On a canvas (Paint/Excalidraw/Figma/Blender), NEVER spend a whole turn just picking a tool or color — ALWAYS batch tool select + color pick + draw/drag in ONE SINGLE TURN so strokes appear while they are still speaking! Otherwise focus window, click input box, open URL/app, or type any completed clause. NEVER output wait; do NOT call done until speech finishes.\n");
+            }
+            if continuous_mode {
+                turn_prompt.push_str("[CONTINUOUS MODE — RUN FOREVER UNTIL USER SAYS STOP]: Do NOT call done! Keep the conversation/task going continuously. After sending a message or completing a turn, call wait({\"ms\":15000,\"until_change\":true}) so CV passively watches for the next reply/update (0 wasted turns, instant cancel when user says 'stop'), then respond again.\n");
+                if needs_session && !recent_actions.is_empty() {
+                    turn_prompt.push_str("[RECENT ACTIONS CARRIED OVER]:\n");
+                    for act in recent_actions.iter().rev().take(6).rev() {
+                        turn_prompt.push_str(&format!("- {}\n", act));
+                    }
+                }
             }
             if !steer_notes.is_empty() {
                 turn_prompt.push_str(&steer_notes.join("\n"));
@@ -655,6 +678,47 @@ impl AgentHarness {
                             }
                         }
                     }
+                    // In continuous "until I say stop" mode, keep monitoring passively instead of
+                    // ending early (unless the model genuinely needs clarification from the user!).
+                    if continuous_mode
+                        && !self.hub.is_cancelled()
+                        && !is_clarification_or_incomplete(&summary)
+                    {
+                        self.traces.push_event(
+                            &run_id,
+                            TraceEvent::new(
+                                step,
+                                TraceEventKind::StatusUpdate,
+                                "Continuous mode active · watching for next reply",
+                                &summary,
+                            ),
+                        );
+                        self.live_status.write().output_text = summary.clone();
+                        self.live_status.write().output_updated_at = Some(Instant::now());
+                        if let Ok(exec) = self
+                            .executor
+                            .execute_observed(
+                                "wait",
+                                &serde_json::json!({"ms": 15000, "until_change": true}),
+                                last_snap.as_ref(),
+                                &cfg,
+                                true,
+                                Some(self.hub.clone()),
+                            )
+                            .await
+                        {
+                            last_action_report = exec.output;
+                            if let Some(s) = exec.new_snapshot {
+                                last_snap = Some(s);
+                            }
+                            if exec.aborted_by_user || self.hub.is_cancelled() {
+                                final_summary = "Stopped by user.".into();
+                                break;
+                            }
+                        }
+                        recovery_note = "Continuous mode is still active until the user says stop. Check the latest messages/screen and continue replying or call wait({\"ms\":15000,\"until_change\":true}) if still waiting.".into();
+                        continue;
+                    }
                     final_success = !is_clarification_or_incomplete(&summary);
                     final_summary = summary;
                     self.traces.push_event(
@@ -785,6 +849,10 @@ impl AgentHarness {
                             break;
                         }
                         if planned.tool == "done" {
+                            if continuous_mode && !self.hub.is_cancelled() {
+                                recovery_note = "Continuous mode is active until the user says stop — do NOT call done; call wait({\"ms\":15000,\"until_change\":true}) to watch for the next reply!".into();
+                                break;
+                            }
                             final_success = true;
                             final_summary = planned
                                 .args
@@ -817,9 +885,12 @@ impl AgentHarness {
                             }
                         }
 
-                        // Loop guard check
+                        // Loop guard check (allow repeated passive `wait(until_change=true)` in continuous mode)
+                        let is_passive_watch = continuous_mode
+                            && planned.tool == "wait"
+                            && planned.args.get("until_change").and_then(|v| v.as_bool()).unwrap_or(false);
                         let sig = format!("{}:{}", planned.tool, planned.args);
-                        if sig == last_tool_sig {
+                        if sig == last_tool_sig && !is_passive_watch {
                             repeat_count += 1;
                             if repeat_count >= 2 {
                                 recovery_note = format!(
@@ -827,7 +898,7 @@ impl AgentHarness {
                                     planned.tool
                                 );
                             }
-                        } else {
+                        } else if !is_passive_watch {
                             last_tool_sig = sig;
                             repeat_count = 0;
                         }
@@ -857,6 +928,7 @@ impl AgentHarness {
                                 last_snap.as_ref(),
                                 &cfg,
                                 observe_after,
+                                Some(self.hub.clone()),
                             )
                             .await
                         {
@@ -1154,6 +1226,33 @@ fn merge_voice_clauses(existing: &str, addition: &str) -> String {
     }
 }
 
+fn is_continuous_until_stop_goal(goal: &str) -> bool {
+    let g = goal.to_ascii_lowercase();
+    [
+        "until i say stop",
+        "until i stop",
+        "until stopped",
+        "until i tell you to stop",
+        "hold a convo",
+        "hold a conversation",
+        "keep a convo",
+        "keep a conversation",
+        "keep chatting",
+        "keep talking to",
+        "keep texting",
+        "keep replying",
+        "keep playing",
+        "forever until",
+        "nonstop until",
+        "don't stop until",
+        "dont stop until",
+        "keep going until",
+        "monitor until",
+    ]
+    .iter()
+    .any(|p| g.contains(p))
+}
+
 fn needs_canvas_vision(snap: &UiSnapshot, goal: &str, round: usize) -> bool {
     let interactive_count = snap.nodes.iter().filter(|n| n.is_interactive()).count();
     if interactive_count <= 8 {
@@ -1282,5 +1381,15 @@ mod tests {
         snap.window.title = "Main: LinkedIn Feed".into();
         assert!(!needs_canvas_vision(&snap, "Scroll down", 1));
         assert!(needs_canvas_vision(&snap, "Highlight the setup.exe file", 1));
+    }
+
+    #[test]
+    fn detects_continuous_until_stop_conversation_goals() {
+        assert!(is_continuous_until_stop_goal(
+            "Text my friend Ali and hold a convo with him until I say stop"
+        ));
+        assert!(is_continuous_until_stop_goal("Keep replying to him until I stop"));
+        assert!(is_continuous_until_stop_goal("Keep playing Krillion until I say stop"));
+        assert!(!is_continuous_until_stop_goal("Text Ali hey what's up"));
     }
 }
