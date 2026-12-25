@@ -12,7 +12,7 @@ use buadive_voice::{
 use parking_lot::RwLock;
 use rune::{
     col, el, icon, row, text, App, AppHandle, AppSpec, Color, ColorScheme, Cx, El, Icon,
-    ScrollSpec, TextEdit, TextStyle, Tx,
+    ScrollSpec, TextEdit, TextStyle,
 };
 use rune_kit::{
     Button, ButtonSkin, ButtonVariant, ControlSize, Kit, SegmentedControl, Switch,
@@ -386,7 +386,7 @@ impl CompanionState {
         self.live_status = deps.harness.status();
         self.voice_ui = deps.voice.ui_state();
         self.runs = deps.harness.traces.runs();
-        if self.selected_run_id.is_none() || self.live_status.running {
+        if self.selected_run_id.is_none() || self.live_status.running || self.runs.last().map(|r| &r.run_id) == self.live_status.last_run_id.as_ref() {
             if let Some(last) = self.runs.last() {
                 self.selected_run_id = Some(last.run_id.clone());
             }
@@ -2002,6 +2002,7 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
                         .open_companion_signal
                         .swap(false, Ordering::SeqCst);
 
+                    if open_req { pulse_handle.show(); pulse_handle.focus(); }
                     if (running || listening) && !was_active { crate::notch::wake(); }
                     let pulse_voice = pulse_deps.voice.ui_state();
                     let next = (pulse_voice.ready, pulse_voice.last_error.clone());
@@ -2009,13 +2010,10 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
                     voice_state = Some(next);
                     if running || listening || was_active || open_req || voice_changed {
                         let pulse_deps_status = pulse_deps.harness.status();
-                        pulse_handle.update(move |s, tx: &mut Tx| {
+                        pulse_handle.update(move |s, _| {
                             s.live_status = pulse_deps_status;
                             s.voice_ui = pulse_voice;
                             if !running && was_running { s.sync_from_live(); }
-                            if open_req {
-                                tx.instant();
-                            }
                         });
                     }
                     was_active = running || listening;
