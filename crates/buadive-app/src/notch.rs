@@ -203,10 +203,10 @@ fn add_tray_icon(hwnd: HWND) {
             uID: TRAY_ICON_ID,
             uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
             uCallbackMessage: WM_TRAY_ICON,
-            hIcon: LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),
+            hIcon: LoadIconW(GetModuleHandleW(None).unwrap_or_default(), windows::core::PCWSTR(1usize as _)).or_else(|_| LoadIconW(None, IDI_APPLICATION)).unwrap_or_default(),
             ..Default::default()
         };
-        let tip = "BUADive-Computer (Alt+Shift+Space · Left: Notch · Right: App)";
+        let tip = "BUA Dive · Click to toggle the mic · Right-click for the app";
         for (dst, src) in nid.szTip.iter_mut().zip(tip.encode_utf16()) {
             *dst = src;
         }
