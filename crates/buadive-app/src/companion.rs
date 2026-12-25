@@ -514,10 +514,10 @@ impl CompanionState {
         self.cfg_snapshot.model = self.model_edit.text.trim().to_string();
         if save_to_disk {
             let requested = self.hotkey_edit.text.trim();
-            if self.deps.is_some() && requested != self.cfg_snapshot.hotkeys.toggle_notch {
+            if self.deps.is_some() && (requested != self.cfg_snapshot.hotkeys.toggle_notch || !crate::notch::registered()) {
                 if let Err(e) = crate::notch::rebind(&self.cfg_snapshot.hotkeys.toggle_notch, requested) {
                     self.toast = Some(e.to_string());
-                    return;
+                    if requested != self.cfg_snapshot.hotkeys.toggle_notch { return; }
                 }
                 self.cfg_snapshot.hotkeys.toggle_notch = requested.to_string();
             }

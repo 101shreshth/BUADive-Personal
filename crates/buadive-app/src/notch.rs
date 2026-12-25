@@ -237,11 +237,11 @@ unsafe extern "system" fn notch_wnd_proc(
             let previous = ACTIVE_KEY.load(Ordering::Acquire);
             let new = if previous == HOTKEY_TOGGLE_ID { HOTKEY_TOGGLE_ID + 1 } else { HOTKEY_TOGGLE_ID };
             let mods = HOT_KEY_MODIFIERS(wparam.0 as u32);
-            if RegisterHotKey(hwnd, new, mods | MOD_NOREPEAT, lparam.0 as u32).is_err() {
+            if unsafe { RegisterHotKey(hwnd, new, mods | MOD_NOREPEAT, lparam.0 as u32) }.is_err() {
                 return LRESULT(0);
             }
             ACTIVE_KEY.store(new, Ordering::Release);
-            if previous != 0 { let _ = UnregisterHotKey(hwnd, previous); }
+            if previous != 0 { let _ = unsafe { UnregisterHotKey(hwnd, previous) }; }
             LRESULT(1)
         }
         WM_HOTKEY => {
