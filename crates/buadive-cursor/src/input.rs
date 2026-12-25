@@ -7,12 +7,12 @@ use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
-    KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
-    MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
-    MOUSEINPUT, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1,
-    VK_F10, VK_F11, VK_F12, VK_F2, VK_F3, VK_F4, VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_HOME,
-    VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB,
-    VK_UP,
+    KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
+    MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
+    MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, VIRTUAL_KEY, VK_BACK, VK_CONTROL,
+    VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F10, VK_F11, VK_F12, VK_F2, VK_F3, VK_F4,
+    VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_HOME, VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT, VK_PRIOR,
+    VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, BringWindowToTop, GetAncestor, GetCursorPos, GetForegroundWindow,
@@ -20,7 +20,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetForegroundWindow, SetWindowPos, ShowWindow, WindowFromPoint, ASFW_ANY, GA_ROOT,
     HWND_NOTOPMOST, HWND_TOPMOST, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
     SM_YVIRTUALSCREEN, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_MAXIMIZE, SW_MINIMIZE,
-    SW_RESTORE, SW_SHOW, WM_CLOSE, WM_MOUSEHWHEEL, WM_MOUSEWHEEL,
+    SW_RESTORE, SW_SHOW, WM_CLOSE,
 };
 
 static SYNTHETIC_POINTER_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -173,6 +173,7 @@ impl PointerTarget {
         packed(point.x, point.y)
     }
 
+    #[allow(dead_code)]
     fn post(&self, msg: u32, keys: usize, point: LPARAM) -> Result<()> {
         unsafe {
             PostMessageW(self.0, msg, WPARAM(keys), point)?;
@@ -309,17 +310,48 @@ pub fn mouse_drag(window: isize, fx: i32, fy: i32, tx: i32, ty: i32) -> Result<(
     Ok(())
 }
 
-pub fn mouse_scroll(window: isize, (x,y): (i32,i32), direction: &str, ticks: i32) -> Result<()> {
-    let target = PointerTarget::at(window, x, y)?;
-    let (msg, sign) = match direction {
-        "up" => (WM_MOUSEWHEEL, 1),
-        "down" => (WM_MOUSEWHEEL, -1),
-        "left" => (WM_MOUSEHWHEEL, -1),
-        "right" => (WM_MOUSEHWHEEL, 1),
+/// Dispatches genuine Win32 hardware mouse-wheel scroll at `(x, y)` so Chromium (LinkedIn,
+/// YouTube, Dia, Chrome), Electron, VS Code, and Blender scroll reliably even when the user's
+/// physical cursor is on another monitor, while atomically restoring the physical cursor!
+pub fn mouse_scroll(window: isize, (x, y): (i32, i32), direction: &str, ticks: i32) -> Result<()> {
+    let _target = PointerTarget::at(window, x, y)?;
+    if window != 0 {
+        let _ = focus_window_by_hwnd(window);
+    }
+    let (wheel_flag, sign) = match direction {
+        "up" => (MOUSEEVENTF_WHEEL, 1i32),
+        "down" => (MOUSEEVENTF_WHEEL, -1i32),
+        "left" => (MOUSEEVENTF_HWHEEL, -1i32),
+        "right" => (MOUSEEVENTF_HWHEEL, 1i32),
         _ => return Err(anyhow!("Invalid scroll direction")),
     };
-    let delta = (sign * ticks.clamp(1, 100) * 120) as i16;
-    target.post(msg, (delta as u16 as usize) << 16, packed(x, y)?)
+    let in_batch = BATCH_CURSOR_STATE.lock().is_some();
+    let _guard = SyntheticPointerGuard::enter();
+    let mut saved = POINT::default();
+    let have_saved = !in_batch && unsafe { GetCursorPos(&mut saved).is_ok() };
+
+    let delta = (sign * ticks.clamp(1, 100) * 120) as u32;
+    let wheel_input = INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx: 0,
+                dy: 0,
+                mouseData: delta,
+                dwFlags: wheel_flag,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    };
+    send_inputs(&[mouse_abs_input(x, y, Default::default()), wheel_input])?;
+    std::thread::sleep(Duration::from_millis(8));
+    if have_saved {
+        unsafe {
+            let _ = SetCursorPos(saved.x, saved.y);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
