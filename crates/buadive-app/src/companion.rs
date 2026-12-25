@@ -59,26 +59,25 @@ static ICON_STOP: Icon = Icon {
     body: r#"<rect x="4" y="4" width="8" height="8" rx="1.6" fill="currentColor"/>"#,
 };
 
-// Ultra-dark OLED Obsidian palette (sRGB -> Rune linear light space!)
-#[inline] fn bg_void() -> Color { Color::srgb(0x050608) }      // True near-black OLED canvas
-#[inline] fn bg_sidebar() -> Color { Color::srgb(0x080A0E) }   // Deep obsidian sidebar
-#[inline] fn bg_surface() -> Color { Color::srgb(0x0C0E14) }   // Card surface
-#[inline] fn bg_elevated() -> Color { Color::srgb(0x12151E) }  // Interactive pills & buttons
-#[inline] fn bg_hover() -> Color { Color::srgb(0x191E2A) }     // Hover lift
-#[inline] fn bg_code() -> Color { Color::srgb(0x07080C) }      // Monospace code well
-#[inline] fn border_subtle() -> Color { Color::srgb(0x1A1E29) } // Hairline divider
-#[inline] fn border_strong() -> Color { Color::srgb(0x2A3142) } // Active hairline
+// Zinc surfaces keep attention on the current command.
+fn bg_void() -> Color { Color::srgb(0x0A0A0B) }
+fn bg_sidebar() -> Color { Color::srgb(0x101011) }
+fn bg_surface() -> Color { Color::srgb(0x131315) }
+fn bg_elevated() -> Color { Color::srgb(0x222225) }
+fn bg_hover() -> Color { Color::srgb(0x29292C) }
+fn bg_code() -> Color { Color::srgb(0x09090A) }
+fn border_subtle() -> Color { Color::srgb(0x262629) }
+fn border_strong() -> Color { Color::srgb(0x404043) }
+fn text_primary() -> Color { Color::srgb(0xFAFAFA) }
+fn text_muted() -> Color { Color::srgb(0xB0B0B5) }
+fn text_dim() -> Color { Color::srgb(0x909097) }
 
-#[inline] fn text_primary() -> Color { Color::srgb(0xF0F4FA) } // Crisp off-white
-#[inline] fn text_muted() -> Color { Color::srgb(0x8D97AA) }   // Secondary text
-#[inline] fn text_dim() -> Color { Color::srgb(0x555E70) }     // Quiet metadata
-
-#[inline] fn accent_cyan() -> Color { Color::srgb(0x38BDF8) }  // Primary electric cyan
-#[inline] fn accent_blue() -> Color { Color::srgb(0x60A5FA) }  // Tool calls
-#[inline] fn accent_green() -> Color { Color::srgb(0x34D399) } // Ready / Pass
-#[inline] fn accent_amber() -> Color { Color::srgb(0xFBBF24) } // DOM events
-#[inline] fn accent_violet() -> Color { Color::srgb(0xA78BFA) } // Model thoughts
-#[inline] fn accent_red() -> Color { Color::srgb(0xF87171) }   // Stop / Fail
+fn logo(size: f32) -> El {
+    static IMAGE: std::sync::OnceLock<rune::Pixels> = std::sync::OnceLock::new();
+    let pixels = IMAGE.get_or_init(|| rune::Pixels::from_rgba(256, 256,
+        include_bytes!(concat!(env!("OUT_DIR"), "/logo.rgba")).to_vec()));
+    el().size(size,size).pixels(pixels)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveTab {
@@ -526,7 +525,7 @@ impl CompanionState {
     }
 }
 
-fn dark_obsidian_kit() -> Kit {
+fn zinc_kit() -> Kit {
     let mut k = rune_theme_opencode::kit(true).clone();
     k.c.page = bg_void();
     k.c.bg_base = bg_surface();
@@ -534,28 +533,28 @@ fn dark_obsidian_kit() -> Kit {
     k.c.layer_01 = bg_surface();
     k.c.layer_02 = bg_elevated();
     k.c.layer_03 = bg_hover();
-    k.c.layer_04 = Color::srgb(0x212736);
+    k.c.layer_04 = Color::srgb(0x303033);
     k.c.bg_button_neutral = bg_elevated();
-    k.c.bg_contrast = Color::srgb(0xECF2FA);
-    k.c.text_contrast = Color::srgb(0x050608);
-    k.c.icon_contrast = Color::srgb(0x050608);
-    k.c.border_muted = Color::srgb(0x161A24);
+    k.c.bg_contrast = Color::srgb(0xFAFAFA);
+    k.c.text_contrast = Color::srgb(0x0A0A0A);
+    k.c.icon_contrast = Color::srgb(0x0A0A0A);
+    k.c.border_muted = Color::srgb(0x202022);
     k.c.border_base = border_subtle();
     k.c.border_strong = border_strong();
-    k.c.border_focus = accent_cyan();
+    k.c.border_focus = text_primary();
     k.c.text_base = text_primary();
     k.c.text_muted = text_muted();
     k.c.text_faint = text_dim();
-    k.c.bg_accent = accent_cyan();
-    k.c.text_accent = accent_cyan();
+    k.c.bg_accent = text_primary();
+    k.c.text_accent = text_primary();
     k.c.icon_base = text_primary();
     k.c.icon_muted = text_muted();
-    k.c.icon_accent = accent_cyan();
+    k.c.icon_accent = text_primary();
     k
 }
 
 pub fn view(s: &CompanionState, _cx: &mut Cx<CompanionState>) -> El {
-    let k = dark_obsidian_kit();
+    let k = zinc_kit();
 
     let body = row()
         .w_full()
@@ -568,10 +567,8 @@ pub fn view(s: &CompanionState, _cx: &mut Cx<CompanionState>) -> El {
                 .shrink()
                 .min_w(0.0)
                 .h_full()
-                .child(build_top_composer(s, &k))
-                .child(el().w_full().h(1.0).fill(border_subtle()))
                 .child(match s.tab {
-                    ActiveTab::Timeline => build_timeline_pane(s, &k),
+                    ActiveTab::Timeline => col().w_full().h_full().child(build_timeline_pane(s, &k)).child(build_top_composer(s, &k)),
                     ActiveTab::Models => build_models_pane(s, &k),
                     ActiveTab::Tests => build_tests_pane(s, &k),
                 }),
@@ -581,49 +578,11 @@ pub fn view(s: &CompanionState, _cx: &mut Cx<CompanionState>) -> El {
 }
 
 fn build_sidebar(s: &CompanionState, k: &Kit) -> El {
-    let status_dot = if s.voice_ui.listening {
-        accent_cyan()
-    } else if s.live_status.running {
-        accent_blue()
-    } else {
-        accent_green()
-    };
-
-    let brand = row()
-        .w_full()
-        .px(16.0)
-        .pt(18.0)
-        .pb(14.0)
-        .gap(10.0)
-        .items_center()
-        .child(
-            row()
-                .size(26.0, 26.0)
-                .radius(7.0)
-                .center()
-                .fill(accent_cyan().alpha(0.14))
-                .border(1.0, accent_cyan().alpha(0.38))
-                .child(icon(&ICON_SPARK, 13.0).color(accent_cyan())),
-        )
-        .child(
-            col()
-                .gap(1.0)
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .child(
-                    text("BUADive")
-                        .font(TextStyle::new(14.5, 600.0).lh(18.0))
-                        .color(text_primary()),
-                )
-                .child(
-                    text(s.cfg_snapshot.model_pill_label())
-                        .font(TextStyle::new(11.0, 500.0).lh(14.0))
-                        .color(text_muted())
-                        .truncate(),
-                ),
-        )
-        .child(el().size(7.0, 7.0).radius(3.5).fill(status_dot));
+    let brand = row().w_full().px(18.).py(24.).gap(10.).items_center()
+        .child(logo(36.))
+        .child(col().gap(3.)
+            .child(text("BUA Dive").font(TextStyle::new(16., 620.)).color(text_primary()))
+            .child(text(s.cfg_snapshot.model_pill_label()).font(TextStyle::new(11., 450.)).color(text_dim()).truncate()));
 
     let nav_item = |label: &'static str, ic: &'static Icon, tab: ActiveTab, key: &'static str| {
         let active = s.tab == tab;
@@ -639,7 +598,7 @@ fn build_sidebar(s: &CompanionState, k: &Kit) -> El {
             .border(1.0, if active { border_strong() } else { Color::TRANSPARENT })
             .hover(bg_hover())
             .on_press(move |s: &mut CompanionState| s.tab = tab)
-            .child(icon(ic, 14.0).color(if active { accent_cyan() } else { text_muted() }))
+            .child(icon(ic, 14.0).color(if active { text_primary() } else { text_muted() }))
             .child(
                 text(label)
                     .font(TextStyle::new(13.0, if active { 600.0 } else { 400.0 }).lh(16.0))
@@ -652,14 +611,14 @@ fn build_sidebar(s: &CompanionState, k: &Kit) -> El {
         .px(10.0)
         .gap(3.0)
         .child(nav_item("Timeline", &ICON_TIMELINE, ActiveTab::Timeline, "nav-timeline"))
-        .child(nav_item("Models & BYOS", &ICON_MODELS, ActiveTab::Models, "nav-models"))
-        .child(nav_item("Test Runner", &ICON_TESTS, ActiveTab::Tests, "nav-tests"));
+        .child(nav_item("Settings", &ICON_MODELS, ActiveTab::Models, "nav-models"))
+        .child(nav_item("Tests", &ICON_TESTS, ActiveTab::Tests, "nav-tests"));
 
     // Recent Runs list
     let mut runs_list = col().w_full().gap(4.0);
     if s.runs.is_empty() {
         runs_list = runs_list.child(
-            text("No runs yet. Type above or press Alt+Shift+Space to speak.")
+            text("No recent runs")
                 .font(TextStyle::new(11.5, 400.0).lh(16.0))
                 .color(text_dim())
                 .wrap()
@@ -671,9 +630,9 @@ fn build_sidebar(s: &CompanionState, k: &Kit) -> El {
             let rid = run.run_id.clone();
             let selected = s.selected_run_id.as_deref() == Some(run.run_id.as_str());
             let dot = match run.success {
-                Some(true) => accent_green(),
-                Some(false) => accent_red(),
-                None => accent_cyan(),
+                Some(true) => text_primary(),
+                Some(false) => text_primary(),
+                None => text_primary(),
             };
             let meta = format!("{} · {}ms", short_model(&run.model), run.total_ms.unwrap_or(0));
             runs_list = runs_list.child(
@@ -688,7 +647,7 @@ fn build_sidebar(s: &CompanionState, k: &Kit) -> El {
                     .border(
                         1.0,
                         if selected {
-                            accent_cyan().alpha(0.32)
+                            text_primary().alpha(0.32)
                         } else {
                             Color::TRANSPARENT
                         },
@@ -725,70 +684,13 @@ fn build_sidebar(s: &CompanionState, k: &Kit) -> El {
         }
     }
 
-    let footer = col()
-        .w_full()
-        .px(14.0)
-        .py(12.0)
-        .gap(5.0)
-        .fill(bg_void())
-        .border_sides([1.0, 0.0, 0.0, 0.0], border_subtle())
-        .child(
-            row()
-                .w_full()
-                .gap(6.0)
-                .items_center()
-                .child(
-                    el().size(6.0, 6.0).radius(3.0).fill(if s.voice_ui.ready {
-                        accent_green()
-                    } else {
-                        accent_amber()
-                    }),
-                )
-                .child(
-                    text(if s.voice_ui.listening {
-                        "Always Listening · Nemotron"
-                    } else if s.voice_ui.ready {
-                        "Mic Muted · Click Voice"
-                    } else {
-                        "Text Steering Mode"
-                    })
-                    .font(TextStyle::new(11.0, 500.0).lh(14.0))
-                    .color(if s.voice_ui.listening {
-                        accent_cyan()
-                    } else {
-                        text_muted()
-                    })
-                    .truncate(),
-                ),
-        )
-        .child(
-            row()
-                .w_full()
-                .justify_between()
-                .items_center()
-                .child(
-                    text("Notch Hotkey")
-                        .font(TextStyle::new(10.5, 400.0).lh(13.0))
-                        .color(text_dim()),
-                )
-                .child(
-                    row()
-                        .px(6.0)
-                        .py(2.0)
-                        .radius(4.0)
-                        .fill(bg_elevated())
-                        .border(1.0, border_subtle())
-                        .child(
-                            text(s.cfg_snapshot.hotkeys.toggle_notch.clone())
-                                .font(TextStyle::new(10.0, 500.0).lh(12.0).mono())
-                                .color(text_muted()),
-                        ),
-                ),
-        );
+    let footer = row().w_full().px(18.).py(20.).gap(10.).items_center()
+        .child(icon(&ICON_MIC, 16.).color(text_muted()))
+        .child(text(s.cfg_snapshot.hotkeys.toggle_notch.clone()).font(TextStyle::new(12., 500.)).color(text_muted()));
 
     let _ = k;
     col()
-        .w(248.0)
+        .w(224.0)
         .h_full()
         .fill(bg_sidebar())
         .border_sides([0.0, 1.0, 0.0, 0.0], border_subtle())
@@ -796,7 +698,7 @@ fn build_sidebar(s: &CompanionState, k: &Kit) -> El {
         .child(nav)
         .child(el().w_full().h(1.0).my(12.0).fill(border_subtle()))
         .child(
-            text("RECENT RUNS")
+            text("RECENT")
                 .font(TextStyle::new(10.0, 600.0).lh(12.0).tracking(0.8))
                 .color(text_dim())
                 .px(16.0)
@@ -815,16 +717,16 @@ fn build_sidebar(s: &CompanionState, k: &Kit) -> El {
 
 fn build_top_composer(s: &CompanionState, k: &Kit) -> El {
     let run_skin = ButtonSkin::for_variant(k, ButtonVariant::Contrast)
-        .fill(accent_cyan())
-        .ink(Color::srgb(0x05070B))
-        .icon(Color::srgb(0x05070B));
+        .fill(text_primary())
+        .ink(Color::srgb(0x080808))
+        .icon(Color::srgb(0x080808));
 
     let mic_skin = if s.voice_ui.listening {
         ButtonSkin::for_variant(k, ButtonVariant::Contrast)
-            .fill(accent_cyan().alpha(0.18))
-            .ink(accent_cyan())
-            .icon(accent_cyan())
-            .ring(Some((1.0, accent_cyan())))
+            .fill(text_primary().alpha(0.18))
+            .ink(text_primary())
+            .icon(text_primary())
+            .ring(Some((1.0, text_primary())))
     } else {
         ButtonSkin::for_variant(k, ButtonVariant::Neutral)
             .fill(bg_elevated())
@@ -836,7 +738,7 @@ fn build_top_composer(s: &CompanionState, k: &Kit) -> El {
     let input = TextInput::new(&s.goal_edit)
         .width(None)
         .height(36.0)
-        .placeholder("Ask BUADive to control Windows (steers live every 3 words)...")
+        .placeholder("What would you like to do?")
         .on_edit(|s: &mut CompanionState| &mut s.goal_edit)
         .on_change(|s: &mut CompanionState, _| s.handle_goal_changed())
         .on_submit(|s: &mut CompanionState, _| s.submit_goal())
@@ -850,7 +752,7 @@ fn build_top_composer(s: &CompanionState, k: &Kit) -> El {
         .build(k)
         .key("btn-run");
 
-    let mic_btn = Button::new(if s.voice_ui.listening { "Listening" } else { "Mic Muted" })
+    let mic_btn = Button::new(if s.voice_ui.listening { "Listening" } else { "Voice" })
         .icon(&ICON_MIC)
         .control_size(ControlSize::Large)
         .skin(mic_skin)
@@ -863,13 +765,13 @@ fn build_top_composer(s: &CompanionState, k: &Kit) -> El {
         .gap(8.0)
         .items_center()
         .child(el().grow(1.0).shrink().min_w(0.0).child(input))
-        .child(run_btn)
-        .child(mic_btn);
+        .child(mic_btn)
+        .child(run_btn);
 
     if s.live_status.running {
         let stop_btn = Button::new("Stop")
             .icon(&ICON_STOP)
-            .variant(ButtonVariant::Danger)
+            .variant(ButtonVariant::Contrast)
             .control_size(ControlSize::Large)
             .on_press(|s: &mut CompanionState| s.stop_active())
             .build(k)
@@ -877,104 +779,14 @@ fn build_top_composer(s: &CompanionState, k: &Kit) -> El {
         top_row = top_row.child(stop_btn);
     }
 
-    top_row = top_row.child(
-        row()
-            .pl(6.0)
-            .gap(6.0)
-            .items_center()
-            .child(
-                Switch::new(s.live_word_steer)
-                    .key("sw-3word")
-                    .label("3-Word Live")
-                    .track_on_color(accent_cyan())
-                    .on_toggle(|s: &mut CompanionState| s.live_word_steer = !s.live_word_steer)
-                    .build(k),
-            ),
-    );
-
-    // Subtle live status strip (error / live transcript / agent step / always-listening status)
-    let has_voice_err = s.voice_ui.last_error.is_some();
-    let status_text = if let Some(ref err) = s.voice_ui.last_error {
-        err.clone()
-    } else if s.voice_ui.listening && !s.voice_ui.partial_transcript.is_empty() {
-        format!("Hearing live: \"{}\"", s.voice_ui.partial_transcript)
-    } else if s.live_status.running && !s.live_status.status_text.is_empty() {
-        s.live_status.status_text.clone()
-    } else if s.voice_ui.listening {
-        if !s.voice_ui.last_heard.is_empty() {
-            format!(
-                "Always listening ({}) · Last heard: \"{}\"",
-                if s.voice_ui.mic_name.is_empty() { "Mic" } else { &s.voice_ui.mic_name },
-                s.voice_ui.last_heard
-            )
-        } else {
-            format!(
-                "Always listening ({}) · Speak anytime (steers every 3 words) · {}",
-                if s.voice_ui.mic_name.is_empty() { "Mic" } else { &s.voice_ui.mic_name },
-                s.cfg_snapshot.hotkeys.toggle_notch
-            )
-        }
-    } else if !s.live_status.status_text.is_empty() {
-        s.live_status.status_text.clone()
-    } else {
-        format!(
-            "Mic muted · {} · Press {} or click Mic Muted to listen",
-            s.voice_ui.backend_label, s.cfg_snapshot.hotkeys.toggle_notch
-        )
-    };
-
-    let mut status_bar = row().w_full().items_center().gap(8.0);
-    if s.live_status.running {
-        status_bar = status_bar.child(Spinner::new().size(13.0).color(accent_cyan()).build(k));
-    } else if s.voice_ui.listening {
-        let dot_color = if s.voice_ui.rms_level > 0.004 {
-            accent_cyan()
-        } else {
-            accent_green()
-        };
-        status_bar = status_bar.child(el().size(7.0, 7.0).radius(3.5).fill(dot_color));
+    let message = if s.live_status.running { Some(&s.live_status.status_text) }
+        else if !s.voice_ui.partial_transcript.is_empty() { Some(&s.voice_ui.partial_transcript) }
+        else { s.toast.as_ref() };
+    let mut panel = col().w_full().px(24.).pb(22.).pt(10.).gap(10.);
+    if let Some(msg) = message {
+        panel = panel.child(text(msg.clone()).font(TextStyle::new(12., 450.)).color(text_muted()).truncate());
     }
-    status_bar = status_bar
-        .child(
-            text(status_text)
-                .font(TextStyle::new(11.5, 400.0).lh(15.0))
-                .color(if has_voice_err {
-                    accent_red()
-                } else if !s.voice_ui.partial_transcript.is_empty() || s.live_status.running {
-                    accent_cyan()
-                } else {
-                    text_muted()
-                })
-                .truncate()
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0),
-        );
-
-    if let Some(ref toast) = s.toast {
-        status_bar = status_bar.child(
-            row()
-                .px(8.0)
-                .py(2.0)
-                .radius(5.0)
-                .fill(accent_green().alpha(0.14))
-                .border(1.0, accent_green().alpha(0.35))
-                .child(
-                    text(toast.clone())
-                        .font(TextStyle::new(11.0, 500.0).lh(14.0))
-                        .color(accent_green()),
-                ),
-        );
-    }
-
-    col()
-        .w_full()
-        .px(20.0)
-        .py(14.0)
-        .gap(8.0)
-        .fill(bg_sidebar())
-        .child(top_row)
-        .child(status_bar)
+    panel.child(top_row.px(12.).py(12.).fill(bg_surface()).radius(18.).border(1.,border_strong()))
 }
 
 fn build_timeline_pane(s: &CompanionState, k: &Kit) -> El {
@@ -997,7 +809,7 @@ fn build_timeline_pane(s: &CompanionState, k: &Kit) -> El {
                     .center()
                     .fill(bg_surface())
                     .border(1.0, border_subtle())
-                    .child(icon(&ICON_SPARK, 20.0).color(accent_cyan())),
+                    .child(icon(&ICON_SPARK, 20.0).color(text_primary())),
             )
             .child(
                 text("Ready for your command")
@@ -1040,7 +852,7 @@ fn build_timeline_pane(s: &CompanionState, k: &Kit) -> El {
                         .items_center()
                         .child(pill_badge(
                             &format!("{} · {}", run.provider, run.model),
-                            accent_cyan(),
+                            text_primary(),
                         ))
                         .child(pill_badge(
                             &format!("effort: {}", run.reasoning_effort),
@@ -1052,7 +864,7 @@ fn build_timeline_pane(s: &CompanionState, k: &Kit) -> El {
                         ))
                         .child(pill_badge(
                             &format!("{} ms", run.total_ms.unwrap_or(0)),
-                            accent_green(),
+                            text_primary(),
                         )),
                 ),
         )
@@ -1078,15 +890,15 @@ fn build_timeline_pane(s: &CompanionState, k: &Kit) -> El {
     let mut feed = col().w_full().px(24.0).py(16.0).gap(10.0);
     for (idx, ev) in run.events.iter().enumerate() {
         let (accent, tag) = match ev.kind {
-            TraceEventKind::WordSteer | TraceEventKind::UserUtterance => (accent_cyan(), "3-WORD STEER"),
-            TraceEventKind::DomChangeSteer => (accent_amber(), "DOM EVENT"),
+            TraceEventKind::WordSteer | TraceEventKind::UserUtterance => (text_primary(), "3-WORD STEER"),
+            TraceEventKind::DomChangeSteer => (text_primary(), "DOM EVENT"),
             TraceEventKind::DomSnapshot => (text_muted(), "UIA DOM"),
-            TraceEventKind::ModelThought => (accent_violet(), "THOUGHT"),
-            TraceEventKind::ToolCall => (accent_blue(), "TOOL CALL"),
-            TraceEventKind::ToolResult => (accent_green(), "RESULT"),
-            TraceEventKind::Error => (accent_red(), "ERROR"),
-            TraceEventKind::RunCompleted => (accent_green(), "COMPLETED"),
-            TraceEventKind::RunCancelled => (accent_red(), "CANCELLED"),
+            TraceEventKind::ModelThought => (text_primary(), "THOUGHT"),
+            TraceEventKind::ToolCall => (text_primary(), "TOOL CALL"),
+            TraceEventKind::ToolResult => (text_primary(), "RESULT"),
+            TraceEventKind::Error => (text_primary(), "ERROR"),
+            TraceEventKind::RunCompleted => (text_primary(), "COMPLETED"),
+            TraceEventKind::RunCancelled => (text_primary(), "CANCELLED"),
             _ => (text_muted(), "INFO"),
         };
 
@@ -1136,7 +948,7 @@ fn build_timeline_pane(s: &CompanionState, k: &Kit) -> El {
 
         if let Some(ref args) = ev.tool_args {
             let pretty = serde_json::to_string_pretty(args).unwrap_or_default();
-            card_inner = card_inner.child(code_block(&pretty, accent_blue()));
+            card_inner = card_inner.child(code_block(&pretty, text_primary()));
         }
 
         if !ev.content.trim().is_empty() {
@@ -1247,14 +1059,14 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                 .py(6.0)
                 .radius(7.0)
                 .fill(if active {
-                    accent_cyan().alpha(0.14)
+                    text_primary().alpha(0.14)
                 } else {
                     bg_elevated()
                 })
                 .border(
                     1.0,
                     if active {
-                        accent_cyan().alpha(0.55)
+                        text_primary().alpha(0.55)
                     } else {
                         border_subtle()
                     },
@@ -1273,7 +1085,7 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                 .child(
                     text(p.short_name())
                         .font(TextStyle::new(12.0, if active { 600.0 } else { 400.0 }).lh(15.0))
-                        .color(if active { accent_cyan() } else { text_muted() }),
+                        .color(if active { text_primary() } else { text_muted() }),
                 ),
         );
     }
@@ -1294,7 +1106,7 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                     .border(
                         1.0,
                         if selected {
-                            accent_cyan().alpha(0.6)
+                            text_primary().alpha(0.6)
                         } else {
                             border_subtle()
                         },
@@ -1368,7 +1180,7 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
     // Subscription CLI roster table (aligned fixed columns, zero overlap)
     let mut roster = col().w_full().gap(6.0);
     for p in &s.providers {
-        let badge_color = if p.installed { accent_green() } else { text_dim() };
+        let badge_color = if p.installed { text_primary() } else { text_dim() };
         roster = roster.child(
             row()
                 .key(format!("roster-{}", p.id))
@@ -1430,14 +1242,14 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
             .py(6.0)
             .radius(7.0)
             .fill(if default_selected {
-                accent_cyan().alpha(0.14)
+                text_primary().alpha(0.14)
             } else {
                 bg_elevated()
             })
             .border(
                 1.0,
                 if default_selected {
-                    accent_cyan().alpha(0.55)
+                    text_primary().alpha(0.55)
                 } else {
                     border_subtle()
                 },
@@ -1447,7 +1259,7 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
             .child(
                 text("System Default")
                     .font(TextStyle::new(12.0, if default_selected { 600.0 } else { 400.0 }).lh(15.0))
-                    .color(if default_selected { accent_cyan() } else { text_muted() }),
+                    .color(if default_selected { text_primary() } else { text_muted() }),
             ),
     );
     for (idx, dev) in s.input_devices.iter().enumerate() {
@@ -1460,14 +1272,14 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                 .py(6.0)
                 .radius(7.0)
                 .fill(if selected {
-                    accent_cyan().alpha(0.14)
+                    text_primary().alpha(0.14)
                 } else {
                     bg_elevated()
                 })
                 .border(
                     1.0,
                     if selected {
-                        accent_cyan().alpha(0.55)
+                        text_primary().alpha(0.55)
                     } else {
                         border_subtle()
                     },
@@ -1477,7 +1289,7 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                 .child(
                     text(dev.clone())
                         .font(TextStyle::new(12.0, if selected { 600.0 } else { 400.0 }).lh(15.0))
-                        .color(if selected { accent_cyan() } else { text_muted() }),
+                        .color(if selected { text_primary() } else { text_muted() }),
                 ),
         );
     }
@@ -1500,7 +1312,7 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                             .items_center()
                             .child(pill_badge(
                                 if s.voice_ui.listening { "ALWAYS ON" } else { "MUTED" },
-                                if s.voice_ui.listening { accent_green() } else { accent_amber() },
+                                if s.voice_ui.listening { text_primary() } else { text_primary() },
                             ))
                             .child(
                                 text(if s.voice_ui.mic_name.is_empty() {
@@ -1520,7 +1332,7 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                                     .fill(bg_code())
                                     .border(1.0, border_subtle())
                                     .clip_rounded(3.0)
-                                    .child(el().w(mic_level_pct).h_full().fill(accent_cyan())),
+                                    .child(el().w(mic_level_pct).h_full().fill(text_primary())),
                             ),
                     )
                     .child(
@@ -1555,10 +1367,12 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
 
     // Runtime Toggles + Hotkey + BYOK card
     let toggles_card = section_card(
-        "Runtime, Cursor & BYOK Keys",
+        "Controls and API keys",
         col()
             .w_full()
             .gap(10.0)
+            .child(toggle_row("Live typing", "Start after three words while typing", s.live_word_steer,
+                "sw-3word", |s| s.live_word_steer = !s.live_word_steer, k))
             .child(toggle_row(
                 "Animated Skydive Agent Cursor Overlay",
                 "Glowing cobalt cursor glide, click ripple, and floating action pill",
@@ -1701,7 +1515,7 @@ fn build_tests_pane(s: &CompanionState, k: &Kit) -> El {
             col()
                 .gap(2.0)
                 .child(
-                    text("Test Runner & Benchmarks")
+                    text("Tests & Benchmarks")
                         .font(TextStyle::new(17.0, 600.0).lh(22.0))
                         .color(text_primary()),
                 )
@@ -1818,7 +1632,7 @@ fn build_tests_pane(s: &CompanionState, k: &Kit) -> El {
         );
     } else {
         for (i, r) in s.test_results.iter().rev().enumerate() {
-            let accent = if r.passed { accent_green() } else { accent_red() };
+            let accent = if r.passed { text_primary() } else { text_primary() };
             let mut row_top = row()
                 .w_full()
                 .gap(8.0)
@@ -1975,7 +1789,7 @@ fn toggle_row(
                 .key(key)
                 .label(title)
                 .hide_label()
-                .track_on_color(accent_cyan())
+                .track_on_color(text_primary())
                 .on_toggle(on_toggle)
                 .build(k),
         )
@@ -2007,7 +1821,7 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
         fonts: rune_theme_opencode::FONTS,
         families: rune_theme_opencode::FAMILIES,
         ..AppSpec::new(
-            "BUADive-Computer",
+            "BUA Dive",
             (1140.0, 720.0),
             CompanionState::preview_demo,
             view,
