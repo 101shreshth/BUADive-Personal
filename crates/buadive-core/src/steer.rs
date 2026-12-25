@@ -20,6 +20,9 @@ pub struct SteerEvent {
     pub source: SteerSource,
     #[serde(default)]
     pub session: Option<u64>,
+    /// A mic session can contain several independent utterances.
+    #[serde(default)]
+    pub utterance: Option<u64>,
     /// Full cumulative user utterance (for voice/text) or concise DOM diff summary
     pub text: String,
     /// Incremental words newly added since last steer (if any)
@@ -33,6 +36,7 @@ impl SteerEvent {
     pub fn voice_partial(full: impl Into<String>, delta: impl Into<String>, words: usize) -> Self {
         Self {
             session: None,
+            utterance: None,
             source: SteerSource::VoicePartial,
             text: full.into(),
             delta: Some(delta.into()),
@@ -45,6 +49,7 @@ impl SteerEvent {
     pub fn voice_final(full: impl Into<String>, words: usize) -> Self {
         Self {
             session: None,
+            utterance: None,
             source: SteerSource::VoiceFinal,
             text: full.into(),
             delta: None,
@@ -57,6 +62,7 @@ impl SteerEvent {
     pub fn text_partial(full: impl Into<String>, delta: impl Into<String>, words: usize) -> Self {
         Self {
             session: None,
+            utterance: None,
             source: SteerSource::TextPartial,
             text: full.into(),
             delta: Some(delta.into()),
@@ -69,6 +75,7 @@ impl SteerEvent {
     pub fn text_final(full: impl Into<String>, words: usize) -> Self {
         Self {
             session: None,
+            utterance: None,
             source: SteerSource::TextFinal,
             text: full.into(),
             delta: None,
@@ -83,6 +90,7 @@ impl SteerEvent {
         let word_count = text.split_whitespace().count();
         Self {
             session: None,
+            utterance: None,
             source: SteerSource::DomChange,
             text,
             delta: None,
@@ -94,7 +102,21 @@ impl SteerEvent {
 
     pub fn in_session(mut self, session: u64) -> Self {
         self.session = Some(session);
+        self.utterance = Some(session);
         self
+    }
+
+    pub fn in_utterance(mut self, id: u64) -> Self {
+        self.utterance = Some(id);
+        self
+    }
+
+    pub fn extends(&self, earlier: &Self) -> bool {
+        !earlier.is_final && self.utterance.is_some()
+            && self.utterance == earlier.utterance && self.session == earlier.session
+            && self.word_count > earlier.word_count
+            && earlier.text.split_whitespace().zip(self.text.split_whitespace())
+                .all(|(a, b)| a.eq_ignore_ascii_case(b))
     }
 
     pub fn is_user_intent(&self) -> bool {
@@ -188,4 +210,16 @@ fn stop_wakes_waiters_and_invalidates_older_speech() {
     hub.reset_for_run();
     assert!(!hub.is_cancelled());
     assert_ne!(before, hub.cancel_epoch());
+}
+
+
+#[test]
+fn continuations_exclude_corrections_and_fresh_utterances() {
+    let first = SteerEvent::voice_partial("Open YouTube and", "Open YouTube and", 3)
+        .in_session(1).in_utterance(2);
+    let more = SteerEvent::voice_final("open youtube and search", 4).in_session(1).in_utterance(2);
+    assert!(more.extends(&first));
+    assert!(!more.in_utterance(3).extends(&first));
+    assert!(!SteerEvent::voice_final("Open Spotify and search", 4)
+        .in_session(1).in_utterance(2).extends(&first));
 }

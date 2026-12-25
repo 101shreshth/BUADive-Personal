@@ -423,6 +423,7 @@ fn run_continuous_listening(
     // Keep 12 frames (~384 ms) of pre-speech audio so the very first syllable is NEVER clipped!
     let mut pre_speech: VecDeque<Vec<f32>> = VecDeque::with_capacity(14);
     let session = crate::steerer::next_session();
+    let mut utterance = session;
     let mut sent_partial = String::new();
     let mut speech_epoch = hub.cancel_epoch();
     let mut stream_active = false;
@@ -479,6 +480,7 @@ fn run_continuous_listening(
                 if voiced {
                     stt.begin_stream()?;
                     stream_active = true;
+                    utterance = crate::steerer::next_session();
                     sent_partial.clear();
                     speech_epoch = hub.cancel_epoch();
                     steerer.reset();
@@ -536,7 +538,7 @@ fn run_continuous_listening(
                                 delta
                             );
                             sent_partial = full.clone();
-                            hub.send(SteerEvent::voice_partial(full, delta, word_count).in_session(session));
+                            hub.send(SteerEvent::voice_partial(full, delta, word_count).in_session(session).in_utterance(utterance));
                         }
                     }
                 }
@@ -569,7 +571,7 @@ fn run_continuous_listening(
                         full, word_count, ..
                     } = steerer.on_final(&chosen)
                     {
-                        hub.send(SteerEvent::voice_final(full, word_count).in_session(session));
+                        hub.send(SteerEvent::voice_final(full, word_count).in_session(session).in_utterance(utterance));
                     }
                 } else {
                     ui.write().partial_transcript.clear();
