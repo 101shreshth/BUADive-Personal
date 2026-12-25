@@ -17,8 +17,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, BringWindowToTop, GetAncestor, GetCursorPos, GetForegroundWindow,
     GetSystemMetrics, GetWindowThreadProcessId, IsIconic, PostMessageW, SetCursorPos,
-    SetForegroundWindow, ShowWindow, WindowFromPoint, ASFW_ANY, GA_ROOT, SM_CXVIRTUALSCREEN,
-    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_MAXIMIZE, SW_MINIMIZE,
+    SetForegroundWindow, SetWindowPos, ShowWindow, WindowFromPoint, ASFW_ANY, GA_ROOT,
+    HWND_NOTOPMOST, HWND_TOPMOST, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_MAXIMIZE, SW_MINIMIZE,
     SW_RESTORE, SW_SHOW, WM_CLOSE, WM_MOUSEHWHEEL, WM_MOUSEWHEEL,
 };
 
@@ -521,12 +522,35 @@ pub fn manage_window_hwnd(hwnd_raw: isize, action: WindowAction) -> Result<()> {
                 } else {
                     0
                 };
+                let target_tid = GetWindowThreadProcessId(hwnd, None);
                 let cur_tid = GetCurrentThreadId();
-                let attached = fg_tid != 0 && fg_tid != cur_tid
+                let attached_fg = fg_tid != 0
+                    && fg_tid != cur_tid
                     && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+                let attached_tgt = target_tid != 0
+                    && target_tid != cur_tid
+                    && target_tid != fg_tid
+                    && AttachThreadInput(cur_tid, target_tid, true).as_bool();
                 let _ = BringWindowToTop(hwnd);
                 let _ = SetForegroundWindow(hwnd);
-                if attached {
+                if GetForegroundWindow() != hwnd {
+                    // Break Windows foreground lock (e.g. when UWP ApplicationFrameHost holds focus)
+                    let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+                    let _ = SetWindowPos(
+                        hwnd,
+                        HWND_NOTOPMOST,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                    );
+                    let _ = SetForegroundWindow(hwnd);
+                }
+                if attached_tgt {
+                    let _ = AttachThreadInput(cur_tid, target_tid, false);
+                }
+                if attached_fg {
                     let _ = AttachThreadInput(cur_tid, fg_tid, false);
                 }
             }

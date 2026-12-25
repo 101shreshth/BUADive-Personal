@@ -54,6 +54,7 @@ fn command(goal: &str) -> String {
     rest.to_string()
 }
 
+#[allow(dead_code)]
 pub fn launch(goal: &str) -> Option<(&'static str, Value)> {
     launch_with_catalog(goal, None)
 }
