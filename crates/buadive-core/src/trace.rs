@@ -196,16 +196,25 @@ impl TraceStore {
         id
     }
 
-    /// Resume only the last completed trace for this input session. Command
-    /// timings accumulate active work, excluding silence between utterances.
+    /// Resume the active continuous session trace (even after Stop/Cancel or model switches),
+    /// accumulating active work time while keeping all prior steps in one single conversation.
     pub fn resume(&self, id: &str, goal: &str) -> Option<usize> {
         let mut guard = self.inner.write();
-        let run = guard.last_mut().filter(|r| r.run_id == id && r.finished_at.is_some())?;
+        let run = guard.last_mut().filter(|r| r.run_id == id)?;
         run.finished_at = None;
         run.success = None;
         run.summary = None;
         run.goal = goal.to_owned();
         Some(run.events.last().map_or(0, |e| e.step + 1))
+    }
+
+    pub fn update_model_info(&self, id: &str, provider: &str, model: &str, effort: &str) {
+        let mut guard = self.inner.write();
+        if let Some(run) = guard.iter_mut().rev().find(|r| r.run_id == id) {
+            run.provider = provider.to_string();
+            run.model = model.to_string();
+            run.reasoning_effort = effort.to_string();
+        }
     }
 
     pub fn push_event(&self, run_id: &str, event: TraceEvent) {
