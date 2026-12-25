@@ -367,7 +367,7 @@ fn paint_notch(t: f32, scale: f32, wave: &[f32; 16], caption: &str, regular: Opt
     paint.set_color(Color::from_rgba8(75, 75, 80, 210));
     frame.stroke_path(&body, &paint, &Stroke { width: 1.7 * scale, ..Stroke::default() }, Transform::identity(), None);
     let transform = Transform::from_scale(scale, scale);
-    let bands = [(240, 161, 106), (255, 129, 169), (198, 145, 255), (142, 221, 224)];
+    let bands: [[f32;3];4] = [[240.,161.,106.],[255.,129.,169.],[198.,145.,255.],[142.,221.,224.]];
     for i in 0..32 {
         let u = i as f32 / 31.;
         let j = (u * 15.) as usize;
@@ -376,9 +376,13 @@ fn paint_notch(t: f32, scale: f32, wave: &[f32; 16], caption: &str, regular: Opt
         let height = 3. + t * (3. + a * 49.) * ease;
         let x = (w / scale * 0.5 - 31.) * (1. - t) + 30. * t + i as f32 * (2. + t * 2.);
         let y = (h / scale - height) * 0.5;
-        let (r,g,b) = bands[i / 8];
-        let color = |v: u8| (92. + (v as f32 - 92.) * t) as u8;
-        paint.set_color(Color::from_rgba8(color(r), color(g), color(b), 255));
+        let band = u * 3.;
+        let k = (band.floor() as usize).min(2);
+        let mix = |c: usize| {
+            let v = bands[k][c] + (bands[k + 1][c] - bands[k][c]) * (band - k as f32);
+            (92. + (v - 92.) * t) as u8
+        };
+        paint.set_color(Color::from_rgba8(mix(0), mix(1), mix(2), 255));
         let bar = rounded_rect(x, y, 1. + 1.7 * t, height, 1.5)?;
         frame.fill_path(&bar, &paint, FillRule::Winding, transform, None);
     }
@@ -396,11 +400,17 @@ fn paint_notch(t: f32, scale: f32, wave: &[f32; 16], caption: &str, regular: Opt
         }
         if let Some(f) = regular {
             let mut width = 0.;
-            let size = 23. * scale;
+            let size = 22. * scale;
             let mut start = 0;
             for (idx, ch) in caption.char_indices().rev() {
                 width += f.metrics(ch, size).advance_width;
-                if width > (right - 330.) * scale { start = idx + ch.len_utf8(); break; }
+                if width > (right - 310.) * scale {
+                    start = idx + ch.len_utf8();
+                    if let Some(boundary) = caption[start..].find(char::is_whitespace) {
+                        if boundary < 18 { start += boundary; }
+                    }
+                    break;
+                }
             }
             let text = if start == 0 { caption.into() } else { format!("…{}", &caption[start..]) };
             draw_text(&mut frame, f, &text, size, (182. * scale) as i32, ((center + 8.) * scale) as i32, (alpha,alpha,alpha));
