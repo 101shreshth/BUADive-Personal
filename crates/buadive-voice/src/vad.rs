@@ -1,4 +1,8 @@
-/// Adaptive, quiet-mic-friendly Voice Activity Detector with pre-speech ring buffer support.
+/// Adaptive, non-poisoning Voice Activity Detector for always-listening Windows microphones.
+///
+/// Unlike naive calibrators that lock onto speech if the user talks immediately, this tracks
+/// the ambient floor asymmetrically (fast downward tracking, ultra-slow upward tracking only
+/// during non-speech), so quiet laptop/USB mics trigger on the very first voiced frame.
 #[derive(Debug, Clone)]
 pub struct SimpleVad {
     noise_floor: f32,
@@ -6,7 +10,6 @@ pub struct SimpleVad {
     silence_frames: usize,
     in_speech: bool,
     silence_limit_frames: usize,
-    calibrated_frames: usize,
 }
 
 impl SimpleVad {
@@ -14,25 +17,36 @@ impl SimpleVad {
     pub fn new(silence_ms: u64, frame_ms: u64) -> Self {
         let silence_limit_frames = ((silence_ms / frame_ms.max(1)).max(12)) as usize;
         Self {
-            noise_floor: 0.0025,
+            noise_floor: 0.0012,
             speech_frames: 0,
             silence_frames: 0,
             in_speech: false,
             silence_limit_frames,
-            calibrated_frames: 0,
         }
     }
 
-    pub fn reset(&mut self) {
-        self.noise_floor = 0.0025;
+    /// Reset per-utterance state while preserving the learned ambient `noise_floor`.
+    pub fn reset_utterance(&mut self) {
         self.speech_frames = 0;
         self.silence_frames = 0;
         self.in_speech = false;
-        self.calibrated_frames = 0;
+    }
+
+    pub fn reset(&mut self) {
+        self.noise_floor = 0.0012;
+        self.reset_utterance();
     }
 
     pub fn is_in_speech(&self) -> bool {
         self.in_speech
+    }
+
+    pub fn silence_limit_frames(&self) -> usize {
+        self.silence_limit_frames
+    }
+
+    pub fn noise_floor(&self) -> f32 {
+        self.noise_floor
     }
 
     /// Returns `(is_voiced_now, rms_level, utterance_ended)`
@@ -43,30 +57,24 @@ impl SimpleVad {
         let sum_sq: f32 = samples.iter().map(|s| s * s).sum();
         let rms = (sum_sq / samples.len() as f32).sqrt();
 
-        // Warm-up ambient noise floor on first 4 quiet frames (~128ms)
-        if self.calibrated_frames < 4 && !self.in_speech {
-            self.noise_floor = if self.calibrated_frames == 0 {
-                rms.clamp(0.0008, 0.02)
-            } else {
-                self.noise_floor * 0.6 + rms.clamp(0.0008, 0.02) * 0.4
-            };
-            self.calibrated_frames += 1;
-        }
-
-        // Sensitive threshold for laptop built-in mics (RMS often 0.005–0.025 when speaking normally)
-        let threshold = (self.noise_floor * 2.2 + 0.0025).clamp(0.0045, 0.045);
+        // Sensitive threshold that works cleanly on USB & built-in laptop mics
+        let threshold = (self.noise_floor * 2.1 + 0.0015).clamp(0.0020, 0.025);
         let voiced = rms >= threshold;
 
         if voiced {
             self.speech_frames += 1;
             self.silence_frames = 0;
-            if self.speech_frames >= 2 {
-                self.in_speech = true;
-            }
+            // Trigger immediately on the first voiced frame (backed by 384ms pre-speech ring buffer)
+            self.in_speech = true;
             (true, rms, false)
         } else {
-            // Gently track ambient noise floor only when quiet
-            self.noise_floor = (self.noise_floor * 0.96 + rms * 0.04).clamp(0.0008, 0.025);
+            // Asymmetric ambient floor tracking: drop down quickly in silence, rise very slowly in steady hum
+            if rms < self.noise_floor {
+                self.noise_floor = (self.noise_floor * 0.80 + rms * 0.20).clamp(0.0003, 0.015);
+            } else if !self.in_speech {
+                self.noise_floor = (self.noise_floor * 0.995 + rms * 0.005).clamp(0.0003, 0.015);
+            }
+
             if self.in_speech {
                 self.silence_frames += 1;
                 if self.silence_frames >= self.silence_limit_frames {
@@ -80,5 +88,32 @@ impl SimpleVad {
             }
             (false, rms, false)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn immediate_speech_on_frame_zero_is_detected_and_ends_after_silence() {
+        let mut vad = SimpleVad::new(512, 32);
+        let speech = vec![0.012f32; 512];
+        let quiet = vec![0.0004f32; 512];
+
+        let (v0, _, ended0) = vad.process(&speech);
+        assert!(v0, "speech on very first frame must not be dropped");
+        assert!(!ended0);
+        assert!(vad.is_in_speech());
+
+        let mut ended = false;
+        for _ in 0..20 {
+            let (_, _, e) = vad.process(&quiet);
+            if e {
+                ended = true;
+                break;
+            }
+        }
+        assert!(ended, "silence after speech must trigger utterance_ended");
     }
 }

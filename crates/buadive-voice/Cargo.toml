@@ -8,6 +8,7 @@ anyhow.workspace = true
 buadive-core.workspace = true
 cpal.workspace = true
 libloading.workspace = true
+ort.workspace = true
 parking_lot.workspace = true
 serde.workspace = true
 tokio.workspace = true

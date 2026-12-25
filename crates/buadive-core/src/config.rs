@@ -177,9 +177,19 @@ impl Default for HotkeyConfig {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VoiceConfig {
     pub enabled: bool,
+    /// Stay continuously listening across utterances and auto-start on launch (until muted)
+    #[serde(default = "default_true")]
+    pub always_listening: bool,
+    /// Preferred Windows microphone device name (`None` = system default input device)
+    #[serde(default)]
+    pub input_device: Option<String>,
     pub transcribe_dll_path: String,
     pub stt_model_path: String,
     pub vad_model_path: String,
@@ -206,12 +216,14 @@ impl Default for VoiceConfig {
             .unwrap_or_else(|| candidates[2].clone());
         Self {
             enabled: true,
+            always_listening: true,
+            input_device: None,
             transcribe_dll_path,
             stt_model_path: r"C:\AppsNew\LocalJarvis\models\nemotron-3.5-asr-streaming-0.6b-Q5_K_M.gguf"
                 .to_string(),
             vad_model_path: r"C:\AppsNew\LocalJarvis\models\silero_vad.onnx".to_string(),
             steer_word_stride: 3,
-            vad_silence_ms: 650,
+            vad_silence_ms: 512,
             n_threads: 4,
             use_vulkan: false,
         }

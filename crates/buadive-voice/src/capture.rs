@@ -1,7 +1,7 @@
 use crate::ffi::TranscribeEngine;
 use crate::resampler::Resampler16k;
+use crate::silero::VadEngine;
 use crate::steerer::{IncrementalWordSteerer, SteerDecision};
-use crate::vad::SimpleVad;
 use anyhow::{anyhow, Result};
 use buadive_core::{SteerEvent, SteeringHub, VoiceConfig};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -16,8 +16,10 @@ use std::time::{Duration, Instant};
 pub struct VoiceUiState {
     pub ready: bool,
     pub listening: bool,
+    pub mic_name: String,
     pub backend_label: String,
     pub partial_transcript: String,
+    pub last_heard: String,
     pub rms_level: f32,
     pub waveform: [f32; 16],
     pub last_error: Option<String>,
@@ -26,10 +28,52 @@ pub struct VoiceUiState {
 enum VoiceCmd {
     StartListening,
     StopListening,
+    SetDevice(Option<String>),
     Shutdown,
 }
 
-/// Manages local WASAPI microphone capture, anti-aliased 16 kHz resampling,
+/// Enumerates all Windows WASAPI input microphones (deduplicated, with the system default listed first).
+pub fn list_input_devices() -> Vec<String> {
+    let host = cpal::default_host();
+    let default_name = host
+        .default_input_device()
+        .and_then(|d| d.name().ok());
+    let mut names = Vec::new();
+    if let Some(ref def) = default_name {
+        names.push(def.clone());
+    }
+    if let Ok(devs) = host.input_devices() {
+        for d in devs {
+            if let Ok(name) = d.name() {
+                if !name.trim().is_empty() && !names.iter().any(|existing| existing == &name) {
+                    names.push(name);
+                }
+            }
+        }
+    }
+    names
+}
+
+fn select_input_device(preferred: Option<&str>) -> Result<cpal::Device> {
+    let host = cpal::default_host();
+    if let Some(target) = preferred.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(devs) = host.input_devices() {
+            for d in devs {
+                if d.name().ok().as_deref() == Some(target) {
+                    return Ok(d);
+                }
+            }
+        }
+        tracing::warn!(
+            "Preferred microphone {:?} not found; falling back to system default",
+            target
+        );
+    }
+    host.default_input_device()
+        .ok_or_else(|| anyhow!("no default microphone found"))
+}
+
+/// Manages true always-listening local WASAPI microphone capture, anti-aliased 16 kHz resampling,
 /// Nemotron 3.5 streaming STT (`transcribe.dll`), pre-speech buffered VAD,
 /// and live ~3-word mid-flight steering into `SteeringHub`.
 #[derive(Clone)]
@@ -72,6 +116,12 @@ impl VoiceEngine {
     pub fn stop_listening(&self) {
         self.listening_flag.store(false, Ordering::SeqCst);
         let _ = self.tx.send(VoiceCmd::StopListening);
+    }
+
+    /// Switches the active microphone live and keeps always-listening running immediately!
+    pub fn set_input_device(&self, device_name: Option<String>) {
+        self.listening_flag.store(true, Ordering::SeqCst);
+        let _ = self.tx.send(VoiceCmd::SetDevice(device_name));
     }
 
     pub fn toggle_listening(&self) -> bool {
@@ -136,46 +186,100 @@ fn run_voice_worker(
     }
 
     let mut steerer = IncrementalWordSteerer::new(cfg.steer_word_stride);
-    let mut vad = SimpleVad::new(cfg.vad_silence_ms.clamp(450, 1200), 32);
+    let mut vad = VadEngine::load_or_fallback(
+        Path::new(&cfg.vad_model_path),
+        cfg.vad_silence_ms.clamp(380, 1100),
+        32,
+    );
 
-    while let Ok(cmd) = cmd_rx.recv() {
-        match cmd {
-            VoiceCmd::Shutdown => break,
-            VoiceCmd::StopListening => {
+    let mut selected_device: Option<String> = cfg.input_device.clone();
+
+    // Auto-start true always-listening mode as soon as Nemotron 3.5 is ready!
+    if engine.is_some() && cfg.always_listening {
+        listening_flag.store(true, Ordering::SeqCst);
+    }
+
+    loop {
+        if listening_flag.load(Ordering::SeqCst) {
+            let Some(ref mut stt) = engine else {
+                listening_flag.store(false, Ordering::SeqCst);
+                continue;
+            };
+
+            steerer.reset();
+            vad.reset();
+            {
                 let mut st = ui.write();
-                st.listening = false;
-                st.rms_level = 0.0;
-                st.waveform = [0.0; 16];
+                st.listening = true;
+                st.partial_transcript.clear();
+                st.last_error = None;
             }
-            VoiceCmd::StartListening => {
-                let Some(ref mut stt) = engine else {
-                    listening_flag.store(false, Ordering::SeqCst);
-                    continue;
-                };
 
-                steerer.reset();
-                vad.reset();
-                {
+            let res = run_continuous_listening(
+                stt,
+                &mut steerer,
+                &mut vad,
+                &hub,
+                &ui,
+                &listening_flag,
+                &cmd_rx,
+                &mut selected_device,
+            );
+
+            stt.reset();
+            match res {
+                Ok(ListenExit::Shutdown) => {
                     let mut st = ui.write();
-                    st.listening = true;
-                    st.partial_transcript.clear();
-                    st.last_error = None;
+                    st.listening = false;
+                    st.rms_level = 0.0;
+                    st.waveform = [0.0; 16];
+                    break;
                 }
-
-                if let Err(e) = capture_and_stream_utterance(
-                    stt,
-                    &mut steerer,
-                    &mut vad,
-                    &hub,
-                    &ui,
-                    &listening_flag,
-                    &cmd_rx,
-                ) {
-                    tracing::warn!("Voice capture ended with error: {e:#}");
-                    stt.reset();
-                    ui.write().last_error = Some(format!("{e:#}"));
+                Ok(ListenExit::SwitchDevice) => {
+                    // Immediately re-enter the loop with the newly selected microphone!
+                    continue;
                 }
+                Ok(ListenExit::Muted) => {
+                    let mut st = ui.write();
+                    st.listening = false;
+                    st.rms_level = 0.0;
+                    st.waveform = [0.0; 16];
+                }
+                Err(e) => {
+                    tracing::error!("Always-listening mic stream error: {e:#}");
+                    {
+                        let mut st = ui.write();
+                        st.listening = false;
+                        st.rms_level = 0.0;
+                        st.waveform = [0.0; 16];
+                        st.last_error = Some(format!("Mic error: {e:#}"));
+                    }
+                    // If user did not mute, retry cleanly after a short backoff (e.g. USB mic reconnect)
+                    if listening_flag.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_secs(2));
+                    }
+                }
+            }
+            continue;
+        }
 
+        // Idle / muted: block on commands with 0% CPU usage
+        match cmd_rx.recv() {
+            Ok(VoiceCmd::Shutdown) | Err(_) => break,
+            Ok(VoiceCmd::StartListening) => {
+                if engine.is_some() {
+                    listening_flag.store(true, Ordering::SeqCst);
+                } else {
+                    listening_flag.store(false, Ordering::SeqCst);
+                }
+            }
+            Ok(VoiceCmd::SetDevice(dev)) => {
+                selected_device = dev;
+                if engine.is_some() {
+                    listening_flag.store(true, Ordering::SeqCst);
+                }
+            }
+            Ok(VoiceCmd::StopListening) => {
                 listening_flag.store(false, Ordering::SeqCst);
                 let mut st = ui.write();
                 st.listening = false;
@@ -186,59 +290,37 @@ fn run_voice_worker(
     }
 }
 
-fn select_best_input_config(device: &cpal::Device) -> Result<(cpal::StreamConfig, cpal::SampleFormat)> {
-    // Prefer native 16 kHz mono f32 if exposed by the audio driver (zero resampling needed!)
-    if let Ok(ranges) = device.supported_input_configs() {
-        for range in ranges {
-            if range.channels() == 1
-                && range.sample_format() == cpal::SampleFormat::F32
-                && range.min_sample_rate().0 <= 16000
-                && range.max_sample_rate().0 >= 16000
-            {
-                let cfg = range.with_sample_rate(cpal::SampleRate(16000));
-                return Ok((cfg.into(), cpal::SampleFormat::F32));
-            }
-        }
-    }
+enum ListenExit {
+    Muted,
+    SwitchDevice,
+    Shutdown,
+}
+
+/// Always use Windows WASAPI's native `default_input_config()` (e.g. 44.1 kHz or 48 kHz)
+/// and resample cleanly with `Resampler16k`. Never override rate/channels on WASAPI shared mode!
+fn open_default_input_config(
+    device: &cpal::Device,
+) -> Result<(cpal::StreamConfig, cpal::SampleFormat)> {
     let def = device.default_input_config()?;
     let fmt = def.sample_format();
     Ok((def.into(), fmt))
 }
 
-fn capture_and_stream_utterance(
-    stt: &mut TranscribeEngine,
-    steerer: &mut IncrementalWordSteerer,
-    vad: &mut SimpleVad,
-    hub: &SteeringHub,
-    ui: &Arc<RwLock<VoiceUiState>>,
-    listening_flag: &Arc<AtomicBool>,
-    cmd_rx: &mpsc::Receiver<VoiceCmd>,
-) -> Result<()> {
-    let host = cpal::default_host();
-    let device = host
-        .default_input_device()
-        .ok_or_else(|| anyhow!("no default microphone found"))?;
-    let dev_name = device.name().unwrap_or_else(|_| "Default Mic".into());
-    let (stream_cfg, sample_fmt) = select_best_input_config(&device)?;
+fn build_resampled_input_stream(
+    device: &cpal::Device,
+    stream_cfg: &cpal::StreamConfig,
+    sample_fmt: cpal::SampleFormat,
+    pcm_tx: mpsc::SyncSender<Vec<f32>>,
+) -> Result<cpal::Stream> {
     let src_rate = stream_cfg.sample_rate.0;
     let channels = stream_cfg.channels as usize;
-
-    tracing::info!(
-        "Mic capture started: {} ({}Hz, {}ch, {:?})",
-        dev_name,
-        src_rate,
-        channels,
-        sample_fmt
-    );
-
-    let (pcm_tx, pcm_rx) = mpsc::sync_channel::<Vec<f32>>(128);
     let err_fn = |err| tracing::warn!("cpal audio input error: {err}");
 
     let stream = match sample_fmt {
         cpal::SampleFormat::F32 => {
             let mut resampler = Resampler16k::new(src_rate, channels);
             device.build_input_stream(
-                &stream_cfg,
+                stream_cfg,
                 move |data: &[f32], _| {
                     let mono16 = resampler.push_interleaved(data);
                     if !mono16.is_empty() {
@@ -252,7 +334,7 @@ fn capture_and_stream_utterance(
         cpal::SampleFormat::I16 => {
             let mut resampler = Resampler16k::new(src_rate, channels);
             device.build_input_stream(
-                &stream_cfg,
+                stream_cfg,
                 move |data: &[i16], _| {
                     let f32s: Vec<f32> = data.iter().map(|&s| s as f32 / 32768.0).collect();
                     let mono16 = resampler.push_interleaved(&f32s);
@@ -267,7 +349,7 @@ fn capture_and_stream_utterance(
         cpal::SampleFormat::U16 => {
             let mut resampler = Resampler16k::new(src_rate, channels);
             device.build_input_stream(
-                &stream_cfg,
+                stream_cfg,
                 move |data: &[u16], _| {
                     let f32s: Vec<f32> = data
                         .iter()
@@ -284,30 +366,72 @@ fn capture_and_stream_utterance(
         }
         other => return Err(anyhow!("unsupported mic sample format {:?}", other)),
     };
+    Ok(stream)
+}
 
+/// Runs ONE continuous always-listening mic session across unlimited utterances until muted, device-switched, or shutdown.
+fn run_continuous_listening(
+    stt: &mut TranscribeEngine,
+    steerer: &mut IncrementalWordSteerer,
+    vad: &mut VadEngine,
+    hub: &SteeringHub,
+    ui: &Arc<RwLock<VoiceUiState>>,
+    listening_flag: &Arc<AtomicBool>,
+    cmd_rx: &mpsc::Receiver<VoiceCmd>,
+    selected_device: &mut Option<String>,
+) -> Result<ListenExit> {
+    let device = select_input_device(selected_device.as_deref())?;
+    let dev_name = device.name().unwrap_or_else(|_| "Default Mic".into());
+    let (stream_cfg, sample_fmt) = open_default_input_config(&device)?;
+    let src_rate = stream_cfg.sample_rate.0;
+    let channels = stream_cfg.channels as usize;
+
+    tracing::info!(
+        "Always-listening mic started: {} ({}Hz, {}ch, {:?})",
+        dev_name,
+        src_rate,
+        channels,
+        sample_fmt
+    );
+    ui.write().mic_name = dev_name;
+
+    let (pcm_tx, pcm_rx) = mpsc::sync_channel::<Vec<f32>>(128);
+    let stream = build_resampled_input_stream(&device, &stream_cfg, sample_fmt, pcm_tx)?;
     stream.play()?;
 
     let mut acc: Vec<f32> = Vec::with_capacity(4096);
     // Keep 12 frames (~384 ms) of pre-speech audio so the very first syllable is NEVER clipped!
     let mut pre_speech: VecDeque<Vec<f32>> = VecDeque::with_capacity(14);
-    let mut stream_started = false;
+    let mut stream_active = false;
     let mut last_partial = String::new();
+    let mut last_text_change = Instant::now();
     let mut wave_idx = 0usize;
-    let started_at = Instant::now();
-    let mut total_speech_frames = 0usize;
+    let mut speech_frames = 0usize;
+    let mut quiet_frames = 0usize;
+    let mut exit_reason = ListenExit::Muted;
+    let silence_limit = vad.silence_limit_frames();
 
     while listening_flag.load(Ordering::SeqCst) {
+        let mut switch_now = false;
         while let Ok(c) = cmd_rx.try_recv() {
-            if matches!(c, VoiceCmd::StopListening | VoiceCmd::Shutdown) {
-                listening_flag.store(false, Ordering::SeqCst);
+            match c {
+                VoiceCmd::Shutdown => {
+                    exit_reason = ListenExit::Shutdown;
+                    listening_flag.store(false, Ordering::SeqCst);
+                }
+                VoiceCmd::StopListening => {
+                    exit_reason = ListenExit::Muted;
+                    listening_flag.store(false, Ordering::SeqCst);
+                }
+                VoiceCmd::SetDevice(dev) => {
+                    *selected_device = dev;
+                    exit_reason = ListenExit::SwitchDevice;
+                    switch_now = true;
+                }
+                VoiceCmd::StartListening => {}
             }
         }
-        if !listening_flag.load(Ordering::SeqCst) {
-            break;
-        }
-
-        // Stop waiting if user activated mic and stayed silent for >8s without speaking
-        if !stream_started && started_at.elapsed() > Duration::from_secs(8) {
+        if switch_now || !listening_flag.load(Ordering::SeqCst) {
             break;
         }
 
@@ -320,20 +444,25 @@ fn capture_and_stream_utterance(
         acc.extend_from_slice(&chunk);
         while acc.len() >= 512 {
             let frame: Vec<f32> = acc.drain(..512).collect();
-            let (voiced, rms, ended) = vad.process(&frame);
+            let (voiced, rms, _prob, ended) = vad.process(&frame);
 
             {
                 let mut st = ui.write();
                 st.rms_level = rms;
-                st.waveform[wave_idx % 16] = (rms * 24.0).clamp(0.08, 1.0);
+                st.waveform[wave_idx % 16] = (rms * 32.0).clamp(0.06, 1.0);
                 wave_idx += 1;
             }
 
-            if !stream_started {
-                if voiced || vad.is_in_speech() {
+            if !stream_active {
+                if voiced {
                     stt.begin_stream()?;
-                    stream_started = true;
-                    // Flush pre-speech ring buffer as one clean contiguous slice
+                    stream_active = true;
+                    steerer.reset();
+                    last_partial.clear();
+                    last_text_change = Instant::now();
+                    speech_frames = 0;
+                    quiet_frames = 0;
+
                     if !pre_speech.is_empty() {
                         let mut lead = Vec::with_capacity(pre_speech.len() * 512);
                         while let Some(f) = pre_speech.pop_front() {
@@ -350,52 +479,179 @@ fn capture_and_stream_utterance(
                 }
             }
 
-            total_speech_frames += 1;
-            if let Ok(text) = stt.feed(&frame) {
-                if !text.is_empty() && text != last_partial {
-                    last_partial = text.clone();
-                    ui.write().partial_transcript = text.clone();
+            speech_frames += 1;
+            if voiced {
+                quiet_frames = 0;
+            } else {
+                quiet_frames += 1;
+            }
 
-                    if let SteerDecision::EmitPartial {
+            if let Ok(text) = stt.feed(&frame) {
+                let trimmed = text.trim();
+                if !trimmed.is_empty() && trimmed != last_partial {
+                    last_partial = trimmed.to_string();
+                    last_text_change = Instant::now();
+                    ui.write().partial_transcript = last_partial.clone();
+
+                    // Instant voice abort command while an agent task is running
+                    if is_cancel_command(&last_partial) {
+                        tracing::info!("Voice cancel keyword detected: {:?}", last_partial);
+                        hub.request_cancel();
+                    } else if let SteerDecision::EmitPartial {
                         full,
                         delta,
                         word_count,
                         ..
-                    } = steerer.on_partial(&text, false)
+                    } = steerer.on_partial(&last_partial, false)
                     {
+                        tracing::info!(
+                            "Voice 3-word steer ({} words): full={:?} delta={:?}",
+                            word_count,
+                            full,
+                            delta
+                        );
                         hub.send(SteerEvent::voice_partial(full, delta, word_count));
                     }
                 }
             }
 
-            // End utterance on post-speech VAD silence (or max 25s utterance safety cap)
-            if (ended && total_speech_frames >= 8) || total_speech_frames > 780 {
-                listening_flag.store(false, Ordering::SeqCst);
-                break;
+            // Dual end-of-utterance detection:
+            // 1. Standard VAD silence (~512ms)
+            // 2. Transcript settled (non-empty text unchanged for 950ms + brief quiet, or 1400ms even in steady fan noise)
+            // 3. Max single-utterance cap (~28s) so encoder context stays bounded
+            let has_text = !last_partial.is_empty();
+            let vad_done = ended || quiet_frames >= silence_limit;
+            let text_settled = has_text
+                && ((last_text_change.elapsed() >= Duration::from_millis(950) && quiet_frames >= 5)
+                    || last_text_change.elapsed() >= Duration::from_millis(1400));
+            let empty_timeout = !has_text && quiet_frames >= silence_limit;
+            let max_len = speech_frames >= 900;
+
+            if (vad_done && speech_frames >= 6) || text_settled || empty_timeout || max_len {
+                let final_text = stt.finalize().unwrap_or_else(|_| last_partial.clone());
+                let chosen = if final_text.trim().is_empty() {
+                    last_partial.trim().to_string()
+                } else {
+                    final_text.trim().to_string()
+                };
+
+                if !chosen.is_empty() && !is_filler_noise(&chosen) {
+                    tracing::info!("Voice utterance finalized: {:?}", chosen);
+                    {
+                        let mut st = ui.write();
+                        st.last_heard = chosen.clone();
+                        st.partial_transcript.clear();
+                    }
+                    if is_cancel_command(&chosen) {
+                        hub.request_cancel();
+                    } else if let SteerDecision::Finalize {
+                        full, word_count, ..
+                    } = steerer.on_final(&chosen)
+                    {
+                        hub.send(SteerEvent::voice_final(full, word_count));
+                    }
+                } else {
+                    ui.write().partial_transcript.clear();
+                }
+
+                // Reset ONLY this utterance and STAY ALWAYS LISTENING!
+                stt.reset();
+                steerer.reset();
+                vad.reset_utterance();
+                pre_speech.clear();
+                last_partial.clear();
+                stream_active = false;
+                speech_frames = 0;
+                quiet_frames = 0;
             }
         }
     }
 
     drop(stream);
+    Ok(exit_reason)
+}
 
-    if !stream_started {
-        return Ok(());
+fn is_cancel_command(text: &str) -> bool {
+    let clean: String = text
+        .chars()
+        .filter(|c| c.is_alphanumeric() || c.is_whitespace())
+        .collect::<String>()
+        .trim()
+        .to_ascii_lowercase();
+    matches!(clean.as_str(), "stop" | "cancel" | "abort" | "stop now" | "cancel that")
+}
+
+fn is_filler_noise(text: &str) -> bool {
+    let clean: String = text
+        .chars()
+        .filter(|c| c.is_alphanumeric() || c.is_whitespace())
+        .collect::<String>()
+        .trim()
+        .to_ascii_lowercase();
+    clean.is_empty()
+        || matches!(
+            clean.as_str(),
+            "uh" | "um" | "erm" | "ah" | "hmm" | "hm" | "mm" | "oh" | "huh"
+        )
+}
+
+/// Live diagnostic probe for `buadive test-mic`: opens default WASAPI input, records `duration_ms`,
+/// resamples to 16 kHz, and reports device info, sample count, ambient/peak RMS, and Silero neural VAD probabilities.
+pub fn probe_microphone(duration_ms: u64) -> Result<String> {
+    let cfg = buadive_core::VoiceConfig::default();
+    let host = cpal::default_host();
+    let device = host
+        .default_input_device()
+        .ok_or_else(|| anyhow!("no default microphone found"))?;
+    let dev_name = device.name().unwrap_or_else(|_| "Default Mic".into());
+    let (stream_cfg, sample_fmt) = open_default_input_config(&device)?;
+    let (pcm_tx, pcm_rx) = mpsc::sync_channel::<Vec<f32>>(256);
+    let stream = build_resampled_input_stream(&device, &stream_cfg, sample_fmt, pcm_tx)?;
+    stream.play()?;
+
+    let mut vad = VadEngine::load_or_fallback(Path::new(&cfg.vad_model_path), 512, 32);
+    let mut acc = Vec::new();
+    let mut total_samples = 0usize;
+    let mut peak_rms = 0.0f32;
+    let mut min_rms = f32::MAX;
+    let mut peak_prob = 0.0f32;
+    let mut voiced_frames = 0usize;
+    let mut total_frames = 0usize;
+    let started = Instant::now();
+    let target = Duration::from_millis(duration_ms.max(300));
+
+    while started.elapsed() < target {
+        if let Ok(chunk) = pcm_rx.recv_timeout(Duration::from_millis(40)) {
+            total_samples += chunk.len();
+            acc.extend_from_slice(&chunk);
+            while acc.len() >= 512 {
+                let frame: Vec<f32> = acc.drain(..512).collect();
+                let (voiced, rms, prob, _) = vad.process(&frame);
+                peak_rms = peak_rms.max(rms);
+                min_rms = min_rms.min(rms);
+                peak_prob = peak_prob.max(prob);
+                if voiced {
+                    voiced_frames += 1;
+                }
+                total_frames += 1;
+            }
+        }
     }
+    drop(stream);
 
-    let final_text = stt.finalize().unwrap_or_else(|_| last_partial.clone());
-    let chosen = if final_text.trim().is_empty() {
-        last_partial
-    } else {
-        final_text
-    };
-    ui.write().partial_transcript = chosen.clone();
-
-    if let SteerDecision::Finalize {
-        full, word_count, ..
-    } = steerer.on_final(&chosen)
-    {
-        hub.send(SteerEvent::voice_final(full, word_count));
-    }
-
-    Ok(())
+    Ok(format!(
+        "Device: {} | Native: {}Hz {}ch {:?} | VAD: {} | 16kHz samples: {} ({} frames) | min_rms={:.5} peak_rms={:.5} | peak_speech_prob={:.3} | voiced_frames={}/{}",
+        dev_name,
+        stream_cfg.sample_rate.0,
+        stream_cfg.channels,
+        sample_fmt,
+        vad.label(),
+        total_samples,
+        total_frames,
+        if min_rms == f32::MAX { 0.0 } else { min_rms },
+        peak_rms,
+        peak_prob,
+        voiced_frames,
+        total_frames
+    ))
 }
