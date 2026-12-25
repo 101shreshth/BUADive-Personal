@@ -219,13 +219,19 @@ impl Default for VoiceConfig {
             .find(|p| std::path::Path::new(p).is_file())
             .cloned()
             .unwrap_or_else(|| candidates[2].clone());
+        let stt_model_path = if installed {
+            model.to_string_lossy().into_owned()
+        } else if let Some(q8) = find_handy_q8_nemotron() {
+            q8
+        } else {
+            r"C:\AppsNew\LocalJarvis\models\nemotron-3.5-asr-streaming-0.6b-Q5_K_M.gguf".to_string()
+        };
         Self {
             enabled: true,
             always_listening: false,
             input_device: None,
             transcribe_dll_path: if installed { dll.to_string_lossy().into_owned() } else { transcribe_dll_path },
-            stt_model_path: if installed { model.to_string_lossy().into_owned() } else { r"C:\AppsNew\LocalJarvis\models\nemotron-3.5-asr-streaming-0.6b-Q5_K_M.gguf"
-                .to_string() },
+            stt_model_path,
             vad_model_path: if installed { vad.to_string_lossy().into_owned() } else { r"C:\AppsNew\LocalJarvis\models\silero_vad.onnx".to_string() },
             steer_word_stride: 3,
             vad_silence_ms: 780,
@@ -233,6 +239,20 @@ impl Default for VoiceConfig {
             use_vulkan: false,
         }
     }
+}
+
+fn find_handy_q8_nemotron() -> Option<String> {
+    let profile = std::env::var("USERPROFILE").ok()?;
+    let snapshots = PathBuf::from(profile)
+        .join(r".cache\huggingface\hub\models--handy-computer--nemotron-3.5-asr-streaming-0.6b-gguf\snapshots");
+    let entries = std::fs::read_dir(snapshots).ok()?;
+    for entry in entries.flatten() {
+        let candidate = entry.path().join("nemotron-3.5-asr-streaming-0.6b-Q8_0.gguf");
+        if candidate.is_file() {
+            return Some(candidate.to_string_lossy().into_owned());
+        }
+    }
+    None
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

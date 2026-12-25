@@ -293,8 +293,9 @@ impl TranscribeEngine {
 
             let mut pk_ext = std::mem::zeroed::<TranscribeParakeetStreamExt>();
             (self.fn_parakeet_ext_init)(&mut pk_ext);
-            // Match LocalJarvis's Nemotron 3.5 streaming preset (att_right = 3 -> fast ~560ms streaming chunks!)
-            pk_ext.att_context_right = 3;
+            // att_context_right = 6 (560ms lookahead): matches Handy's Q8_0 accuracy word-for-word
+            // while streaming 2x faster than Handy's 1120ms preset (att=3 was only 320ms and dropped words!).
+            pk_ext.att_context_right = 6;
 
             let mut stream_params = std::mem::zeroed::<TranscribeStreamParams>();
             (self.fn_stream_params_init)(&mut stream_params);

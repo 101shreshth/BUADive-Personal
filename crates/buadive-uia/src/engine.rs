@@ -439,9 +439,12 @@ fn capture_window_snapshot(
         let len = unsafe { arr.Length().unwrap_or(0) }.min(2400);
         let mut idx = 1usize;
         let mut item_count = 0usize;
-        let max_list_items = (max_nodes / 4).max(16);
+        let mut repeated_btn_names: HashMap<String, usize> = HashMap::new();
+        let max_list_items = (max_nodes / 5).max(12);
+        let reserve_for_compose = (max_nodes / 5).clamp(12, 18);
         let reserve_for_controls = (max_nodes / 4).min(24);
-        let general_cap = max_nodes.saturating_sub(reserve_for_controls);
+        let general_cap = max_nodes.saturating_sub(reserve_for_controls + reserve_for_compose);
+        let control_cap = max_nodes.saturating_sub(reserve_for_compose);
 
         for i in 0..len {
             if nodes.len() >= max_nodes {
@@ -451,16 +454,29 @@ fn capture_window_snapshot(
                 continue;
             };
             if let Some((node, rect)) = extract_node(&elem, idx, &win_info.rect) {
-                let is_high_priority = node.has_focus
-                    || matches!(
-                        node.role.as_str(),
-                        "edit" | "combo" | "btn" | "chk" | "rad" | "slider" | "doc"
-                    );
+                let is_compose_or_primary = node.has_focus
+                    || matches!(node.role.as_str(), "edit" | "combo" | "doc")
+                    || (node.role == "btn" && is_primary_action_name(&node.name));
+                let is_high_priority = is_compose_or_primary
+                    || matches!(node.role.as_str(), "btn" | "chk" | "rad" | "slider");
 
-                // Once general slots are full, keep scanning ONLY for high-priority inputs/buttons
-                // so a long left sidebar (e.g. WhatsApp chat list) never crowds out "Type a message" or "Send"!
+                // Reserve the final slots strictly for focused/compose/Send/Submit controls so a huge
+                // sidebar or conversation history NEVER crowds out the bottom input bar or Send button!
+                if nodes.len() >= control_cap && !is_compose_or_primary {
+                    continue;
+                }
                 if nodes.len() >= general_cap && !is_high_priority {
                     continue;
+                }
+
+                // Cap repetitive identical chrome buttons ("Snooze thread" x 7, "Settle thread" x 7,
+                // "Action menu" x 8, "Not starred" x 10) so they never exhaust the UIA node budget!
+                if node.role == "btn" && !node.has_focus && !node.name.is_empty() && !is_primary_action_name(&node.name) {
+                    let count = repeated_btn_names.entry(node.name.clone()).or_insert(0);
+                    *count += 1;
+                    if *count > 2 {
+                        continue;
+                    }
                 }
 
                 // Cap repetitive list/grid `item` rows so sidebars leave room for the active conversation/page
@@ -506,6 +522,19 @@ fn capture_window_snapshot(
         captured_ms: start.elapsed().as_millis() as u64,
         is_sparse: interactive_count < 3,
     })
+}
+
+fn is_primary_action_name(name: &str) -> bool {
+    let low = name.trim().to_ascii_lowercase();
+    if low.is_empty() {
+        return false;
+    }
+    [
+        "send", "submit", "post", "reply", "comment", "compose", "search", "message", "save",
+        "apply", "confirm", "continue", "play", "pause", "like", "share", "new ",
+    ]
+    .iter()
+    .any(|kw| low.contains(kw))
 }
 
 fn rect_intersects_viewport(rect: &Rect, win: &Rect) -> bool {
