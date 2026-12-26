@@ -10,11 +10,13 @@
 
 Speak while it works. Change your mind mid-task. See every move.
 
-[Try the eight-part voice demo](DEMO.md)
-
 [Get started](#install-on-windows-x64) · [How it works](#how-it-works) · [Build from source](#developer-quick-start) · [Benchmarks](#benchmarks)
 
-<img src="assets/notch-action.png" width="510" alt="BUA Dive’s notch showing the current action, Drawing the house">
+<img src="assets/bua-dive-demo.gif" width="880" alt="BUA Dive performing desktop tasks in real time with Gemini Pro Helium Low">
+
+<sub>Recorded with Gemini Pro Helium Low. The montage includes cuts, but all footage plays at real-time speed.</sub>
+
+**[Watch the full demo on YouTube](https://youtu.be/T0ufoQ_AD7Q)**
 
 </div>
 
