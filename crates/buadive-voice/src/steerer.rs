@@ -64,6 +64,14 @@ impl IncrementalWordSteerer {
         if trimmed.is_empty() {
             return SteerDecision::None;
         }
+        // "Don't do the ..." can refer to a paused task. Route control phrases once,
+        // after the target is known, so a partial cannot discard multiple goals.
+        let lower = trimmed.to_ascii_lowercase().replace('’', "'");
+        let command = lower.strip_prefix("please ").unwrap_or(&lower);
+        if ["scratch ", "cancel ", "forget ", "drop ", "skip ", "don't ", "do not ",
+            "never mind", "nevermind", "stop "].iter().any(|p| command.starts_with(p)) {
+            return SteerDecision::None;
+        }
         let all_words: Vec<String> = trimmed.split_whitespace().map(|s| s.to_string()).collect();
 
         // Exclude the trailing potentially-incomplete token when typing without trailing space
@@ -310,6 +318,15 @@ fn is_filler_word(clean: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wait_for_the_target_before_discarding_a_task() {
+        let mut s = IncrementalWordSteerer::new(3);
+        for text in ["don't do the ", "don't do the previous task ", "scratch that and "] {
+            assert_eq!(s.on_partial(text, true), SteerDecision::None);
+        }
+        assert!(matches!(s.on_final("don't do the previous task"), SteerDecision::Finalize { .. }));
+    }
 
     #[test]
     fn skips_pure_filler_initial_partial_and_fires_on_first_real_word() {
