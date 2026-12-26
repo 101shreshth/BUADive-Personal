@@ -4,11 +4,11 @@ use buadive_cursor::{
     capture_cv_frame, capture_screenshot, capture_snippet, clear_screen_annotations,
     clipboard_read, clipboard_write_files, clipboard_write_image_file, clipboard_write_text,
     focus_window_by_hwnd, foreground_window_rect, generate_arc_points, generate_ellipse_points,
-    generate_star_points, hover_point, manage_window_hwnd, mouse_click, mouse_drag,
-    mouse_drag_drop, mouse_draw_strokes, mouse_scroll, send_hotkey, show_screen_annotations,
+    generate_star_points, hover_point, manage_window_hwnd, mouse_click, mouse_drag_drop,
+    mouse_drag_ext, mouse_draw_strokes, mouse_scroll, send_hotkey, show_screen_annotations,
     type_unicode_text, wait_for_visual_transition, wait_for_visual_transition_cancellable,
-    AnnotationItem, AppCatalog, BatchCursorScope, ClipboardContent, CursorAnimator,
-    ScreenResolution, ScreenshotScope, WindowAction,
+    AnnotationItem, AppCatalog, BatchCursorScope, ClipboardContent, CursorAnimator, DragOptions,
+    MouseButton, ScreenResolution, ScreenshotScope, WindowAction,
 };
 use buadive_providers::ChatImage;
 use buadive_uia::{UiNode, UiSnapshot, UiaEngine};
@@ -536,15 +536,41 @@ impl ToolExecutor {
             }
 
             "drag" => {
-                let fx = args.get("from_x").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-                let fy = args.get("from_y").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-                let tx = args.get("to_x").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-                let ty = args.get("to_y").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-                summary = format!("Dragging ({},{})->({},{})", fx, fy, tx, ty);
-                mouse_drag(window, fx, fy, tx, ty)?;
+                let req = parse_drag_request(args, last_snap)?;
+                let mod_prefix = req
+                    .modifiers
+                    .as_deref()
+                    .filter(|m| !m.is_empty())
+                    .map(|m| format!("{m}+"))
+                    .unwrap_or_default();
+                summary = if req.button != MouseButton::Left || !mod_prefix.is_empty() {
+                    format!(
+                        "{}{} drag ({},{})->({},{})",
+                        mod_prefix,
+                        req.button.label(),
+                        req.fx,
+                        req.fy,
+                        req.tx,
+                        req.ty
+                    )
+                } else {
+                    format!("Dragging ({},{})->({},{})", req.fx, req.fy, req.tx, req.ty)
+                };
+                if let Some(ref c) = self.cursor {
+                    c.set_label(&summary);
+                }
+                let opts = DragOptions {
+                    button: Some(req.button),
+                    modifiers: req.modifiers.as_deref(),
+                    hold_ms: req.hold_ms,
+                    step_ms: req.step_ms,
+                    steps: req.steps,
+                    relative: req.relative,
+                };
+                mouse_drag_ext(window, req.fx, req.fy, req.tx, req.ty, &opts)?;
                 output = summary.clone();
                 need_dom_refresh = true;
-                settle_ms = 24;
+                settle_ms = if req.is_3d { 48 } else { 24 };
             }
 
             "drag_drop" => {
@@ -1295,6 +1321,145 @@ fn is_chromium_or_browser(process_name: &str) -> bool {
     .any(|k| p.contains(k))
 }
 
+fn is_3d_viewport_app(snap: &UiSnapshot) -> bool {
+    let proc = snap.window.process_name.to_ascii_lowercase();
+    let title = snap.window.title.to_ascii_lowercase();
+    [
+        "blender",
+        "maya",
+        "houdini",
+        "cinema",
+        "unity",
+        "unreal",
+        "godot",
+        "fusion",
+        "solidworks",
+        "freecad",
+        "zbrush",
+        "nomad",
+        "3dsmax",
+    ]
+    .iter()
+    .any(|k| proc.contains(k) || title.contains(k))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedDragRequest {
+    fx: i32,
+    fy: i32,
+    tx: i32,
+    ty: i32,
+    button: MouseButton,
+    modifiers: Option<String>,
+    hold_ms: Option<u64>,
+    step_ms: Option<u64>,
+    steps: Option<i32>,
+    relative: bool,
+    is_3d: bool,
+}
+
+fn parse_drag_request(args: &Value, last_snap: Option<&UiSnapshot>) -> Result<ParsedDragRequest> {
+    let is_3d = last_snap.is_some_and(is_3d_viewport_app);
+    let explicit_from = args
+        .get("from_x")
+        .or_else(|| args.get("start_x"))
+        .or_else(|| args.get("x"))
+        .and_then(|v| v.as_i64())
+        .zip(
+            args.get("from_y")
+                .or_else(|| args.get("start_y"))
+                .or_else(|| args.get("y"))
+                .and_then(|v| v.as_i64()),
+        );
+    let (fx, fy) = if let Some((x, y)) = explicit_from {
+        (x as i32, y as i32)
+    } else if let Some(pt) = last_snap.and_then(viewport_hover_point) {
+        pt
+    } else if let Some(snap) = last_snap {
+        snap.window.rect.center()
+    } else if let Some((_, l, t, r, b)) = foreground_window_rect() {
+        ((l + r) / 2, (t + b) / 2)
+    } else {
+        return Err(anyhow!("drag requires from_x/from_y or an active window"));
+    };
+
+    let explicit_to = args
+        .get("to_x")
+        .or_else(|| args.get("end_x"))
+        .and_then(|v| v.as_i64())
+        .zip(
+            args.get("to_y")
+                .or_else(|| args.get("end_y"))
+                .and_then(|v| v.as_i64()),
+        );
+    let has_dx_dy = args.get("dx").is_some() || args.get("dy").is_some();
+    let (tx, ty) = if let Some((x, y)) = explicit_to {
+        (x as i32, y as i32)
+    } else if has_dx_dy {
+        let dx = args.get("dx").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+        let dy = args.get("dy").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+        (fx + dx, fy + dy)
+    } else {
+        return Err(anyhow!("drag requires to_x/to_y or dx/dy"));
+    };
+
+    let explicit_button = args
+        .get("button")
+        .or_else(|| args.get("mouse_button"))
+        .and_then(|v| v.as_str())
+        .map(MouseButton::from_str_loose);
+    let button = explicit_button.unwrap_or_else(|| {
+        if is_3d && explicit_from.is_none() && has_dx_dy {
+            MouseButton::Middle
+        } else {
+            MouseButton::Left
+        }
+    });
+
+    let modifiers = args
+        .get("modifiers")
+        .or_else(|| args.get("modifier"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let relative = args
+        .get("relative")
+        .and_then(|v| v.as_bool())
+        .unwrap_or_else(|| button == MouseButton::Middle || (is_3d && modifiers.is_some()));
+
+    let hold_ms = args
+        .get("hold_ms")
+        .and_then(|v| v.as_u64())
+        .or(if is_3d { Some(36) } else { None });
+    let steps = args
+        .get("steps")
+        .and_then(|v| v.as_i64())
+        .map(|v| v as i32);
+    let step_ms = if let Some(dur) = args.get("duration_ms").and_then(|v| v.as_u64()) {
+        let s = steps.unwrap_or(28).max(4) as u64;
+        Some((dur / s).clamp(2, 50))
+    } else if is_3d {
+        Some(8)
+    } else {
+        None
+    };
+
+    Ok(ParsedDragRequest {
+        fx,
+        fy,
+        tx,
+        ty,
+        button,
+        modifiers,
+        hold_ms,
+        step_ms,
+        steps,
+        relative,
+        is_3d,
+    })
+}
+
 /// For hover-routed creative / 3D apps (Blender GHOST 3D viewport, Krita, Figma, Excalidraw),
 /// return the main viewport center so keyboard shortcuts route reliably into the canvas
 /// even when the user's physical cursor is on another monitor or near the Dynamic Notch.
@@ -1905,6 +2070,52 @@ mod tests {
         snap.window.title = "Untitled - Notepad".into();
         snap.window.process_name = "Notepad.exe".into();
         assert_eq!(viewport_hover_point(&snap), None);
+    }
+
+    #[test]
+    fn parses_blender_middle_and_modifier_viewport_drags() {
+        let mut snap = UiSnapshot::default();
+        snap.window = WindowInfo {
+            hwnd: 1,
+            title: "Blender 5.3".into(),
+            process_name: "blender.exe".into(),
+            rect: Rect { left: 0, top: 0, right: 2000, bottom: 1000 },
+            is_foreground: true,
+            ..Default::default()
+        };
+
+        // Omitting from_x/from_y in Blender with dx/dy auto-targets 3D viewport center + MMB relative orbit!
+        let orbit = parse_drag_request(
+            &serde_json::json!({"dx": 240, "dy": -60}),
+            Some(&snap),
+        )
+        .unwrap();
+        assert_eq!((orbit.fx, orbit.fy), (840, 460));
+        assert_eq!((orbit.tx, orbit.ty), (1080, 400));
+        assert_eq!(orbit.button, MouseButton::Middle);
+        assert!(orbit.relative);
+        assert_eq!(orbit.hold_ms, Some(36));
+
+        // Shift + Middle pan
+        let pan = parse_drag_request(
+            &serde_json::json!({"button": "middle", "modifiers": "shift", "dx": -150, "dy": 80}),
+            Some(&snap),
+        )
+        .unwrap();
+        assert_eq!(pan.button, MouseButton::Middle);
+        assert_eq!(pan.modifiers.as_deref(), Some("shift"));
+        assert!(pan.relative);
+
+        // Explicit Left drag on Blender's XYZ Navigation Gizmo keeps exact coords with 36ms hold!
+        let gizmo = parse_drag_request(
+            &serde_json::json!({"from_x": 1480, "from_y": 170, "to_x": 1360, "to_y": 210}),
+            Some(&snap),
+        )
+        .unwrap();
+        assert_eq!(gizmo.button, MouseButton::Left);
+        assert!(!gizmo.relative);
+        assert_eq!(gizmo.hold_ms, Some(36));
+        assert_eq!(gizmo.step_ms, Some(8));
     }
 
     #[test]
