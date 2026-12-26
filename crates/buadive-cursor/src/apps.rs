@@ -123,6 +123,9 @@ impl AppCatalog {
                 continue;
             }
             let key = name.to_ascii_lowercase();
+            if is_self_app_name(&key) {
+                continue;
+            }
             let target = format!(r"shell:appsFolder\{}", app_id);
             if !existing.contains_key(&key) {
                 existing.insert(key, guard.len());
@@ -169,6 +172,11 @@ impl AppCatalog {
         let q = app_query.trim();
         if q.is_empty() {
             return Err(anyhow!("app name is empty"));
+        }
+        if is_self_app_name(q) {
+            return Err(anyhow!(
+                "BUA Dive is already running as your overlay agent; do not launch or focus BUA Dive's own window"
+            ));
         }
 
         // Direct path or exe/uri?
@@ -293,6 +301,12 @@ impl AppCatalog {
     }
 }
 
+fn is_self_app_name(name: &str) -> bool {
+    let low = name.trim().to_ascii_lowercase();
+    let compact: String = low.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    compact == "buadive" || compact == "buadiveexe" || compact == "buadivecomputer"
+}
+
 fn scan_start_menu_dir(dir: &Path, depth: usize, out: &mut HashMap<String, InstalledApp>) {
     if depth > 3 {
         return;
@@ -311,7 +325,11 @@ fn scan_start_menu_dir(dir: &Path, depth: usize, out: &mut HashMap<String, Insta
         {
             if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
                 let lower = stem.to_ascii_lowercase();
-                if lower.contains("uninstall") || lower.contains("readme") || lower.contains("help") {
+                if lower.contains("uninstall")
+                    || lower.contains("readme")
+                    || lower.contains("help")
+                    || is_self_app_name(&lower)
+                {
                     continue;
                 }
                 out.entry(lower).or_insert_with(|| InstalledApp {
@@ -414,5 +432,8 @@ mod tests {
 
         let desktop = AppCatalog::resolve_known_path("Desktop");
         assert!(desktop.ends_with("Desktop"));
+        assert!(is_self_app_name("BUA Dive"));
+        assert!(is_self_app_name("buadive.exe"));
+        assert!(cat.launch_app("BUA Dive", None).is_err());
     }
 }

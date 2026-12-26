@@ -432,13 +432,16 @@ impl AgentHarness {
                     log("Resuming task", &input.text);
                     let mut window_note = String::new();
                     if let Some(win) = old.window {
-                        window_note = format!("Previously active window: {} ({}).", win.title, win.process_name);
-                        // Check identity before restoring focus. A handle may have been recycled.
-                        if pinned_hwnd.is_none() && win.hwnd != 0 && !win.process_name.is_empty()
-                            && self.executor.uia.list_windows().await.is_ok_and(|wins|
-                                wins.iter().any(|w| w.hwnd == win.hwnd && w.process_name == win.process_name
-                                    && w.title == win.title)) && !self.hub.is_cancelled() {
-                            let _ = self.executor.focus_hwnd(win.hwnd);
+                        // Never auto-refocus BUA Dive's own companion window when resuming a task!
+                        if !buadive_uia::is_self_window(&win) {
+                            window_note = format!("Previously active window: {} ({}).", win.title, win.process_name);
+                            // Check identity before restoring focus. A handle may have been recycled.
+                            if pinned_hwnd.is_none() && win.hwnd != 0 && !win.process_name.is_empty()
+                                && self.executor.uia.list_windows().await.is_ok_and(|wins|
+                                    wins.iter().any(|w| w.hwnd == win.hwnd && w.process_name == win.process_name
+                                        && w.title == win.title)) && !self.hub.is_cancelled() {
+                                let _ = self.executor.focus_hwnd(win.hwnd);
+                            }
                         }
                     }
                     recovery_note = format!(

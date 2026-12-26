@@ -12,7 +12,8 @@ use windows::Win32::System::Com::{
     COINIT_MULTITHREADED,
 };
 use windows::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, ExpandCollapseState_Collapsed, ExpandCollapseState_Expanded, IUIAutomation,
@@ -1097,9 +1098,24 @@ fn process_name_from_pid(pid: u32) -> String {
     }
 }
 
+/// Returns true for any window belonging to BUA Dive itself (`buadive.exe`, companion window,
+/// Dynamic Notch, ghost cursor, or annotation overlay) so the agent NEVER targets or focuses itself.
+pub fn is_self_window(info: &WindowInfo) -> bool {
+    let proc_low = info.process_name.trim().to_ascii_lowercase();
+    if proc_low == "buadive.exe" || proc_low == "buadive" {
+        return true;
+    }
+    let title_low = info.title.trim().to_ascii_lowercase();
+    matches!(
+        title_low.as_str(),
+        "bua dive" | "buadive" | "buadive cursor" | "buadive dynamic notch" | "buadive annotations"
+    )
+}
+
 pub fn enumerate_visible_windows() -> Vec<WindowInfo> {
     struct Ctx {
         fg: HWND,
+        self_pid: u32,
         list: Vec<WindowInfo>,
     }
 
@@ -1108,14 +1124,18 @@ pub fn enumerate_visible_windows() -> Vec<WindowInfo> {
         if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
             return BOOL(1);
         }
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        if pid == ctx.self_pid {
+            return BOOL(1);
+        }
         let info = window_info_from_hwnd(hwnd, hwnd == ctx.fg);
         if info.title.trim().is_empty() {
             return BOOL(1);
         }
         if info.class_name == "Progman"
             || info.class_name == "WorkerW"
-            || info.title == "BUADive Cursor"
-            || info.title == "BUADive Dynamic Notch"
+            || is_self_window(&info)
         {
             return BOOL(1);
         }
@@ -1127,8 +1147,10 @@ pub fn enumerate_visible_windows() -> Vec<WindowInfo> {
     }
 
     let fg = unsafe { GetForegroundWindow() };
+    let self_pid = unsafe { GetCurrentProcessId() };
     let mut ctx = Ctx {
         fg,
+        self_pid,
         list: Vec::new(),
     };
     unsafe {

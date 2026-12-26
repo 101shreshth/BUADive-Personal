@@ -223,6 +223,11 @@ impl ToolExecutor {
                     return Err(anyhow!("open_app requires 'app'"));
                 }
                 let app_low = app.to_ascii_lowercase();
+                if is_self_target_query(&app_low) {
+                    return Err(anyhow!(
+                        "BUA Dive is already running as the overlay agent — never launch or focus BUA Dive's own window; target the user's app or browser instead"
+                    ));
+                }
                 let reuse_existing = extra_args.is_none() && is_reuse_window_app(&app_low);
                 let existing_win = if reuse_existing {
                     self.uia.list_windows().await.ok().and_then(|wins| {
@@ -349,19 +354,36 @@ impl ToolExecutor {
                     .unwrap_or("")
                     .trim()
                     .to_ascii_lowercase();
+                let is_minimize_or_close = matches!(
+                    action_str.to_ascii_lowercase().as_str(),
+                    "minimize" | "close"
+                );
+                if is_self_target_query(&title_q) && !is_minimize_or_close {
+                    return Err(anyhow!(
+                        "Cannot focus/open BUA Dive's own window — focus the user's browser or target app instead"
+                    ));
+                }
                 let is_generic_browser = matches!(
                     title_q.as_str(),
                     "browser" | "my browser" | "the browser" | "web browser"
                 );
                 let wins = self.uia.list_windows().await?;
                 let target_opt = if title_q.is_empty() {
-                    wins.into_iter().find(|w| w.is_foreground)
+                    wins.into_iter().find(|w| w.is_foreground).or_else(|| {
+                        // Allow minimizing/closing if BUA Dive's companion window happens to be foreground
+                        // and the user explicitly said "minimize this app" with empty title.
+                        is_minimize_or_close
+                            .then(|| last_snap.map(|s| s.window.clone()))
+                            .flatten()
+                            .filter(|w| w.hwnd != 0)
+                    })
                 } else if is_generic_browser {
                     wins.into_iter().find(|w| is_web_browser_process(&w.process_name))
                 } else {
                     wins.into_iter().find(|w| {
-                        w.title.to_ascii_lowercase().contains(&title_q)
-                            || w.process_name.to_ascii_lowercase().contains(&title_q)
+                        !buadive_uia::is_self_window(w)
+                            && (w.title.to_ascii_lowercase().contains(&title_q)
+                                || w.process_name.to_ascii_lowercase().contains(&title_q))
                     })
                 };
 
@@ -1502,6 +1524,16 @@ fn is_slow_launch_app(app_low: &str) -> bool {
         .any(|k| app_low.contains(k))
 }
 
+fn is_self_target_query(q: &str) -> bool {
+    let compact: String = q
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    matches!(compact.as_str(), "buadive" | "buadiveexe" | "buadivecomputer")
+}
+
 fn is_web_browser_process(process_name: &str) -> bool {
     let p = process_name.to_ascii_lowercase();
     ["dia", "chrome", "msedge", "arc", "brave", "firefox", "opera", "vivaldi", "zen"]
@@ -2388,6 +2420,15 @@ mod tests {
         assert!(!gizmo.relative);
         assert_eq!(gizmo.hold_ms, Some(36));
         assert_eq!(gizmo.step_ms, Some(8));
+    }
+
+    #[test]
+    fn guards_against_targeting_own_bua_dive_window_or_app() {
+        assert!(is_self_target_query("BUA Dive"));
+        assert!(is_self_target_query("buadive.exe"));
+        assert!(is_self_target_query("buadive"));
+        assert!(!is_self_target_query("Dia"));
+        assert!(!is_self_target_query("WhatsApp"));
     }
 
     #[test]

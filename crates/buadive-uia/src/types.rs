@@ -135,10 +135,13 @@ impl UiSnapshot {
             let titles: Vec<String> = self
                 .open_windows
                 .iter()
+                .filter(|w| !crate::engine::is_self_window(w))
                 .take(8)
                 .map(|w| format!("\"{}\"", truncate_str(&w.title, 34)))
                 .collect();
-            out.push_str(&format!("OPEN: [{}]\n", titles.join(", ")));
+            if !titles.is_empty() {
+                out.push_str(&format!("OPEN: [{}]\n", titles.join(", ")));
+            }
         }
 
         let interactive_count = self.nodes.iter().filter(|n| n.is_interactive()).count();
