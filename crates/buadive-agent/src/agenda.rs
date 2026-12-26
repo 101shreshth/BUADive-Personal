@@ -138,7 +138,30 @@ pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
     if text == clean(&active.text) {
         return None;
     }
-    if text.ends_with(" instead") || text.starts_with("instead ") {
+    if text.ends_with(" instead")
+        || text.starts_with("instead ")
+        || [
+            "okay now ",
+            "okay, now ",
+            "ok now ",
+            "ok, now ",
+            "now ",
+            "i didn't say ",
+            "i didnt say ",
+            "no, not ",
+            "no not ",
+            "not the ",
+            "no, close ",
+            "no close ",
+            "go back to ",
+            "why did you ",
+            "please close this",
+            "close this app",
+            "close the desktop app",
+        ]
+        .iter()
+        .any(|p| text.starts_with(p))
+    {
         return Some(Change::Replace(ev.clone()));
     }
     if let Some(rest) = text
@@ -228,6 +251,25 @@ mod tests {
         assert!(route(&voice(1,"Can you draw a"), &voice(2,"car like a")).is_none());
         assert!(route(&voice(2,"Can you draw a car like a"), &voice(3,"Lamborghini")).is_none());
         assert!(!unfinished_request("Draw a Lamborghini"));
+    }
+
+    #[test]
+    fn corrections_and_sequential_now_commands_replace_instead_of_stacking_ghosts() {
+        let active = voice(1, "open WhatsApp");
+        for cmd in [
+            "Okay, now go to LinkedIn",
+            "Now can you open Saim chat",
+            "I didn't say YouTube, I said WhatsApp",
+            "No, not the app in the browser",
+            "Go back to Dia",
+            "Why did you open Chrome?",
+            "Please close this app",
+        ] {
+            assert!(
+                matches!(route(&active, &voice(2, cmd)), Some(Change::Replace(_))),
+                "expected Replace for: {cmd}"
+            );
+        }
     }
 
     #[test]
