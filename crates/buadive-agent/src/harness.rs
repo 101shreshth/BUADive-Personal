@@ -383,6 +383,9 @@ impl AgentHarness {
                     .map(|(_, action)| action)
                     .or_else(|| crate::local::early_launch(&input, Some(&self.executor.apps)))
                     .or_else(|| {
+                        crate::local::point_out(&input.text, last_snap.as_ref()?)
+                    })
+                    .or_else(|| {
                         crate::local::playback(&input.text, last_snap.as_ref()?).map(|(tool, args)| {
                             crate::local::LocalLaunch {
                                 tool,
@@ -546,6 +549,9 @@ impl AgentHarness {
                 if !last_action_report.is_empty() {
                     turn_prompt.push_str(&format!("LAST RESULT:\n{}\n", last_action_report));
                 }
+            }
+            if crate::local::location_query(&input.text).is_some() {
+                turn_prompt.push_str("[LOCATE] Point out the requested file, control or text with annotate_screen. Use a visible UIA id, or inspect a screenshot and box the exact region if needed. Do not open or activate the target unless asked. If ambiguous, ask which one. Never claim to have highlighted an unseen target.\n");
             }
             if !prior_history.is_empty() && (round == 1 || needs_session) && switched_model.is_none() {
                 turn_prompt.push_str("[PRIOR TURNS IN THIS SESSION]:\n");

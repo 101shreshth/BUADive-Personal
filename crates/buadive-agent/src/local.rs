@@ -445,6 +445,74 @@ pub fn early_launch(input: &buadive_core::SteerEvent, apps: Option<&AppCatalog>)
     None
 }
 
+/// Location questions point to an existing control or text. Preserve filenames and punctuation.
+pub(crate) fn location_query(goal: &str) -> Option<String> {
+    let cmd = command(goal);
+    let mut q = ["show me where ", "show where ", "where exactly is ", "where is ",
+        "where's ", "where’s ", "where can i find ", "where does it say ", "point out ",
+        "point to ", "highlight ", "locate ", "find on screen "]
+        .iter().find_map(|prefix| cmd.strip_prefix(prefix))?.trim();
+    for suffix in [" please", " on my screen", " on the screen", " on this page", " on screen",
+        " written", " located", " shown", " is", " appears"] {
+        q = q.strip_suffix(suffix).unwrap_or(q).trim();
+    }
+    for prefix in ["is ", "it says ", "it reads ", "i can find ", "the ", "file named ",
+        "file called ", "file ", "words ", "word ", "phrase ", "text "] {
+        q = q.strip_prefix(prefix).unwrap_or(q).trim();
+    }
+    for suffix in [" file", " button", " link"] {
+        q = q.strip_suffix(suffix).unwrap_or(q).trim();
+    }
+    let q = q.trim_matches(['"', '\'', '“', '”', '‘', '’']).trim();
+    (!q.is_empty()).then(|| q.to_lowercase())
+}
+
+fn contains_phrase(text: &str, q: &str) -> bool {
+    text.match_indices(q).any(|(i, _)| {
+        let is_word = |c: char| c.is_alphanumeric() || c == '_';
+        !text[..i].chars().next_back().is_some_and(is_word)
+            && !text[i + q.len()..].chars().next().is_some_and(is_word)
+    })
+}
+
+pub(crate) fn point_out(goal: &str, snap: &UiSnapshot) -> Option<LocalLaunch> {
+    let q = location_query(goal)?;
+    let mut best = 0;
+    let mut hit = None;
+    for node in &snap.nodes {
+        if node.rect.is_empty() || matches!(node.role.as_str(), "doc" | "window" | "pane") {
+            continue;
+        }
+        let mut score = 0;
+        for field in [node.name.as_str(), node.value.as_deref().unwrap_or("")] {
+            let text = field.trim().to_lowercase();
+            if text == q {
+                score = 2;
+                break;
+            }
+            // Never silently select the wrong file by matching a prefix like setup.exe.bak.
+            if !q.contains('.') && q.chars().count() >= 3 && contains_phrase(&text, &q) {
+                score = 1;
+            }
+        }
+        if score > best {
+            best = score;
+            hit = Some(node);
+        } else if score == best && hit.is_some_and(|n| n.rect != node.rect) {
+            hit = None;
+        }
+    }
+    let node = hit?;
+    let label = if best == 2 && node.name.eq_ignore_ascii_case(&q) {
+        node.name.as_str()
+    } else { &q };
+    Some(LocalLaunch {
+        tool: "annotate_screen",
+        args: json!({"id": node.id, "label": label, "arrow": false}),
+        has_trailing_clause: false,
+    })
+}
+
 pub fn playback(goal: &str, snap: &UiSnapshot) -> Option<(&'static str, Value)> {
     let verb = match command(goal).as_str() {
         "pause" | "pause it" | "pause video" | "pause the video" | "pause this video" => "Pause",
@@ -462,6 +530,34 @@ pub fn playback(goal: &str, snap: &UiSnapshot) -> Option<(&'static str, Value)> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn location_questions_highlight_one_visible_match_without_opening_it() {
+        let make = |name: &str, top| serde_json::from_value::<buadive_uia::UiNode>(json!({
+            "id": format!("e{top}"), "role":"item", "name":name, "actions":[],
+            "rect":{"left":12, "top":top, "right":252, "bottom":top+24}
+        })).unwrap();
+        let mut snap = UiSnapshot::default();
+        snap.nodes.push(make("Report.pdf", 10));
+        snap.nodes.push(make("Report.pdf.bak", 40));
+        snap.nodes.push(make("Your payment is due on Friday", 70));
+        for goal in ["Show me where the file Report.pdf is", "Where is report.pdf?",
+            "Can you point to the Report.pdf file?"] {
+            let launch = point_out(goal, &snap).unwrap();
+            assert_eq!(launch.tool, "annotate_screen");
+            assert_eq!(launch.args["id"], "e10");
+        }
+        for goal in ["Where is 'payment' written?", "Show me where it says payment is due",
+            "Show me where payment is written",
+            "Where does it say Friday?"] {
+            assert_eq!(point_out(goal, &snap).unwrap().args["id"], "e70");
+        }
+        snap.nodes.push(make("Payment history", 100));
+        for goal in ["Where is payment written", "Where is pay", "Open Report.pdf",
+            "Where is missing.pdf", "Show me where report.pdf is and open it"] {
+            assert!(point_out(goal, &snap).is_none(), "{goal}");
+        }
+    }
+
     #[test]
     fn launch_at_a_clear_clause_boundary() {
         use buadive_core::SteerEvent;
