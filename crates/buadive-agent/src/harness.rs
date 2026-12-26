@@ -813,8 +813,10 @@ impl AgentHarness {
 
                     // Pre-resolve IDs against the snapshot this batch was planned on so mid-batch
                     // DOM insertions (like Calculator's Expression label) never cause ID shifts!
+                    // Execute the ENTIRE planned step sequence through to completion without any
+                    // arbitrary step cap (like a coding agent completing the full edit, then verifying once).
                     let pre_batch_snap = last_snap.clone();
-                    let batch_steps: Vec<_> = steps.into_iter().take(30).collect();
+                    let batch_steps = steps;
                     let batch_len = batch_steps.len();
                     let in_static_canvas = pre_batch_snap
                         .as_ref()
