@@ -495,7 +495,10 @@ fn youtube_search_launch(goal: &str, is_final: bool) -> Option<LocalLaunch> {
             return None;
         }
         (q.trim(), false)
-    } else if let Some(head) = cmd.strip_suffix(" on youtube") {
+    } else if let Some(head) = cmd
+        .strip_suffix(" on youtube")
+        .or_else(|| cmd.strip_suffix(" in youtube"))
+    {
         let q = head
             .strip_prefix("open ")
             .or_else(|| head.strip_prefix("play "))
@@ -548,6 +551,44 @@ fn youtube_search_launch(goal: &str, is_final: bool) -> Option<LocalLaunch> {
         args: json!({"url": url}),
         has_trailing_clause: should_open_video || !is_final,
     })
+}
+
+/// Instant mid-sentence launcher for action-in-app phrases like `"make it in blender"`,
+/// `"play krillion for me"`, or `"play chess against the bot"` so the target app/game opens
+/// immediately (<25ms) while the LLM plans the task!
+fn action_in_target_launch(goal: &str) -> Option<LocalLaunch> {
+    let cmd = command(goal);
+    if cmd.ends_with(" in blender") || cmd.starts_with("make a ") && cmd.contains(" in blender") {
+        return Some(LocalLaunch {
+            tool: "open_app",
+            args: json!({"app": "blender"}),
+            has_trailing_clause: true,
+        });
+    }
+    if [
+        "play krillion",
+        "play krillian",
+        "play krilion",
+        "play krilian",
+        "play grillian",
+    ]
+    .iter()
+    .any(|p| cmd == *p || cmd.starts_with(&format!("{p} ")))
+    {
+        return Some(LocalLaunch {
+            tool: "switch_tab",
+            args: json!({"target": "krillion", "fallback_url": "https://krillion.io/"}),
+            has_trailing_clause: true,
+        });
+    }
+    if cmd.starts_with("play chess") || (cmd.contains("chess.com") && cmd.contains("checkmate")) {
+        return Some(LocalLaunch {
+            tool: "switch_tab",
+            args: json!({"target": "chess", "fallback_url": "https://www.chess.com/play/computer"}),
+            has_trailing_clause: true,
+        });
+    }
+    None
 }
 
 fn encode_query_param(s: &str) -> String {
@@ -636,6 +677,9 @@ pub fn early_launch(input: &buadive_core::SteerEvent, apps: Option<&AppCatalog>)
     }
     if let Some(yt) = youtube_search_launch(&input.text, input.is_final) {
         return Some(yt);
+    }
+    if let Some(act) = action_in_target_launch(&input.text) {
+        return Some(act);
     }
     let raw = input.text.trim().trim_end_matches(['.', '!', '?']);
     let low = raw.to_ascii_lowercase();
@@ -963,5 +1007,21 @@ mod tests {
         assert_eq!(br.tool, "window_control");
         assert_eq!(br.args["title"], "browser");
         assert!(early_launch(&final_ev("Go back to BUA Dive"), None).is_none());
+
+        // Demo-grade generalized mid-sentence launches:
+        let lofi = early_launch(&final_ev("Open lofi music in YouTube"), None).unwrap();
+        assert_eq!(lofi.tool, "open_url");
+        assert_eq!(lofi.args["url"], "https://www.youtube.com/results?search_query=lofi+music");
+        assert!(lofi.has_trailing_clause);
+
+        let bl = early_launch(&final_ev("Now make it in Blender"), None).unwrap();
+        assert_eq!(bl.tool, "open_app");
+        assert_eq!(bl.args["app"], "blender");
+        assert!(bl.has_trailing_clause);
+
+        let kr_play = early_launch(&final_ev("Play Krillion for me and guess the hardest things"), None).unwrap();
+        assert_eq!(kr_play.tool, "switch_tab");
+        assert_eq!(kr_play.args["target"], "krillion");
+        assert!(kr_play.has_trailing_clause);
     }
 }

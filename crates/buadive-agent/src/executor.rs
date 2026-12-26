@@ -1,14 +1,14 @@
 use anyhow::{anyhow, Result};
 use buadive_core::{AppConfig, MemoryStore, SteeringHub};
 use buadive_cursor::{
-    capture_cv_frame, capture_screenshot, capture_snippet, clear_screen_annotations,
-    clipboard_read, clipboard_write_files, clipboard_write_image_file, clipboard_write_text,
-    focus_window_by_hwnd, foreground_window_rect, generate_arc_points, generate_ellipse_points,
-    generate_star_points, hover_point, manage_window_hwnd, mouse_click,
-    mouse_scroll, send_hotkey, show_screen_annotations,
-    type_unicode_text, wait_for_visual_transition, wait_for_visual_transition_cancellable,
-    AnnotationItem, AppCatalog, BatchCursorScope, ClipboardContent, CursorAnimator, DragOptions,
-    MouseButton, ScreenResolution, ScreenshotScope, WindowAction,
+    capture_cv_frame, capture_screenshot, capture_snippet, capture_snippet_sized,
+    clear_screen_annotations, clipboard_read, clipboard_write_files, clipboard_write_image_file,
+    clipboard_write_text, focus_window_by_hwnd, foreground_window_rect, generate_arc_points,
+    generate_ellipse_points, generate_star_points, hover_point, manage_window_hwnd, mouse_click,
+    mouse_scroll, send_hotkey, show_screen_annotations, type_unicode_text,
+    wait_for_visual_transition, wait_for_visual_transition_cancellable, AnnotationItem, AppCatalog,
+    BatchCursorScope, ClipboardContent, CursorAnimator, DragOptions, MouseButton, ScreenResolution,
+    ScreenshotScope, WindowAction,
 };
 use buadive_cursor::input::{mouse_drag_drop_tracked, mouse_drag_ext_tracked, mouse_draw_strokes_tracked};
 use buadive_providers::ChatImage;
@@ -202,9 +202,18 @@ impl ToolExecutor {
                 if url.is_empty() {
                     return Err(anyhow!("open_url requires non-empty 'url'"));
                 }
+                let incognito = args
+                    .get("incognito")
+                    .or_else(|| args.get("private"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
                 let prev_title = last_snap.map(|s| s.window.title.clone()).unwrap_or_default();
-                let reused_tab = if let Some(site_key) = reusable_tab_query_for_url(url, args) {
-                    self.try_activate_existing_tab(&site_key, Some(url)).await
+                let reused_tab = if !incognito {
+                    if let Some(site_key) = reusable_tab_query_for_url(url, args) {
+                        self.try_activate_existing_tab(&site_key, Some(url)).await
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 };
@@ -218,12 +227,20 @@ impl ToolExecutor {
                     need_dom_refresh = true;
                     settle_ms = 65;
                 } else {
-                    summary = format!("Opening {}", short_label(url, 26));
-                    output = AppCatalog::open_url(url)?;
+                    summary = if incognito {
+                        format!("Opening {} (incognito)", short_label(url, 20))
+                    } else {
+                        format!("Opening {}", short_label(url, 26))
+                    };
+                    output = if incognito {
+                        AppCatalog::open_url_incognito(url)?
+                    } else {
+                        AppCatalog::open_url(url)?
+                    };
                     if observe_after {
-                        // Wait briefly until the browser switches to the new tab so the next turn
-                        // receives the target page's DOM instead of the previous tab!
-                        let deadline = Instant::now() + Duration::from_millis(1200);
+                        // Wait briefly until the browser opens/switches to the new window or tab
+                        let wait_ms = if incognito { 2200 } else { 1200 };
+                        let deadline = Instant::now() + Duration::from_millis(wait_ms);
                         while Instant::now() < deadline {
                             if cancel_hub.as_ref().is_some_and(|h| h.is_cancelled()) {
                                 break;
@@ -434,7 +451,17 @@ impl ToolExecutor {
             "list_files" => {
                 let path = args.get("path").and_then(|v| v.as_str());
                 let query = args.get("query").and_then(|v| v.as_str());
-                let (root, entries) = AppCatalog::list_files(path, query, 30)?;
+                let sort_newest = args
+                    .get("sort")
+                    .and_then(|v| v.as_str())
+                    .map(|s| {
+                        let l = s.to_ascii_lowercase();
+                        l == "newest" || l == "recent" || l == "modified"
+                    })
+                    .unwrap_or_else(|| {
+                        path.is_some_and(|p| p.trim().eq_ignore_ascii_case("downloads"))
+                    });
+                let (root, entries) = AppCatalog::list_files_sorted(path, query, 30, sort_newest)?;
                 summary = format!("Listed {} items in {}", entries.len(), root.display());
                 if entries.is_empty() {
                     output = format!("No matching files in {}", root.display());
@@ -449,7 +476,12 @@ impl ToolExecutor {
                             }
                         })
                         .collect();
-                    output = format!("Dir: {}\n{}", root.display(), lines.join("\n"));
+                    output = format!(
+                        "Dir: {}{}\n{}",
+                        root.display(),
+                        if sort_newest { " (newest first)" } else { "" },
+                        lines.join("\n")
+                    );
                 }
             }
 
@@ -800,6 +832,17 @@ impl ToolExecutor {
                 } else {
                     send_hotkey(keys)?;
                 }
+                if last_snap.is_some_and(is_3d_viewport_app) {
+                    let kl = keys.trim().to_ascii_lowercase();
+                    let extra_ms = match kl.as_str() {
+                        "ctrl+pageup" | "ctrl+pagedown" | "alt+p" => 240,
+                        "alt+n" | "z" | "escape" | "esc" => 120,
+                        _ => 0,
+                    };
+                    if extra_ms > 0 {
+                        tokio::time::sleep(Duration::from_millis(extra_ms)).await;
+                    }
+                }
                 output = format!("Sent hotkey '{}'", keys);
                 need_dom_refresh = true;
                 settle_ms = 24;
@@ -1084,6 +1127,13 @@ impl ToolExecutor {
             "clipboard_write" => {
                 let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("");
                 let paste = args.get("paste").and_then(|v| v.as_bool()).unwrap_or(false);
+                let hover_xy = match (
+                    args.get("x").and_then(|v| v.as_i64()),
+                    args.get("y").and_then(|v| v.as_i64()),
+                ) {
+                    (Some(x), Some(y)) => Some((x.try_into()?, y.try_into()?)),
+                    _ => None,
+                };
                 summary = if paste {
                     format!("Pasting {} chars", text.chars().count())
                 } else {
@@ -1094,7 +1144,14 @@ impl ToolExecutor {
                     if window != 0 {
                         let _ = focus_window_by_hwnd(window);
                     }
-                    send_hotkey("ctrl+v")?;
+                    if let Some((hx, hy)) = hover_xy {
+                        let _scope = BatchCursorScope::enter();
+                        let _ = hover_point(window, hx, hy);
+                        send_hotkey("ctrl+v")?;
+                        tokio::time::sleep(Duration::from_millis(120)).await;
+                    } else {
+                        send_hotkey("ctrl+v")?;
+                    }
                     need_dom_refresh = true;
                     settle_ms = 24;
                     output = format!("Copied {} chars to clipboard and pressed Ctrl+V.", text.chars().count());
@@ -1114,8 +1171,66 @@ impl ToolExecutor {
                     .and_then(|v| v.as_bool())
                     .unwrap_or(true);
                 let save_path = args.get("save_path").and_then(|v| v.as_str());
-                let scope = parse_region_scope(args, last_snap).unwrap_or(ScreenshotScope::Window);
-                let res = capture_snippet(resolution, scope, copy_to_clipboard, save_path)?;
+                let max_width = args
+                    .get("max_width")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v.clamp(240, 1920) as u32)
+                    .unwrap_or(1920);
+                let attach = args
+                    .get("attach")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let crop_mode = args
+                    .get("crop")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                let target_window = args
+                    .get("window")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+
+                // Optional `window` argument: cleanly focus the target app window or browser tab first!
+                let mut focused_snap: Option<UiSnapshot> = None;
+                if let Some(win_q) = target_window {
+                    let q_low = win_q.to_ascii_lowercase();
+                    if !is_self_target_query(&q_low) {
+                        let mut switched = false;
+                        if let Ok(wins) = self.uia.list_windows().await {
+                            if let Some(w) = wins.into_iter().find(|w| {
+                                !buadive_uia::is_self_window(w)
+                                    && (w.title.to_ascii_lowercase().contains(&q_low)
+                                        || w.process_name.to_ascii_lowercase().contains(&q_low))
+                            }) {
+                                let _ = manage_window_hwnd(w.hwnd, WindowAction::Focus);
+                                switched = true;
+                            }
+                        }
+                        if !switched {
+                            let _ = self.try_activate_existing_tab(win_q, None).await;
+                        }
+                        tokio::time::sleep(Duration::from_millis(160)).await;
+                        focused_snap = self.uia.snapshot_foreground(50).await.ok();
+                    }
+                }
+                let active_snap = focused_snap.as_ref().or(last_snap);
+                let scope = if let Some(reg) = parse_region_scope(args, active_snap) {
+                    reg
+                } else if matches!(crop_mode.as_str(), "canvas" | "content" | "viewport") {
+                    smart_content_crop_scope(active_snap).unwrap_or(ScreenshotScope::Window)
+                } else {
+                    ScreenshotScope::Window
+                };
+
+                let res = capture_snippet_sized(
+                    resolution,
+                    scope,
+                    copy_to_clipboard,
+                    save_path,
+                    max_width,
+                )?;
                 let shot = res.screenshot;
                 summary = format!(
                     "Snippet {}x{}{}",
@@ -1150,10 +1265,12 @@ impl ToolExecutor {
                 );
                 cue(Some((shot.orig_left + shot.orig_width as i32 / 2,
                     shot.orig_top + shot.orig_height as i32 / 2)), action_label(tool), false)?;
-                attached_image = Some(ChatImage {
-                    mime_type: shot.mime_type,
-                    base64_data: shot.base64_data,
-                });
+                if attach {
+                    attached_image = Some(ChatImage {
+                        mime_type: shot.mime_type,
+                        base64_data: shot.base64_data,
+                    });
+                }
             }
 
             "annotate_screen" | "highlight" => {
@@ -2234,6 +2351,79 @@ fn action_anchor(snap: Option<&UiSnapshot>) -> (i32, i32) {
     bounds.map_or((96, 144), |(l, t, r, b)| {
         (l + ((r - l) / 4).min(96), t + ((b - t) / 3).min(154))
     })
+}
+
+/// Computes a clean, chrome-free content/canvas crop region for Paint, Blender 3D Viewport,
+/// or browser web canvases (Excalidraw/Figma/whiteboards) without hardcoding screen sizes.
+fn smart_content_crop_scope(snap: Option<&UiSnapshot>) -> Option<ScreenshotScope> {
+    let snap = snap?;
+    let r = snap.window.rect;
+    let w = r.width();
+    let h = r.height();
+    if w < 120 || h < 120 {
+        return None;
+    }
+    let proc = snap.window.process_name.to_ascii_lowercase();
+    let title = snap.window.title.to_ascii_lowercase();
+
+    // MS Paint: crop tightly to the white canvas paper (strips ribbon & status bar!)
+    if proc.contains("mspaint") {
+        if let Ok(shot) = capture_screenshot(ScreenResolution::P360, ScreenshotScope::Window, &[]) {
+            if let Some([l, t, right, b]) = shot.blank_paper() {
+                let pad = 12;
+                let x = (l - pad).max(r.left);
+                let y = (t - pad).max(r.top);
+                let cw = (right - l + pad * 2).max(80);
+                let ch = (b - t + pad * 2).max(80);
+                return Some(ScreenshotScope::Region {
+                    left: x,
+                    top: y,
+                    width: cw,
+                    height: ch,
+                });
+            }
+        }
+        return Some(ScreenshotScope::Region {
+            left: r.left + (w * 6) / 100,
+            top: r.top + (h * 22) / 100,
+            width: (w * 88) / 100,
+            height: (h * 70) / 100,
+        });
+    }
+
+    // Blender: crop cleanly to the 3D Viewport (excludes Outliner, Properties & Timeline!)
+    if proc.contains("blender") {
+        return Some(ScreenshotScope::Region {
+            left: r.left + (w * 4) / 100,
+            top: r.top + (h * 11) / 100,
+            width: (w * 74) / 100,
+            height: (h * 75) / 100,
+        });
+    }
+
+    // Browser web canvas (Excalidraw, Figma, etc.): crop to `doc` element, trimming top toolbar
+    if let Some(doc) = snap.nodes.iter().find(|n| n.role == "doc" && n.rect.width() > 200) {
+        let top_trim = if title.contains("excalidraw") {
+            (doc.rect.height() * 11) / 100
+        } else {
+            0
+        };
+        let bottom_trim = if title.contains("excalidraw") {
+            (doc.rect.height() * 8) / 100
+        } else {
+            0
+        };
+        let cw = doc.rect.width().max(80);
+        let ch = (doc.rect.height() - top_trim - bottom_trim).max(80);
+        return Some(ScreenshotScope::Region {
+            left: doc.rect.left,
+            top: doc.rect.top + top_trim,
+            width: cw,
+            height: ch,
+        });
+    }
+
+    None
 }
 
 fn parse_region_scope(args: &Value, last_snap: Option<&UiSnapshot>) -> Option<ScreenshotScope> {

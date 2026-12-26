@@ -798,7 +798,8 @@ impl AgentHarness {
                     if !is_self && needs_canvas_vision(snap, &input.text, round) {
                         let is_paint_draw = snap.window.process_name.eq_ignore_ascii_case("mspaint.exe")
                             && drawing_request(&input.text);
-                        let res = if is_paint_draw {
+                        let is_chess = is_chess_snap(snap);
+                        let res = if is_paint_draw || is_chess {
                             buadive_cursor::ScreenResolution::P360
                         } else {
                             buadive_cursor::ScreenResolution::P240
@@ -845,6 +846,15 @@ impl AgentHarness {
                     if let Some(palette) = paint_palette_hint(snap) {
                         auto_shot_note.push_str(&palette);
                     }
+                }
+                if let Some(chess_hint) = chess_board_hint(snap) {
+                    auto_shot_note.push_str(&chess_hint);
+                }
+                if let Some(blender_hint) = blender_workspace_hint(snap) {
+                    auto_shot_note.push_str(&blender_hint);
+                }
+                if let Some(excal_hint) = excalidraw_canvas_hint(snap) {
+                    auto_shot_note.push_str(&excal_hint);
                 }
             }
 
@@ -2331,6 +2341,127 @@ fn format_session_memory_block(
     out
 }
 
+fn is_chess_snap(snap: &UiSnapshot) -> bool {
+    let title = snap.window.title.to_ascii_lowercase();
+    let doc_url = snap
+        .nodes
+        .iter()
+        .find(|n| n.role == "doc")
+        .and_then(|n| n.value.as_deref())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    title.contains("chess.com")
+        || title.contains("lichess")
+        || doc_url.contains("chess.com")
+        || doc_url.contains("lichess.org")
+}
+
+/// Dynamically computes exact screen pixel centers for all 64 squares (`a1..h8`) on Chess.com /
+/// Lichess directly from the live square board UIA bounding box (zero hardcoded screen coords!).
+fn chess_board_hint(snap: &UiSnapshot) -> Option<String> {
+    if !is_chess_snap(snap) {
+        return None;
+    }
+    // Primary: Chess.com/Lichess square board `img` node (`arrows` SVG) where width ≈ height >= 260
+    let board_rect = snap
+        .nodes
+        .iter()
+        .find(|n| {
+            n.role == "img"
+                && n.rect.width() >= 260
+                && n.rect.height() >= 260
+                && (n.rect.width() - n.rect.height()).abs() <= 24
+        })
+        .map(|n| n.rect)
+        .or_else(|| {
+            // Fallback: infer square board from player Avatar left edge & board-controls Settings left edge
+            let avatar = snap
+                .nodes
+                .iter()
+                .find(|n| n.role == "img" && n.name.starts_with("Avatar") && n.rect.left > 100)?;
+            let settings = snap
+                .nodes
+                .iter()
+                .find(|n| n.role == "btn" && n.name == "Settings" && n.rect.left > avatar.rect.left + 260)?;
+            let size = settings.rect.left - avatar.rect.left;
+            let top = avatar.rect.bottom + 20;
+            Some(buadive_uia::Rect {
+                left: avatar.rect.left,
+                top,
+                right: avatar.rect.left + size,
+                bottom: top + size,
+            })
+        })?;
+
+    let w = board_rect.width() as f64;
+    let h = board_rect.height() as f64;
+    let files = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'];
+    let mut fx = Vec::with_capacity(8);
+    let mut ry = Vec::with_capacity(8);
+    for i in 0..8 {
+        let cx = (board_rect.left as f64 + (i as f64 + 0.5) * w / 8.0).round() as i32;
+        let cy = (board_rect.top as f64 + (i as f64 + 0.5) * h / 8.0).round() as i32;
+        fx.push(format!("{}={}", files[i], cx));
+        ry.push(format!("{}={}", 8 - i, cy));
+    }
+    Some(format!(
+        "EXACT CHESS BOARD COORDS (8x8 [{},{}..{},{}], play a move with click(from_x,from_y) then click(to_x,to_y) then wait(until_change:true)):\n- Files (x, White at bottom): {}\n- Ranks (y, White at bottom): {}\n(If Black is at bottom, reverse files h..a and ranks 1..8.)\n",
+        board_rect.left,
+        board_rect.top,
+        board_rect.right,
+        board_rect.bottom,
+        fx.join(" "),
+        ry.join(" ")
+    ))
+}
+
+/// Dynamically computes Blender's 3D Viewport and Scripting Text Editor centers from the live
+/// Blender window rect so ANY 3D model can be generated in one fast native `bpy` sweep!
+fn blender_workspace_hint(snap: &UiSnapshot) -> Option<String> {
+    if !snap.window.process_name.to_ascii_lowercase().contains("blender") {
+        return None;
+    }
+    let r = snap.window.rect;
+    let w = r.width();
+    let h = r.height();
+    if w < 300 || h < 300 {
+        return None;
+    }
+    let vp_x = r.left + (w * 42) / 100;
+    let vp_y = r.top + (h * 46) / 100;
+    let te_x = r.left + (w * 52) / 100;
+    let te_y = r.top + (h * 45) / 100;
+    Some(format!(
+        "BLENDER WORKSPACE COORDS (window [{},{}..{},{}]): 3D Viewport=({vp_x},{vp_y}), Scripting Text Editor=({te_x},{te_y}).\nFASTEST WAY TO BUILD ANY COLORED 3D SCENE IN 1 TURN: [hotkey('escape'), hotkey('ctrl+pageup'), hotkey('alt+n', x:{te_x}, y:{te_y}), clipboard_write(text:'import bpy, math\\n...', paste:true, x:{te_x}, y:{te_y}), hotkey('alt+p', x:{te_x}, y:{te_y}), hotkey('ctrl+pagedown'), hotkey('z', x:{vp_x}, y:{vp_y}), hotkey('2', x:{vp_x}, y:{vp_y}), hotkey('home', x:{vp_x}, y:{vp_y})]. Place front details (door/windows/face) on -Y and end bpy script with bpy.ops.object.select_all(action='DESELECT')!\n",
+        r.left, r.top, r.right, r.bottom
+    ))
+}
+
+/// Dynamically computes clean side-by-side layout anchor coordinates inside Excalidraw's live `doc`.
+fn excalidraw_canvas_hint(snap: &UiSnapshot) -> Option<String> {
+    let title = snap.window.title.to_ascii_lowercase();
+    let doc = snap.nodes.iter().find(|n| n.role == "doc")?;
+    let url = doc.value.as_deref().unwrap_or("").to_ascii_lowercase();
+    if !title.contains("excalidraw") && !url.contains("excalidraw.com") {
+        return None;
+    }
+    let r = doc.rect;
+    let w = r.width();
+    let h = r.height();
+    if w < 400 || h < 300 {
+        return None;
+    }
+    let cx = r.left + w / 2;
+    let cy = r.top + (h * 48) / 100;
+    let left_x = r.left + (w * 26) / 100;
+    let right_x = r.left + (w * 74) / 100;
+    let label_y = r.top + (h * 74) / 100;
+    Some(format!(
+        "EXCALIDRAW CANVAS LAYOUT (doc [{},{}..{},{}]): Paste lands at Center=({cx},{cy}). For side-by-side comparison: Left slot=({left_x},{cy}), Center VS=({cx},{cy}), Right slot=({right_x},{cy}), Below-Left label=({left_x},{label_y}), Below-Right label=({right_x},{label_y}).\n",
+        r.left, r.top, r.right, r.bottom
+    ))
+}
+
 fn is_canvas_app_snap(snap: &UiSnapshot) -> bool {
     let title = snap.window.title.to_ascii_lowercase();
     let proc = snap.window.process_name.to_ascii_lowercase();
@@ -2746,5 +2877,85 @@ mod tests {
         assert!(!rendered.contains("1. User: \"Open WhatsApp\""));
         assert!(rendered.contains("draw_strokes: 2 boxes"));
         assert!(!rendered.contains("open_url: WhatsApp"));
+    }
+
+    #[test]
+    fn computes_dynamic_chess_blender_and_excalidraw_layout_hints() {
+        use buadive_uia::{Rect, UiNode, WindowInfo};
+
+        // 1. Chess.com 1088x1088 square board
+        let mut chess = UiSnapshot::default();
+        chess.window = WindowInfo {
+            title: "Main: Play Chess Online - Chess.com".into(),
+            process_name: "Dia.exe".into(),
+            ..Default::default()
+        };
+        chess.nodes.push(UiNode {
+            id: "e16".into(),
+            role: "doc".into(),
+            name: "Chess.com".into(),
+            automation_id: String::new(),
+            value: Some("https://www.chess.com/play/computer".into()),
+            state: None,
+            rect: Rect { left: 470, top: 90, right: 3052, bottom: 1804 },
+            actions: vec![],
+            has_focus: false,
+            is_enabled: true,
+            runtime_id: vec![],
+        });
+        chess.nodes.push(UiNode {
+            id: "e20".into(),
+            role: "img".into(),
+            name: String::new(),
+            automation_id: String::new(),
+            value: None,
+            state: None,
+            rect: Rect { left: 916, top: 222, right: 2004, bottom: 1310 },
+            actions: vec![],
+            has_focus: false,
+            is_enabled: true,
+            runtime_id: vec![],
+        });
+        let ch = chess_board_hint(&chess).unwrap();
+        assert!(ch.contains("a=984"), "ch={ch}");
+        assert!(ch.contains("e=1528"), "ch={ch}");
+        assert!(ch.contains("2=1106"), "ch={ch}");
+        assert!(ch.contains("4=834"), "ch={ch}");
+
+        // 2. Blender workspace coords
+        let mut bl = UiSnapshot::default();
+        bl.window = WindowInfo {
+            title: "Blender 5.3.1".into(),
+            process_name: "blender.exe".into(),
+            rect: Rect { left: 0, top: 0, right: 3000, bottom: 1800 },
+            ..Default::default()
+        };
+        let bh = blender_workspace_hint(&bl).unwrap();
+        assert!(bh.contains("3D Viewport=(1260,828)"), "bh={bh}");
+        assert!(bh.contains("Scripting Text Editor=(1560,810)"), "bh={bh}");
+
+        // 3. Excalidraw layout coords
+        let mut ex = UiSnapshot::default();
+        ex.window = WindowInfo {
+            title: "Main: Excalidraw Whiteboard".into(),
+            process_name: "Dia.exe".into(),
+            ..Default::default()
+        };
+        ex.nodes.push(UiNode {
+            id: "e16".into(),
+            role: "doc".into(),
+            name: "Excalidraw".into(),
+            automation_id: String::new(),
+            value: Some("https://excalidraw.com/".into()),
+            state: None,
+            rect: Rect { left: 470, top: 90, right: 3050, bottom: 1800 },
+            actions: vec![],
+            has_focus: false,
+            is_enabled: true,
+            runtime_id: vec![],
+        });
+        let eh = excalidraw_canvas_hint(&ex).unwrap();
+        assert!(eh.contains("Left slot="), "eh={eh}");
+        assert!(eh.contains("Right slot="), "eh={eh}");
     }
 }
