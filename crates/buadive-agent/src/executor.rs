@@ -70,7 +70,8 @@ impl ToolExecutor {
 
         let window = last_snap.map_or(0, |s| s.window.hwnd);
         // Capture a 96x54 luma+edge baseline (~3-5ms) before visual UI actions so the pure-Rust
-        // temporal CV watcher can detect exact transition onset & settle immediately after!
+        // temporal CV watcher can detect exact transition onset & settle immediately after.
+        // If GPU readback is slow (>85ms, e.g. 4K OpenGL Blender), skip CV polling cleanly!
         let cv_baseline = if observe_after
             && matches!(
                 tool,
@@ -87,7 +88,13 @@ impl ToolExecutor {
                     | "focus_window"
                     | "wait"
             ) {
-            capture_cv_frame((window != 0).then_some(window)).ok()
+            let t0 = Instant::now();
+            let frame = capture_cv_frame((window != 0).then_some(window)).ok();
+            if t0.elapsed() > Duration::from_millis(85) && tool != "wait" {
+                None
+            } else {
+                frame
+            }
         } else {
             None
         };
@@ -980,7 +987,23 @@ impl ToolExecutor {
                 output.push(' ');
                 output.push_str(&rep.summary_tag());
             }
-            let mut fresh = self.uia.snapshot_foreground(90).await.ok();
+            // For static-chrome GPU apps (e.g. Blender / games exposing <=8 UIA nodes),
+            // if the same HWND is still foreground after click/hotkey/drag/scroll/wait, reuse
+            // `last_snap` in 0ms instead of stalling 400-2180ms re-walking an empty UIA tree!
+            let same_sparse_gpu_window = last_snap.is_some_and(|s| {
+                s.nodes.len() <= 8
+                    && window != 0
+                    && matches!(
+                        tool,
+                        "click" | "hotkey" | "drag" | "draw_strokes" | "scroll" | "wait"
+                    )
+                    && foreground_window_rect().is_some_and(|(fg, ..)| fg == window)
+            });
+            let mut fresh = if same_sparse_gpu_window {
+                last_snap.cloned()
+            } else {
+                self.uia.snapshot_foreground(90).await.ok()
+            };
             // Browser navigation and sorting can briefly expose the old results.
             // Recheck locally only when needed (CV already settled normal clicks & waits!).
             let opened_url = if tool == "open_url" {

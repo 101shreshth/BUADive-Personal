@@ -285,9 +285,11 @@ pub fn wait_for_visual_transition_cancellable<F: Fn() -> bool>(
             break;
         }
         let elapsed = started.elapsed();
+        let frame_t0 = Instant::now();
         let Ok(cur) = capture_cv_frame(Some(baseline.hwnd)) else {
             break;
         };
+        let frame_ms = frame_t0.elapsed().as_millis() as u64;
         frames_sampled += 1;
 
         let vs_base = cur.diff(baseline);
@@ -299,6 +301,22 @@ pub fn wait_for_visual_transition_cancellable<F: Fn() -> bool>(
             best_mad = vs_base.global_mad;
         }
         window_switched |= vs_base.window_switched;
+
+        // Guard against slow OpenGL/Vulkan DWM readback (e.g. 4K Blender viewport on integrated GPU):
+        // if a single 96x54 capture took >120ms, never loop repeatedly and stall for 1.6+ seconds!
+        if frame_ms > 120 && onset_timeout_ms <= 1200 {
+            let changed = vs_base.is_visual_change();
+            return CvTransitionReport {
+                changed,
+                settled: true,
+                onset_ms: changed.then_some(elapsed.as_millis() as u64),
+                total_ms: elapsed.as_millis() as u64,
+                changed_tiles: best_tiles,
+                global_mad: best_mad,
+                window_switched,
+                frames_sampled,
+            };
+        }
 
         if onset_ms.is_none() {
             if vs_base.is_visual_change() {
