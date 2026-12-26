@@ -430,7 +430,19 @@ impl ToolExecutor {
                 if aborted_by_user {
                     output = "Aborted by user override.".into();
                 } else if let Some(node) = matched_node {
-                    if !double && !right {
+                    // Chromium/Dia web apps (WhatsApp Web, Slack, Discord, Gmail) expose stub
+                    // LegacyIAccessible.DoDefaultAction on `item`/`group`/`text`/`custom` rows
+                    // that report S_OK without firing React onClick — use hardware mouse_click!
+                    let prefer_hw_click = double
+                        || right
+                        || last_snap.is_some_and(|s| {
+                            is_chromium_or_browser(&s.window.process_name)
+                                && !matches!(
+                                    node.role.as_str(),
+                                    "btn" | "link" | "tab" | "menu" | "chk" | "rad"
+                                )
+                        });
+                    if !prefer_hw_click {
                         // Prefer instant UIA pattern first, fall back cleanly to a targeted window message
                         match self.uia.invoke(&node.id).await {
                             Ok(res) if res.used_pattern => {
@@ -601,12 +613,15 @@ impl ToolExecutor {
                 settle_ms = 24;
             }
 
-            "hotkey" => {
-                let keys = args
-                    .get("keys")
-                    .or_else(|| args.get("combo"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
+            "hotkey" | "escape" => {
+                let keys = if tool == "escape" {
+                    "escape"
+                } else {
+                    args.get("keys")
+                        .or_else(|| args.get("combo"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                };
                 let explicit_hover = match (
                     args.get("x").and_then(|v| v.as_i64()),
                     args.get("y").and_then(|v| v.as_i64()),
@@ -2072,6 +2087,26 @@ fn text_matches_needle(haystack: &str, needle: &str) -> bool {
     h.contains(&n)
 }
 
+/// For `wait_for` (appear), skip matching the typed `value` of a focused `edit` input so
+/// `type_text("Siam") -> wait(wait_for="Siam")` waits for real search results rather than
+/// immediately matching the search input box itself! Still matches `edit.name` (e.g. "Your answer").
+fn node_matches_wait_for(node: &UiNode, spec_pattern: &str) -> Option<String> {
+    let ignore_value = node.role == "edit" && node.has_focus;
+    for part in spec_pattern.split('|').map(str::trim).filter(|s| !s.is_empty()) {
+        if text_matches_needle(&node.name, part)
+            || (!ignore_value
+                && node
+                    .value
+                    .as_deref()
+                    .is_some_and(|v| text_matches_needle(v, part)))
+            || text_matches_needle(&node.automation_id, part)
+        {
+            return Some(part.to_string());
+        }
+    }
+    None
+}
+
 fn node_matches_any_needle(node: &UiNode, spec_pattern: &str) -> Option<String> {
     for part in spec_pattern.split('|').map(str::trim).filter(|s| !s.is_empty()) {
         if text_matches_needle(&node.name, part)
@@ -2175,7 +2210,7 @@ fn eval_dom_watch_predicate(
             }
         }
         for node in &snap.nodes {
-            if let Some(matched) = node_matches_any_needle(node, needle) {
+            if let Some(matched) = node_matches_wait_for(node, needle) {
                 return Some(format!(
                     "Element matching '{matched}' appeared: {} {} \"{}\"",
                     node.id, node.role, node.name
