@@ -1337,7 +1337,7 @@ fn needs_canvas_vision(snap: &UiSnapshot, goal: &str, round: usize) -> bool {
     let canvas_app = [
         "excalidraw", "figma", "figjam", "tldraw", "miro", "canva", "whiteboard", "photopea",
         "photoshop", "krita", "gimp", "mspaint", "paint", "blender", "draw.io", "diagrams.net",
-        "lucidchart", "illustrator",
+        "lucidchart", "illustrator", "chess.com", "lichess",
     ]
     .iter()
     .any(|k| title.contains(k) || proc.contains(k) || doc_url.contains(k));

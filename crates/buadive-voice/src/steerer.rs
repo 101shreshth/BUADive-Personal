@@ -193,6 +193,10 @@ fn has_actionable_starter(words: &[String]) -> bool {
                 | "send"
                 | "text"
                 | "message"
+                | "see"
+                | "cant"
+                | "dont"
+                | "first"
         )
     {
         return false;
