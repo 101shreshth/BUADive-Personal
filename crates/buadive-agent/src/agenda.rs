@@ -1,0 +1,236 @@
+//! Only user events can change the stack. Each paused goal owns its progress and verification state.
+use buadive_core::SteerEvent;
+use buadive_uia::WindowInfo;
+
+#[derive(Clone, Debug)]
+pub(crate) struct Paused {
+    pub input: SteerEvent,
+    pub prefix: String,
+    pub actions: Vec<String>,
+    pub last_result: String,
+    pub window: Option<WindowInfo>,
+    pub verify: bool,
+    pub passes: usize,
+    pub round: usize,
+}
+
+#[derive(Debug)]
+pub(crate) enum Change {
+    Interrupt(SteerEvent),
+    Replace(SteerEvent),
+    Discard,
+    DropPrevious,
+    DropOriginal,
+    Stop,
+    Finished,
+}
+
+fn clean(s: &str) -> String {
+    s.trim()
+        .trim_end_matches(['.', '!', '?', ','])
+        .to_lowercase()
+        .replace('’', "'")
+}
+
+pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
+    if !ev.is_user_intent() {
+        return None;
+    }
+    let raw = clean(&ev.text);
+    let text = raw.strip_prefix("please ").unwrap_or(&raw);
+    let text = text.strip_suffix(" please").unwrap_or(text);
+    if matches!(
+        text,
+        "stop"
+            | "cancel"
+            | "abort"
+            | "stop now"
+            | "stop everything"
+            | "cancel all"
+            | "cancel everything"
+            | "cancel all tasks"
+            | "scratch everything"
+    ) {
+        return Some(Change::Stop);
+    }
+    for verb in [
+        "scratch",
+        "cancel",
+        "drop",
+        "forget",
+        "skip",
+        "don't do",
+        "do not do",
+        "don't resume",
+    ] {
+        if let Some(target) = text.strip_prefix(verb).and_then(|s| s.strip_prefix(' ')) {
+            let target = target.strip_prefix("the ").unwrap_or(target);
+            if matches!(target, "original task" | "first task") {
+                return Some(Change::DropOriginal);
+            }
+            if matches!(
+                target,
+                "previous"
+                    | "previous one"
+                    | "previous task"
+                    | "earlier task"
+                    | "paused task"
+                    | "last task"
+                    | "old task"
+            ) {
+                return Some(Change::DropPrevious);
+            }
+        }
+    }
+    for phrase in [
+        "scratch that",
+        "scratch this",
+        "cancel this",
+        "cancel that",
+        "forget that",
+        "don't do that",
+        "do not do that",
+        "don't do it",
+        "do not do it",
+        "don't do this",
+        "cancel the current task",
+        "never mind",
+        "nevermind",
+    ] {
+        if let Some(tail) = text.strip_prefix(phrase) {
+            if !tail.is_empty() && !tail.starts_with([' ', ',', '.']) {
+                continue;
+            }
+            let rest = tail.trim_start_matches([' ', ',', '.']);
+            if matches!(
+                rest,
+                "" | "task" | "one" | "anymore" | "any more" | "again" | "now"
+            ) {
+                return Some(Change::Discard);
+            }
+            let rest = rest.strip_prefix("and ").unwrap_or(rest);
+            if !rest.is_empty() && rest != "and" {
+                let mut next = ev.clone();
+                // Keep the user's original casing for paths and text to type.
+                if let Some(index) = ev.text.to_ascii_lowercase().rfind(rest) {
+                    next.text = ev.text[index..].trim().to_owned();
+                } else {
+                    next.text = rest.to_owned();
+                }
+                next.word_count = next.text.split_whitespace().count();
+                return Some(Change::Replace(next));
+            }
+            return Some(Change::Discard);
+        }
+    }
+    if !active.is_final && active.session == ev.session && active.utterance == ev.utterance {
+        return None;
+    }
+    if text == clean(&active.text) {
+        return None;
+    }
+    if text.ends_with(" instead") || text.starts_with("instead ") {
+        return Some(Change::Replace(ev.clone()));
+    }
+    if let Some(rest) = text
+        .strip_prefix("also ")
+        .or_else(|| text.strip_prefix("and "))
+    {
+        if ["open ", "launch ", "switch to ", "look up ", "search for "]
+            .iter()
+            .any(|prefix| rest.starts_with(prefix))
+        {
+            return Some(Change::Interrupt(ev.clone()));
+        }
+    }
+    // Refinements and the next clause of a spoken command stay with the active goal.
+    if [
+        "and ",
+        "then ",
+        "also ",
+        "with ",
+        "but ",
+        "make it ",
+        "make that ",
+        "change it ",
+        "change the ",
+        "use ",
+        "no ",
+        "no, ",
+        "wait no",
+        "i meant ",
+        "i mean ",
+        "actually, make ",
+        "actually make ",
+        "actually change ",
+        "actually use ",
+    ]
+    .iter()
+    .any(|s| text.starts_with(s))
+        || matches!(
+            text,
+            "yes" | "no" | "ok" | "okay" | "continue" | "go ahead" | "yes please"
+        )
+    {
+        return None;
+    }
+    Some(Change::Interrupt(ev.clone()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn voice(id: u64, s: &str) -> SteerEvent {
+        SteerEvent::voice_final(s, s.split_whitespace().count())
+            .in_session(8)
+            .in_utterance(id)
+    }
+
+    #[test]
+    fn distinguish_voice_and_keyboard_interruptions_from_live_edits() {
+        let first = voice(1, "draw a house");
+        let part = SteerEvent::voice_partial("open my file", "open my file", 3)
+            .in_session(8)
+            .in_utterance(2);
+        assert!(matches!(route(&first, &part), Some(Change::Interrupt(_))));
+        assert!(route(&part, &voice(2, "open my file explorer")).is_none());
+        assert!(route(&first, &voice(2, "and add a chimney")).is_none());
+        assert!(matches!(
+            route(&first, &voice(2, "also open Blender")),
+            Some(Change::Interrupt(_))
+        ));
+        assert!(matches!(
+            route(&first, &voice(2, "scratch the first task")),
+            Some(Change::DropOriginal)
+        ));
+        assert!(route(&first, &voice(2, "make it red")).is_none());
+        assert!(route(&first, &SteerEvent::dom_change("scratch that")).is_none());
+        assert!(matches!(
+            route(&first, &SteerEvent::text_final("Open Calculator", 2)),
+            Some(Change::Interrupt(_))
+        ));
+    }
+
+    #[test]
+    fn explicit_discards_do_not_resurrect_the_current_goal() {
+        let first = voice(1, "draw a house");
+        for phrase in ["scratch that", "don't do it anymore", "never mind"] {
+            assert!(matches!(
+                route(&first, &voice(2, phrase)),
+                Some(Change::Discard)
+            ));
+        }
+        assert!(matches!(
+            route(&first, &voice(2, "don't do the previous task")),
+            Some(Change::DropPrevious)
+        ));
+        assert!(matches!(
+            route(&first, &voice(2, "stop everything")),
+            Some(Change::Stop)
+        ));
+        let Some(Change::Replace(ev)) = route(&first, &voice(2, "Scratch that, open Paint")) else {
+            panic!()
+        };
+        assert_eq!(ev.text, "open Paint");
+    }
+}

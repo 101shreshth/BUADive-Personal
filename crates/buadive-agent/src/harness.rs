@@ -1,3 +1,4 @@
+use crate::agenda::{self, Change, Paused};
 use crate::executor::ToolExecutor;
 use crate::prompt::SYSTEM_PROMPT;
 use anyhow::Result;
@@ -90,6 +91,8 @@ pub struct AgentRunOutcome {
     pub success: bool,
     pub summary: String,
     pub steps_taken: usize,
+    pending_tasks: Vec<Paused>,
+    cancel_epoch: u64,
     pub total_ms: u64,
 }
 
@@ -281,7 +284,7 @@ impl AgentHarness {
         } else {
             0
         };
-        let prior_history: Vec<SessionTurn> = resume
+        let mut prior_history: Vec<SessionTurn> = resume
             .map(|p| p.history.clone())
             .unwrap_or_default();
         let mut recent_actions: Vec<String> = resume
@@ -329,14 +332,140 @@ impl AgentHarness {
             );
             handoff_packet = Some(packet);
         }
+        // Keep a separate checkpoint for each unfinished task. Never queue stale model
+        // steps or screen coordinates: resumption always starts from a fresh observation.
+        let cancel_epoch = self.hub.cancel_epoch();
+        let mut pending = resume.filter(|p| p.run_id == run_id && p.cancel_epoch == cancel_epoch)
+            .map(|p| p.pending_tasks.clone()).unwrap_or_default();
+        let mut transition: Option<Change> = None;
         let mut round = 0usize;
-        loop {
+        'planning: loop {
+            if self.hub.is_cancelled() {
+                final_success = false;
+                final_summary = "Cancelled by user.".into();
+                break;
+            }
+            if let Some(change) = transition.take() {
+                let step = offset + steps_taken;
+                let log = |title: &str, detail: &str| self.traces.push_event(&run_id,
+                    TraceEvent::new(step, TraceEventKind::StatusUpdate, title, detail));
+                if let Some(ref flag) = self.dom_watch_flag {
+                    flag.store(cfg.dom_event_steering, std::sync::atomic::Ordering::SeqCst);
+                }
+                let mut restore = None;
+                match change {
+                    Change::Stop => {
+                        self.hub.request_cancel();
+                        final_summary = "Cancelled by user.".into();
+                        break;
+                    }
+                    Change::DropPrevious | Change::DropOriginal => {
+                        if !pending.is_empty() {
+                            let index = if matches!(change, Change::DropOriginal) { 0 } else { pending.len() - 1 };
+                            log("Discarded paused task", &pending.remove(index).input.text);
+                        }
+                        recovery_note = "Continue the current task only. Check progress before acting.".into();
+                        continue;
+                    }
+                    Change::Discard | Change::Finished => {
+                        if final_success {
+                            prior_history.push(SessionTurn { goal: input.text.clone(), summary: final_summary.clone() });
+                            log("Interruption completed", &final_summary);
+                            self.live_status.write().publish_reply(&final_summary);
+                        } else {
+                            log("Discarded current task", &input.text);
+                        }
+                        let Some(old) = pending.pop() else {
+                            final_summary = "Discarded the current task.".into();
+                            break;
+                        };
+                        restore = Some(old);
+                    }
+                    Change::Interrupt(next) => {
+                        log("Paused task", &input.text);
+                        pending.push(Paused {
+                            input: input.clone(),
+                            prefix: std::mem::take(&mut committed_prefix),
+                            actions: std::mem::take(&mut recent_actions),
+                            last_result: std::mem::take(&mut last_action_report),
+                            window: last_snap.as_ref().map(|s| s.window.clone()),
+                            verify: needs_visual_verify, passes: verify_passes, round,
+                        });
+                        input = next;
+                    }
+                    Change::Replace(next) => {
+                        log("Replaced task", &input.text);
+                        input = next;
+                    }
+                }
+                pending_images.clear();
+                last_tool_sig.clear();
+                repeat_count = 0;
+                handoff_packet = None;
+                needs_session = true;
+                provider_turns_in_session = 0;
+                final_success = false;
+                final_summary.clear();
+                if let Some(old) = restore {
+                    input = old.input;
+                    committed_prefix = old.prefix;
+                    recent_actions = old.actions;
+                    last_action_report = old.last_result;
+                    needs_visual_verify = old.verify;
+                    verify_passes = old.passes;
+                    round = old.round.saturating_sub(1);
+                    log("Resuming task", &input.text);
+                    let mut window_note = String::new();
+                    if let Some(win) = old.window {
+                        window_note = format!("Previously active window: {} ({}).", win.title, win.process_name);
+                        // Check identity before restoring focus. A handle may have been recycled.
+                        if pinned_hwnd.is_none() && win.hwnd != 0 && !win.process_name.is_empty()
+                            && self.executor.uia.list_windows().await.is_ok_and(|wins|
+                                wins.iter().any(|w| w.hwnd == win.hwnd && w.process_name == win.process_name
+                                    && w.title == win.title)) && !self.hub.is_cancelled() {
+                            let _ = self.executor.focus_hwnd(win.hwnd);
+                        }
+                    }
+                    recovery_note = format!(
+                        "[RESUMED TASK] {window_note} Check the current window and restore the right app/tab before acting. Continue unfinished work only. Never repeat completed actions or use old element IDs. Recent progress:\n{}",
+                        recent_actions.join("\n"));
+                    if last_action_report.is_empty() && !recent_actions.is_empty() {
+                        last_action_report = recent_actions.join("\n");
+                    }
+                } else {
+                    log("New active task", &input.text);
+                    round = 0;
+                    needs_visual_verify = false;
+                    verify_passes = 0;
+                    committed_prefix.clear();
+                    recent_actions.clear();
+                    last_action_report.clear();
+                    recovery_note.clear();
+                }
+                self.traces.update_goal(&run_id, &input.text);
+                {
+                    let mut st = self.live_status.write();
+                    st.goal = input.text.clone();
+                    st.activity = Activity::Reading;
+                    st.action_flash = None;
+                    st.thinking_text.clear();
+                    st.tool_text.clear();
+                    st.status_text = format!("{} · {} paused", input.text, pending.len());
+                }
+                last_snap = match pinned_hwnd {
+                    Some(hwnd) => self.executor.uia.snapshot_window(hwnd, 90).await.ok(),
+                    None if last_action_report.is_empty() && crate::local::early_launch(&input, Some(&self.executor.apps)).is_some() => None,
+                    None => self.executor.uia.snapshot_foreground(90).await.ok(),
+                };
+                if self.hub.is_cancelled() { continue; }
+            }
             round += 1;
             let continuous_mode = is_continuous_until_stop_goal(&input.text);
             if !continuous_mode && round > cfg.max_steps {
                 break;
             }
-            let step = offset + round;
+            steps_taken += 1;
+            let step = offset + steps_taken;
             if self.hub.is_cancelled() {
                 final_summary = "Cancelled by user.".into();
                 self.traces.push_event(
@@ -354,7 +483,6 @@ impl AgentHarness {
                 provider_turns_in_session = 0;
             }
 
-            steps_taken = round;
             self.live_status.write().step = step;
 
             let pending_launch = if round == 1 && pinned_hwnd.is_none() {
@@ -368,6 +496,10 @@ impl AgentHarness {
                 if ev.source == SteerSource::DomChange {
                     dom_steers.push(ev);
                 } else {
+                    if let Some(change) = agenda::route(&input, &ev) {
+                        transition = Some(change);
+                        continue 'planning;
+                    }
                     self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes);
                 }
             }
@@ -430,6 +562,10 @@ impl AgentHarness {
                             let mut redirected = has_trailing;
                             while let Ok(ev) = steer_rx.try_recv() {
                                 if ev.is_user_intent() {
+                                    if let Some(change) = agenda::route(&input, &ev) {
+                                        transition = Some(change);
+                                        continue 'planning;
+                                    }
                                     self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes);
                                     redirected = true;
                                 }
@@ -439,7 +575,11 @@ impl AgentHarness {
                                 continue;
                             }
                             final_success = true;
-                            final_summary = last_action_report;
+                            final_summary = std::mem::take(&mut last_action_report);
+                            if !pending.is_empty() {
+                                transition = Some(Change::Finished);
+                                continue;
+                            }
                             self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::RunCompleted,
                                 "Done", &final_summary).with_duration(started.elapsed().as_millis() as u64));
                             break;
@@ -552,6 +692,9 @@ impl AgentHarness {
             }
             if crate::local::location_query(&input.text).is_some() {
                 turn_prompt.push_str("[LOCATE] Point out the requested file, control or text with annotate_screen. Use a visible UIA id, or inspect a screenshot and box the exact region if needed. Do not open or activate the target unless asked. If ambiguous, ask which one. Never claim to have highlighted an unseen target.\n");
+            }
+            if !pending.is_empty() {
+                turn_prompt.push_str("[TASK STACK] Work only on the active goal. Earlier tasks are paused. Return done for this goal only and the runtime will resume them.\n");
             }
             if !prior_history.is_empty() && (round == 1 || needs_session) && switched_model.is_none() {
                 turn_prompt.push_str("[PRIOR TURNS IN THIS SESSION]:\n");
@@ -686,6 +829,12 @@ impl AgentHarness {
                             if ev.is_user_intent() {
                                 let correction = is_explicit_correction(&ev.text);
                                 let same_session = ev.session.is_some() && ev.session == input.session;
+                                if let Some(change) = agenda::route(&input, &ev) {
+                                    transition = Some(change);
+                                    let _ = tokio::time::timeout(std::time::Duration::from_millis(800),
+                                        self.providers.cancel_inflight(&cfg.provider)).await;
+                                    break None;
+                                }
                                 self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes);
                                 interrupted_by_steer = Some(input.clone());
                                 let obsolete_tiny_partial = !turn_started_final
@@ -724,6 +873,7 @@ impl AgentHarness {
                 }
             };
             stream_watcher.abort();
+            if transition.is_some() { continue; }
 
             if restarted_for_steer && !self.hub.is_cancelled() {
                 if let Some(st_ev) = interrupted_by_steer.take() {
@@ -828,6 +978,10 @@ impl AgentHarness {
                         .await
                         {
                             if ev.is_user_intent() {
+                                if let Some(change) = agenda::route(&input, &ev) {
+                                    transition = Some(change);
+                                    continue 'planning;
+                                }
                                 self.apply_steer_event(
                                     &run_id,
                                     step,
@@ -864,18 +1018,21 @@ impl AgentHarness {
                             st.publish_reply(&summary);
                             st.begin_tool("watch_dom", &serde_json::Value::Null);
                         }
-                        if let Ok(exec) = self
-                            .executor
-                            .execute_observed(
-                                "wait",
-                                &serde_json::json!({"ms": 15000, "until_change": true}),
-                                last_snap.as_ref(),
-                                &cfg,
-                                true,
-                                Some(self.hub.clone()),
-                            )
-                            .await
-                        {
+                        let args = serde_json::json!({"ms": 15000, "until_change": true});
+                        let watched = tokio::select! {
+                            biased;
+                            _ = self.hub.cancelled() => continue,
+                            Some(ev) = next_user_intent(steer_rx) => {
+                                transition = agenda::route(&input, &ev);
+                                if transition.is_none() {
+                                    self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes);
+                                }
+                                continue;
+                            }
+                            result = self.executor.execute_observed("wait", &args, last_snap.as_ref(), &cfg,
+                                true, Some(self.hub.clone())) => result,
+                        };
+                        if let Ok(exec) = watched {
                             last_action_report = exec.output;
                             if let Some(s) = exec.new_snapshot {
                                 last_snap = Some(s);
@@ -927,6 +1084,10 @@ impl AgentHarness {
                     }
                     final_success = !is_clarification_or_incomplete(&summary);
                     final_summary = summary;
+                    if final_success && !pending.is_empty() {
+                        transition = Some(Change::Finished);
+                        continue;
+                    }
                     self.traces.push_event(
                         &run_id,
                         TraceEvent::new(
@@ -1024,6 +1185,10 @@ impl AgentHarness {
                                 if is_explicit_correction(&ev.text) {
                                     hard_redirect = true;
                                 }
+                                if let Some(change) = agenda::route(&input, &ev) {
+                                    transition = Some(change);
+                                    continue 'planning;
+                                }
                                 self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes);
                                 interrupted_by_steer = Some(input.clone());
                             }
@@ -1051,6 +1216,10 @@ impl AgentHarness {
                                 .await
                                 {
                                     if ev.is_user_intent() {
+                                        if let Some(change) = agenda::route(&input, &ev) {
+                                            transition = Some(change);
+                                            continue 'planning;
+                                        }
                                         self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes);
                                     }
                                 }
@@ -1113,16 +1282,20 @@ impl AgentHarness {
                                     break;
                                 }
                             }
-                            final_success = true;
                             final_summary = planned
                                 .args
                                 .get("summary")
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("Completed.")
                                 .to_string();
+                            final_success = !is_clarification_or_incomplete(&final_summary);
+                            if final_success && !pending.is_empty() && !is_placeholder_done(&final_summary) {
+                                transition = Some(Change::Finished);
+                                continue 'planning;
+                            }
                             self.traces.push_event(
                                 &run_id,
-                                TraceEvent::new(step, TraceEventKind::RunCompleted, "Done", &final_summary),
+                                TraceEvent::new(step, TraceEventKind::RunCompleted, if final_success { "Done" } else { "Needs Input" }, &final_summary),
                             );
                             aborted = true;
                             break;
@@ -1191,6 +1364,16 @@ impl AgentHarness {
                                 aborted = true;
                                 final_summary = "Cancelled by user.".into();
                                 break;
+                            }
+                            Some(ev) = next_user_intent(steer_rx), if matches!(planned.tool.as_str(), "wait" | "watch_dom") => {
+                                transition = agenda::route(&input, &ev);
+                                if transition.is_none() {
+                                    self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes);
+                                    if let Some(ref flag) = self.dom_watch_flag {
+                                        flag.store(cfg.dom_event_steering, std::sync::atomic::Ordering::SeqCst);
+                                    }
+                                }
+                                continue 'planning;
                             }
                             r = self.executor.execute_observed(
                                 &planned.tool,
@@ -1391,6 +1574,8 @@ impl AgentHarness {
             success: final_success,
             summary: final_summary,
             steps_taken,
+            cancel_epoch,
+            pending_tasks: if self.hub.is_cancelled() { Vec::new() } else { pending },
             total_ms,
         })
     }
@@ -1449,14 +1634,24 @@ impl AgentHarness {
     }
 }
 
+async fn next_user_intent(rx: &mut tokio::sync::broadcast::Receiver<SteerEvent>) -> Option<SteerEvent> {
+    loop {
+        match rx.recv().await {
+            Ok(ev) if ev.is_user_intent() => return Some(ev),
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+            _ => {}
+        }
+    }
+}
+
 fn apply_cumulative_voice_update(
     input: &mut SteerEvent,
     committed_prefix: &mut String,
     ev: &SteerEvent,
 ) {
     let same_session = ev.session.is_some() && ev.session == input.session;
-    let same_utterance = ev.utterance.is_some() && ev.utterance == input.utterance;
-    if is_explicit_correction(&ev.text) || !same_session {
+    let same_utterance = same_session && ev.utterance.is_some() && ev.utterance == input.utterance;
+    if is_explicit_correction(&ev.text) {
         committed_prefix.clear();
         *input = ev.clone();
         return;
@@ -1472,7 +1667,7 @@ fn apply_cumulative_voice_update(
         committed_prefix.clear();
         *input = ev.clone();
     } else {
-        // New clause inside the same mic session: freeze earlier clauses in `committed_prefix`
+        // New refinement (possibly typed after speaking): freeze earlier clauses in `committed_prefix`
         // so subsequent partials of this new utterance NEVER overwrite clause #1!
         *committed_prefix = input.text.clone();
         let merged = merge_voice_clauses(committed_prefix, &ev.text);
@@ -1729,6 +1924,14 @@ mod tests {
         assert_eq!(m2, "Niko Omilana. And play his most popular video. And comment Good video.");
         assert!(is_explicit_correction("Actually open Spotify instead"));
         assert!(!is_explicit_correction("And play his most popular video"));
+    }
+
+    #[test]
+    fn typed_refinement_preserves_the_voice_goal() {
+        let mut input = SteerEvent::voice_final("Draw a house", 3).in_session(1);
+        let edit = SteerEvent::text_final("make it red", 3).in_session(2);
+        apply_cumulative_voice_update(&mut input, &mut String::new(), &edit);
+        assert_eq!(input.text, "Draw a house. make it red");
     }
 
     #[test]

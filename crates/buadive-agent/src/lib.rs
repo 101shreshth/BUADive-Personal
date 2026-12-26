@@ -1,3 +1,4 @@
+mod agenda;
 mod local;
 pub mod executor;
 pub mod harness;
