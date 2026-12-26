@@ -326,6 +326,7 @@ impl CompanionState {
                 tool_history: vec!["Opening youtube.com/@MrBeast (485ms)".into()],
                 output_text: "Opened YouTube and navigated to MrBeast's channel videos.".into(),
                 output_updated_at: None,
+                ..LiveStatus::default()
             },
             voice_ui: VoiceUiState {
                 ready: true,

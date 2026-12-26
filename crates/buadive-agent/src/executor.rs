@@ -34,6 +34,44 @@ pub struct ToolExecutor {
     pub memory: MemoryStore,
 }
 
+/// Short verbs for the notch and overlay. Never expose clipboard or typed content here.
+pub(crate) fn action_label(tool: &str) -> &'static str {
+    match tool {
+        "open_app" => "Opening app",
+        "open_url" => "Opening link",
+        "open_path" => "Opening file or folder",
+        "list_apps" => "Finding apps",
+        "list_files" => "Listing files",
+        "read_file" => "Reading file",
+        "list_windows" => "Finding windows",
+        "window_control" => "Managing window",
+        "focus_window" => "Switching windows",
+        "click" => "Clicking",
+        "type_text" => "Typing",
+        "toggle" => "Toggling",
+        "select" => "Selecting",
+        "expand" => "Updating menu",
+        "hotkey" => "Sending shortcut",
+        "scroll" => "Scrolling",
+        "drag" => "Dragging",
+        "drag_drop" => "Dragging and dropping",
+        "clipboard_copy_files" => "Copying files",
+        "clipboard_read" => "Reading clipboard",
+        "clipboard_write" => "Copying to clipboard",
+        "draw_strokes" => "Drawing",
+        "snippet" => "Capturing region",
+        "screenshot" => "Capturing screen",
+        "annotate_screen" | "highlight" => "Highlighting",
+        "clear_annotations" => "Clearing highlights",
+        "inspect" => "Reading controls",
+        "wait" | "watch_dom" => "Watching for changes",
+        "memory_save" => "Saving memory",
+        "memory_search" => "Searching memory",
+        "memory_read" => "Reading memory",
+        _ => "Working",
+    }
+}
+
 impl ToolExecutor {
     pub fn new(uia: UiaEngine, cursor: Option<CursorAnimator>, apps: AppCatalog) -> Self {
         Self {

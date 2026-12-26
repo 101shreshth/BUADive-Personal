@@ -14,8 +14,22 @@ use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::mpsc;
 
+/// Presentation state is explicit so provider text cannot change the activity indicator.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Activity {
+    #[default]
+    Idle,
+    Reading,
+    Thinking,
+    Acting,
+    Watching,
+    Verifying,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct LiveStatus {
+    pub activity: Activity,
+    pub output_clock: String,
     pub running: bool,
     pub step: usize,
     pub goal: String,
@@ -31,6 +45,23 @@ pub struct LiveStatus {
     pub output_text: String,
     /// Timestamp when `output_text` was last updated (keeps notch gently open to read responses)
     pub output_updated_at: Option<Instant>,
+}
+
+impl LiveStatus {
+    fn publish_reply(&mut self, text: &str) {
+        self.output_text = text.to_owned();
+        self.output_clock = chrono::Local::now().format("%H:%M:%S").to_string();
+        self.output_updated_at = Some(Instant::now());
+    }
+
+    fn begin_tool(&mut self, tool: &str) {
+        self.activity = match tool {
+            "wait" | "watch_dom" => Activity::Watching,
+            "inspect" | "screenshot" | "snippet" => Activity::Reading,
+            _ => Activity::Acting,
+        };
+        self.tool_text = format!("{}…", crate::executor::action_label(tool));
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -120,6 +151,10 @@ impl AgentHarness {
             anyhow::ensure!(!status.running, "Another task is already active");
             self.hub.reset_for_run();
             status.running = true;
+            status.activity = Activity::Reading;
+            status.output_text.clear();
+            status.output_clock.clear();
+            status.output_updated_at = None;
         }
         // RAII guard guarantees `live_status.running` ALWAYS resets to `false` on ANY early return,
         // error, cancel, or unwind — the Notch Stop button and runner can NEVER get stuck!
@@ -129,7 +164,9 @@ impl AgentHarness {
         }
         impl Drop for RunActiveGuard {
             fn drop(&mut self) {
-                self.live_status.write().running = false;
+                let mut st = self.live_status.write();
+                st.running = false;
+                st.activity = Activity::Idle;
                 if let Some(ref flag) = self.dom_watch_flag {
                     flag.store(false, std::sync::atomic::Ordering::SeqCst);
                 }
@@ -352,7 +389,7 @@ impl AgentHarness {
                     let has_trailing = has_more || launch.has_trailing_clause;
                     {
                         let mut st = self.live_status.write();
-                        st.tool_text = format!("{} (instant)", tool);
+                        st.begin_tool(tool);
                         st.tool_history.push(format!("local · {}", tool));
                         if st.tool_history.len() > 10 {
                             st.tool_history.remove(0);
@@ -422,6 +459,7 @@ impl AgentHarness {
                 && needs_visual_verify
                 && verify_passes < MAX_VISUAL_VERIFY_PASSES
             {
+                self.live_status.write().activity = Activity::Verifying;
                 verify_passes += 1;
                 needs_visual_verify = false;
                 if let Some(ref c) = self.executor.cursor {
@@ -551,7 +589,12 @@ impl AgentHarness {
             }
             turn_prompt.push_str("\nReply with ONE JSON object for the next action (or {\"done\":\"<verified summary>\"} only after the action actually succeeded):");
 
-            self.set_status_text(format!("Step {} · Thinking...", step));
+            {
+                let mut st = self.live_status.write();
+                st.activity = if pending_images.is_empty() { Activity::Thinking } else { Activity::Verifying };
+                st.thinking_text.clear();
+                st.status_text = format!("Step {step} · {:?}", st.activity);
+            }
 
             let req = TurnRequest {
                 system_prompt: SYSTEM_PROMPT.to_string(),
@@ -800,8 +843,11 @@ impl AgentHarness {
                                 &summary,
                             ),
                         );
-                        self.live_status.write().output_text = summary.clone();
-                        self.live_status.write().output_updated_at = Some(Instant::now());
+                        {
+                            let mut st = self.live_status.write();
+                            st.publish_reply(&summary);
+                            st.begin_tool("watch_dom");
+                        }
                         if let Ok(exec) = self
                             .executor
                             .execute_observed(
@@ -831,6 +877,7 @@ impl AgentHarness {
                         && !self.hub.is_cancelled()
                         && !is_clarification_or_incomplete(&summary)
                     {
+                        self.live_status.write().activity = Activity::Verifying;
                         verify_passes += 1;
                         needs_visual_verify = false;
                         if let Some(ref c) = self.executor.cursor {
@@ -1017,6 +1064,7 @@ impl AgentHarness {
                                 && verify_passes < MAX_VISUAL_VERIFY_PASSES
                                 && !self.hub.is_cancelled()
                             {
+                                self.live_status.write().activity = Activity::Verifying;
                                 verify_passes += 1;
                                 needs_visual_verify = false;
                                 if let Some(ref c) = self.executor.cursor {
@@ -1107,7 +1155,7 @@ impl AgentHarness {
                         self.set_status_text(format!("Step {} · {}", step, planned.tool));
                         {
                             let mut st = self.live_status.write();
-                            st.tool_text = format!("{}…", planned.tool);
+                            st.begin_tool(&planned.tool);
                         }
                         self.traces.push_event(
                             &run_id,
@@ -1176,6 +1224,7 @@ impl AgentHarness {
                                         && matches!(planned.tool.as_str(), "screenshot" | "snippet")
                                     {
                                         needs_visual_verify = false;
+                                        self.live_status.write().activity = Activity::Verifying;
                                         verify_passes += 1;
                                         if recovery_note.is_empty() {
                                             recovery_note = format!(
@@ -1267,8 +1316,8 @@ impl AgentHarness {
         {
             let mut st = self.live_status.write();
             st.running = false;
-            st.output_text = final_summary.clone();
-            st.output_updated_at = Some(Instant::now());
+            st.activity = Activity::Idle;
+            st.publish_reply(&final_summary);
             st.status_text = if final_success {
                 format!("Done ({}ms): {}", total_ms, final_summary)
             } else {
@@ -1639,6 +1688,22 @@ fn is_clarification_or_incomplete(summary: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn activity_and_reply_clock_are_independent() {
+        let mut live = super::LiveStatus::default();
+        live.begin_tool("open_url");
+        assert_eq!(live.activity, super::Activity::Acting);
+        live.publish_reply("Opened");
+        let clock = live.output_clock.clone();
+        assert!(chrono::NaiveTime::parse_from_str(&clock, "%H:%M:%S").is_ok());
+        live.begin_tool("watch_dom");
+        assert_eq!(live.activity, super::Activity::Watching);
+        assert_eq!(live.output_clock, clock);
+        assert_eq!(live.output_text, "Opened");
+        live.begin_tool("screenshot");
+        assert_eq!(live.activity, super::Activity::Reading);
+    }
+
     use super::*;
 
     #[test]
