@@ -26,6 +26,14 @@ Already signed in to a supported CLI? Choose it under **Settings → Providers**
 
 Your provider’s model access, quotas and charges still apply. If you choose an OpenAI, Anthropic or Gemini API key instead, your provider bills that usage separately. Speech recognition and local desktop shortcuts run on your PC.
 
+### Add or switch accounts
+
+Open **Settings → Providers → + Add provider**. Choose Codex, Claude or Antigravity, name the account, then choose **Sign in**. The vendor CLI opens its own login window. Select **Default** to return to the login you already use on this PC. Each named account has a separate CLI directory, model and reasoning effort.
+
+For an API connection, choose **OpenAI compatible**, **Anthropic** or **Gemini**. Set the model ID, endpoint and key in **Model**, then choose **Test API**. API keys are saved in the local configuration file. Keep that file private.
+
+**Sign out** asks for confirmation. Signing out of **Default** affects other apps using that same CLI login. **Remove** forgets a named connection in BUA Dive and leaves its local CLI files in place. Sign out first if you want to disconnect the login.
+
 ## How it works
 
 BUA Dive saves time by deciding which work Windows can do locally and which decisions need a model. A simple scroll can skip both the initial screen scan and the provider. A drawing can take a whole sequence of actions before the agent checks its work.
@@ -59,6 +67,10 @@ While BUA Dive is drawing a house, say **“Open Calculator.”** It pauses the 
 **Gemini Helium Low** is the default tuning target. You can also select **GPT-6 Luna** with Low effort when available through your provider. The design keeps the model’s job small. It chooses a target and a sequence of tools. Rust handles coordinate resolution, input pacing, wait conditions and change detection.
 
 The [provider layer](crates/buadive-providers/src) keeps ACP connections warm for Antigravity, Cursor and Kiro. Other integrations use their native commands, including `codex exec`, `claude -p` and `opencode run`.
+
+### When a run stalls
+
+Productive tasks can continue beyond the former 24-turn default. BUA Dive stops after three consecutive planning turns without progress, allows one retry for malformed output, and shows provider quota notices with the reset estimate when available. A positive custom `max_steps` still sets a hard limit. Existing configurations with the old default of 24 migrate to automatic mode.
 
 ### Watch it work
 
