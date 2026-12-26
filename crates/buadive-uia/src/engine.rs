@@ -171,7 +171,7 @@ impl UiaEngine {
                                         UIA_ControlTypePropertyId,
                                         &windows::core::VARIANT::from(UIA_TextControlTypeId.0),
                                     )?;
-                                    let rows = root.FindAllBuildCache(TreeScope_Descendants, &cond, &cache_req)?;
+                                    let rows = root.FindAllBuildCache(TreeScope_Subtree, &cond, &cache_req)?;
                                     let mut names = Vec::new();
                                     for i in 0..rows.Length()?.min(640) {
                                         let name = rows.GetElement(i)?.CachedName()?.to_string();
