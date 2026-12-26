@@ -1,3 +1,4 @@
+mod search;
 mod agenda;
 mod local;
 pub mod executor;
