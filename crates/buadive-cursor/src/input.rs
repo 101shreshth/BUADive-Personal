@@ -9,8 +9,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
     KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC,
     MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
-    MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
-    MOUSEEVENTF_WHEEL, MOUSEINPUT, VIRTUAL_KEY, VK_ADD, VK_BACK, VK_CONTROL, VK_DECIMAL,
+    MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
+    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, VIRTUAL_KEY, VK_ADD, VK_BACK, VK_CONTROL, VK_DECIMAL,
     VK_DELETE, VK_DIVIDE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F10, VK_F11, VK_F12, VK_F2,
     VK_F3, VK_F4, VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_HOME, VK_INSERT, VK_LEFT, VK_LWIN,
     VK_MENU, VK_MULTIPLY, VK_NEXT, VK_NUMPAD0, VK_NUMPAD1, VK_NUMPAD2, VK_NUMPAD3, VK_NUMPAD4,
@@ -300,35 +300,240 @@ pub fn hover_point(window: isize, x: i32, y: i32) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MouseButton {
+    Left,
+    Middle,
+    Right,
+}
+
+impl MouseButton {
+    pub fn from_str_loose(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "middle" | "mid" | "mmb" | "wheel" | "center" => Self::Middle,
+            "right" | "rmb" => Self::Right,
+            _ => Self::Left,
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Middle => "middle",
+            Self::Right => "right",
+        }
+    }
+
+    fn down_up_flags(
+        self,
+    ) -> (
+        windows::Win32::UI::Input::KeyboardAndMouse::MOUSE_EVENT_FLAGS,
+        windows::Win32::UI::Input::KeyboardAndMouse::MOUSE_EVENT_FLAGS,
+    ) {
+        match self {
+            Self::Left => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+            Self::Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
+            Self::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DragOptions<'a> {
+    pub button: Option<MouseButton>,
+    pub modifiers: Option<&'a str>,
+    pub hold_ms: Option<u64>,
+    pub step_ms: Option<u64>,
+    pub steps: Option<i32>,
+    /// Use pure relative `MOUSEEVENTF_MOVE` deltas while button is held (essential for
+    /// Blender/3D viewport Continuous Grab orbit, pan, zoom, and camera rotation).
+    pub relative: bool,
+}
+
+fn mouse_button_input(
+    flag: windows::Win32::UI::Input::KeyboardAndMouse::MOUSE_EVENT_FLAGS,
+) -> INPUT {
+    INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx: 0,
+                dy: 0,
+                mouseData: 0,
+                dwFlags: flag,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    }
+}
+
+fn mouse_rel_move_input(dx: i32, dy: i32) -> INPUT {
+    INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx,
+                dy,
+                mouseData: 0,
+                dwFlags: MOUSEEVENTF_MOVE,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    }
+}
+
+/// Splits a total `(dx, dy)` drag into `steps` integer relative deltas whose exact sum equals `(dx, dy)`.
+pub fn compute_relative_drag_steps(total_dx: i32, total_dy: i32, steps: i32) -> Vec<(i32, i32)> {
+    let n = steps.max(1);
+    let mut out = Vec::with_capacity(n as usize);
+    let mut acc_x = 0i32;
+    let mut acc_y = 0i32;
+    for i in 1..=n {
+        let target_x = ((total_dx as f64) * (i as f64) / (n as f64)).round() as i32;
+        let target_y = ((total_dy as f64) * (i as f64) / (n as f64)).round() as i32;
+        out.push((target_x - acc_x, target_y - acc_y));
+        acc_x = target_x;
+        acc_y = target_y;
+    }
+    out
+}
+
+struct ModifierReleaseGuard(Vec<VIRTUAL_KEY>);
+
+impl Drop for ModifierReleaseGuard {
+    fn drop(&mut self) {
+        if !self.0.is_empty() {
+            let ups: Vec<INPUT> = self.0.iter().rev().map(|&vk| vk_input(vk, true)).collect();
+            let _ = send_inputs(&ups);
+        }
+    }
+}
+
+struct MouseButtonReleaseGuard(
+    Option<windows::Win32::UI::Input::KeyboardAndMouse::MOUSE_EVENT_FLAGS>,
+);
+
+impl MouseButtonReleaseGuard {
+    fn release_now(&mut self) -> Result<()> {
+        if let Some(up_flag) = self.0.take() {
+            send_inputs(&[mouse_button_input(up_flag)])?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for MouseButtonReleaseGuard {
+    fn drop(&mut self) {
+        if let Some(up_flag) = self.0.take() {
+            let _ = send_inputs(&[mouse_button_input(up_flag)]);
+        }
+    }
+}
+
 pub fn mouse_drag(window: isize, fx: i32, fy: i32, tx: i32, ty: i32) -> Result<()> {
+    mouse_drag_ext(window, fx, fy, tx, ty, &DragOptions::default())
+}
+
+/// Full-featured Win32 hardware hold-and-drag supporting Left/Middle/Right buttons, modifier
+/// keys (`shift`, `ctrl`, `alt`), frame-paced holds, and Continuous-Grab-safe relative motion
+/// (critical for Blender 3D Viewport orbit/pan/zoom and gizmo manipulation).
+pub fn mouse_drag_ext(
+    window: isize,
+    fx: i32,
+    fy: i32,
+    tx: i32,
+    ty: i32,
+    opts: &DragOptions<'_>,
+) -> Result<()> {
+    let button = opts.button.unwrap_or(MouseButton::Left);
+    let use_relative = opts.relative || button == MouseButton::Middle;
     let _start = PointerTarget::at(window, fx, fy)?;
-    let _end = PointerTarget::at(window, tx, ty)?;
+    if !use_relative && button == MouseButton::Left {
+        let _end = PointerTarget::at(window, tx, ty)?;
+    }
     if window != 0 {
         let _ = focus_window_by_hwnd(window);
     }
+
+    let mod_vks: Vec<VIRTUAL_KEY> = match opts.modifiers.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(m) => parse_hotkey_vks(m)?,
+        None => Vec::new(),
+    };
+
     let in_batch = BATCH_CURSOR_STATE.lock().is_some();
     let _guard = SyntheticPointerGuard::enter();
     let mut saved = POINT::default();
     let have_saved = !in_batch && unsafe { GetCursorPos(&mut saved).is_ok() };
 
+    let is_3d_or_mod = use_relative || button != MouseButton::Left || !mod_vks.is_empty();
+    let hold_ms = opts
+        .hold_ms
+        .unwrap_or(if is_3d_or_mod { 36 } else { 14 })
+        .clamp(6, 500);
+    let step_ms = opts
+        .step_ms
+        .unwrap_or(if is_3d_or_mod { 8 } else { 3 })
+        .clamp(1, 50);
     let dist = (((tx - fx) as f64).hypot((ty - fy) as f64)).max(1.0);
-    let steps = ((dist / 14.0).ceil() as i32).clamp(12, 36);
+    let default_steps = if is_3d_or_mod {
+        ((dist / 10.0).ceil() as i32).clamp(22, 48)
+    } else {
+        ((dist / 14.0).ceil() as i32).clamp(12, 36)
+    };
+    let steps = opts.steps.unwrap_or(default_steps).clamp(4, 120);
+    let (down_flag, up_flag) = button.down_up_flags();
 
-    // Separate hover -> press -> smooth drag -> release settle so WinUI 3 MS Paint & Excalidraw
-    // canvas pointer trackers never miss shape start or truncate drags on rapid batches.
+    // 1. Move to start point & let target window register hover region / gizmo focus
     send_inputs(&[mouse_abs_input(fx, fy, Default::default())])?;
-    std::thread::sleep(Duration::from_millis(6));
-    send_inputs(&[mouse_abs_input(fx, fy, MOUSEEVENTF_LEFTDOWN)])?;
-    std::thread::sleep(Duration::from_millis(8));
-    for i in 1..=steps {
-        let ix = fx + (tx - fx) * i / steps;
-        let iy = fy + (ty - fy) * i / steps;
-        send_inputs(&[mouse_abs_input(ix, iy, Default::default())])?;
-        std::thread::sleep(Duration::from_millis(3));
+    unsafe {
+        let _ = SetCursorPos(fx, fy);
     }
-    send_inputs(&[mouse_abs_input(tx, ty, MOUSEEVENTF_LEFTUP)])?;
-    std::thread::sleep(Duration::from_millis(12));
+    std::thread::sleep(Duration::from_millis(if is_3d_or_mod { 18 } else { 8 }));
+
+    // 2. Press optional modifiers (RAII guard guarantees release even on error)
+    let _mod_guard = if !mod_vks.is_empty() {
+        let downs: Vec<INPUT> = mod_vks.iter().map(|&vk| vk_input(vk, false)).collect();
+        send_inputs(&downs)?;
+        std::thread::sleep(Duration::from_millis(16));
+        ModifierReleaseGuard(mod_vks)
+    } else {
+        ModifierReleaseGuard(Vec::new())
+    };
+
+    // 3. Send PURE button-down event (not combined with MOVE) and hold so Blender GHOST / WinUI
+    //    definitively enters modal drag (KM_CLICK_DRAG) rather than registering a plain click!
+    send_inputs(&[mouse_button_input(down_flag)])?;
+    let mut btn_guard = MouseButtonReleaseGuard(Some(up_flag));
+    std::thread::sleep(Duration::from_millis(hold_ms));
+
+    // 4. Smoothly drag across intermediate steps
+    if use_relative {
+        let deltas = compute_relative_drag_steps(tx - fx, ty - fy, steps);
+        for (sdx, sdy) in deltas {
+            if sdx != 0 || sdy != 0 {
+                send_inputs(&[mouse_rel_move_input(sdx, sdy)])?;
+            }
+            std::thread::sleep(Duration::from_millis(step_ms));
+        }
+    } else {
+        for i in 1..=steps {
+            let ix = fx + (tx - fx) * i / steps;
+            let iy = fy + (ty - fy) * i / steps;
+            send_inputs(&[mouse_abs_input(ix, iy, Default::default())])?;
+            std::thread::sleep(Duration::from_millis(step_ms));
+        }
+    }
+
+    // 5. Dwell briefly so final frame processes, then send PURE button-up event
+    std::thread::sleep(Duration::from_millis(if is_3d_or_mod { 24 } else { 10 }));
+    btn_guard.release_now()?;
+    std::thread::sleep(Duration::from_millis(if is_3d_or_mod { 16 } else { 10 }));
+    drop(_mod_guard);
+
     if have_saved {
+        let _ = send_inputs(&[mouse_abs_input(saved.x, saved.y, Default::default())]);
         unsafe {
             let _ = SetCursorPos(saved.x, saved.y);
         }
@@ -701,6 +906,21 @@ mod tests {
         assert_eq!(parse_hotkey_vks("ctrl+-").unwrap(), vec![VK_CONTROL, VK_OEM_MINUS]);
         assert_eq!(parse_hotkey_vks("numpad7").unwrap(), vec![VK_NUMPAD7]);
         assert_eq!(parse_hotkey_vks("shift+a").unwrap(), vec![VK_SHIFT, VIRTUAL_KEY(b'A' as u16)]);
+    }
+
+    #[test]
+    fn parses_mouse_buttons_and_exact_relative_drag_deltas() {
+        assert_eq!(MouseButton::from_str_loose("middle"), MouseButton::Middle);
+        assert_eq!(MouseButton::from_str_loose("MMB"), MouseButton::Middle);
+        assert_eq!(MouseButton::from_str_loose("wheel"), MouseButton::Middle);
+        assert_eq!(MouseButton::from_str_loose("right"), MouseButton::Right);
+        assert_eq!(MouseButton::from_str_loose("left"), MouseButton::Left);
+
+        let steps = compute_relative_drag_steps(247, -113, 30);
+        assert_eq!(steps.len(), 30);
+        let sum_x: i32 = steps.iter().map(|p| p.0).sum();
+        let sum_y: i32 = steps.iter().map(|p| p.1).sum();
+        assert_eq!((sum_x, sum_y), (247, -113));
     }
 
     #[test]
