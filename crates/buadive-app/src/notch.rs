@@ -99,7 +99,12 @@ pub struct NotchShared {
     pub open_companion: Arc<AtomicBool>,
 }
 
+use buadive_agent::harness::Activity;
+
 struct NotchRows<'a> {
+    activity: Activity,
+    clock: &'a str,
+    seconds: f32,
     speech: &'a str,
     thinking: &'a str,
     tools: &'a str,
@@ -129,6 +134,7 @@ struct NotchWindowState {
     hovered_stop: bool,
     tracking_mouse: bool,
     dismissed_output_at: Option<Instant>,
+    animation_origin: Instant,
     last_tick: Instant,
     velocity: f32,
     scale: f32,
@@ -177,6 +183,7 @@ pub fn spawn_dynamic_notch(shared: Arc<NotchShared>) -> Result<()> {
         hovered_stop: false,
         tracking_mouse: false,
         dismissed_output_at: None,
+        animation_origin: Instant::now(),
         last_tick: Instant::now(),
         velocity: 0.0,
         scale: 1.0,
@@ -673,6 +680,9 @@ fn tick_notch_animation(hwnd: HWND) {
         let speech_str = resolve_speech_text(&voice, &live, st.stop_flash_until);
         let rows = NotchRows {
             speech: &speech_str,
+            activity: live.activity,
+            clock: &live.output_clock,
+            seconds: st.animation_origin.elapsed().as_secs_f32() % 60.0,
             thinking: &live.thinking_text,
             tools: &live.tool_text,
             tool_history: &live.tool_history,
@@ -740,6 +750,9 @@ fn render_and_present(hwnd: HWND) {
     let speech = resolve_speech_text(&voice, &live, st.stop_flash_until);
     let rows = NotchRows {
         speech: &speech,
+        activity: live.activity,
+        clock: &live.output_clock,
+        seconds: st.animation_origin.elapsed().as_secs_f32() % 60.0,
         thinking: &live.thinking_text,
         tools: &live.tool_text,
         tool_history: &live.tool_history,
@@ -893,10 +906,50 @@ fn paint_notch(
         frame.fill_path(&sq, &paint, FillRule::Winding, transform, None);
     }
 
+    // A steady label and a motion signature remain visible even before the first model token.
+    let (phase, accent, active_row) = match rows.activity {
+        Activity::Thinking => ("Thinking", (192, 162, 255), 1),
+        Activity::Verifying => ("Verifying", (128, 202, 255), 1),
+        Activity::Reading => ("Reading", (128, 202, 255), 2),
+        Activity::Acting => ("Acting", (95, 234, 207), 2),
+        Activity::Watching => ("Watching", (255, 198, 122), 2),
+        Activity::Idle if rows.listening => ("Listening", (255, 160, 202), 0),
+        Activity::Idle => ("", (0, 0, 0), 0),
+    };
+    let badge_x = lw - 127.0;
+    if !phase.is_empty() {
+        let (red, green, blue) = accent;
+        paint.set_color(Color::from_rgba8(red, green, blue, alpha / 7));
+        let badge = rounded_rect(badge_x, 10., 84., 20., 10.)?;
+        frame.fill_path(&badge, &paint, FillRule::Winding, transform, None);
+        let angle = rows.seconds * std::f32::consts::TAU;
+        for i in 0..3 {
+            let k = i as f32;
+            let beat = (angle - k * 1.25).sin();
+            let (dx, dy, radius) = match rows.activity {
+                Activity::Thinking => (k * 4., 2.4 * beat, 1.45),
+                Activity::Acting => (k * 4. + 1.8 * beat, 0., 1.45 + 0.45 * beat),
+                Activity::Verifying | Activity::Reading => {
+                    let a = angle + k * std::f32::consts::TAU / 3.;
+                    (4. + a.cos() * 4., a.sin() * 4., 1.45)
+                }
+                _ => (k * 4., 0., 1.45 + 0.45 * beat),
+            };
+            let bead = PathBuilder::from_circle(badge_x + 10. + dx, 20. + dy, radius)?;
+            paint.set_color(Color::from_rgba8(red, green, blue, alpha));
+            frame.fill_path(&bead, &paint, FillRule::Winding, transform, None);
+        }
+        if let Some(f) = bold.or(regular) {
+            draw_text(&mut frame, f, phase, 10.8 * scale, ((badge_x + 25.) * scale) as i32,
+                (23.7 * scale) as i32, scale_rgb(accent, alpha_f));
+        }
+    }
+
     // Row 1: User spoken transcript / active goal (tail-truncated so newest spoken words stay in view)
     if let Some(f) = regular {
         let text_x = 98.0;
-        let max_w = (lw - 46.0 - text_x).max(60.0) * scale;
+        let right = if phase.is_empty() { lw - 46. } else { badge_x - 10. };
+        let max_w = (right - text_x - 14.).max(30.) * scale;
         let size = 13.0 * scale;
         let shown = if rows.speech.is_empty() {
             "Listening…".to_string()
@@ -912,49 +965,28 @@ fn paint_notch(
         draw_text(&mut frame, f, &shown, size, (text_x * scale) as i32, baseline as i32, col);
     }
 
-    // Rows 2, 3, 4: Subtle whisper-labeled rows with NO hard dividers!
-    let row_specs: [(usize, &str, (u8, u8, u8), &str, (u8, u8, u8), &str); 3] = [
-        (
-            1,
-            "Think",
-            if rows.running && !rows.thinking.is_empty() {
-                (172, 138, 255)
-            } else {
-                (92, 92, 100)
-            },
-            rows.thinking,
-            (156, 156, 164),
-            if rows.running { "Thinking…" } else { "—" },
-        ),
-        (
-            2,
-            "Tools",
-            if !rows.tools.is_empty() {
-                (118, 222, 210)
-            } else {
-                (92, 92, 100)
-            },
-            rows.tools,
-            (184, 184, 192),
-            "—",
-        ),
-        (
-            3,
-            "Reply",
-            if !rows.output.is_empty() {
-                (110, 231, 183)
-            } else {
-                (92, 92, 100)
-            },
-            rows.output,
-            (238, 238, 244),
-            if rows.running { "Working…" } else { "—" },
-        ),
+    let row_specs = [
+        (1, "Think", rows.thinking, (156, 156, 164)),
+        (2, "Tools", rows.tools, (184, 184, 192)),
+        (3, "Reply", rows.output, (238, 238, 244)),
     ];
-
-    for (r_idx, label, dot_rgb, content, text_rgb, fallback) in row_specs {
+    for (r_idx, label, content, text_rgb) in row_specs {
         let (y0, y1) = g.row_y[r_idx];
         let cy = (y0 + y1) * 0.5;
+        let active = r_idx == active_row;
+        let dot_rgb = if active { accent } else if r_idx == 3 && !content.is_empty() {
+            (110, 231, 183)
+        } else { (92, 92, 100) };
+        if active {
+            let pulse = 0.5 + 0.5 * (rows.seconds * std::f32::consts::PI * 2.).sin();
+            let halo = PathBuilder::from_circle(18., cy, 4.0 + pulse * 2.0)?;
+            let (r, g, b) = accent;
+            paint.set_color(Color::from_rgba8(r, g, b, (alpha_f * (60. - 32. * pulse)) as u8));
+            frame.fill_path(&halo, &paint, FillRule::Winding, transform, None);
+            let ribbon = rounded_rect(9., y0 + 1., lw - 18., y1 - y0 - 2., 8.)?;
+            paint.set_color(Color::from_rgba8(r, g, b, (alpha_f * (16. + 6. * pulse)) as u8));
+            frame.fill_path(&ribbon, &paint, FillRule::Winding, transform, None);
+        }
 
         // Soft micro status dot
         if let Some(dot) = PathBuilder::from_circle(18.0, cy, 2.4) {
@@ -972,22 +1004,30 @@ fn paint_notch(
                 tag_size,
                 (27.0 * scale) as i32,
                 ((cy + 3.6) * scale) as i32,
-                scale_rgb((112, 112, 120), alpha_f),
+                scale_rgb(if active { accent } else { (138, 138, 148) }, alpha_f),
             );
         }
 
         // Single-line compact content (head-truncated cleanly so replies & thoughts read left-to-right!)
         if let Some(f) = regular {
             let content_x = 64.0;
-            let max_w = (lw - 18.0 - content_x).max(60.0) * scale;
+            let has_time = r_idx == 3 && !content.is_empty() && !rows.clock.is_empty();
+            let inset = if has_time { 78. } else { 18. };
+            if has_time {
+                draw_text(&mut frame, f, rows.clock, 10.8 * scale, ((lw - 62.) * scale) as i32,
+                    ((cy + 3.8) * scale) as i32, scale_rgb((155, 165, 173), alpha_f));
+            }
+            let max_w = (lw - inset - content_x).max(60.0) * scale;
             let size = if r_idx == 3 { 12.2 * scale } else { 11.6 * scale };
             let flat = content.trim().replace('\n', "  ");
             let display = if flat.is_empty() {
-                fallback.to_string()
+                if active { format!("{phase}…") } else { "—".into() }
             } else {
                 truncate_head(&flat, f, size, max_w)
             };
-            let col = if flat.is_empty() {
+            let col = if active {
+                scale_rgb((233, 237, 245), alpha_f)
+            } else if flat.is_empty() {
                 scale_rgb((90, 90, 98), alpha_f)
             } else {
                 scale_rgb(text_rgb, alpha_f)
@@ -1361,6 +1401,9 @@ pub fn preview(path: &str) -> Result<()> {
         "click \"Gmail\" (34ms)".to_string(),
     ];
     let rows = NotchRows {
+        activity: Activity::Idle,
+        clock: "14:08:37",
+        seconds: 0.35,
         speech: "Check if there's anything important in my Gmail inbox",
         thinking: "Primary inbox is visible in UIA; summarizing top unread priority messages.",
         tools: "click \"Gmail\" (34ms)",
@@ -1385,6 +1428,18 @@ pub fn preview(path: &str) -> Result<()> {
     )
     .ok_or_else(|| anyhow!("Could not paint notch"))?
     .save_png(path)?;
+
+    for (activity, name) in [(Activity::Thinking, "thinking"), (Activity::Acting, "acting"),
+        (Activity::Verifying, "verifying"), (Activity::Watching, "watching")] {
+        let sample = NotchRows {
+            activity, running: true, output: "", clock: "", thinking: "",
+            tools: if activity == Activity::Watching { "Watching for changes…" } else { "Opening Gmail…" },
+            ..rows
+        };
+        paint_notch(1., 0., 1.5, &levels, &sample, None, None, false, false,
+            regular.as_ref(), bold.as_ref()).ok_or_else(|| anyhow!("Could not paint activity"))?
+            .save_png(format!("{}-{name}.png", path.trim_end_matches(".png")))?;
+    }
 
     // Also render expanded Row 4 (Output) preview alongside for visual verification!
     let extra = target_extra_height(Some(3), &rows, regular.as_ref(), 1.5);
