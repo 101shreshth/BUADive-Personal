@@ -63,7 +63,9 @@ impl CompanionState {
             p.signed_in = None;
             p.models = fallback_models(kind);
         }
-        self.trigger_provider_discovery(true);
+        // A new account must be able to sign in without waiting for every
+        // provider's model catalog to connect.
+        self.trigger_provider_discovery(false);
     }
 
     fn create_account(&mut self) {

@@ -409,7 +409,7 @@ impl CompanionState {
                     installed: true,
                     signed_in: Some(true),
                     executable_path: Some(r"C:\Users\alish\AppData\Roaming\npm\codex.cmd".into()),
-                    protocol: "app-server".into(),
+                    protocol: "codex exec".into(),
                     login_command: "codex login".into(),
                     supports_effort: true,
                     effort_levels: vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()],
@@ -1978,7 +1978,9 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                 .items_center()
                 .gap(12.0)
                 .child(
-                    text(p.label.clone())
+                    text(s.cfg_snapshot.account(&p.kind)
+                        .map(|a| format!("{} · {}", p.short_label, a.name))
+                        .unwrap_or_else(|| p.label.clone()))
                         .font(inter_style(12.5, 500.0).lh(16.0))
                         .color(text_primary())
                         .w(168.0)
@@ -2000,7 +2002,7 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                             badge_color,
                         )),
                 )
-                .child(text(format!("{}  ·  {} models", p.protocol, p.models.len()))
+                .child(text(format!("{}  ·  {} model{}", p.protocol, p.models.len(), if p.models.len() == 1 { "" } else { "s" }))
                     .font(inter_style(11.5, 400.).lh(15.)).color(text_muted())
                     .truncate().grow(1.).shrink().min_w(0.))
                 .child(accounts::controls(s, p, k, "roster")),
@@ -2953,6 +2955,20 @@ pub fn render_headless_snap(out_path: &str, tab: ActiveTab, screen: &str) -> any
         "home" => state.runs.clear(),
         "details" => state.details = true,
         "providers" => { state.tab = ActiveTab::Models; state.settings_page = 3; }
+        "add-provider" => {
+            state.tab = ActiveTab::Models;
+            state.settings_page = 3;
+            state.adding_account = Some(ProviderKind::Codex);
+            state.account_name = TextEdit::new("Work");
+        }
+        "accounts" => {
+            state.tab = ActiveTab::Models;
+            state.settings_page = 3;
+            state.cfg_snapshot.add_account(ProviderKind::Codex, "Work", "gpt-6-luna")?;
+            if let Some(p) = state.providers.iter_mut().find(|p| p.kind == ProviderKind::Codex) {
+                p.signed_in = Some(false);
+            }
+        }
         "updates" => { state.tab = ActiveTab::Models; state.settings_page = 4; }
         "controls" => { state.tab = ActiveTab::Models; state.settings_page = 2; }
         "byok" => {
