@@ -1413,10 +1413,10 @@ fn parse_single_annotation(obj: &Value, last_snap: Option<&UiSnapshot>) -> Optio
 
     match kind.as_str() {
         "arrow" => Some(vec![AnnotationItem::Arrow {
-            from_x: obj.get("from_x")?.as_i64()? as i32,
-            from_y: obj.get("from_y")?.as_i64()? as i32,
-            to_x: obj.get("to_x")?.as_i64()? as i32,
-            to_y: obj.get("to_y")?.as_i64()? as i32,
+            from_x: obj.get("from_x").or_else(|| obj.get("x1"))?.as_i64()? as i32,
+            from_y: obj.get("from_y").or_else(|| obj.get("y1"))?.as_i64()? as i32,
+            to_x: obj.get("to_x").or_else(|| obj.get("x2"))?.as_i64()? as i32,
+            to_y: obj.get("to_y").or_else(|| obj.get("y2"))?.as_i64()? as i32,
             color,
             label,
         }]),

@@ -88,10 +88,10 @@ impl IncrementalWordSteerer {
         // to the utterance, even when one decoder update crosses two boundaries.
         let complete_words = if require_word_boundary {
             complete_words
-        } else if !self.has_started && !has_actionable_content(&complete_words[..prev_len + self.stride]) {
-            // Skip pure conversational filler ("Uh, can you", "And you know") so we don't waste
-            // a 4-second LLM turn before the user says the actual verb/target!
-            if !has_actionable_content(complete_words) {
+        } else if !self.has_started && !has_actionable_starter(&complete_words[..prev_len + self.stride]) {
+            // Skip pure conversational filler ("Uh, can you") AND bare objectless verbs
+            // ("Can you open", "Can you draw") so Turn 1 always fires with the first real target!
+            if !has_actionable_starter(complete_words) {
                 return SteerDecision::None;
             }
             complete_words
@@ -150,6 +150,56 @@ impl IncrementalWordSteerer {
     }
 }
 
+/// Initial partial starter check: in addition to skipping filler words, also waits 1 more word
+/// if the ONLY non-filler token so far is a bare transitive verb with no target yet
+/// (e.g. `"Can you open"` -> waits ~250ms for `"Can you open Paint"`!).
+fn has_actionable_starter(words: &[String]) -> bool {
+    let meaningful: Vec<String> = words
+        .iter()
+        .map(|w| {
+            w.chars()
+                .filter(|c| c.is_alphanumeric())
+                .collect::<String>()
+                .to_ascii_lowercase()
+        })
+        .filter(|clean| !clean.is_empty() && !is_filler_word(clean))
+        .collect();
+    if meaningful.is_empty() {
+        return false;
+    }
+    if meaningful.len() == 1
+        && matches!(
+            meaningful[0].as_str(),
+            "open"
+                | "launch"
+                | "start"
+                | "close"
+                | "draw"
+                | "click"
+                | "press"
+                | "type"
+                | "write"
+                | "search"
+                | "find"
+                | "play"
+                | "watch"
+                | "highlight"
+                | "annotate"
+                | "scroll"
+                | "drag"
+                | "drop"
+                | "copy"
+                | "paste"
+                | "send"
+                | "text"
+                | "message"
+        )
+    {
+        return false;
+    }
+    true
+}
+
 pub fn has_actionable_text(raw: &str) -> bool {
     let words: Vec<String> = raw.split_whitespace().map(|s| s.to_string()).collect();
     has_actionable_content(&words)
@@ -162,77 +212,80 @@ pub(crate) fn has_actionable_content(words: &[String]) -> bool {
             .filter(|c| c.is_alphanumeric())
             .collect::<String>()
             .to_ascii_lowercase();
-        !clean.is_empty()
-            && !matches!(
-                clean.as_str(),
-                "uh" | "um"
-                    | "erm"
-                    | "ah"
-                    | "hmm"
-                    | "hm"
-                    | "like"
-                    | "can"
-                    | "could"
-                    | "would"
-                    | "you"
-                    | "please"
-                    | "hey"
-                    | "and"
-                    | "so"
-                    | "well"
-                    | "know"
-                    | "i"
-                    | "just"
-                    | "want"
-                    | "to"
-                    | "what"
-                    | "okay"
-                    | "ok"
-                    | "actually"
-                    | "the"
-                    | "a"
-                    | "an"
-                    | "on"
-                    | "in"
-                    | "at"
-                    | "of"
-                    | "as"
-                    | "is"
-                    | "it"
-                    | "have"
-                    | "my"
-                    | "this"
-                    | "that"
-                    | "also"
-                    | "here"
-                    | "there"
-                    | "but"
-                    | "if"
-                    | "or"
-                    | "for"
-                    | "with"
-                    | "without"
-                    | "put"
-                    | "go"
-                    | "get"
-                    | "make"
-                    | "take"
-                    | "one"
-                    | "no"
-                    | "now"
-                    | "let"
-                    | "me"
-                    | "us"
-                    | "we"
-                    | "do"
-                    | "does"
-                    | "did"
-                    | "some"
-                    | "then"
-                    | "its"
-                    | "im"
-            )
+        !clean.is_empty() && !is_filler_word(&clean)
     })
+}
+
+fn is_filler_word(clean: &str) -> bool {
+    matches!(
+        clean,
+        "uh" | "um"
+            | "erm"
+            | "ah"
+            | "hmm"
+            | "hm"
+            | "like"
+            | "can"
+            | "could"
+            | "would"
+            | "you"
+            | "please"
+            | "hey"
+            | "and"
+            | "so"
+            | "well"
+            | "know"
+            | "i"
+            | "just"
+            | "want"
+            | "to"
+            | "what"
+            | "okay"
+            | "ok"
+            | "actually"
+            | "the"
+            | "a"
+            | "an"
+            | "on"
+            | "in"
+            | "at"
+            | "of"
+            | "as"
+            | "is"
+            | "it"
+            | "have"
+            | "my"
+            | "this"
+            | "that"
+            | "also"
+            | "here"
+            | "there"
+            | "but"
+            | "if"
+            | "or"
+            | "for"
+            | "with"
+            | "without"
+            | "put"
+            | "go"
+            | "get"
+            | "make"
+            | "take"
+            | "one"
+            | "no"
+            | "now"
+            | "let"
+            | "me"
+            | "us"
+            | "we"
+            | "do"
+            | "does"
+            | "did"
+            | "some"
+            | "then"
+            | "its"
+            | "im"
+    )
 }
 
 #[cfg(test)]
@@ -247,6 +300,8 @@ mod tests {
         assert_eq!(s.on_partial("And put this ", false), SteerDecision::None);
         assert_eq!(s.on_partial("Can you go ", false), SteerDecision::None);
         assert_eq!(s.on_partial("No one or ", false), SteerDecision::None);
+        // Bare objectless verb waits 1 word for target ("Can you open" -> waits for "Paint")!
+        assert_eq!(s.on_partial("Can you open ", false), SteerDecision::None);
         // Subword "Do" is held until the next word starts ("Docs and")!
         assert_eq!(s.on_partial("Open Google Do", false), SteerDecision::None);
         let d = s.on_partial("Uh, can you open YouTube and", false);

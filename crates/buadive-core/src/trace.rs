@@ -219,13 +219,41 @@ impl TraceStore {
     }
 
     pub fn push_event(&self, run_id: &str, event: TraceEvent) {
-        {
+        let should_flush = matches!(
+            event.kind,
+            TraceEventKind::RunStarted | TraceEventKind::ToolResult | TraceEventKind::Error
+        );
+        let exported = {
             let mut guard = self.inner.write();
             if let Some(run) = guard.iter_mut().rev().find(|r| r.run_id == run_id) {
                 run.events.push(event.clone());
+                if should_flush {
+                    Some(run.to_markdown())
+                } else {
+                    None
+                }
+            } else {
+                None
             }
-        }
+        };
         let _ = self.tx.send((run_id.to_string(), event));
+        #[cfg(not(test))]
+        if let Some(md) = exported {
+            Self::write_latest_trace(&md);
+        }
+        #[cfg(test)]
+        let _ = exported;
+    }
+
+    #[cfg(not(test))]
+    fn write_latest_trace(md: &str) {
+        let log_dir = crate::AppConfig::config_path()
+            .parent()
+            .map(|p| p.join("logs"))
+            .unwrap_or_else(|| std::env::temp_dir().join("buadive-logs"));
+        if std::fs::create_dir_all(&log_dir).is_ok() {
+            let _ = std::fs::write(log_dir.join("latest-trace.md"), md);
+        }
     }
 
     pub fn update_goal(&self, run_id: &str, goal: impl Into<String>) {
