@@ -250,6 +250,7 @@ impl AgentHarness {
         let mut verification_frame = false;
         let mut parse_failures = 0;
         let mut provider_blocked = false;
+        let mut reminded_renderer = false;
         let mut last_action_report = String::new();
         let mut last_tool_sig = String::new();
         let mut repeat_count = 0usize;
@@ -404,6 +405,7 @@ impl AgentHarness {
                 pending_images.clear();
                 verification_frame = false;
                 parse_failures = 0;
+                reminded_renderer = false;
                 last_tool_sig.clear();
                 repeat_count = 0;
                 handoff_packet = None;
@@ -766,8 +768,11 @@ impl AgentHarness {
                 st.status_text = format!("Step {step} · {:?}", st.activity);
             }
 
+            let paint_plan = matches!(cfg.provider, buadive_core::ProviderKind::Codex)
+                && last_snap.as_ref().is_some_and(|s| s.window.process_name.eq_ignore_ascii_case("mspaint.exe"))
+                && drawing_request(&input.text);
             let req = TurnRequest {
-                system_prompt: SYSTEM_PROMPT.to_string(),
+                system_prompt: if paint_plan { crate::prompt::PAINT_PLAN } else { SYSTEM_PROMPT }.to_string(),
                 prompt: turn_prompt,
                 images: std::mem::take(&mut pending_images),
                 model: cfg.model.clone(),
@@ -976,6 +981,16 @@ impl AgentHarness {
                 }
             };
 
+            // A CLI may mistake the absence of an in-process canvas for a missing
+            // renderer. Recover once, without repeating any already executed action.
+            if paint_plan && verify_passes == 0 && !reminded_renderer
+                && matches!(&decision, AgentDecision::Done { summary, .. } if missing_draw_tool(summary)) {
+                reminded_renderer = true;
+                recovery_note = "Return JSON coordinates for the external Rust renderer. The renderer accepts draw_strokes directly. No local tool invocation is needed.".into();
+                self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::StatusUpdate,
+                    "Requesting drawing geometry", &recovery_note));
+                continue;
+            }
             match decision {
                 AgentDecision::Done { thought, summary } => {
                     if let Some(th) = thought {
@@ -1950,10 +1965,22 @@ fn is_placeholder_done(summary: &str) -> bool {
     )
 }
 
+fn drawing_request(goal: &str) -> bool {
+    goal.split(|c: char| !c.is_alphanumeric()).any(|word|
+        matches!(word.to_ascii_lowercase().as_str(), "draw" | "sketch" | "illustrate" | "drawing"))
+}
+
+fn missing_draw_tool(summary: &str) -> bool {
+    let s = summary.to_ascii_lowercase().replace('’', "'");
+    ["can't draw", "cannot draw", "unable to draw", "no drawing tool", "can't access the canvas"]
+        .iter().any(|phrase| s.contains(phrase))
+}
+
 fn is_clarification_or_incomplete(summary: &str) -> bool {
     let s = summary.trim();
     let low = s.to_ascii_lowercase();
     s.ends_with('?')
+        || missing_draw_tool(s)
         || low.contains("is incomplete")
         || low.contains("please specify")
         || low.contains("haven't said what")
@@ -1962,6 +1989,14 @@ fn is_clarification_or_incomplete(summary: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_missing_canvas_report_is_not_success() {
+        assert!(super::drawing_request("Open paint? And draw a Lamborghini"));
+        assert!(!super::drawing_request("Open the drawer"));
+        assert!(super::is_clarification_or_incomplete(
+            "Paint is open, but I can’t draw on its canvas with the tools available in this session."));
+    }
+
     #[test]
     fn quota_notices_keep_the_reset_time_and_drop_the_upsell() {
         let warning = "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h13m56s.";

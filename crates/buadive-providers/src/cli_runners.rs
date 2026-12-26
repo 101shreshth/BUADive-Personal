@@ -30,6 +30,12 @@ pub async fn run_cli_turn(
         format!("{}\n\n{}", req.system_prompt, req.prompt)
     };
 
+    let combined_prompt = if matches!(kind, ProviderKind::Codex) {
+        format!("Produce the JSON input for a separate Windows program. Its actions are implemented by BUA Dive after you respond. Do not call CLI tools.\n{combined_prompt}")
+    } else {
+        combined_prompt
+    };
+
     // Materialize images to temp files for Codex `--image`
     let mut image_paths = Vec::new();
     for (i, img) in req.images.iter().enumerate() {
