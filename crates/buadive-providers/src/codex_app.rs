@@ -690,7 +690,7 @@ fn build_turn_inputs(prompt_text: &str, images: &[ChatImage]) -> Vec<Value> {
         let detail = if img.base64_data.len() <= 24_000 {
             "low"
         } else {
-            "auto"
+            "high"
         };
         items.push(json!({
             "type": "image",
@@ -771,7 +771,7 @@ mod tests {
         assert_eq!(items.len(), 3);
         assert_eq!(items[0]["type"], "image");
         assert_eq!(items[0]["detail"], "low");
-        assert_eq!(items[1]["detail"], "auto");
+        assert_eq!(items[1]["detail"], "high");
         assert_eq!(items[2]["type"], "text");
         assert_eq!(items[2]["text"], "Click Send");
     }

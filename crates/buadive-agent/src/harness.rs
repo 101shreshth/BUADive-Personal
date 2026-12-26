@@ -398,6 +398,10 @@ impl AgentHarness {
                             window: last_snap.as_ref().map(|s| s.window.clone()),
                             verify: needs_visual_verify, passes: verify_passes, round,
                         });
+                        // Keep at most 2 paused tasks so stale 4-minute-old goals never resurface
+                        if pending.len() > 2 {
+                            pending.remove(0);
+                        }
                         input = next;
                     }
                     Change::Replace(next) => {
@@ -679,16 +683,24 @@ impl AgentHarness {
                 if let Some(ref snap) = last_snap {
                     let is_self = snap.window.process_name.eq_ignore_ascii_case("buadive.exe");
                     if !is_self && needs_canvas_vision(snap, &input.text, round) {
+                        let is_paint_draw = snap.window.process_name.eq_ignore_ascii_case("mspaint.exe")
+                            && drawing_request(&input.text);
+                        let res = if is_paint_draw {
+                            buadive_cursor::ScreenResolution::P360
+                        } else {
+                            buadive_cursor::ScreenResolution::P240
+                        };
                         if let Ok(shot) = buadive_cursor::capture_screenshot(
-                            buadive_cursor::ScreenResolution::P240,
+                            res,
                             buadive_cursor::ScreenshotScope::Window,
                             &[],
                         ) {
-                            if snap.window.process_name.eq_ignore_ascii_case("mspaint.exe") && drawing_request(&input.text) {
+                            if is_paint_draw {
                                 paper = shot.blank_paper();
                             }
                             auto_shot_note = format!(
-                                "[AUTO-VISION 240p FRAME ({}x{}, {}KB)]: Screen origin=({},{}), original size={}x{}. Convert image pixel (ix,iy) to screen coords: x = {} + ix*{}/{}, y = {} + iy*{}/{}.\n",
+                                "[AUTO-VISION {} FRAME ({}x{}, {}KB)]: Screen origin=({},{}), original size={}x{}. Convert image pixel (ix,iy) to screen coords: x = {} + ix*{}/{}, y = {} + iy*{}/{}.\n",
+                                res.label(),
                                 shot.img_width,
                                 shot.img_height,
                                 (shot.size_bytes + 512) / 1024,
@@ -714,6 +726,13 @@ impl AgentHarness {
 
             if let Some([l,t,r,b]) = paper {
                 auto_shot_note.push_str(&format!("Blank Paint canvas: SCREEN pixels x={l}..{r}, y={t}..{b}. Center artwork at ({},{}). Leave a margin on all sides.\n", (l+r)/2, (t+b)/2));
+            }
+            if let Some(ref snap) = last_snap {
+                if snap.window.process_name.eq_ignore_ascii_case("mspaint.exe") {
+                    if let Some(palette) = paint_palette_hint(snap) {
+                        auto_shot_note.push_str(&palette);
+                    }
+                }
             }
 
             // Build compact prompt for this step
@@ -758,7 +777,7 @@ impl AgentHarness {
                 ));
             }
             if !input.is_final {
-                turn_prompt.push_str("[LIVE PARTIAL SPEECH — USER IS STILL SPEAKING MID-SENTENCE]: Break what they've said so far into chunks, infer the immediate prerequisite action, and ACT IMMEDIATELY RIGHT NOW. On a canvas (Paint/Excalidraw/Figma/Blender), NEVER spend a whole turn just picking a tool or color — ALWAYS batch tool select + color pick + draw/drag in ONE SINGLE TURN so strokes appear while they are still speaking! Otherwise focus window, click input box, open URL/app, or type any completed clause. NEVER output wait; do NOT call done until speech finishes.\n");
+                turn_prompt.push_str("[LIVE PARTIAL SPEECH — USER IS STILL SPEAKING MID-SENTENCE]: Infer ONLY clear, unambiguous prerequisite actions (open named app/URL, click named button, or draw on an active canvas). CRITICAL: NEVER type the user's spoken filler, narration, or meta-speech (e.g. 'You know what...', 'this is what I'm talking about', 'bro') into any search bar or text box! NEVER launch random apps or Google-search incomplete fragments! On a canvas (Paint/Excalidraw/Blender), batch tool select + color + draw together. Do NOT call done until speech finishes.\n");
             }
             if continuous_mode {
                 turn_prompt.push_str("[CONTINUOUS MODE — RUN FOREVER UNTIL USER SAYS STOP]: Do NOT call done! Keep the conversation/task going continuously. After sending a message or completing a turn, call wait({\"ms\":15000,\"until_change\":true}) so CV passively watches for the next reply/update (0 wasted turns, instant cancel when user says 'stop'), then respond again.\n");
@@ -812,13 +831,24 @@ impl AgentHarness {
                 turn_prompt = format!("Review only. Goal: {}\nExecuted: {}\n{}\nReturn one JSON object. Do not repeat the drawing.",
                     input.text, last_action_report, auto_shot_note.lines().next().unwrap_or(""));
             }
+            // Bump Codex from Low -> Medium ONLY on the initial Paint geometry planning turn so
+            // spatial layout, proportions, closed vertices, and color fills look genuinely artistic
+            // while every normal desktop/web/game turn stays lightning-fast at Low (~1.3s)!
+            let turn_effort = if paint_plan
+                && !reviewing_paint
+                && cfg.reasoning_effort == buadive_core::ReasoningEffort::Low
+            {
+                buadive_core::ReasoningEffort::Medium
+            } else {
+                cfg.reasoning_effort
+            };
             let req = TurnRequest {
                 system_prompt: if reviewing_paint { crate::prompt::PAINT_REVIEW }
                     else if paint_plan { crate::prompt::PAINT_PLAN } else { SYSTEM_PROMPT }.to_string(),
                 prompt: turn_prompt,
                 images: std::mem::take(&mut pending_images),
                 model: cfg.model.clone(),
-                effort: cfg.reasoning_effort,
+                effort: turn_effort,
                 new_session: needs_session,
             };
 
@@ -1967,6 +1997,55 @@ fn capture_visual_verify_frame(
     ))
 }
 
+/// Computes exact screen coordinates of all 20 standard Windows 11 MS Paint palette swatches
+/// directly from `Color 1`, `Color 2`, and `Edit colors` UIA rects (works at any DPI / position).
+fn paint_palette_hint(snap: &UiSnapshot) -> Option<String> {
+    let c1 = snap
+        .nodes
+        .iter()
+        .find(|n| n.name.starts_with("Color 1"))?;
+    let c2 = snap
+        .nodes
+        .iter()
+        .find(|n| n.name.starts_with("Color 2"))?;
+    let edit = snap
+        .nodes
+        .iter()
+        .find(|n| n.name.eq_ignore_ascii_case("Edit colors"))?;
+
+    let c1x = c1.center().0 as f64;
+    let edit_x = edit.center().0 as f64;
+    let span = edit_x - c1x;
+    if span < 120.0 {
+        return None;
+    }
+    let y2 = edit.center().1;
+    let c_dy = (c2.center().1 - c1.center().1).max(20) as f64;
+    let y1 = y2 - (c_dy * 0.56).round() as i32;
+
+    const ROW1: [&str; 10] = [
+        "Black", "Gray", "DarkRed", "Red", "Orange", "Yellow", "Green", "Turquoise", "Indigo",
+        "Purple",
+    ];
+    const ROW2: [&str; 10] = [
+        "White", "LightGray", "Brown", "Rose", "Gold", "Cream", "Lime", "SkyBlue", "BlueGray",
+        "Lavender",
+    ];
+
+    let mut r1 = Vec::with_capacity(10);
+    let mut r2 = Vec::with_capacity(10);
+    for i in 0..10 {
+        let x = (c1x + span * (0.116 + 0.748 * (i as f64 / 9.0))).round() as i32;
+        r1.push(format!("{}({},{})", ROW1[i], x, y1));
+        r2.push(format!("{}({},{})", ROW2[i], x, y2));
+    }
+    Some(format!(
+        "EXACT MS PAINT COLOR SWATCH COORDS (click Fill first, then click swatch coord, then click interior of closed region):\n- Row1: {}\n- Row2: {}\n",
+        r1.join(" "),
+        r2.join(" ")
+    ))
+}
+
 fn is_canvas_app_snap(snap: &UiSnapshot) -> bool {
     let title = snap.window.title.to_ascii_lowercase();
     let proc = snap.window.process_name.to_ascii_lowercase();
@@ -2242,6 +2321,34 @@ mod tests {
         snap.window.title = "Main: LinkedIn Feed".into();
         assert!(!needs_canvas_vision(&snap, "Scroll down", 1));
         assert!(needs_canvas_vision(&snap, "Highlight the setup.exe file", 1));
+    }
+
+    #[test]
+    fn computes_exact_ms_paint_palette_swatch_coordinates() {
+        use buadive_uia::{Rect, UiNode};
+        let node = |name: &str, cx: i32, cy: i32| UiNode {
+            id: "e1".into(),
+            role: "rad".into(),
+            name: name.into(),
+            automation_id: String::new(),
+            value: None,
+            state: None,
+            rect: Rect { left: cx - 20, top: cy - 20, right: cx + 20, bottom: cy + 20 },
+            actions: vec![],
+            has_focus: false,
+            is_enabled: true,
+            runtime_id: Vec::new(),
+        };
+        let mut snap = UiSnapshot::default();
+        snap.nodes.push(node("Color 1: Black", 1742, 381));
+        snap.nodes.push(node("Color 2: White", 1742, 457));
+        snap.nodes.push(node("Edit colors", 2326, 419));
+
+        let hint = paint_palette_hint(&snap).unwrap();
+        assert!(hint.contains("DarkRed(1907,376)"), "hint={hint}");
+        assert!(hint.contains("Brown(1907,419)"), "hint={hint}");
+        assert!(hint.contains("Cream(2052,419)"), "hint={hint}");
+        assert!(hint.contains("SkyBlue(2150,419)"), "hint={hint}");
     }
 
     #[test]
