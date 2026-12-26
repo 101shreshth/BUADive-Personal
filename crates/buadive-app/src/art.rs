@@ -50,16 +50,13 @@ pub fn light(width: f32, reveal: f32) -> El {
 pub fn signature(t: f32) -> El {
     static LETTERS: OnceLock<Pixels> = OnceLock::new();
     let letters = LETTERS.get_or_init(|| {
-        let font = ["segoesc.ttf", "Gabriola.ttf", "segoeui.ttf"].iter().find_map(|file| {
-            let path = std::path::Path::new(r"C:\Windows\Fonts").join(file);
-            fontdue::Font::from_bytes(std::fs::read(path).ok()?, fontdue::FontSettings::default()).ok()
-        });
+        let font = buadive_cursor::typography::inter(false);
         let mut canvas = Pixmap::new(960, 192).unwrap();
         if let Some(font) = font {
             let word = "Welcome to";
             let size = 129.;
-            let width: f32 = word.chars().map(|c| font.metrics(c,size).advance_width).sum();
-            crate::notch::draw_text(&mut canvas, &font, word, size, ((960. - width) / 2.) as i32, 134, (246,243,249));
+            let width: f32 = buadive_cursor::typography::measure_text(word, size, Some(font));
+            buadive_cursor::typography::draw_text(&mut canvas, font, word, size, ((960. - width) / 2.) as i32, 134, (246,243,249));
         }
         pixels(canvas)
     });

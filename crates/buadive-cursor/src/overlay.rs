@@ -1,6 +1,7 @@
 use anyhow::{anyhow, Result};
 use buadive_core::SteeringHub;
-use fontdue::{Font, FontSettings};
+use fontdue::Font;
+use crate::typography::{inter, measure_text, draw_text as draw_text_premul};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Stroke, Transform};
@@ -107,21 +108,6 @@ unsafe extern "system" fn cursor_wnd_proc(
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
-fn load_ui_font() -> Option<Font> {
-    for path in [
-        r"C:\Windows\Fonts\segoeuib.ttf",
-        r"C:\Windows\Fonts\segoeui.ttf",
-        r"C:\Windows\Fonts\arialbd.ttf",
-    ] {
-        if let Ok(bytes) = std::fs::read(path) {
-            if let Ok(font) = Font::from_bytes(bytes, FontSettings::default()) {
-                return Some(font);
-            }
-        }
-    }
-    None
-}
-
 struct Motion {
     start: Instant,
     from: (f32, f32),
@@ -154,7 +140,7 @@ fn run_overlay_loop(
     hub: SteeringHub,
     _human_override: bool,
 ) -> Result<()> {
-    let font = load_ui_font();
+    let font = inter(true);
     let hwnd = create_cursor_window()?;
     let mut motion: Option<Motion> = None;
     let mut visible = false;
@@ -204,7 +190,7 @@ fn run_overlay_loop(
             }
             if alpha > 0. {
                 render_cursor_frame(hwnd, pos.0.round() as i32, pos.1.round() as i32,
-                    &m.label, pulse, alpha, font.as_ref());
+                    &m.label, pulse, alpha, font);
                 if !visible {
                     unsafe { let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE); }
                     visible = true;
@@ -422,63 +408,6 @@ fn rounded_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Pat
     pb.quad_to(x, y, x + r, y);
     pb.close();
     pb.finish()
-}
-
-fn measure_text(text: &str, px: f32, font: Option<&Font>) -> f32 {
-    let Some(f) = font else {
-        return text.chars().count() as f32 * 7.5;
-    };
-    text.chars().map(|c| f.metrics(c, px).advance_width).sum()
-}
-
-fn draw_text_premul(
-    pixmap: &mut Pixmap,
-    font: &Font,
-    text: &str,
-    px: f32,
-    start_x: i32,
-    baseline_y: i32,
-    rgb: (u8, u8, u8),
-) {
-    let w = pixmap.width() as i32;
-    let h = pixmap.height() as i32;
-    let data = pixmap.data_mut();
-    let mut pen_x = start_x as f32;
-
-    for ch in text.chars() {
-        let (metrics, bitmap) = font.rasterize(ch, px);
-        let gx0 = pen_x.round() as i32 + metrics.xmin;
-        let gy0 = baseline_y - metrics.height as i32 - metrics.ymin;
-
-        for row in 0..metrics.height {
-            let dy = gy0 + row as i32;
-            if dy < 0 || dy >= h {
-                continue;
-            }
-            for col in 0..metrics.width {
-                let dx = gx0 + col as i32;
-                if dx < 0 || dx >= w {
-                    continue;
-                }
-                let cov = bitmap[row * metrics.width + col];
-                if cov == 0 {
-                    continue;
-                }
-                let idx = ((dy * w + dx) * 4) as usize;
-                let sa = cov as f32 / 255.0;
-                let inv = 1.0 - sa;
-                // tiny-skia stores premultiplied RGBA
-                let sr = rgb.0 as f32 * sa;
-                let sg = rgb.1 as f32 * sa;
-                let sb = rgb.2 as f32 * sa;
-                data[idx] = (sr + data[idx] as f32 * inv).min(255.0) as u8;
-                data[idx + 1] = (sg + data[idx + 1] as f32 * inv).min(255.0) as u8;
-                data[idx + 2] = (sb + data[idx + 2] as f32 * inv).min(255.0) as u8;
-                data[idx + 3] = ((sa * 255.0) + data[idx + 3] as f32 * inv).min(255.0) as u8;
-            }
-        }
-        pen_x += metrics.advance_width;
-    }
 }
 
 fn present_layered_pixmap(hwnd: HWND, screen_x: i32, screen_y: i32, pixmap: &Pixmap, opacity: f32) {

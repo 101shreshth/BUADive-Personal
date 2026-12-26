@@ -796,8 +796,18 @@ impl CompanionState {
     }
 }
 
+fn inter_style(size: f32, weight: f32) -> TextStyle {
+    TextStyle::new(size, weight).tracking(size * buadive_cursor::typography::TRACKING)
+}
+
 fn zinc_kit() -> Kit {
     let mut k = rune_theme_opencode::kit(true).clone();
+    let ty = &mut k.ty;
+    for style in [&mut ty.ui, &mut ty.ui_medium, &mut ty.ui_compact, &mut ty.small,
+        &mut ty.small_medium, &mut ty.body, &mut ty.body_medium, &mut ty.text_small,
+        &mut ty.text_small_medium, &mut ty.text_xsmall, &mut ty.text_xsmall_medium, &mut ty.mono] {
+        *style = inter_style(style.size, style.weight).lh(style.line_height);
+    }
     k.c.page = bg_void();
     k.c.bg_base = bg_surface();
     k.c.bg_deep = bg_code();
@@ -830,8 +840,8 @@ fn welcome_marker() -> std::path::PathBuf {
 
 fn welcome(s: &CompanionState, page: usize, k: &Kit) -> El {
     let mut center = col().w_full().grow(1.).center().gap(14.);
-    let heading = |title: &str| text(title.to_owned()).font(TextStyle::new(34., 600.).lh(46.)).color(text_primary());
-    let note = |line: &str| text(line.to_owned()).font(TextStyle::new(14., 420.).lh(21.)).color(text_muted());
+    let heading = |title: &str| text(title.to_owned()).font(inter_style(34., 600.).lh(46.)).color(text_primary());
+    let note = |line: &str| text(line.to_owned()).font(inter_style(14., 420.).lh(21.)).color(text_muted());
     let next = |label: &'static str, id: &'static str, page| Button::new(label)
         .control_size(ControlSize::Large).variant(if page == 2 && !s.voice_ui.ready { ButtonVariant::GhostMuted } else { ButtonVariant::Contrast })
         .on_press(move |s: &mut CompanionState| s.setup_page = Some(page)).build(k).key(id);
@@ -843,7 +853,7 @@ fn welcome(s: &CompanionState, page: usize, k: &Kit) -> El {
             let fade = ((t - 0.84) / 0.52).clamp(0., 1.);
             center = center.child(crate::art::light(770., light))
                 .child(crate::art::signature(write))
-                .child(text("BUA Dive").font(TextStyle::new(60., 630.).lh(72.).tracking(-2.4)).color(text_primary()).opacity(fade))
+                .child(text("BUA Dive").font(inter_style(60., 630.).lh(72.)).color(text_primary()).opacity(fade))
                 .child(note("Speak a task. Watch it happen. Change your mind as you go.").opacity(fade))
                 .child(el().h(16.))
                 .child(next("Get started", "intro-go", 1));
@@ -873,7 +883,7 @@ fn welcome(s: &CompanionState, page: usize, k: &Kit) -> El {
                 .child(choices)
                 .child(text(s.connection_note.clone().unwrap_or_else(||
                     "Windows installs the CLI and its dependencies. Sign in with your own account.".into()))
-                    .w(560.).wrap().font(TextStyle::new(12., 400.).lh(17.)).color(text_muted()))
+                    .w(560.).wrap().font(inter_style(12., 400.).lh(17.)).color(text_muted()))
                 .child(row().gap(12.).items_center()
                     .child(Button::new("Choose model").variant(ButtonVariant::Neutral).control_size(ControlSize::Large)
                         .on_press(|s: &mut CompanionState| s.finish_setup(true)).build(k).key("choose-model"))
@@ -919,7 +929,7 @@ fn build_custom_titlebar(s: &CompanionState) -> El {
             .border(1.0, text_primary().alpha(0.55))
             .child(
                 text("Recording shortcut · Press keys (Esc to cancel)")
-                    .font(TextStyle::new(10.5, 500.0).lh(13.0))
+                    .font(inter_style(10.5, 500.0).lh(13.0))
                     .color(text_primary()),
             )
     } else {
@@ -944,7 +954,7 @@ fn build_custom_titlebar(s: &CompanionState) -> El {
                 .child(logo(16.0))
                 .child(
                     text("BUA Dive")
-                        .font(TextStyle::new(11.5, 550.0).lh(14.0))
+                        .font(inter_style(11.5, 550.0).lh(14.0))
                         .color(text_muted()),
                 )
                 .child(el().w(8.0))
@@ -977,7 +987,7 @@ fn moonshine_prompt_banner(s: &CompanionState, k: &Kit) -> Option<El> {
             .gap(12.0)
             .child(
                 text(format!("Installing Moonshine Medium STT · {p}%"))
-                    .font(TextStyle::new(12.0, 500.0).lh(15.0))
+                    .font(inter_style(12.0, 500.0).lh(15.0))
                     .color(text_primary()),
             )
             .child(
@@ -1002,7 +1012,7 @@ fn moonshine_prompt_banner(s: &CompanionState, k: &Kit) -> Option<El> {
                     .gap(2.0)
                     .child(
                         text("Moonshine Medium voice model not installed")
-                            .font(TextStyle::new(12.5, 600.0).lh(16.0))
+                            .font(inter_style(12.5, 600.0).lh(16.0))
                             .color(text_primary()),
                     )
                     .child(
@@ -1011,7 +1021,7 @@ fn moonshine_prompt_banner(s: &CompanionState, k: &Kit) -> Option<El> {
                                 .clone()
                                 .unwrap_or_else(|| "Higher accuracy & 2× lighter local streaming STT (282 MB).".into()),
                         )
-                        .font(TextStyle::new(11.5, 400.0).lh(15.0))
+                        .font(inter_style(11.5, 400.0).lh(15.0))
                         .color(text_muted())
                         .truncate(),
                     ),
@@ -1100,18 +1110,18 @@ fn build_sidebar(s: &CompanionState, k: &Kit) -> El {
                 .gap(2.0)
                 .child(
                     text("BUA Dive")
-                        .font(TextStyle::new(15.5, 640.0).lh(19.0))
+                        .font(inter_style(15.5, 640.0).lh(19.0))
                         .color(text_primary()),
                 )
                 .child(
                     text(s.cfg_snapshot.model_effort_label())
-                        .font(TextStyle::new(11.5, 500.0).lh(14.0))
+                        .font(inter_style(11.5, 500.0).lh(14.0))
                         .color(text_muted())
                         .truncate(),
                 )
                 .child(
                     text(s.cfg_snapshot.provider.short_name())
-                        .font(TextStyle::new(10.5, 450.0).lh(13.0))
+                        .font(inter_style(10.5, 450.0).lh(13.0))
                         .color(text_dim())
                         .truncate(),
                 ),
@@ -1134,7 +1144,7 @@ fn build_sidebar(s: &CompanionState, k: &Kit) -> El {
             .child(icon(ic, 14.0).color(if active { text_primary() } else { text_muted() }))
             .child(
                 text(label)
-                    .font(TextStyle::new(13.0, if active { 600.0 } else { 400.0 }).lh(16.0))
+                    .font(inter_style(13.0, if active { 600.0 } else { 400.0 }).lh(16.0))
                     .color(if active { text_primary() } else { text_muted() }),
             )
     };
@@ -1152,7 +1162,7 @@ fn build_sidebar(s: &CompanionState, k: &Kit) -> El {
     if s.runs.is_empty() {
         runs_list = runs_list.child(
             text("No recent runs")
-                .font(TextStyle::new(11.5, 400.0).lh(16.0))
+                .font(inter_style(11.5, 400.0).lh(16.0))
                 .color(text_dim())
                 .wrap()
                 .px(6.0)
@@ -1199,7 +1209,7 @@ fn build_sidebar(s: &CompanionState, k: &Kit) -> El {
                             .child(el().size(6.0, 6.0).radius(3.0).fill(dot))
                             .child(
                                 text(truncate(&run.goal, 26))
-                                    .font(TextStyle::new(12.2, 500.0).lh(15.0))
+                                    .font(inter_style(12.2, 500.0).lh(15.0))
                                     .color(if selected { text_primary() } else { text_muted() })
                                     .truncate()
                                     .grow(1.0)
@@ -1209,7 +1219,7 @@ fn build_sidebar(s: &CompanionState, k: &Kit) -> El {
                     )
                     .child(
                         text(meta)
-                            .font(TextStyle::new(10.5, 400.0).lh(13.0).mono())
+                            .font(inter_style(10.5, 400.0).lh(13.0))
                             .color(text_dim())
                             .pl(13.0)
                             .truncate(),
@@ -1259,7 +1269,7 @@ fn build_sidebar(s: &CompanionState, k: &Kit) -> El {
                     } else {
                         s.cfg_snapshot.hotkeys.toggle_notch.clone()
                     })
-                    .font(TextStyle::new(11.5, 550.0).lh(14.0))
+                    .font(inter_style(11.5, 550.0).lh(14.0))
                     .color(if s.recording_hotkey {
                         text_primary()
                     } else {
@@ -1273,7 +1283,7 @@ fn build_sidebar(s: &CompanionState, k: &Kit) -> El {
                     } else {
                         "Click to change shortcut"
                     })
-                    .font(TextStyle::new(9.5, 450.0).lh(12.0))
+                    .font(inter_style(9.5, 450.0).lh(12.0))
                     .color(text_dim()),
                 ),
         );
@@ -1316,7 +1326,7 @@ fn build_sidebar(s: &CompanionState, k: &Kit) -> El {
                 .justify_between()
                 .child(
                     text("RECENT")
-                        .font(TextStyle::new(10.0, 600.0).lh(12.0).tracking(0.8))
+                        .font(inter_style(10.0, 600.0).lh(12.0))
                         .color(text_dim()),
                 )
                 .child(
@@ -1334,7 +1344,7 @@ fn build_sidebar(s: &CompanionState, k: &Kit) -> El {
                         })
                         .child(
                             text("+ New")
-                                .font(TextStyle::new(10.0, 500.0).lh(12.0))
+                                .font(inter_style(10.0, 500.0).lh(12.0))
                                 .color(text_muted()),
                         ),
                 ),
@@ -1419,7 +1429,7 @@ fn build_top_composer(s: &CompanionState, k: &Kit) -> El {
         else { s.toast.as_ref() };
     let mut panel = col().w_full().px(24.).pb(22.).pt(10.).gap(10.);
     if let Some(msg) = message {
-        panel = panel.child(text(msg.clone()).font(TextStyle::new(12., 450.)).color(text_muted()).truncate());
+        panel = panel.child(text(msg.clone()).font(inter_style(12., 450.)).color(text_muted()).truncate());
     }
     panel.child(top_row.px(12.).py(12.).fill(bg_surface()).radius(18.).border(1.,border_strong()))
 }
@@ -1434,7 +1444,7 @@ fn build_timeline_pane(s: &CompanionState, k: &Kit) -> El {
     let Some(run) = selected else {
         return col().grow(1.).w_full().center().gap(12.)
             .child(crate::art::light(460., 1.))
-            .child(text("What can I do for you?").font(TextStyle::new(25., 560.)).color(text_primary()))
+            .child(text("What can I do for you?").font(inter_style(25., 560.)).color(text_primary()))
             .child(field_label(&format!("Type below or press {} to speak.", s.cfg_snapshot.hotkeys.toggle_notch)));
     };
 
@@ -1449,9 +1459,9 @@ fn build_timeline_pane(s: &CompanionState, k: &Kit) -> El {
     };
     let header = row().w_full().px(28.).py(20.).gap(8.).items_center()
         .child(col().grow(1.).shrink().min_w(0.).gap(6.)
-            .child(text(run.goal.clone()).font(TextStyle::new(20., 600.).lh(26.)).color(text_primary()).truncate())
+            .child(text(run.goal.clone()).font(inter_style(20., 600.).lh(26.)).color(text_primary()).truncate())
             .child(text(format!("{}   ·   {}   ·   {:.2} s", state, shown_model, run.total_ms.unwrap_or(0) as f64 / 1000.))
-                .font(TextStyle::new(12., 450.)).color(text_dim())))
+                .font(inter_style(12., 450.)).color(text_dim())))
         .child(Button::new(if s.details {"Summary"} else {"Details"})
             .variant(ButtonVariant::Neutral).on_press(|s: &mut CompanionState| s.details = !s.details).build(k).key("details"))
         .child(Button::new("Copy").icon(&ICON_COPY).variant(ButtonVariant::GhostMuted)
@@ -1479,11 +1489,11 @@ fn build_timeline_pane(s: &CompanionState, k: &Kit) -> El {
             };
             let mut item = row().w_full().gap(18.).px(6.).py(16.)
                 .border_sides([1.,0.,0.,0.],border_subtle())
-                .child(text(label).w(65.).font(TextStyle::new(13.,550.).lh(21.)).color(text_dim()))
+                .child(text(label).w(65.).font(inter_style(13.,550.).lh(21.)).color(text_dim()))
                 .child(text(body.to_owned()).grow(1.).shrink().min_w(0.).wrap()
-                    .font(TextStyle::new(14.,450.).lh(21.)).color(text_primary()));
+                    .font(inter_style(14.,450.).lh(21.)).color(text_primary()));
             if let Some(ms) = ev.duration_ms {
-                item = item.child(text(format!("{ms} ms")).font(TextStyle::new(11.,450.).mono().lh(21.)).color(text_dim()));
+                item = item.child(text(format!("{ms} ms")).font(inter_style(11.,450.).lh(21.)).color(text_dim()));
             }
             feed = feed.child(item);
             continue;
@@ -1521,7 +1531,7 @@ fn build_timeline_pane(s: &CompanionState, k: &Kit) -> El {
                     .child(pill_badge(&format!("S{} · {}", ev.step, tag), accent))
                     .child(
                         text(ev.title.clone())
-                            .font(TextStyle::new(13.0, 600.0).lh(17.0))
+                            .font(inter_style(13.0, 600.0).lh(17.0))
                             .color(text_primary())
                             .truncate()
                             .grow(1.0)
@@ -1533,7 +1543,7 @@ fn build_timeline_pane(s: &CompanionState, k: &Kit) -> El {
                             Some(ms) => format!("{}ms · {}", ms, time_str),
                             None => time_str,
                         })
-                        .font(TextStyle::new(11.0, 400.0).lh(14.0).mono())
+                        .font(inter_style(11.0, 400.0).lh(14.0))
                         .color(text_dim()),
                     )
                     .child(
@@ -1565,7 +1575,7 @@ fn build_timeline_pane(s: &CompanionState, k: &Kit) -> El {
             } else {
                 card_inner = card_inner.child(
                     text(ev.content.trim().to_string())
-                        .font(TextStyle::new(12.5, 400.0).lh(18.0))
+                        .font(inter_style(12.5, 400.0).lh(18.0))
                         .color(text_primary().alpha(0.9))
                         .wrap(),
                 );
@@ -1732,12 +1742,12 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                 .gap(2.0)
                 .child(
                     text("Settings")
-                        .font(TextStyle::new(17.0, 600.0).lh(22.0))
+                        .font(inter_style(17.0, 600.0).lh(22.0))
                         .color(text_primary()),
                 )
                 .child(
                     text("Choose how BUA Dive works on this computer.")
-                        .font(TextStyle::new(12.5, 400.0).lh(17.0))
+                        .font(inter_style(12.5, 400.0).lh(17.0))
                         .color(text_muted()),
                 ),
         )
@@ -1824,7 +1834,7 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                 })
                 .child(
                     text(p.short_name())
-                        .font(TextStyle::new(12.0, if active { 600.0 } else { 400.0 }).lh(15.0))
+                        .font(inter_style(12.0, if active { 600.0 } else { 400.0 }).lh(15.0))
                         .color(if active { text_primary() } else { text_muted() }),
                 ),
         );
@@ -1872,7 +1882,7 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                     })
                     .child(
                         text(m.name.clone())
-                            .font(TextStyle::new(11.5, if selected { 600.0 } else { 400.0 }).lh(14.0))
+                            .font(inter_style(11.5, if selected { 600.0 } else { 400.0 }).lh(14.0))
                             .color(if selected { text_primary() } else { text_muted() }),
                     ),
             );
@@ -1960,7 +1970,7 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                 .gap(12.0)
                 .child(
                     text(p.label.clone())
-                        .font(TextStyle::new(12.5, 500.0).lh(16.0))
+                        .font(inter_style(12.5, 500.0).lh(16.0))
                         .color(text_primary())
                         .w(168.0)
                         .truncate(),
@@ -1982,7 +1992,7 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                         )),
                 )
                 .child(text(format!("{}  ·  {} models", p.protocol, p.models.len()))
-                    .font(TextStyle::new(11.5, 400.).lh(15.)).color(text_muted())
+                    .font(inter_style(11.5, 400.).lh(15.)).color(text_muted())
                     .truncate().grow(1.).shrink().min_w(0.))
                 .child(provider_button(s, p, k, "roster")),
         );
@@ -2017,7 +2027,7 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
             .on_press(|s: &mut CompanionState| s.select_microphone(None))
             .child(
                 text("System default")
-                    .font(TextStyle::new(12.0, if default_selected { 600.0 } else { 400.0 }).lh(15.0))
+                    .font(inter_style(12.0, if default_selected { 600.0 } else { 400.0 }).lh(15.0))
                     .color(if default_selected { text_primary() } else { text_muted() }),
             ),
     );
@@ -2047,7 +2057,7 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                 .on_press(move |s: &mut CompanionState| s.select_microphone(Some(dev_clone.clone())))
                 .child(
                     text(dev.clone())
-                        .font(TextStyle::new(12.0, if selected { 600.0 } else { 400.0 }).lh(15.0))
+                        .font(inter_style(12.0, if selected { 600.0 } else { 400.0 }).lh(15.0))
                         .color(if selected { text_primary() } else { text_muted() }),
                 ),
         );
@@ -2079,7 +2089,7 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                                 } else {
                                     format!("Active: {}", s.voice_ui.mic_name)
                                 })
-                                .font(TextStyle::new(12.0, 500.0).lh(15.0))
+                                .font(inter_style(12.0, 500.0).lh(15.0))
                                 .color(text_primary())
                                 .truncate(),
                             )
@@ -2134,7 +2144,7 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                 "sw-3word", |s| s.live_word_steer = !s.live_word_steer, k))
             .child(toggle_row(
                 "Show agent cursor",
-                "Clicks never move your own pointer.",
+                "Show the current action beside the agent pointer.",
                 s.cfg_snapshot.animate_cursor,
                 "sw-cursor",
                 |s: &mut CompanionState| {
@@ -2180,7 +2190,7 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                             .gap(2.0)
                             .child(
                                 text("Microphone shortcut")
-                                    .font(TextStyle::new(13.0, 500.0).lh(16.0))
+                                    .font(inter_style(13.0, 500.0).lh(16.0))
                                     .color(text_primary()),
                             )
                             .child(
@@ -2197,7 +2207,7 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                                             }
                                         }),
                                 )
-                                .font(TextStyle::new(11.5, 400.0).lh(15.0))
+                                .font(inter_style(11.5, 400.0).lh(15.0))
                                 .color(text_dim()),
                             ),
                     )
@@ -2277,12 +2287,12 @@ fn build_tests_pane(s: &CompanionState, k: &Kit) -> El {
                 .gap(2.0)
                 .child(
                     text("Tests")
-                        .font(TextStyle::new(17.0, 600.0).lh(22.0))
+                        .font(inter_style(17.0, 600.0).lh(22.0))
                         .color(text_primary()),
                 )
                 .child(
                     text("Sandbox tests use a temporary window. Live tests control your desktop.")
-                        .font(TextStyle::new(12.5, 400.0).lh(17.0))
+                        .font(inter_style(12.5, 400.0).lh(17.0))
                         .color(text_muted()),
                 ),
         )
@@ -2387,7 +2397,7 @@ fn build_tests_pane(s: &CompanionState, k: &Kit) -> El {
     if s.test_results.is_empty() {
         results_col = results_col.child(
             text("Your results will appear here.")
-                .font(TextStyle::new(12.5, 400.0).lh(17.0))
+                .font(inter_style(12.5, 400.0).lh(17.0))
                 .color(text_dim())
                 .py(10.0),
         );
@@ -2401,7 +2411,7 @@ fn build_tests_pane(s: &CompanionState, k: &Kit) -> El {
                 .child(pill_badge(if r.passed { "PASS" } else { "FAIL" }, accent))
                 .child(
                     text(r.name.clone())
-                        .font(TextStyle::new(13.0, 600.0).lh(17.0))
+                        .font(inter_style(13.0, 600.0).lh(17.0))
                         .color(text_primary())
                         .grow(1.0)
                         .shrink()
@@ -2409,7 +2419,7 @@ fn build_tests_pane(s: &CompanionState, k: &Kit) -> El {
                 )
                 .child(
                     text(format!("{:?} · {} steps · {} ms", r.mode, r.steps, r.duration_ms))
-                        .font(TextStyle::new(11.0, 400.0).lh(14.0).mono())
+                        .font(inter_style(11.0, 400.0).lh(14.0))
                         .color(text_muted()),
                 );
             if let Some(ref rid) = r.run_id {
@@ -2439,7 +2449,7 @@ fn build_tests_pane(s: &CompanionState, k: &Kit) -> El {
                     .child(row_top)
                     .child(
                         text(r.details.clone())
-                            .font(TextStyle::new(11.5, 400.0).lh(16.0).mono())
+                            .font(inter_style(11.5, 400.0).lh(16.0))
                             .color(text_muted())
                             .wrap(),
                     ),
@@ -2472,7 +2482,7 @@ fn section_card(title: &str, content: El) -> El {
         .border(1.0, border_subtle())
         .child(
             text(title.to_string())
-                .font(TextStyle::new(13.0, 600.0).lh(17.0))
+                .font(inter_style(13.0, 600.0).lh(17.0))
                 .color(text_primary()),
         )
         .child(content)
@@ -2480,7 +2490,7 @@ fn section_card(title: &str, content: El) -> El {
 
 fn field_label(label: &str) -> El {
     text(label.to_string())
-        .font(TextStyle::new(11.5, 500.0).lh(14.0))
+        .font(inter_style(11.5, 500.0).lh(14.0))
         .color(text_muted())
 }
 
@@ -2493,7 +2503,7 @@ fn pill_badge(label: &str, color: Color) -> El {
         .border(1.0, border_subtle())
         .child(
             text(label.to_string())
-                .font(TextStyle::new(10.5, 600.0).lh(13.0).mono())
+                .font(inter_style(10.5, 600.0).lh(13.0))
                 .color(color),
         )
 }
@@ -2508,7 +2518,7 @@ fn code_block(content: &str, color: Color) -> El {
         .border(1.0, border_subtle())
         .child(
             text(content.to_string())
-                .font(TextStyle::new(11.5, 400.0).lh(16.0).mono())
+                .font(inter_style(11.5, 400.0).lh(16.0))
                 .color(color)
                 .wrap(),
         )
@@ -2536,12 +2546,12 @@ fn toggle_row(
                 .gap(2.0)
                 .child(
                     text(title.to_string())
-                        .font(TextStyle::new(13.0, 500.0).lh(16.0))
+                        .font(inter_style(13.0, 500.0).lh(16.0))
                         .color(text_primary()),
                 )
                 .child(
                     text(subtitle.to_string())
-                        .font(TextStyle::new(11.5, 400.0).lh(15.0))
+                        .font(inter_style(11.5, 400.0).lh(15.0))
                         .color(text_dim()),
                 ),
         )
@@ -2660,7 +2670,7 @@ fn build_byok_config_section(s: &CompanionState, k: &Kit) -> El {
 
     let status_el = if let Some((ok, ref msg)) = s.byok_test_status {
         text(msg.clone())
-            .font(TextStyle::new(11.5, 500.0).lh(15.0))
+            .font(inter_style(11.5, 500.0).lh(15.0))
             .color(if ok { Color::srgb(0x4ADE80) } else { Color::srgb(0xF87171) })
             .truncate()
             .grow(1.0)

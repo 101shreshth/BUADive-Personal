@@ -2,7 +2,8 @@ use anyhow::{anyhow, Result};
 use buadive_agent::{AgentHarness, harness::Activity};
 use buadive_core::{AppConfig, SteeringHub};
 use buadive_voice::VoiceEngine;
-use fontdue::{Font, FontSettings};
+use fontdue::Font;
+use buadive_cursor::typography::{inter, advance, draw_text};
 use parking_lot::RwLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -122,8 +123,8 @@ struct RowGeometry {
 
 struct NotchWindowState {
     shared: Arc<NotchShared>,
-    font_bold: Option<Font>,
-    font_reg: Option<Font>,
+    font_bold: Option<&'static Font>,
+    font_reg: Option<&'static Font>,
     expanded: bool,
     anim_progress: f32,
     extra_h: f32,
@@ -172,8 +173,8 @@ fn bua_logo_pixmap() -> &'static Pixmap {
 pub fn spawn_dynamic_notch(shared: Arc<NotchShared>) -> Result<()> {
     *state_slot().lock() = Some(NotchWindowState {
         shared: Arc::clone(&shared),
-        font_bold: load_font(r"C:\Windows\Fonts\segoeuib.ttf"),
-        font_reg: load_font(r"C:\Windows\Fonts\segoeui.ttf"),
+        font_bold: inter(true),
+        font_reg: inter(false),
         expanded: false,
         anim_progress: 0.0,
         extra_h: 0.0,
@@ -201,12 +202,6 @@ pub fn spawn_dynamic_notch(shared: Arc<NotchShared>) -> Result<()> {
             }
         })?;
     Ok(())
-}
-
-fn load_font(path: &str) -> Option<Font> {
-    std::fs::read(path)
-        .ok()
-        .and_then(|b| Font::from_bytes(b, FontSettings::default()).ok())
 }
 
 fn run_notch_window(shared: Arc<NotchShared>) -> Result<()> {
@@ -713,7 +708,7 @@ fn tick_notch_animation(hwnd: HWND) {
             listening,
         };
         let target_extra = if st.expanded {
-            target_extra_height(st.expanded_row, &rows, st.font_reg.as_ref(), st.scale)
+            target_extra_height(st.expanded_row, &rows, st.font_reg, st.scale)
         } else {
             0.0
         };
@@ -804,8 +799,8 @@ fn render_and_present(hwnd: HWND) {
         st.hovered_row,
         st.hovered_stop,
         flashing,
-        st.font_reg.as_ref(),
-        st.font_bold.as_ref(),
+        st.font_reg,
+        st.font_bold,
     ) {
         let width = IDLE_W as f32 + (EXP_W - IDLE_W) as f32 * st.anim_progress;
         st.glow_pad = (frame.width() as i32 - (width * st.scale).round() as i32) / 2;
@@ -1126,7 +1121,7 @@ fn paint_notch(
             frame.fill_path(&cover, &paint, FillRule::Winding, transform, None);
             let size = 19. * scale;
             let title = truncate_head(text, f, size, (lw - 50.) * scale);
-            let width: f32 = title.chars().map(|c| f.metrics(c, size).advance_width).sum();
+            let width: f32 = title.chars().map(|c| advance(f.metrics(c, size).advance_width, size)).sum();
             let mut layer = Pixmap::new(w as u32, (36. * scale).ceil() as u32)?;
             draw_text(&mut layer, f, &title, size, ((w - width) * 0.5) as i32,
                 (24. * scale) as i32, (232, 250, 248));
@@ -1204,7 +1199,7 @@ fn truncate_tail(text: &str, f: &Font, size: f32, max_w: f32) -> String {
     let mut width = 0.0;
     let mut start = 0usize;
     for (idx, ch) in text.char_indices().rev() {
-        width += f.metrics(ch, size).advance_width;
+        width += advance(f.metrics(ch, size).advance_width, size);
         if width > max_w {
             start = idx + ch.len_utf8();
             if let Some(boundary) = text[start..].find(char::is_whitespace) {
@@ -1223,11 +1218,11 @@ fn truncate_tail(text: &str, f: &Font, size: f32, max_w: f32) -> String {
 }
 
 fn truncate_head(text: &str, f: &Font, size: f32, max_w: f32) -> String {
-    let ellipsis_w = f.metrics('…', size).advance_width;
+    let ellipsis_w = advance(f.metrics('…', size).advance_width, size);
     let mut width = 0.0;
     let mut cut = None;
     for (idx, ch) in text.char_indices() {
-        let cw = f.metrics(ch, size).advance_width;
+        let cw = advance(f.metrics(ch, size).advance_width, size);
         if width + cw + ellipsis_w > max_w {
             cut = Some(idx);
             break;
@@ -1249,7 +1244,7 @@ fn wrap_text_lines(
 ) -> Vec<String> {
     let measure = |s: &str| -> f32 {
         match font {
-            Some(f) => s.chars().map(|c| f.metrics(c, size).advance_width).sum(),
+            Some(f) => s.chars().map(|c| advance(f.metrics(c, size).advance_width, size)).sum(),
             None => s.chars().count() as f32 * (size * 0.55),
         }
     };
@@ -1318,50 +1313,6 @@ fn rounded_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Pat
     pb.quad_to(x, y, x + r, y);
     pb.close();
     pb.finish()
-}
-
-pub(crate) fn draw_text(
-    pixmap: &mut Pixmap,
-    font: &Font,
-    text: &str,
-    px: f32,
-    start_x: i32,
-    baseline_y: i32,
-    rgb: (u8, u8, u8),
-) {
-    let w = pixmap.width() as i32;
-    let h = pixmap.height() as i32;
-    let data = pixmap.data_mut();
-    let mut pen_x = start_x as f32;
-    for ch in text.chars() {
-        let (metrics, bitmap) = font.rasterize(ch, px);
-        let gx0 = pen_x.round() as i32 + metrics.xmin;
-        let gy0 = baseline_y - metrics.height as i32 - metrics.ymin;
-        for row in 0..metrics.height {
-            let dy = gy0 + row as i32;
-            if dy < 0 || dy >= h {
-                continue;
-            }
-            for col in 0..metrics.width {
-                let dx = gx0 + col as i32;
-                if dx < 0 || dx >= w {
-                    continue;
-                }
-                let cov = bitmap[row * metrics.width + col];
-                if cov == 0 {
-                    continue;
-                }
-                let idx = ((dy * w + dx) * 4) as usize;
-                let sa = cov as f32 / 255.0;
-                let inv = 1.0 - sa;
-                data[idx] = (rgb.0 as f32 * sa + data[idx] as f32 * inv).min(255.0) as u8;
-                data[idx + 1] = (rgb.1 as f32 * sa + data[idx + 1] as f32 * inv).min(255.0) as u8;
-                data[idx + 2] = (rgb.2 as f32 * sa + data[idx + 2] as f32 * inv).min(255.0) as u8;
-                data[idx + 3] = (sa * 255.0 + data[idx + 3] as f32 * inv).min(255.0) as u8;
-            }
-        }
-        pen_x += metrics.advance_width;
-    }
 }
 
 fn present_layered(hwnd: HWND, screen_x: i32, screen_y: i32, pixmap: &Pixmap) {
@@ -1500,8 +1451,8 @@ fn validate_shortcuts_without_silent_fallbacks() {
 }
 
 pub fn preview(path: &str) -> Result<()> {
-    let regular = load_font(r"C:\Windows\Fonts\segoeui.ttf");
-    let bold = load_font(r"C:\Windows\Fonts\segoeuib.ttf");
+    let regular = inter(false);
+    let bold = inter(true);
     let levels = [
         0.1, 0.2, 0.45, 0.32, 0.9, 0.62, 0.25, 0.15, 0.72, 0.9, 0.52, 0.2, 0.16, 0.36, 0.21, 0.1,
     ];
@@ -1533,8 +1484,8 @@ pub fn preview(path: &str) -> Result<()> {
         None,
         false,
         false,
-        regular.as_ref(),
-        bold.as_ref(),
+        regular,
+        bold,
     )
     .ok_or_else(|| anyhow!("Could not paint notch"))?
     .save_png(path)?;
@@ -1548,12 +1499,12 @@ pub fn preview(path: &str) -> Result<()> {
             ..rows
         };
         paint_notch(1., 0., 1.5, &levels, &sample, None, None, false, false,
-            regular.as_ref(), bold.as_ref()).ok_or_else(|| anyhow!("Could not paint activity"))?
+            regular, bold).ok_or_else(|| anyhow!("Could not paint activity"))?
             .save_png(format!("{}-{name}.png", path.trim_end_matches(".png")))?;
     }
 
     // Also render expanded Row 4 (Output) preview alongside for visual verification!
-    let extra = target_extra_height(Some(3), &rows, regular.as_ref(), 1.5);
+    let extra = target_extra_height(Some(3), &rows, regular, 1.5);
     let exp_path = if let Some(stem) = path.strip_suffix(".png") {
         format!("{}-expanded.png", stem)
     } else {
@@ -1569,8 +1520,8 @@ pub fn preview(path: &str) -> Result<()> {
         Some(3),
         false,
         false,
-        regular.as_ref(),
-        bold.as_ref(),
+        regular,
+        bold,
     )
     .ok_or_else(|| anyhow!("Could not paint expanded notch"))?
     .save_png(&exp_path)?;

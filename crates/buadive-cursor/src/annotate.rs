@@ -1,5 +1,6 @@
 use anyhow::{anyhow, Result};
-use fontdue::{Font, FontSettings};
+use fontdue::Font;
+use crate::typography::{inter, measure_text, draw_text as draw_text_premul};
 use serde::{Deserialize, Serialize};
 use std::sync::{mpsc, OnceLock};
 use std::time::{Duration, Instant};
@@ -146,21 +147,6 @@ unsafe extern "system" fn annotate_wnd_proc(
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
-fn load_ui_font() -> Option<Font> {
-    for path in [
-        r"C:\Windows\Fonts\segoeuib.ttf",
-        r"C:\Windows\Fonts\segoeui.ttf",
-        r"C:\Windows\Fonts\arialbd.ttf",
-    ] {
-        if let Ok(bytes) = std::fs::read(path) {
-            if let Ok(font) = Font::from_bytes(bytes, FontSettings::default()) {
-                return Some(font);
-            }
-        }
-    }
-    None
-}
-
 fn create_annotate_window() -> Result<HWND> {
     unsafe {
         let hinstance = GetModuleHandleW(None)?;
@@ -205,7 +191,7 @@ fn create_annotate_window() -> Result<HWND> {
 }
 
 fn run_annotate_loop(rx: mpsc::Receiver<AnnotateCmd>) -> Result<()> {
-    let font = load_ui_font();
+    let font = inter(true);
     let hwnd = create_annotate_window()?;
     let mut active_items: Vec<AnnotationItem> = Vec::new();
     let mut expires_at: Option<Instant> = None;
@@ -267,7 +253,7 @@ fn run_annotate_loop(rx: mpsc::Receiver<AnnotateCmd>) -> Result<()> {
         }
 
         if dirty && !active_items.is_empty() {
-            if let Some((ox, oy, pixmap)) = render_annotations(&active_items, font.as_ref()) {
+            if let Some((ox, oy, pixmap)) = render_annotations(&active_items, font) {
                 present_layered_pixmap(hwnd, ox, oy, &pixmap);
                 unsafe {
                     let _ = SetWindowPos(
@@ -768,59 +754,6 @@ fn ellipse_path(cx: f32, cy: f32, rx: f32, ry: f32) -> Option<tiny_skia::Path> {
     }
     pb.close();
     pb.finish()
-}
-
-fn measure_text(text: &str, px: f32, font: Option<&Font>) -> f32 {
-    let Some(f) = font else {
-        return text.chars().count() as f32 * 7.8;
-    };
-    text.chars().map(|c| f.metrics(c, px).advance_width).sum()
-}
-
-fn draw_text_premul(
-    pixmap: &mut Pixmap,
-    font: &Font,
-    text: &str,
-    px: f32,
-    start_x: i32,
-    baseline_y: i32,
-    rgb: (u8, u8, u8),
-) {
-    let w = pixmap.width() as i32;
-    let h = pixmap.height() as i32;
-    let data = pixmap.data_mut();
-    let mut pen_x = start_x as f32;
-
-    for ch in text.chars() {
-        let (metrics, bitmap) = font.rasterize(ch, px);
-        let gx0 = pen_x.round() as i32 + metrics.xmin;
-        let gy0 = baseline_y - metrics.height as i32 - metrics.ymin;
-
-        for row in 0..metrics.height {
-            let dy = gy0 + row as i32;
-            if dy < 0 || dy >= h {
-                continue;
-            }
-            for col in 0..metrics.width {
-                let dx = gx0 + col as i32;
-                if dx < 0 || dx >= w {
-                    continue;
-                }
-                let cov = bitmap[row * metrics.width + col];
-                if cov == 0 {
-                    continue;
-                }
-                let idx = ((dy * w + dx) * 4) as usize;
-                let sa = cov as f32 / 255.0;
-                let inv = 1.0 - sa;
-                data[idx] = (rgb.0 as f32 * sa + data[idx] as f32 * inv).min(255.0) as u8;
-                data[idx + 1] = (rgb.1 as f32 * sa + data[idx + 1] as f32 * inv).min(255.0) as u8;
-                data[idx + 2] = (rgb.2 as f32 * sa + data[idx + 2] as f32 * inv).min(255.0) as u8;
-                data[idx + 3] = (sa * 255.0 + data[idx + 3] as f32 * inv).min(255.0) as u8;
-            }
-        }
-        pen_x += metrics.advance_width;
-    }
 }
 
 fn present_layered_pixmap(hwnd: HWND, screen_x: i32, screen_y: i32, pixmap: &Pixmap) {
