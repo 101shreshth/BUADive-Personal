@@ -275,10 +275,18 @@ impl WarmAcpClient {
             Err(_) => {
                 self.pending.lock().await.remove(&id);
                 if is_prompt {
-                    // Inform the server to cancel the timed-out prompt too
+                    // Inform the server to cancel the timed-out prompt, and if it hung, tear down
+                    // the wedged child process so ProviderEngine auto-reconnects cleanly on retry.
                     if let Some(sid) = self.active_session_id.lock().await.clone() {
-                        let _ = self.notify("session/cancel", json!({ "sessionId": sid })).await;
+                        let _ = tokio::time::timeout(
+                            Duration::from_millis(400),
+                            self.notify("session/cancel", json!({ "sessionId": sid })),
+                        )
+                        .await;
                     }
+                    self.inflight_prompt_id.store(0, Ordering::SeqCst);
+                    self.prompt_done_notify.notify_waiters();
+                    self.shutdown().await;
                 }
                 Err(anyhow!("ACP request '{}' timed out after {:?}", method, timeout))
             }
@@ -299,9 +307,11 @@ impl WarmAcpClient {
 
     pub async fn cancel_active_turn(&self) {
         if let Some(session_id) = self.active_session_id.lock().await.clone() {
-            let _ = self
-                .notify("session/cancel", json!({ "sessionId": session_id }))
-                .await;
+            let _ = tokio::time::timeout(
+                Duration::from_millis(350),
+                self.notify("session/cancel", json!({ "sessionId": session_id })),
+            )
+            .await;
             // Briefly wait for the server's cancel response so an immediate follow-up prompt
             // doesn't race with the cancelling session.
             let _ = self.wait_for_inflight_drain(Duration::from_millis(450)).await;
@@ -487,7 +497,7 @@ impl WarmAcpClient {
                         "sessionId": session_id,
                         "prompt": content_blocks
                     }),
-                    Duration::from_secs(90),
+                    Duration::from_secs(45),
                 )
                 .await;
 

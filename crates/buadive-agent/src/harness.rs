@@ -121,6 +121,24 @@ impl AgentHarness {
             self.hub.reset_for_run();
             status.running = true;
         }
+        // RAII guard guarantees `live_status.running` ALWAYS resets to `false` on ANY early return,
+        // error, cancel, or unwind — the Notch Stop button and runner can NEVER get stuck!
+        struct RunActiveGuard {
+            live_status: Arc<RwLock<LiveStatus>>,
+            dom_watch_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
+        }
+        impl Drop for RunActiveGuard {
+            fn drop(&mut self) {
+                self.live_status.write().running = false;
+                if let Some(ref flag) = self.dom_watch_flag {
+                    flag.store(false, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+        }
+        let _run_guard = RunActiveGuard {
+            live_status: Arc::clone(&self.live_status),
+            dom_watch_flag: self.dom_watch_flag.clone(),
+        };
         if let Some(ref flag) = self.dom_watch_flag {
             flag.store(cfg.dom_event_steering, std::sync::atomic::Ordering::SeqCst);
         }
@@ -534,14 +552,35 @@ impl AgentHarness {
             let mut restarted_for_steer = false;
             let mut dom_changed_mid_turn = false;
             let turn_res = loop {
+                if self.hub.is_cancelled() {
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_millis(800),
+                        self.providers.cancel_inflight(&cfg.provider),
+                    )
+                    .await;
+                    break None;
+                }
                 tokio::select! {
+                    biased;
+                    _ = self.hub.cancelled() => {
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_millis(800),
+                            self.providers.cancel_inflight(&cfg.provider),
+                        )
+                        .await;
+                        break None;
+                    }
                     res = &mut turn_future => break Some(res),
                     ev_res = steer_rx.recv() => {
+                        if self.hub.is_cancelled() {
+                            let _ = tokio::time::timeout(
+                                std::time::Duration::from_millis(800),
+                                self.providers.cancel_inflight(&cfg.provider),
+                            )
+                            .await;
+                            break None;
+                        }
                         if let Ok(ev) = ev_res {
-                            if self.hub.is_cancelled() {
-                                self.providers.cancel_inflight(&cfg.provider).await;
-                                break None;
-                            }
                             if ev.is_user_intent() {
                                 let correction = is_explicit_correction(&ev.text);
                                 let same_session = ev.session.is_some() && ev.session == input.session;
@@ -549,7 +588,11 @@ impl AgentHarness {
                                 interrupted_by_steer = Some(input.clone());
                                 if correction || (!ev.extends(&input) && !same_session) {
                                     // Explicit reversal/correction: cancel obsolete turn immediately!
-                                    self.providers.cancel_inflight(&cfg.provider).await;
+                                    let _ = tokio::time::timeout(
+                                        std::time::Duration::from_millis(800),
+                                        self.providers.cancel_inflight(&cfg.provider),
+                                    )
+                                    .await;
                                     restarted_for_steer = true;
                                     break None;
                                 }
@@ -790,10 +833,9 @@ impl AgentHarness {
                     if let Some(ref flag) = self.dom_watch_flag {
                         flag.store(false, std::sync::atomic::Ordering::SeqCst);
                     }
-                    // Keep user's physical cursor saved ONCE across the whole batch so hover-scoped
-                    // creative apps (like Blender `click(viewport)` -> `hotkey("x")` -> `hotkey("shift+a")`)
-                    // keep hover inside the clicked panel, then restore the user's cursor cleanly on drop!
-                    let _cursor_batch = buadive_cursor::BatchCursorScope::enter();
+                    // Do NOT wrap the whole batch in BatchCursorScope: each atomic click (<2ms),
+                    // scroll (<0.1ms), and Blender hotkey (~25ms) saves & restores the user's
+                    // physical cursor immediately so the user keeps full independent cursor control!
                     for (idx, mut planned) in batch_steps.into_iter().enumerate() {
                         let mut hard_redirect = false;
                         while let Ok(ev) = steer_rx.try_recv() {
@@ -920,18 +962,23 @@ impl AgentHarness {
                         );
 
                         let observe_after = step_needs_observe[idx];
-                        match self
-                            .executor
-                            .execute_observed(
+                        let exec_res = tokio::select! {
+                            biased;
+                            _ = self.hub.cancelled() => {
+                                aborted = true;
+                                final_summary = "Cancelled by user.".into();
+                                break;
+                            }
+                            r = self.executor.execute_observed(
                                 &planned.tool,
                                 &planned.args,
                                 last_snap.as_ref(),
                                 &cfg,
                                 observe_after,
                                 Some(self.hub.clone()),
-                            )
-                            .await
-                        {
+                            ) => r,
+                        };
+                        match exec_res {
                             Ok(exec) => {
                                 if !observe_after {
                                     // Brief 30ms inter-step settle so Chromium/Docs processes focus or hotkeys
