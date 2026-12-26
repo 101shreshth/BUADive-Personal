@@ -754,7 +754,9 @@ impl AgentHarness {
                     if last_snap.as_ref().is_some_and(is_chess_snap) {
                         last_snap = self.executor.uia.snapshot_foreground(240).await.ok();
                     }
-                    bot_game = last_snap.as_ref().and_then(crate::bot::Game::start);
+                    if let Some(snap) = &last_snap {
+                        bot_game = crate::bot::Game::start(snap, &self.executor.uia).await;
+                    }
                 }
                 if let Some(game) = bot_game.as_mut() {
                     if let Some(ref flag) = self.dom_watch_flag {

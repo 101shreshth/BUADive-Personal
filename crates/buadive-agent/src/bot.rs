@@ -138,12 +138,20 @@ fn position(s: &UiSnapshot, previous: &[String]) -> Option<(Board, Vec<String>, 
 }
 
 impl Game {
-    pub fn start(s: &UiSnapshot) -> Option<Self> {
+    pub async fn start(s: &UiSnapshot, uia: &buadive_uia::UiaEngine) -> Option<Self> {
         if !active(s) {
             return None;
         }
         let color = side(s)?;
-        let (board, moves, history) = position(s, &[])?;
+        let (board, moves, history) = if let Some(pos) = position(s, &[]) {
+            pos
+        } else {
+            let doc = s.nodes.iter().find(|n| n.role == "doc")?;
+            let rows = uia.read_text_rows(doc.id.clone()).await.ok()?;
+            let full = replay(rows.iter().map(String::as_str), &[])?;
+            // Confirm that today's visible tail agrees with the history we just read.
+            position(s, &full.1)?
+        };
         let rect = chess_board_rect(s)?;
         Some(Self {
             hwnd: s.window.hwnd,
@@ -184,7 +192,7 @@ impl Game {
                 }
                 let x = self.rect.left + (2 * file + 1) * self.rect.width() / 16;
                 let y = self.rect.top + (2 * rank + 1) * self.rect.height() / 16;
-                buadive_cursor::input::window_click(self.hwnd, x, y)?;
+                buadive_cursor::input::window_tap(self.hwnd, x, y)?;
                 tokio::time::sleep(Duration::from_millis(12)).await;
             }
             expected.play_unchecked(mv);
@@ -228,7 +236,7 @@ impl Game {
                 }
             }
             ensure!(
-                started.elapsed() < Duration::from_secs(4),
+                started.elapsed() < Duration::from_secs(8),
                 "Could not verify the computer's reply. Stopped before repeating a move."
             );
             tokio::time::sleep(Duration::from_millis(55)).await;
@@ -262,10 +270,11 @@ mod tests {
     #[ignore = "Requires a foreground Chess.com computer game. Captures only the board."]
     async fn inspect_computer_board() -> Result<()> {
         match_app_dpi();
-        let s = buadive_uia::UiaEngine::start()?
-            .snapshot_foreground(240)
-            .await?;
-        let game = Game::start(&s).ok_or_else(|| anyhow::anyhow!("No active computer game"))?;
+        let uia = buadive_uia::UiaEngine::start()?;
+        let s = uia.snapshot_foreground(240).await?;
+        let game = Game::start(&s, &uia)
+            .await
+            .ok_or_else(|| anyhow::anyhow!("No active computer game"))?;
         let r = game.rect;
         let shot = buadive_cursor::capture_screenshot(
             buadive_cursor::ScreenResolution::P480,
@@ -290,11 +299,28 @@ mod tests {
         match_app_dpi();
         let uia = buadive_uia::UiaEngine::start()?;
         let s = uia.snapshot_foreground(240).await?;
-        let mut game = Game::start(&s).ok_or_else(|| anyhow::anyhow!("No active computer game"))?;
+        let mut game = Game::start(&s, &uia)
+            .await
+            .ok_or_else(|| anyhow::anyhow!("No active computer game"))?;
         let mv = game.next();
         let start = Instant::now();
         println!("{} | {:?} | {:?}", game.board, game.rect, mv);
-        let (_, end) = game.play(mv, &uia).await?;
+        let mut before = windows::Win32::Foundation::POINT::default();
+        let mut after = before;
+        unsafe {
+            windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut before)?;
+        }
+        let result = game.play(mv, &uia).await;
+        unsafe {
+            windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut after)?;
+        }
+        println!(
+            "Mouse unchanged: {} {:?} {:?}",
+            before == after,
+            before,
+            after
+        );
+        let (_, end) = result?;
         println!(
             "Observed {:?} in {:?}; outcome {:?}",
             game.moves,
