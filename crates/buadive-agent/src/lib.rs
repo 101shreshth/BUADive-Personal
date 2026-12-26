@@ -1,3 +1,4 @@
+mod bot;
 mod search;
 mod agenda;
 mod local;

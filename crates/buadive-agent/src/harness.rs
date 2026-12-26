@@ -2421,7 +2421,7 @@ fn is_chess_snap(snap: &UiSnapshot) -> bool {
         || doc_url.contains("lichess.org")
 }
 
-fn chess_board_rect(snap: &UiSnapshot) -> Option<buadive_uia::Rect> {
+pub(crate) fn chess_board_rect(snap: &UiSnapshot) -> Option<buadive_uia::Rect> {
     if !is_chess_snap(snap) {
         return None;
     }
@@ -2464,7 +2464,7 @@ fn should_convert_mid_turn_wait(
         && !crate::executor::has_semantic_dom_watch(&planned.args)
 }
 
-fn is_chess_move_number(s: &str) -> bool {
+pub(crate) fn is_chess_move_number(s: &str) -> bool {
     let t = s.trim();
     let Some(num) = t.strip_suffix('.') else {
         return false;
@@ -2472,7 +2472,7 @@ fn is_chess_move_number(s: &str) -> bool {
     !num.is_empty() && num.len() <= 3 && num.chars().all(|c| c.is_ascii_digit())
 }
 
-fn is_chess_san_move(s: &str) -> bool {
+pub(crate) fn is_chess_san_move(s: &str) -> bool {
     let t = s.trim();
     if t.len() < 2 || t.len() > 8 || t.contains(' ') {
         return false;
@@ -2492,7 +2492,7 @@ fn is_chess_san_move(s: &str) -> bool {
     starts_ok && has_rank && chars_ok
 }
 
-fn is_chess_game_over(snap: &UiSnapshot) -> bool {
+pub(crate) fn is_chess_game_over(snap: &UiSnapshot) -> bool {
     snap.nodes.iter().any(|n| {
         let low = n.name.trim().to_ascii_lowercase();
         low == "rematch"
