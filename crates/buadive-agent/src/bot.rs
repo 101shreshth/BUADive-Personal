@@ -205,6 +205,7 @@ impl Game {
                     );
                     let status = b.status();
                     if status != GameStatus::Ongoing || is_chess_game_over(&s) {
+                        self.moves = moves;
                         return Ok((
                             s,
                             Some(status == GameStatus::Won && b.side_to_move() != self.color),
