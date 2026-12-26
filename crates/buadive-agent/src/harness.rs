@@ -508,7 +508,7 @@ impl AgentHarness {
                 turn_prompt.push_str("\nCURRENT SCREEN UIA DOM:\n");
                 turn_prompt.push_str(&snap.to_compact_prompt(90));
             }
-            turn_prompt.push_str("\nReply with ONE JSON object for the next step (or {\"done\":\"...\"}):");
+            turn_prompt.push_str("\nReply with ONE JSON object for the next action (or {\"done\":\"<verified summary>\"} only after the action actually succeeded):");
 
             self.set_status_text(format!("Step {} · Thinking...", step));
 
@@ -543,6 +543,8 @@ impl AgentHarness {
             });
 
             // Race model turn against live user-steer interrupt or cancel!
+            let turn_started_final = input.is_final;
+            let turn_started_words = input.word_count;
             let turn_future = self
                 .providers
                 .send_turn(&cfg.provider, &cfg.byok, &req, Some(delta_tx));
@@ -586,8 +588,13 @@ impl AgentHarness {
                                 let same_session = ev.session.is_some() && ev.session == input.session;
                                 self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes);
                                 interrupted_by_steer = Some(input.clone());
-                                if correction || (!ev.extends(&input) && !same_session) {
-                                    // Explicit reversal/correction: cancel obsolete turn immediately!
+                                let obsolete_tiny_partial = !turn_started_final
+                                    && turn_started_words <= 5
+                                    && ev.is_final
+                                    && input.word_count >= turn_started_words + 4;
+                                if correction || obsolete_tiny_partial || (!ev.extends(&input) && !same_session) {
+                                    // Explicit reversal/correction (or tiny <6w partial superseded by full final
+                                    // utterance before LLM responded): cancel obsolete turn immediately!
                                     let _ = tokio::time::timeout(
                                         std::time::Duration::from_millis(800),
                                         self.providers.cancel_inflight(&cfg.provider),
@@ -686,6 +693,16 @@ impl AgentHarness {
                             &run_id,
                             TraceEvent::new(step, TraceEventKind::ModelThought, "Plan Thought", th),
                         );
+                    }
+                    // Reject empty/ellipsis placeholder done responses (e.g. model echoing "...")
+                    // so they NEVER pollute session history or skip requested actions!
+                    if is_placeholder_done(&summary) {
+                        recovery_note = format!(
+                            "Invalid placeholder summary '{}'. You MUST execute the requested tool action for goal \"{}\" and only return a real verified summary once done.",
+                            summary.trim(),
+                            input.text
+                        );
+                        continue;
                     }
                     // If a new user voice/text steer arrived during this turn, don't finish early!
                     if let Some(st_ev) = interrupted_by_steer.take() {
@@ -1116,7 +1133,10 @@ impl AgentHarness {
         }
 
         let mut history = prior_history;
-        if !input.text.trim().is_empty() && !final_summary.trim().is_empty() {
+        if !input.text.trim().is_empty()
+            && !final_summary.trim().is_empty()
+            && !is_placeholder_done(&final_summary)
+        {
             history.push(SessionTurn {
                 goal: input.text.clone(),
                 summary: final_summary.clone(),
@@ -1339,6 +1359,21 @@ fn needs_canvas_vision(snap: &UiSnapshot, goal: &str, round: usize) -> bool {
     false
 }
 
+fn is_placeholder_done(summary: &str) -> bool {
+    let s = summary.trim();
+    if s.is_empty() {
+        return true;
+    }
+    let alnum = s.chars().filter(|c| c.is_alphanumeric()).count();
+    if alnum < 2 {
+        return true;
+    }
+    matches!(
+        s.to_ascii_lowercase().as_str(),
+        "..." | "…" | "concise verified result" | "<verified summary>"
+    )
+}
+
 fn is_clarification_or_incomplete(summary: &str) -> bool {
     let s = summary.trim();
     let low = s.to_ascii_lowercase();
@@ -1438,5 +1473,9 @@ mod tests {
         assert!(is_continuous_until_stop_goal("Keep replying to him until I stop"));
         assert!(is_continuous_until_stop_goal("Keep playing Krillion until I say stop"));
         assert!(!is_continuous_until_stop_goal("Text Ali hey what's up"));
+        assert!(is_placeholder_done("..."));
+        assert!(is_placeholder_done("…"));
+        assert!(is_placeholder_done(""));
+        assert!(!is_placeholder_done("Opened Downloads."));
     }
 }
