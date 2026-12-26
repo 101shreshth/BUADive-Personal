@@ -156,6 +156,30 @@ pub fn fallback_models(kind: &ProviderKind) -> Vec<ModelInfo> {
     }
 }
 
+/// npm can leave a shell error message named opencode.exe when postinstall is blocked.
+/// Check the actual target before starting even a background model-discovery probe.
+fn windows_image(path: &Path) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut file) = std::fs::File::open(path) else { return false };
+    let mut dos = [0u8; 64];
+    if file.read_exact(&mut dos).is_err() || &dos[..2] != b"MZ" { return false; }
+    let offset = u32::from_le_bytes(dos[60..64].try_into().unwrap());
+    let mut signature = [0u8; 4];
+    offset >= 64 && file.seek(SeekFrom::Start(offset.into())).is_ok()
+        && file.read_exact(&mut signature).is_ok() && signature == *b"PE\0\0"
+}
+
+fn usable_candidate(command: &str, path: &Path) -> bool {
+    if !path.is_file() { return false; }
+    if !command.eq_ignore_ascii_case("opencode") { return true; }
+    let ext = path.extension().and_then(|x| x.to_str()).unwrap_or("");
+    if ext.eq_ignore_ascii_case("exe") || ext.is_empty() { return windows_image(path); }
+    let Ok(script) = std::fs::read_to_string(path) else { return false };
+    let script = script.to_ascii_lowercase().replace('/', "\\");
+    let target = r"node_modules\@opencode\cli\bin\opencode.exe";
+    !script.contains(target) || path.parent().is_some_and(|dir| windows_image(&dir.join(target)))
+}
+
 pub fn resolve_executable(command: &str) -> Option<PathBuf> {
     if command == "http" {
         return None;
@@ -167,7 +191,7 @@ pub fn resolve_executable(command: &str) -> Option<PathBuf> {
         for dir in std::env::split_paths(&path_env) {
             for ext in exts {
                 let candidate = dir.join(format!("{}{}", command, ext));
-                if candidate.is_file() {
+                if usable_candidate(command, &candidate) {
                     return Some(candidate);
                 }
             }
@@ -191,7 +215,7 @@ pub fn resolve_executable(command: &str) -> Option<PathBuf> {
     for dir in extra_dirs {
         for ext in exts {
             let candidate = dir.join(format!("{}{}", command, ext));
-            if candidate.is_file() {
+            if usable_candidate(command, &candidate) {
                 return Some(candidate);
             }
         }
@@ -554,6 +578,21 @@ async fn read_rpc_response(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn skips_opencode_placeholder_and_its_npm_launchers() {
+        let dir = std::env::temp_dir().join(format!("buadive-shim-{}", std::process::id()));
+        let exe = dir.join(r"node_modules\@opencode\cli\bin\opencode.exe");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        let shim = dir.join("opencode.cmd");
+        std::fs::write(&shim, r#""%dp0%\node_modules\@opencode\cli\bin\opencode.exe" %*"#).unwrap();
+        std::fs::write(&exe, "echo postinstall was not run").unwrap();
+        assert!(!super::usable_candidate("opencode", &shim));
+        assert!(!super::usable_candidate("opencode", &exe));
+        assert!(super::usable_candidate("opencode", &std::env::current_exe().unwrap()));
+        std::fs::remove_file(exe).unwrap();
+        std::fs::remove_file(shim).unwrap();
+    }
+
     use super::*;
 
     #[test]
