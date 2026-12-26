@@ -11,7 +11,7 @@ use std::{
 };
 use tokio::io::AsyncWriteExt;
 
-const REPO: &str = "AliSharjeell/BUADive-Computer";
+const REPO: &str = "AliSharjeell/BUADive";
 const LIMIT: u64 = 128 * 1024 * 1024;
 
 #[derive(Deserialize)]
