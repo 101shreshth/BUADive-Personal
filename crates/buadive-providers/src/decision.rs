@@ -58,7 +58,10 @@ pub fn extract_decision(raw: &str) -> Result<AgentDecision> {
         }
     }
 
-    // 3. Balanced brace scan from the end (handles prose before/after JSON)
+    // 3. Balanced brace scan from the end (handles prose before/after JSON).
+    // Skip placeholder `{"done":"..."}` stubs when scanning mixed prose+JSON so a real
+    // `{"steps":[...]}` or `{"tool":"..."}` earlier in the output isn't shadowed!
+    let mut fallback_placeholder: Option<AgentDecision> = None;
     let bytes = trimmed.as_bytes();
     let mut depth = 0i32;
     let mut in_string = false;
@@ -94,7 +97,11 @@ pub fn extract_decision(raw: &str) -> Result<AgentDecision> {
                     let slice = &trimmed[i..=end];
                     if let Ok(val) = serde_json::from_str::<Value>(slice) {
                         if let Some(dec) = parse_decision_value(&val) {
-                            return Ok(dec);
+                            if is_placeholder_decision(&dec) {
+                                fallback_placeholder.get_or_insert(dec);
+                            } else {
+                                return Ok(dec);
+                            }
                         }
                     }
                     end_idx = None;
@@ -133,7 +140,11 @@ pub fn extract_decision(raw: &str) -> Result<AgentDecision> {
                             let slice = &trimmed[i..=j];
                             if let Ok(val) = serde_json::from_str::<Value>(slice) {
                                 if let Some(dec) = parse_decision_value(&val) {
-                                    return Ok(dec);
+                                    if is_placeholder_decision(&dec) {
+                                        fallback_placeholder.get_or_insert(dec);
+                                    } else {
+                                        return Ok(dec);
+                                    }
                                 }
                             }
                             break;
@@ -146,10 +157,18 @@ pub fn extract_decision(raw: &str) -> Result<AgentDecision> {
         i += 1;
     }
 
+    if let Some(ph) = fallback_placeholder {
+        return Ok(ph);
+    }
+
     Err(anyhow!(
         "could not parse JSON decision from model output: {}",
         &trimmed.chars().take(240).collect::<String>()
     ))
+}
+
+fn is_placeholder_decision(dec: &AgentDecision) -> bool {
+    matches!(dec, AgentDecision::Done { summary, .. } if matches!(summary.trim(), "" | "." | ".." | "..." | "…" | "<verified summary>"))
 }
 
 fn strip_outer_fence(s: &str) -> &str {

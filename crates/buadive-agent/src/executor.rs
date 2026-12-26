@@ -136,6 +136,17 @@ impl ToolExecutor {
         let window = last_snap.map_or(0, |s| s.window.hwnd);
         let has_dom_watch_args = matches!(tool, "wait" | "watch_dom")
             && parse_dom_watch_spec(args, last_snap).is_some();
+        // Optional pre-watch delay on `wait(until_change:true, delay_ms:260)` so an immediately
+        // preceding click/move animation (e.g. our own chess piece sliding to e4) finishes settling
+        // BEFORE capturing `cv_baseline` — preventing false wakeups before the opponent replies!
+        if matches!(tool, "wait" | "watch_dom") && !has_dom_watch_args {
+            if let Some(delay) = args.get("delay_ms").and_then(|v| v.as_u64()) {
+                let clamped = delay.min(1500);
+                if clamped > 0 {
+                    tokio::time::sleep(Duration::from_millis(clamped)).await;
+                }
+            }
+        }
         // Capture a 96x54 luma+edge baseline (~3-5ms) before visual UI actions so the pure-Rust
         // temporal CV watcher can detect exact transition onset & settle immediately after.
         // Skip CV baseline when watching a semantic parsed-DOM predicate (zero false pixel wakeups!)
@@ -320,15 +331,35 @@ impl ToolExecutor {
                         need_dom_refresh = true;
                         settle_ms = 45;
                     } else if let Some(url) = fallback_url {
-                        // 3. No open tab/window found -> open fallback URL cleanly
+                        // 3. No open tab/window found -> open fallback URL cleanly and wait for
+                        // the browser to take foreground so subsequent Ctrl+V/hotkeys never hit the old app!
+                        let prev_title = last_snap.map(|s| s.window.title.clone()).unwrap_or_default();
                         summary = format!("Opening {}", short_label(raw_target, 22));
                         output = format!(
                             "No open '{}' tab found; {}",
                             raw_target,
                             AppCatalog::open_url(url)?
                         );
+                        if observe_after {
+                            let deadline = Instant::now() + Duration::from_millis(1600);
+                            while Instant::now() < deadline {
+                                if cancel_hub.as_ref().is_some_and(|h| h.is_cancelled()) {
+                                    break;
+                                }
+                                tokio::time::sleep(Duration::from_millis(140)).await;
+                                if let Ok(wins) = self.uia.list_windows().await {
+                                    if let Some(fg) = wins.iter().find(|w| w.is_foreground) {
+                                        if buadive_uia::is_browser_process(&fg.process_name)
+                                            && (prev_title.is_empty() || fg.title != prev_title)
+                                        {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         need_dom_refresh = true;
-                        settle_ms = 85;
+                        settle_ms = 100;
                     } else if let Some(app) = fallback_app {
                         // 4. Launch desktop app fallback
                         summary = format!("Opening {}", short_label(app, 22));
@@ -1509,7 +1540,7 @@ impl ToolExecutor {
                 if now >= deadline {
                     break;
                 }
-                let sleep_dur = Duration::from_millis(110).min(deadline - now);
+                let sleep_dur = Duration::from_millis(60).min(deadline - now);
                 if let Some(ref hub) = cancel_hub {
                     tokio::select! {
                         biased;
@@ -1745,7 +1776,18 @@ impl ToolExecutor {
         wins.sort_by_key(|w| !w.is_foreground);
 
         let mut all_tabs: Vec<(WindowInfo, BrowserTab)> = Vec::new();
+        let mut fallback_title_win: Option<(usize, WindowInfo)> = None;
         for win in wins {
+            // Also check the browser's live window title directly so even if an occluded/minimized
+            // WinUI browser returns 0 tabs from `list_browser_tabs`, an active matching tab STILL matches!
+            let wscore = buadive_uia::score_browser_tab_match(&win.title, &direct_candidates);
+            if wscore > 0
+                && fallback_title_win
+                    .as_ref()
+                    .is_none_or(|(bs, _)| wscore > *bs)
+            {
+                fallback_title_win = Some((wscore, win.clone()));
+            }
             if let Ok(tabs) = self.uia.list_browser_tabs(win.hwnd).await {
                 for tab in tabs {
                     all_tabs.push((win.clone(), tab));
@@ -1777,6 +1819,19 @@ impl ToolExecutor {
                 if score > 0 && best.as_ref().is_none_or(|(bs, _, _)| score > *bs) {
                     best = Some((score, win.clone(), tab.clone()));
                 }
+            }
+        }
+
+        // Pass 3: Fallback to browser window whose live title already matches (e.g. occluded Dia window)
+        if best.is_none() {
+            if let Some((wscore, win)) = fallback_title_win {
+                let tab = BrowserTab {
+                    title: win.title.clone(),
+                    is_selected: true,
+                    hwnd: win.hwnd,
+                    process_name: win.process_name.clone(),
+                };
+                best = Some((wscore, win, tab));
             }
         }
 
@@ -2366,28 +2421,25 @@ fn smart_content_crop_scope(snap: Option<&UiSnapshot>) -> Option<ScreenshotScope
     let proc = snap.window.process_name.to_ascii_lowercase();
     let title = snap.window.title.to_ascii_lowercase();
 
-    // MS Paint: crop tightly to the white canvas paper (strips ribbon & status bar!)
+    // MS Paint: crop tightly to the painted (or blank) canvas (strips dark backdrop, ribbon & status bar!)
     if proc.contains("mspaint") {
         if let Ok(shot) = capture_screenshot(ScreenResolution::P360, ScreenshotScope::Window, &[]) {
-            if let Some([l, t, right, b]) = shot.blank_paper() {
-                let pad = 12;
-                let x = (l - pad).max(r.left);
-                let y = (t - pad).max(r.top);
-                let cw = (right - l + pad * 2).max(80);
-                let ch = (b - t + pad * 2).max(80);
+            if let Some([l, t, right, b]) = shot.painted_canvas() {
+                let cw = (right - l).max(80);
+                let ch = (b - t).max(80);
                 return Some(ScreenshotScope::Region {
-                    left: x,
-                    top: y,
+                    left: l,
+                    top: t,
                     width: cw,
                     height: ch,
                 });
             }
         }
         return Some(ScreenshotScope::Region {
-            left: r.left + (w * 6) / 100,
-            top: r.top + (h * 22) / 100,
-            width: (w * 88) / 100,
-            height: (h * 70) / 100,
+            left: r.left + (w * 19) / 100,
+            top: r.top + (h * 25) / 100,
+            width: (w * 62) / 100,
+            height: (h * 68) / 100,
         });
     }
 

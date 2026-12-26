@@ -804,11 +804,21 @@ impl AgentHarness {
                         } else {
                             buadive_cursor::ScreenResolution::P240
                         };
-                        if let Ok(shot) = buadive_cursor::capture_screenshot(
-                            res,
-                            buadive_cursor::ScreenshotScope::Window,
-                            &[],
-                        ) {
+                        // On Chess.com / Lichess, crop directly to the 8x8 square board so pieces
+                        // are 2x sharper at half the JPEG size (~12KB 360x360) for lightning-fast moves!
+                        let scope = if is_chess {
+                            chess_board_rect(snap)
+                                .map(|br| buadive_cursor::ScreenshotScope::Region {
+                                    left: br.left,
+                                    top: br.top,
+                                    width: br.width(),
+                                    height: br.height(),
+                                })
+                                .unwrap_or(buadive_cursor::ScreenshotScope::Window)
+                        } else {
+                            buadive_cursor::ScreenshotScope::Window
+                        };
+                        if let Ok(shot) = buadive_cursor::capture_screenshot(res, scope, &[]) {
                             if is_paint_draw {
                                 paper = shot.blank_paper();
                             }
@@ -1201,8 +1211,17 @@ impl AgentHarness {
                     // Reject empty/ellipsis placeholder done responses (e.g. model echoing "...")
                     // so they NEVER pollute session history or skip requested actions!
                     if is_placeholder_done(&summary) {
+                        self.traces.push_event(
+                            &run_id,
+                            TraceEvent::new(
+                                step,
+                                TraceEventKind::StatusUpdate,
+                                "Rejected placeholder done",
+                                format!("Raw: {}", resp.raw_text.chars().take(240).collect::<String>()),
+                            ),
+                        );
                         recovery_note = format!(
-                            "Invalid placeholder summary '{}'. You MUST execute the requested tool action for goal \"{}\" and only return a real verified summary once done.",
+                            "Invalid placeholder summary '{}'. You MUST execute the remaining tool actions for goal \"{}\" (e.g. snippet, switch_tab, click, type_text) and only return a real verified summary once ALL parts of the goal are finished.",
                             summary.trim(),
                             input.text
                         );
@@ -1404,9 +1423,12 @@ impl AgentHarness {
                     let in_static_canvas = pre_batch_snap
                         .as_ref()
                         .is_some_and(|s| is_canvas_app_snap(s));
-                    let batch_needs_verify =
-                        is_visual_creation_batch(&batch_steps, in_static_canvas, &input.text)
-                            && verify_passes < MAX_VISUAL_VERIFY_PASSES;
+                    let in_chess_game = pre_batch_snap
+                        .as_ref()
+                        .is_some_and(is_chess_snap);
+                    let batch_needs_verify = !in_chess_game
+                        && is_visual_creation_batch(&batch_steps, in_static_canvas, &input.text)
+                        && verify_passes < MAX_VISUAL_VERIFY_PASSES;
                     let step_needs_observe: Vec<bool> = (0..batch_len)
                         .map(|i| {
                             if i + 1 == batch_len {
@@ -2086,16 +2108,22 @@ fn is_visual_creation_batch(
     in_canvas_app: bool,
     goal: &str,
 ) -> bool {
-    if steps
-        .iter()
-        .any(|s| is_visual_creation_step(&s.tool, in_canvas_app))
-    {
+    if steps.iter().any(|s| s.tool == "draw_strokes") {
         return true;
     }
     if !in_canvas_app {
         return false;
     }
     let g = goal.to_ascii_lowercase();
+    // Side-by-side pasting / comparing screenshots isn't freehand drawing — don't interrupt mid-paste!
+    if (g.contains("paste") || g.contains("screenshot") || g.contains("side by side"))
+        && !steps.iter().any(|s| s.tool == "draw_strokes")
+    {
+        return false;
+    }
+    if steps.iter().any(|s| is_visual_creation_step(&s.tool, in_canvas_app)) {
+        return true;
+    }
     let creation_goal = [
         "draw", "paint", "sketch", "color", "colour", "fill", "design", "illustrat",
         "diagram", "model", "sculpt", "build", "make a ", "create a ", "add a ",
@@ -2356,15 +2384,11 @@ fn is_chess_snap(snap: &UiSnapshot) -> bool {
         || doc_url.contains("lichess.org")
 }
 
-/// Dynamically computes exact screen pixel centers for all 64 squares (`a1..h8`) on Chess.com /
-/// Lichess directly from the live square board UIA bounding box (zero hardcoded screen coords!).
-fn chess_board_hint(snap: &UiSnapshot) -> Option<String> {
+fn chess_board_rect(snap: &UiSnapshot) -> Option<buadive_uia::Rect> {
     if !is_chess_snap(snap) {
         return None;
     }
-    // Primary: Chess.com/Lichess square board `img` node (`arrows` SVG) where width ≈ height >= 260
-    let board_rect = snap
-        .nodes
+    snap.nodes
         .iter()
         .find(|n| {
             n.role == "img"
@@ -2374,15 +2398,13 @@ fn chess_board_hint(snap: &UiSnapshot) -> Option<String> {
         })
         .map(|n| n.rect)
         .or_else(|| {
-            // Fallback: infer square board from player Avatar left edge & board-controls Settings left edge
             let avatar = snap
                 .nodes
                 .iter()
                 .find(|n| n.role == "img" && n.name.starts_with("Avatar") && n.rect.left > 100)?;
-            let settings = snap
-                .nodes
-                .iter()
-                .find(|n| n.role == "btn" && n.name == "Settings" && n.rect.left > avatar.rect.left + 260)?;
+            let settings = snap.nodes.iter().find(|n| {
+                n.role == "btn" && n.name == "Settings" && n.rect.left > avatar.rect.left + 260
+            })?;
             let size = settings.rect.left - avatar.rect.left;
             let top = avatar.rect.bottom + 20;
             Some(buadive_uia::Rect {
@@ -2391,7 +2413,13 @@ fn chess_board_hint(snap: &UiSnapshot) -> Option<String> {
                 right: avatar.rect.left + size,
                 bottom: top + size,
             })
-        })?;
+        })
+}
+
+/// Dynamically computes exact screen pixel centers for all 64 squares (`a1..h8`) on Chess.com /
+/// Lichess directly from the live square board UIA bounding box (zero hardcoded screen coords!).
+fn chess_board_hint(snap: &UiSnapshot) -> Option<String> {
+    let board_rect = chess_board_rect(snap)?;
 
     let w = board_rect.width() as f64;
     let h = board_rect.height() as f64;
@@ -2453,11 +2481,11 @@ fn excalidraw_canvas_hint(snap: &UiSnapshot) -> Option<String> {
     }
     let cx = r.left + w / 2;
     let cy = r.top + (h * 48) / 100;
-    let left_x = r.left + (w * 26) / 100;
+    let left_x = r.left + (w * 32) / 100;
     let right_x = r.left + (w * 74) / 100;
-    let label_y = r.top + (h * 74) / 100;
+    let label_y = r.top + (h * 72) / 100;
     Some(format!(
-        "EXCALIDRAW CANVAS LAYOUT (doc [{},{}..{},{}]): Paste lands at Center=({cx},{cy}). For side-by-side comparison: Left slot=({left_x},{cy}), Center VS=({cx},{cy}), Right slot=({right_x},{cy}), Below-Left label=({left_x},{label_y}), Below-Right label=({right_x},{label_y}).\n",
+        "EXCALIDRAW CANVAS LAYOUT (doc [{},{}..{},{}]): Paste lands at Center=({cx},{cy}). For side-by-side comparison: Left slot=({left_x},{cy}), Center VS=({cx},{cy}), Right slot=({right_x},{cy}), Below-Left label=({left_x},{label_y}), Below-Right label=({right_x},{label_y}). Press hotkey('escape') after dragging an image so the floating left properties panel closes cleanly!\n",
         r.left, r.top, r.right, r.bottom
     ))
 }

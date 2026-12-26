@@ -547,4 +547,71 @@ impl ScreenshotResult {
         let y = |v:u32| self.orig_top + v as i32 * self.orig_height / h as i32;
         Some([x(l+3), y(t+3), x(r-3), y(b-3)])
     }
+
+    /// Detects the exact painted canvas bounding box inside MS Paint (even when filled with
+    /// colored sky/grass/art!) by scanning the non-dark-backdrop interior in the canvas band.
+    pub fn painted_canvas(&self) -> Option<[i32; 4]> {
+        if let Some(blank) = self.blank_paper() {
+            return Some(blank);
+        }
+        let bytes = base64::engine::general_purpose::STANDARD.decode(&self.base64_data).ok()?;
+        let pixels = image::load_from_memory(&bytes).ok()?.to_rgb8();
+        let (w, h) = pixels.dimensions();
+        if w < 64 || h < 64 {
+            return None;
+        }
+        // MS Paint dark-mode workspace surround sits below the ribbon (~22%..93% height) and is
+        // uniform dark neutral gray (RGB <= 56, low chroma); light-mode surround is ~235..248 gray.
+        let sample_bg = pixels.get_pixel(w / 12, h * 3 / 5).0;
+        let is_bg = |x: u32, y: u32| -> bool {
+            let p = pixels.get_pixel(x, y).0;
+            let dr = (p[0] as i32 - sample_bg[0] as i32).abs();
+            let dg = (p[1] as i32 - sample_bg[1] as i32).abs();
+            let db = (p[2] as i32 - sample_bg[2] as i32).abs();
+            dr <= 18 && dg <= 18 && db <= 18
+        };
+        let y_start = (h * 22) / 100;
+        let y_end = (h * 94) / 100;
+        let x_start = (w * 6) / 100;
+        let x_end = (w * 95) / 100;
+
+        let mut min_x = x_end;
+        let mut max_x = x_start;
+        let mut min_y = y_end;
+        let mut max_y = y_start;
+        // Count non-bg pixels per column/row so thin resize handles or scrollbars are ignored
+        for y in y_start..y_end {
+            let mut row_non_bg = 0u32;
+            for x in x_start..x_end {
+                if !is_bg(x, y) {
+                    row_non_bg += 1;
+                }
+            }
+            if row_non_bg > (w / 5) {
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+            }
+        }
+        if max_y <= min_y + h / 5 {
+            return None;
+        }
+        for x in x_start..x_end {
+            let mut col_non_bg = 0u32;
+            for y in min_y..=max_y {
+                if !is_bg(x, y) {
+                    col_non_bg += 1;
+                }
+            }
+            if col_non_bg > (max_y - min_y) / 2 {
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+            }
+        }
+        if max_x <= min_x + w / 5 {
+            return None;
+        }
+        let sx = |v: u32| self.orig_left + v as i32 * self.orig_width / w as i32;
+        let sy = |v: u32| self.orig_top + v as i32 * self.orig_height / h as i32;
+        Some([sx(min_x + 2), sy(min_y + 2), sx(max_x.saturating_sub(2)), sy(max_y.saturating_sub(2))])
+    }
 }
