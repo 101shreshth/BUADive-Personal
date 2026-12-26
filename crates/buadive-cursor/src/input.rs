@@ -182,6 +182,7 @@ impl PointerTarget {
         }
     }
 
+    #[allow(dead_code)]
     fn client(&self, x: i32, y: i32) -> Result<LPARAM> {
         let mut point = POINT { x, y };
         unsafe {
@@ -190,6 +191,7 @@ impl PointerTarget {
         packed(point.x, point.y)
     }
 
+    #[allow(dead_code)]
     fn post(&self, msg: u32, keys: usize, point: LPARAM) -> Result<()> {
         unsafe {
             PostMessageW(self.0, msg, WPARAM(keys), point)?;
@@ -198,22 +200,59 @@ impl PointerTarget {
     }
 }
 
-/// Dispatch a click to a verified child window without changing the desktop pointer.
-/// Callers must confirm the resulting application state before sending another action.
-pub fn window_click(window: isize, x: i32, y: i32) -> Result<()> {
-    use windows::Win32::UI::WindowsAndMessaging::{WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE};
+/// Use a separate touch contact for browser canvases that ignore window messages.
+/// Keep the up event synchronous so cancellation cannot strand a contact.
+pub fn window_tap(window: isize, x: i32, y: i32) -> Result<()> {
+    use windows::Win32::UI::Input::Pointer::*;
+    use windows::Win32::UI::WindowsAndMessaging::{PT_TOUCH, TOUCH_MASK_CONTACTAREA};
+    static READY: std::sync::OnceLock<windows::core::Result<()>> = std::sync::OnceLock::new();
+    READY.get_or_init(|| unsafe { InitializeTouchInjection(1, TOUCH_FEEDBACK_NONE) }).clone().map_err(|e| anyhow!("Touch initialization failed: {e}"))?;
     let target = PointerTarget::at(window, x, y)?;
     unsafe {
         if window == 0 || GetForegroundWindow().0 as isize != window
             || GetAncestor(target.0, GA_ROOT).0 as isize != window
         {
-            return Err(anyhow!("Target window changed before click."));
+            return Err(anyhow!("Target window changed before tap."));
         }
+        let mut contact = POINTER_TOUCH_INFO {
+            pointerInfo: POINTER_INFO {
+                pointerType: PT_TOUCH,
+                pointerId: 0,
+                ptPixelLocation: POINT { x, y },
+                pointerFlags: POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT,
+                ..Default::default()
+            },
+            touchMask: TOUCH_MASK_CONTACTAREA,
+            rcContact: RECT { left: x-2, right: x+2, top: y-2, bottom: y+2 },
+            ..Default::default()
+        };
+        // Windows promotes a primary touch to a cursor update. Only undo that
+        // promotion while the pointer still belongs to this contact.
+        let mut before = POINT::default();
+        GetCursorPos(&mut before)?;
+        let _guard = SyntheticPointerGuard::enter();
+        InjectTouchInput(&[contact]).map_err(|e| anyhow!("Touch down failed: {e}"))?;
+        std::thread::sleep(Duration::from_millis(10));
+        contact.pointerInfo.pointerFlags = POINTER_FLAG_UP;
+        let up = InjectTouchInput(&[contact]);
+        // Promotion happens asynchronously on the desktop input thread. Do not
+        // overwrite a user movement to any point other than the injected tap.
+        let until = std::time::Instant::now() + Duration::from_millis(120);
+        loop {
+            let mut after = POINT::default();
+            GetCursorPos(&mut after)?;
+            if (after.x - x).abs() <= 2 && (after.y - y).abs() <= 2 {
+                SetCursorPos(before.x, before.y)?;
+                break;
+            }
+            if after != before || std::time::Instant::now() >= until {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(4));
+        }
+        up.map_err(|e| anyhow!("Touch up failed: {e}"))?;
     }
-    let point = target.client(x, y)?;
-    target.post(WM_MOUSEMOVE, 0, point)?;
-    target.post(WM_LBUTTONDOWN, 1, point)?;
-    target.post(WM_LBUTTONUP, 0, point)
+    Ok(())
 }
 
 /// Maps physical screen coordinates `(x, y)` (including negative multi-monitor coordinates!)
