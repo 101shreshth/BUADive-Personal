@@ -13,7 +13,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     PeekMessageW, RegisterClassW, SetWindowPos, ShowWindow, TranslateMessage,
     UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, MSG, PM_REMOVE, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WNDCLASSW, WS_EX_LAYERED,
@@ -41,9 +41,7 @@ enum CursorCmd {
         label: String,
         ripple: bool,
     },
-    ShowLabel {
-        label: String,
-    },
+    Follow(i32, i32),
     Hide,
     Shutdown,
 }
@@ -82,10 +80,13 @@ impl CursorAnimator {
         true
     }
 
+    /// Track submitted gesture samples. The renderer coalesces them at frame rate.
+    pub fn follow(&self, x: i32, y: i32) {
+        let _ = self.tx.send(CursorCmd::Follow(x, y));
+    }
+
     pub fn set_label(&self, label: impl Into<String>) {
-        let _ = self.tx.send(CursorCmd::ShowLabel {
-            label: label.into(),
-        });
+        let _ = self.glide_to(96, 144, 165, label, false);
     }
 
     pub fn hide(&self) {
@@ -121,76 +122,114 @@ fn load_ui_font() -> Option<Font> {
     None
 }
 
+struct Motion {
+    start: Instant,
+    from: (f32, f32),
+    to: (f32, f32),
+    duration: f32,
+    label: String,
+    ripple: bool,
+    tracking: bool,
+}
+
+impl Motion {
+    fn sample(&self, now: Instant) -> ((f32, f32), f32, f32) {
+        let ms = now.saturating_duration_since(self.start).as_secs_f32() * 1000.;
+        let t = (ms / self.duration).min(1.);
+        let u = 1. - (1. - t).powi(3);
+        let (dx, dy) = (self.to.0 - self.from.0, self.to.1 - self.from.1);
+        let arc = if self.tracking { 0. } else {
+            4. * u * (1. - u) * 0.085f32.min(48. / dx.hypot(dy).max(1.))
+        };
+        let pos = (self.from.0 + dx * u - dy * arc, self.from.1 + dy * u + dx * arc);
+        let arrival = ms - self.duration;
+        let pulse = if self.ripple { (arrival / 320.).clamp(0., 1.) } else { 0. };
+        let alpha = ((820. - arrival) / 190.).clamp(0., 1.);
+        (pos, pulse, alpha)
+    }
+}
+
 fn run_overlay_loop(
     rx: mpsc::Receiver<CursorCmd>,
     hub: SteeringHub,
-    human_override: bool,
+    _human_override: bool,
 ) -> Result<()> {
     let font = load_ui_font();
     let hwnd = create_cursor_window()?;
-    let mut pos = (0.0f32, 0.0f32);
+    let mut motion: Option<Motion> = None;
     let mut visible = false;
-    let mut motion = None;
-    let mut hide_after = false;
-    let mut origin = (0, 0);
-
-    loop {
+    let mut next_frame = Instant::now();
+    let mut pending = None;
+    'worker: loop {
         pump_messages();
-        let tick = if motion.is_some() { 10 } else { 50 };
-        match rx.recv_timeout(Duration::from_millis(tick)) {
+        let timeout = if motion.is_some() {
+            next_frame.saturating_duration_since(Instant::now())
+        } else { Duration::from_millis(100) };
+        match rx.recv_timeout(timeout) {
             Err(mpsc::RecvTimeoutError::Disconnected) | Ok(CursorCmd::Shutdown) => break,
-            Ok(CursorCmd::GlideTo { x, y, duration_ms, label, ripple }) => {
-                let end = (x as f32, y as f32);
-                if !visible {
-                    // Arrive near the target, independent of the user's pointer.
-                    pos = (end.0 - 38.0, end.1 - 22.0);
+            Ok(first) => {
+                for cmd in std::iter::once(first).chain(rx.try_iter().take(256)) {
+                    match cmd {
+                        CursorCmd::Shutdown => break 'worker,
+                        CursorCmd::Hide => { motion = None; pending = None; }
+                        CursorCmd::GlideTo { x, y, duration_ms, label, ripple } => {
+                            let now = Instant::now();
+                            let to = (x as f32, y as f32);
+                            let from = motion.as_ref().map(|m| m.sample(now).0)
+                                .unwrap_or((to.0 - 76., to.1 + 40.));
+                            motion = Some(Motion { start: now, from, to,
+                                duration: duration_ms.clamp(85, 340) as f32,
+                                label, ripple, tracking: false });
+                            pending = None;
+                        }
+                        CursorCmd::Follow(x, y) => pending = Some((x as f32, y as f32)),
+                    }
                 }
-                origin = get_mouse_pos();
-                motion = Some((Instant::now(), pos, end, duration_ms.clamp(70, 210), label, ripple));
-                hide_after = false;
             }
-            Ok(CursorCmd::ShowLabel { label }) => {
-                if let Some((_, _, _, _, ref mut current, _)) = motion {
-                    *current = label;
-                } else if visible {
-                    render_cursor_frame(hwnd, pos.0 as i32, pos.1 as i32, &label, 0.0, font.as_ref());
-                }
-            }
-            Ok(CursorCmd::Hide) => hide_after = true,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
-        if visible && is_escape_pressed() {
-            hub.request_cancel();
-        }
-        if let Some((start, from, to, duration, ref label, ripple)) = motion {
-            let elapsed = start.elapsed().as_secs_f32() * 1000.0;
-            let t = (elapsed / duration as f32).min(1.0);
-            let _ = (human_override, origin); // Keep user's physical mouse independent — cancel via Escape or Notch Stop!
-            let u = t * t * (3.0 - 2.0 * t);
-            let (dx, dy) = (to.0 - from.0, to.1 - from.1);
-            let arc = 4.0 * u * (1.0 - u) * (0.09f32).min(42.0 / dx.hypot(dy).max(1.0));
-            pos = (from.0 + dx * u - dy * arc, from.1 + dy * u + dx * arc);
-            let pulse = ((elapsed - duration as f32) / 230.0).clamp(0.0, 1.0);
-            render_cursor_frame(hwnd, pos.0.round() as i32, pos.1.round() as i32,
-                label, if ripple { pulse } else { 0.0 }, font.as_ref());
-            if !visible {
-                unsafe { let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE); }
-                visible = true;
+        if visible && is_escape_pressed() { hub.request_cancel(); }
+        let now = Instant::now();
+        if hub.is_cancelled() { motion = None; pending = None; }
+        if let Some(m) = &mut motion {
+            if now < next_frame { continue; }
+            let (pos, pulse, alpha) = m.sample(now);
+            if let Some(target) = pending.take() {
+                m.from = pos;
+                m.to = target;
+                m.start = now;
+                m.duration = 47.;
+                m.ripple = false;
+                m.tracking = true;
             }
-            if t >= 1.0 && (!ripple || pulse >= 1.0) { motion = None; }
+            if alpha > 0. {
+                render_cursor_frame(hwnd, pos.0.round() as i32, pos.1.round() as i32,
+                    &m.label, pulse, alpha, font.as_ref());
+                if !visible {
+                    unsafe { let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE); }
+                    visible = true;
+                }
+                next_frame = now + Duration::from_millis(14);
+            } else { motion = None; }
         }
-        if hub.is_cancelled() || (hide_after && motion.is_none()) {
-            if visible { unsafe { let _ = ShowWindow(hwnd, SW_HIDE); } }
+        if visible && motion.is_none() {
+            unsafe { let _ = ShowWindow(hwnd, SW_HIDE); }
             visible = false;
-            motion = None;
-            hide_after = false;
         }
     }
-
-    unsafe {
-        let _ = DestroyWindow(hwnd);
-    }
+    unsafe { let _ = DestroyWindow(hwnd); }
     Ok(())
+}
+
+#[test]
+fn glide_reaches_target_before_pulse_and_fades_even_without_hide() {
+    let start = Instant::now();
+    let m = Motion { start, from: (10., 20.), to: (-600., 90.), duration: 180.,
+        label: "Test".into(), ripple: true, tracking: false };
+    assert_eq!(m.sample(start).0, m.from);
+    assert_eq!(m.sample(start + Duration::from_millis(180)).0, m.to);
+    assert!(m.sample(start + Duration::from_millis(250)).1 > 0.);
+    assert_eq!(m.sample(start + Duration::from_millis(1100)).2, 0.);
 }
 
 fn create_cursor_window() -> Result<HWND> {
@@ -242,14 +281,23 @@ fn render_cursor_frame(
     tip_y: i32,
     label: &str,
     ripple_t: f32,
+    opacity: f32,
     font: Option<&Font>,
 ) {
     let Some(mut pixmap) = Pixmap::new(CANVAS_W as u32, CANVAS_H as u32) else {
         return;
     };
 
-    let tx = CURSOR_TIP_X as f32;
-    let ty = CURSOR_TIP_Y as f32;
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    };
+    let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    let monitor = unsafe { MonitorFromPoint(POINT { x: tip_x, y: tip_y }, MONITOR_DEFAULTTONEAREST) };
+    let valid = unsafe { GetMonitorInfoW(monitor, &mut mi).as_bool() };
+    let left = valid && tip_x > mi.rcMonitor.right - 278;
+    let above = valid && tip_y > mi.rcMonitor.bottom - 58;
+    let tx = if left { CANVAS_W - CURSOR_TIP_X } else { CURSOR_TIP_X } as f32;
+    let ty = if above { CANVAS_H - CURSOR_TIP_Y } else { CURSOR_TIP_Y } as f32;
 
     // 1. Expanding click ripple ring
     if ripple_t > 0.01 {
@@ -310,9 +358,9 @@ fn render_cursor_frame(
         };
         let font_size = 13.5f32;
         let text_w = measure_text(&pill_text, font_size, font);
-        let pill_x = tx + 22.0;
-        let pill_y = ty + 16.0;
-        let pill_w = (text_w + 30.0).clamp(56.0, (CANVAS_W as f32) - pill_x - 8.0);
+        let pill_w = (text_w + 30.).clamp(56., 252.);
+        let pill_x = if left { tx - pill_w - 14. } else { tx + 22. };
+        let pill_y = if above { ty - 37. } else { ty + 16. };
         let pill_h = 26.0;
 
         if let Some(pill_path) = rounded_rect(pill_x, pill_y, pill_w, pill_h, 13.0) {
@@ -357,7 +405,7 @@ fn render_cursor_frame(
         }
     }
 
-    present_layered_pixmap(hwnd, tip_x - CURSOR_TIP_X, tip_y - CURSOR_TIP_Y, &pixmap);
+    present_layered_pixmap(hwnd, tip_x - tx as i32, tip_y - ty as i32, &pixmap, opacity);
 }
 
 fn rounded_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Path> {
@@ -433,7 +481,7 @@ fn draw_text_premul(
     }
 }
 
-fn present_layered_pixmap(hwnd: HWND, screen_x: i32, screen_y: i32, pixmap: &Pixmap) {
+fn present_layered_pixmap(hwnd: HWND, screen_x: i32, screen_y: i32, pixmap: &Pixmap, opacity: f32) {
     let w = pixmap.width() as i32;
     let h = pixmap.height() as i32;
     unsafe {
@@ -485,7 +533,7 @@ fn present_layered_pixmap(hwnd: HWND, screen_x: i32, screen_y: i32, pixmap: &Pix
         let blend = BLENDFUNCTION {
             BlendOp: AC_SRC_OVER as u8,
             BlendFlags: 0,
-            SourceConstantAlpha: 255,
+            SourceConstantAlpha: (255. * opacity).round() as u8,
             AlphaFormat: AC_SRC_ALPHA as u8,
         };
         let _ = UpdateLayeredWindow(
@@ -504,14 +552,6 @@ fn present_layered_pixmap(hwnd: HWND, screen_x: i32, screen_y: i32, pixmap: &Pix
         let _ = DeleteObject(hbmp);
         let _ = DeleteDC(mem_dc);
     }
-}
-
-fn get_mouse_pos() -> (i32, i32) {
-    let mut pt = POINT::default();
-    unsafe {
-        let _ = GetCursorPos(&mut pt);
-    }
-    (pt.x, pt.y)
 }
 
 fn is_escape_pressed() -> bool {

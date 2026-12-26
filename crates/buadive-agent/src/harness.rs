@@ -1312,9 +1312,7 @@ impl AgentHarness {
             final_summary = format!("Reached max steps ({}).", cfg.max_steps);
         }
 
-        if let Some(ref c) = self.executor.cursor {
-            c.hide();
-        }
+        // The action cue fades independently, even for tasks shorter than one frame.
         if let Some(ref flag) = self.dom_watch_flag {
             flag.store(false, std::sync::atomic::Ordering::SeqCst);
         }
