@@ -15,6 +15,7 @@ use tokio::sync::{mpsc, oneshot, Mutex, Notify};
 
 #[derive(Debug, Clone)]
 struct StandbySession {
+    system_prompt: String,
     session_id: String,
     model: String,
     effort: ReasoningEffort,
@@ -370,7 +371,7 @@ impl WarmAcpClient {
     ) -> Result<()> {
         let inferred = infer_effort_from_model(model).unwrap_or(effort);
         if let Some(ref existing) = *self.standby_session.lock().await {
-            if existing.model == model && existing.effort == inferred {
+            if existing.model == model && existing.effort == inferred && existing.system_prompt == system_prompt {
                 return Ok(());
             }
         }
@@ -378,6 +379,7 @@ impl WarmAcpClient {
             .create_configured_session(model, effort, system_prompt, false)
             .await?;
         *self.standby_session.lock().await = Some(StandbySession {
+            system_prompt: system_prompt.to_owned(),
             session_id: sid,
             model: model.to_string(),
             effort: inferred,
@@ -515,7 +517,7 @@ impl WarmAcpClient {
                     let mut guard = self.standby_session.lock().await;
                     if guard
                         .as_ref()
-                        .is_some_and(|st| st.model == req.model && st.effort == inferred)
+                        .is_some_and(|st| st.model == req.model && st.effort == inferred && st.system_prompt == req.system_prompt)
                     {
                         guard.take().map(|st| st.session_id)
                     } else {
