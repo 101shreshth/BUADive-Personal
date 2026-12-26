@@ -12,7 +12,7 @@ use buadive_cursor::{
 };
 use buadive_cursor::input::{mouse_drag_drop_tracked, mouse_drag_ext_tracked, mouse_draw_strokes_tracked};
 use buadive_providers::ChatImage;
-use buadive_uia::{UiNode, UiSnapshot, UiaEngine};
+use buadive_uia::{BrowserTab, UiNode, UiSnapshot, UiaEngine, WindowInfo};
 use serde_json::Value;
 use std::time::{Duration, Instant};
 
@@ -40,6 +40,7 @@ pub(crate) fn action_label(tool: &str) -> &'static str {
     match tool {
         "open_app" => "Opening app",
         "open_url" => "Opening link",
+        "switch_tab" => "Switching tab",
         "open_path" => "Opening file or folder",
         "list_apps" => "Finding apps",
         "list_files" => "Listing files",
@@ -79,6 +80,15 @@ pub(crate) fn action_caption(tool: &str, args: &Value) -> String {
         "open_url" => ("Opening", arg("url").split_once("://").map_or(arg("url"), |(_, s)| s)
             .split(['/', '?', '#']).next().unwrap_or("").rsplit('@').next().unwrap_or("").trim_start_matches("www.")),
         "open_app" => ("Opening", arg("app")),
+        "switch_tab" => (
+            "Switching to",
+            args.get("target")
+                .or_else(|| args.get("query"))
+                .or_else(|| args.get("title"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim(),
+        ),
         "scroll" => ("Scrolling", arg("direction")),
         "hotkey" => ("Pressing", arg("keys")),
         "click" | "select" | "toggle" => (action_label(tool), arg("name")),
@@ -141,6 +151,7 @@ impl ToolExecutor {
                     | "hotkey"
                     | "scroll"
                     | "open_url"
+                    | "switch_tab"
                     | "open_app"
                     | "open_path"
                     | "window_control"
@@ -170,7 +181,7 @@ impl ToolExecutor {
         // Cues for non-spatial tools also run on the zero-model-turn path.
         if cursor.is_some() {
             match tool {
-                "open_app" | "open_url" | "open_path" | "list_windows" | "list_apps"
+                "open_app" | "open_url" | "switch_tab" | "open_path" | "list_windows" | "list_apps"
                 | "list_files" | "read_file" | "memory_search" | "memory_read" | "memory_save"
                 | "inspect" | "clear_annotations" | "wait" | "watch_dom" => {
                     cue(None, &action_caption(tool, args), false)?;
@@ -192,28 +203,156 @@ impl ToolExecutor {
                     return Err(anyhow!("open_url requires non-empty 'url'"));
                 }
                 let prev_title = last_snap.map(|s| s.window.title.clone()).unwrap_or_default();
-                summary = format!("Opening {}", short_label(url, 26));
-                output = AppCatalog::open_url(url)?;
-                if observe_after {
-                    // Wait briefly until the browser switches to the new tab so the next turn
-                    // receives the target page's DOM instead of the previous tab!
-                    let deadline = Instant::now() + Duration::from_millis(1200);
-                    while Instant::now() < deadline {
-                        if cancel_hub.as_ref().is_some_and(|h| h.is_cancelled()) {
-                            break;
-                        }
-                        tokio::time::sleep(Duration::from_millis(160)).await;
-                        if let Ok(wins) = self.uia.list_windows().await {
-                            if let Some(fg) = wins.iter().find(|w| w.is_foreground) {
-                                if !prev_title.is_empty() && fg.title != prev_title {
-                                    break;
+                let reused_tab = if let Some(site_key) = reusable_tab_query_for_url(url, args) {
+                    self.try_activate_existing_tab(&site_key, Some(url)).await
+                } else {
+                    None
+                };
+
+                if let Some((win, tab)) = reused_tab {
+                    self.memory
+                        .record_visit(Some(url), &tab.title, &win.title, &win.process_name);
+                    summary = format!("Switched to {}", short_label(&tab.title, 22));
+                    output = format!(
+                        "Switched to already-open tab \"{}\" in {} (avoided duplicate tab for {})",
+                        tab.title, win.process_name, url
+                    );
+                    need_dom_refresh = true;
+                    settle_ms = 65;
+                } else {
+                    summary = format!("Opening {}", short_label(url, 26));
+                    output = AppCatalog::open_url(url)?;
+                    if observe_after {
+                        // Wait briefly until the browser switches to the new tab so the next turn
+                        // receives the target page's DOM instead of the previous tab!
+                        let deadline = Instant::now() + Duration::from_millis(1200);
+                        while Instant::now() < deadline {
+                            if cancel_hub.as_ref().is_some_and(|h| h.is_cancelled()) {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(160)).await;
+                            if let Ok(wins) = self.uia.list_windows().await {
+                                if let Some(fg) = wins.iter().find(|w| w.is_foreground) {
+                                    if !prev_title.is_empty() && fg.title != prev_title {
+                                        break;
+                                    }
                                 }
                             }
                         }
                     }
+                    need_dom_refresh = true;
+                    settle_ms = 85;
                 }
-                need_dom_refresh = true;
-                settle_ms = 85;
+            }
+
+            "switch_tab" => {
+                let raw_target = args
+                    .get("target")
+                    .or_else(|| args.get("query"))
+                    .or_else(|| args.get("title"))
+                    .or_else(|| args.get("tab"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                if raw_target.is_empty() {
+                    return Err(anyhow!("switch_tab requires 'target' (or 'query')"));
+                }
+                let target_low = raw_target.to_ascii_lowercase();
+                if is_self_target_query(&target_low) {
+                    return Err(anyhow!(
+                        "Never switch to BUA Dive's own window; target the user's browser tab or app instead"
+                    ));
+                }
+                let fallback_url = args
+                    .get("fallback_url")
+                    .or_else(|| args.get("url"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let fallback_app = args
+                    .get("fallback_app")
+                    .or_else(|| args.get("app"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+
+                // 1. First check ALL open browser windows for an already-open matching tab!
+                if let Some((win, tab)) = self
+                    .try_activate_existing_tab(raw_target, fallback_url)
+                    .await
+                {
+                    self.memory.record_visit(
+                        fallback_url,
+                        &tab.title,
+                        &win.title,
+                        &win.process_name,
+                    );
+                    summary = format!("Switched to {}", short_label(&tab.title, 22));
+                    output = format!(
+                        "Switched to existing browser tab \"{}\" in {}",
+                        tab.title, win.process_name
+                    );
+                    need_dom_refresh = true;
+                    settle_ms = 65;
+                } else {
+                    // 2. Check open non-self desktop windows (e.g. Paint, Blender, File Explorer, T3 Code)
+                    let wins = self.uia.list_windows().await.unwrap_or_default();
+                    let matched_win = wins.iter().find(|w| {
+                        !buadive_uia::is_self_window(w)
+                            && (w.title.to_ascii_lowercase().contains(&target_low)
+                                || w.process_name.to_ascii_lowercase().contains(&target_low))
+                    });
+                    if let Some(win) = matched_win {
+                        manage_window_hwnd(win.hwnd, WindowAction::Focus)?;
+                        self.memory
+                            .record_visit(None, &win.title, &win.title, &win.process_name);
+                        summary = format!("Focused {}", short_label(&win.title, 22));
+                        output = format!("Focused already-open window \"{}\"", win.title);
+                        need_dom_refresh = true;
+                        settle_ms = 45;
+                    } else if let Some(url) = fallback_url {
+                        // 3. No open tab/window found -> open fallback URL cleanly
+                        summary = format!("Opening {}", short_label(raw_target, 22));
+                        output = format!(
+                            "No open '{}' tab found; {}",
+                            raw_target,
+                            AppCatalog::open_url(url)?
+                        );
+                        need_dom_refresh = true;
+                        settle_ms = 85;
+                    } else if let Some(app) = fallback_app {
+                        // 4. Launch desktop app fallback
+                        summary = format!("Opening {}", short_label(app, 22));
+                        output = format!(
+                            "No open '{}' window found; {}",
+                            raw_target,
+                            self.apps.launch_app(app, None)?
+                        );
+                        need_dom_refresh = true;
+                        settle_ms = 85;
+                    } else {
+                        // Return all currently open browser tabs & windows so the LLM can pick immediately!
+                        let mut open_tabs = Vec::new();
+                        for w in wins.iter().filter(|w| buadive_uia::is_browser_process(&w.process_name)) {
+                            if let Ok(tabs) = self.uia.list_browser_tabs(w.hwnd).await {
+                                for t in tabs.into_iter().take(12) {
+                                    open_tabs.push(format!("\"{}\"", short_label(&t.title, 32)));
+                                }
+                            }
+                        }
+                        let open_wins: Vec<String> = wins
+                            .iter()
+                            .take(8)
+                            .map(|w| format!("\"{}\"", short_label(&w.title, 32)))
+                            .collect();
+                        return Err(anyhow!(
+                            "No open tab or window matching '{}'. Open browser tabs: [{}]. Open windows: [{}].",
+                            raw_target,
+                            open_tabs.join(", "),
+                            open_wins.join(", ")
+                        ));
+                    }
+                }
             }
 
             "open_app" => {
@@ -1475,6 +1614,86 @@ impl ToolExecutor {
     pub fn focus_hwnd(&self, hwnd: isize) -> Result<()> {
         focus_window_by_hwnd(hwnd)
     }
+
+    /// Searches all open desktop browser windows (Dia/Arc/Chrome/Edge/Brave/Firefox) for an
+    /// already-open tab matching `query`, known site aliases, or remembered `MemoryStore` tab titles.
+    /// If found, focuses/restores that browser window and activates that exact tab via UIA
+    /// (`SelectionItemPattern::Select` / `InvokePattern::Invoke`) without opening a duplicate tab!
+    async fn try_activate_existing_tab(
+        &self,
+        query: &str,
+        url_hint: Option<&str>,
+    ) -> Option<(WindowInfo, BrowserTab)> {
+        let candidates = self.build_tab_search_candidates(query, url_hint);
+        if candidates.is_empty() {
+            return None;
+        }
+        let mut wins = self.uia.list_windows().await.ok()?;
+        wins.retain(|w| buadive_uia::is_browser_process(&w.process_name));
+        // Check foreground browser window first
+        wins.sort_by_key(|w| !w.is_foreground);
+
+        let mut best: Option<(usize, WindowInfo, BrowserTab)> = None;
+        for win in wins {
+            let Ok(tabs) = self.uia.list_browser_tabs(win.hwnd).await else {
+                continue;
+            };
+            for tab in tabs {
+                let score = buadive_uia::score_browser_tab_match(&tab.title, &candidates);
+                if score > 0 && best.as_ref().is_none_or(|(bs, _, _)| score > *bs) {
+                    best = Some((score, win.clone(), tab));
+                }
+            }
+        }
+
+        let (_, win, tab) = best?;
+        let was_minimized = win.is_minimized;
+        let _ = manage_window_hwnd(win.hwnd, WindowAction::Focus);
+        if was_minimized {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+        if !tab.is_selected {
+            let _ = self
+                .uia
+                .activate_browser_tab(win.hwnd, vec![tab.title.clone()])
+                .await;
+        }
+        Some((win, tab))
+    }
+
+    fn build_tab_search_candidates(&self, query: &str, url_hint: Option<&str>) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let mut push_unique = |s: &str| {
+            let t = s.trim();
+            if t.len() >= 2 && !out.iter().any(|x| x.eq_ignore_ascii_case(t)) {
+                out.push(t.to_string());
+            }
+        };
+
+        let q_low = query.trim().to_ascii_lowercase();
+        push_unique(&q_low);
+        for alias in site_tab_title_aliases(&q_low) {
+            push_unique(alias);
+        }
+        for remembered in self.memory.lookup_recent_tab_titles(&q_low) {
+            push_unique(&remembered);
+        }
+        if let Some(url) = url_hint {
+            if let Some(site_key) = site_key_from_url(url) {
+                push_unique(&site_key);
+                for alias in site_tab_title_aliases(&site_key) {
+                    push_unique(alias);
+                }
+                for remembered in self.memory.lookup_recent_tab_titles(&site_key) {
+                    push_unique(&remembered);
+                }
+            }
+            for remembered in self.memory.lookup_recent_tab_titles(url) {
+                push_unique(&remembered);
+            }
+        }
+        out
+    }
 }
 
 fn short_label(s: &str, max_chars: usize) -> String {
@@ -1532,6 +1751,105 @@ fn is_self_target_query(q: &str) -> bool {
         .filter(|c| c.is_ascii_alphanumeric())
         .collect();
     matches!(compact.as_str(), "buadive" | "buadiveexe" | "buadivecomputer")
+}
+
+/// Returns a site-matching query when `open_url` targets a root app/site homepage that should
+/// switch to an already-open tab instead of spawning a duplicate tab (unless `new_tab: true`).
+fn reusable_tab_query_for_url(url: &str, args: &Value) -> Option<String> {
+    if args.get("new_tab").and_then(|v| v.as_bool()) == Some(true) {
+        return None;
+    }
+    let trimmed = url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    // Never reuse a tab for explicit "create new" domains, search queries, or specific deep pages
+    if lower.contains('?')
+        || lower.contains("docs.new")
+        || lower.contains("sheets.new")
+        || lower.contains("slides.new")
+        || lower.contains("forms.new")
+        || lower.contains("meet.new")
+        || lower.contains("cal.new")
+        || lower.contains("repo.new")
+    {
+        return None;
+    }
+    let after_scheme = trimmed.split_once("://").map_or(trimmed, |(_, r)| r);
+    let path = after_scheme
+        .split_once('/')
+        .map_or("", |(_, p)| p.trim_matches('/'));
+    // Allow root homepages ("", "/", "/feed", "/home") to reuse existing tabs; let deep URLs open directly
+    if !path.is_empty() && !matches!(path.to_ascii_lowercase().as_str(), "home" | "feed" | "app") {
+        return None;
+    }
+    site_key_from_url(trimmed)
+}
+
+fn site_key_from_url(url: &str) -> Option<String> {
+    let after_scheme = url.trim().split_once("://").map_or(url.trim(), |(_, r)| r);
+    let host = after_scheme
+        .split(['/', '?', '#'])
+        .next()?
+        .rsplit('@')
+        .next()?
+        .split(':')
+        .next()?
+        .trim()
+        .trim_start_matches("www.")
+        .to_ascii_lowercase();
+    if host.is_empty() || !host.contains('.') {
+        return None;
+    }
+    match host.as_str() {
+        "web.whatsapp.com" | "whatsapp.com" => Some("whatsapp".into()),
+        "mail.google.com" => Some("gmail".into()),
+        "docs.google.com" => Some("google docs".into()),
+        "sheets.google.com" => Some("google sheets".into()),
+        "slides.google.com" => Some("google slides".into()),
+        "drive.google.com" => Some("google drive".into()),
+        "calendar.google.com" => Some("google calendar".into()),
+        "gemini.google.com" => Some("gemini".into()),
+        "youtube.com" | "m.youtube.com" => Some("youtube".into()),
+        "x.com" | "twitter.com" => Some("twitter".into()),
+        "github.com" => Some("github".into()),
+        "excalidraw.com" => Some("excalidraw".into()),
+        "linkedin.com" => Some("linkedin".into()),
+        "chess.com" => Some("chess".into()),
+        "krillion.io" => Some("krillion".into()),
+        "chatgpt.com" => Some("chatgpt".into()),
+        "claude.ai" => Some("claude".into()),
+        "figma.com" => Some("figma".into()),
+        "notion.so" => Some("notion".into()),
+        "reddit.com" => Some("reddit".into()),
+        "netflix.com" => Some("netflix".into()),
+        "twitch.tv" => Some("twitch".into()),
+        "instagram.com" => Some("instagram".into()),
+        "perplexity.ai" => Some("perplexity".into()),
+        other => {
+            let label = other.split('.').next()?.trim();
+            (label.len() >= 3 && label != "web" && label != "app").then(|| label.to_string())
+        }
+    }
+}
+
+fn site_tab_title_aliases(key: &str) -> &'static [&'static str] {
+    match key {
+        "whatsapp" | "whats app" => &["whatsapp"],
+        "youtube" | "you tube" | "yt" => &["youtube"],
+        "gmail" | "google mail" => &["gmail", "inbox"],
+        "x" | "twitter" => &["/ x", "twitter"],
+        "github" | "git hub" => &["github"],
+        "excalidraw" => &["excalidraw"],
+        "linkedin" | "linked in" => &["linkedin"],
+        "chess" | "chess.com" => &["chess"],
+        "krillion" | "krillian" => &["krillion"],
+        "chatgpt" | "chat gpt" => &["chatgpt"],
+        "claude" => &["claude"],
+        "gemini" => &["gemini"],
+        "google docs" | "docs" => &["google docs"],
+        "google drive" | "drive" => &["google drive"],
+        "google calendar" | "calendar" => &["google calendar"],
+        _ => &[],
+    }
 }
 
 fn is_web_browser_process(process_name: &str) -> bool {
@@ -2429,6 +2747,27 @@ mod tests {
         assert!(is_self_target_query("buadive"));
         assert!(!is_self_target_query("Dia"));
         assert!(!is_self_target_query("WhatsApp"));
+
+        // Smart open_url reuse detects root app URLs vs search/creation/deep URLs
+        assert_eq!(
+            reusable_tab_query_for_url("https://web.whatsapp.com/", &serde_json::json!({})).as_deref(),
+            Some("whatsapp")
+        );
+        assert_eq!(
+            reusable_tab_query_for_url("https://excalidraw.com/", &serde_json::json!({})).as_deref(),
+            Some("excalidraw")
+        );
+        assert!(reusable_tab_query_for_url(
+            "https://web.whatsapp.com/",
+            &serde_json::json!({"new_tab": true})
+        )
+        .is_none());
+        assert!(reusable_tab_query_for_url(
+            "https://www.youtube.com/results?search_query=lofi",
+            &serde_json::json!({})
+        )
+        .is_none());
+        assert!(reusable_tab_query_for_url("https://docs.new", &serde_json::json!({})).is_none());
     }
 
     #[test]

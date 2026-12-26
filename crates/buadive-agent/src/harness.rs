@@ -234,6 +234,7 @@ impl AgentHarness {
         };
 
         if let Some(ref snap) = last_snap {
+            self.record_snapshot_visit(snap);
             self.traces.push_event(
                 &run_id,
                 TraceEvent::new(
@@ -377,6 +378,7 @@ impl AgentHarness {
                     Change::Discard | Change::Finished => {
                         if final_success {
                             prior_history.push(SessionTurn { goal: input.text.clone(), summary: final_summary.clone() });
+                            self.executor.memory.append_session_turn(&input.text, &final_summary);
                             log("Interruption completed", &final_summary);
                             self.live_status.write().publish_reply(&final_summary);
                         } else {
@@ -590,6 +592,9 @@ impl AgentHarness {
                             recent_actions.push(format!("{}: {}", action.summary, action.output.chars().take(120).collect::<String>()));
                             if recent_actions.len() > 10 { recent_actions.remove(0); }
                             last_action_report = action.output;
+                            if let Some(ref s) = action.new_snapshot {
+                                self.record_snapshot_visit(s);
+                            }
                             last_snap = action.new_snapshot;
                             if self.hub.is_cancelled() || action.aborted_by_user {
                                 final_summary = "Cancelled by user.".into();
@@ -746,14 +751,16 @@ impl AgentHarness {
             }
             if round == 1 {
                 turn_prompt.push_str(&format!("USER GOAL: {}\n", input.text));
-                let mem_ctx = self.executor.memory.compact_prompt_context(900);
-                if !mem_ctx.is_empty() {
-                    turn_prompt.push_str(&mem_ctx);
-                }
             } else {
                 turn_prompt.push_str(&format!("GOAL: {}\n", input.text));
                 if !last_action_report.is_empty() {
                     turn_prompt.push_str(&format!("LAST RESULT:\n{}\n", last_action_report));
+                }
+            }
+            if round == 1 || needs_session {
+                let mem_ctx = self.executor.memory.compact_prompt_context(1400);
+                if !mem_ctx.is_empty() {
+                    turn_prompt.push_str(&mem_ctx);
                 }
             }
             if crate::local::location_query(&input.text).is_some() {
@@ -1296,6 +1303,7 @@ impl AgentHarness {
                                 let curr_navigates = matches!(
                                     batch_steps[i].tool.as_str(),
                                     "open_url"
+                                        | "switch_tab"
                                         | "open_app"
                                         | "open_path"
                                         | "window_control"
@@ -1608,6 +1616,7 @@ impl AgentHarness {
                                     needs_visual_verify = true;
                                 }
                                 if let Some(new_snap) = exec.new_snapshot {
+                                    self.record_snapshot_visit(&new_snap);
                                     if idx + 1 == batch_len {
                                         if let Some(ref prev) = last_snap {
                                             if let Some(diff) = new_snap.diff_from(prev) {
@@ -1720,8 +1729,8 @@ impl AgentHarness {
                 goal: input.text.clone(),
                 summary: final_summary.clone(),
             });
-            if history.len() > 8 {
-                let drop_n = history.len() - 8;
+            if history.len() > 14 {
+                let drop_n = history.len() - 14;
                 history.drain(0..drop_n);
             }
         }
@@ -1742,6 +1751,30 @@ impl AgentHarness {
             pending_tasks: if self.hub.is_cancelled() { Vec::new() } else { pending },
             total_ms,
         })
+    }
+
+    fn record_snapshot_visit(&self, snap: &UiSnapshot) {
+        if buadive_uia::is_self_window(&snap.window) || snap.window.title.trim().is_empty() {
+            return;
+        }
+        let doc_url = snap
+            .nodes
+            .iter()
+            .find(|n| n.role == "doc")
+            .and_then(|n| n.value.as_deref())
+            .filter(|v| v.contains("://"));
+        let active_tab = snap
+            .browser_tabs
+            .iter()
+            .find(|t| t.is_selected)
+            .map(|t| t.title.as_str())
+            .unwrap_or("");
+        self.executor.memory.record_visit(
+            doc_url,
+            active_tab,
+            &snap.window.title,
+            &snap.window.process_name,
+        );
     }
 
     fn apply_steer_event(

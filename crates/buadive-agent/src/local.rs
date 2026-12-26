@@ -84,6 +84,217 @@ pub fn launch(goal: &str) -> Option<(&'static str, Value)> {
 }
 
 pub fn launch_with_catalog(goal: &str, apps: Option<&AppCatalog>) -> Option<(&'static str, Value)> {
+    launch_with_catalog_state(goal, true, apps)
+}
+
+fn known_site_url(name: &str) -> Option<&'static str> {
+    match name {
+        "youtube" | "you tube" | "yt" => Some("https://www.youtube.com/"),
+        "google docs" | "docs" | "google doc" => Some("https://docs.google.com/"),
+        "google sheets" | "sheets" => Some("https://sheets.google.com/"),
+        "google slides" | "slides" => Some("https://slides.google.com/"),
+        "gmail" | "google mail" => Some("https://mail.google.com/"),
+        "whatsapp" | "whats app" => Some("https://web.whatsapp.com/"),
+        "x" | "twitter" => Some("https://x.com/"),
+        "chatgpt" | "chat gpt" => Some("https://chatgpt.com/"),
+        "claude" => Some("https://claude.ai/"),
+        "gemini" => Some("https://gemini.google.com/"),
+        "github" | "git hub" => Some("https://github.com/"),
+        "google" => Some("https://www.google.com/"),
+        "excalidraw" | "excaliber draw" | "excalibur draw" => Some("https://excalidraw.com/"),
+        "figma" => Some("https://www.figma.com/"),
+        "krea" | "krea ai" => Some("https://www.krea.ai/"),
+        "reddit" => Some("https://www.reddit.com/"),
+        "linkedin" | "linked in" => Some("https://www.linkedin.com/"),
+        "notion" => Some("https://www.notion.so/"),
+        "vercel" => Some("https://vercel.com/"),
+        "perplexity" => Some("https://www.perplexity.ai/"),
+        "netflix" => Some("https://www.netflix.com/"),
+        "twitch" => Some("https://www.twitch.tv/"),
+        "instagram" => Some("https://www.instagram.com/"),
+        "amazon" => Some("https://www.amazon.com/"),
+        "wikipedia" => Some("https://www.wikipedia.org/"),
+        "google drive" | "drive" => Some("https://drive.google.com/"),
+        "google calendar" | "calendar" => Some("https://calendar.google.com/"),
+        "google maps" | "maps" => Some("https://maps.google.com/"),
+        "chess" | "chess.com" | "chess dot com" => Some("https://www.chess.com/"),
+        "krillion" | "krillian" | "krilion" | "krilian" | "grillian" | "guralian" | "crillion"
+        | "krillion game" => Some("https://krillion.io/"),
+        _ => None,
+    }
+}
+
+fn known_desktop_app(name: &str) -> Option<&'static str> {
+    match name {
+        "file explorer" | "my file explorer" | "explorer" | "files" => Some("explorer"),
+        "calculator" | "calc" => Some("calculator"),
+        "notepad" => Some("notepad"),
+        "spotify" => Some("spotify"),
+        "discord" => Some("discord"),
+        "settings" => Some("settings"),
+        "paint" | "ms paint" | "microsoft paint" => Some("paint"),
+        "blender" => Some("blender"),
+        "audacity" => Some("audacity"),
+        "capcut" => Some("capcut"),
+        "terminal" => Some("terminal"),
+        "powershell" => Some("powershell"),
+        "dia" | "dia browser" => Some("Dia"),
+        _ => None,
+    }
+}
+
+fn is_self_app_alias(name: &str) -> bool {
+    let compact: String = name
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    matches!(compact.as_str(), "buadive" | "buadiveexe" | "buadivecomputer")
+}
+
+/// Instant target-return / tab-switch resolver for `"go back to whatsapp"`, `"return to youtube"`,
+/// `"switch back to paint"`, `"switch to github"`, etc. NEVER fires browser Back (`alt+left`)
+/// when a destination target is named; switches to the already-open tab or window instead!
+fn switch_target_action(
+    cmd: &str,
+    is_final: bool,
+    apps: Option<&AppCatalog>,
+) -> Option<(&'static str, Value)> {
+    let raw_target = [
+        "go back to ",
+        "back to ",
+        "return to ",
+        "switch back to ",
+        "switch to ",
+        "bring back ",
+        "take me back to ",
+        "jump back to ",
+        "hop back to ",
+        "go back on ",
+        "back on ",
+    ]
+    .iter()
+    .find_map(|prefix| cmd.strip_prefix(prefix))?
+    .trim();
+
+    if raw_target.is_empty()
+        || raw_target.contains(" and ")
+        || raw_target.contains(" then ")
+        || raw_target.contains(", ")
+        || raw_target.ends_with(" and")
+        || raw_target.ends_with(" then")
+        || raw_target.ends_with(',')
+    {
+        return None;
+    }
+
+    // "go back to the previous page" / "go back to last page" IS browser history Back!
+    if matches!(
+        raw_target,
+        "previous page"
+            | "the previous page"
+            | "last page"
+            | "the last page"
+            | "previous"
+            | "before"
+    ) {
+        return is_final.then(|| ("hotkey", json!({"keys": "alt+left"})));
+    }
+
+    let mut target = raw_target;
+    for suffix in [
+        " on my browser",
+        " in my browser",
+        " on browser",
+        " in browser",
+        " on the browser",
+        " in the browser",
+        " tab",
+        " window",
+        " page",
+        " app",
+        " please",
+    ] {
+        if let Some(stripped) = target.strip_suffix(suffix) {
+            target = stripped.trim();
+        }
+    }
+    if matches!(
+        target,
+        "browser" | "my browser" | "the browser" | "web browser"
+    ) {
+        return Some(("window_control", json!({"action": "focus", "title": "browser"})));
+    }
+    for leading in ["the ", "my "] {
+        if let Some(stripped) = target.strip_prefix(leading) {
+            target = stripped.trim();
+        }
+    }
+
+    // Skip generic pronouns, STT mishearings like "our screen", and self ("BUA Dive")
+    if target.len() < 2
+        || is_self_app_alias(target)
+        || matches!(
+            target,
+            "it" | "that"
+                | "this"
+                | "there"
+                | "here"
+                | "where"
+                | "screen"
+                | "our screen"
+                | "my screen"
+                | "home"
+                | "top"
+                | "bottom"
+                | "our"
+                | "a"
+                | "an"
+        )
+    {
+        return None;
+    }
+
+    let site_url = known_site_url(target);
+    let desktop_app = known_desktop_app(target);
+    let catalog_app = if site_url.is_none() && desktop_app.is_none() && target.len() >= 4 {
+        apps.and_then(|c| c.search(Some(target), 1).into_iter().next())
+            .filter(|best| {
+                let b = best.name.to_ascii_lowercase();
+                b == target
+                    || b.strip_prefix(target)
+                        .is_some_and(|rest| rest.starts_with(' ') || rest.starts_with('-'))
+            })
+            .map(|best| best.name)
+    } else {
+        None
+    };
+
+    // Mid-sentence partial speech safety: only fire early when the target is an unambiguous known
+    // site or app (never on partial fragments like "Now go back to our"!).
+    if !is_final && site_url.is_none() && desktop_app.is_none() && catalog_app.is_none() {
+        return None;
+    }
+
+    let mut payload = serde_json::Map::new();
+    payload.insert("target".into(), json!(target));
+    if let Some(url) = site_url {
+        payload.insert("fallback_url".into(), json!(url));
+    }
+    if let Some(app) = desktop_app {
+        payload.insert("fallback_app".into(), json!(app));
+    } else if let Some(app) = catalog_app {
+        payload.insert("fallback_app".into(), json!(app));
+    }
+    Some(("switch_tab", Value::Object(payload)))
+}
+
+pub fn launch_with_catalog_state(
+    goal: &str,
+    is_final: bool,
+    apps: Option<&AppCatalog>,
+) -> Option<(&'static str, Value)> {
     // Preserve exact case for direct URLs (e.g. file:///C:/Users/... or https://...)
     let trimmed = goal.trim().trim_end_matches(['.', '!', '?']);
     let low = trimmed.to_ascii_lowercase();
@@ -97,7 +308,13 @@ pub fn launch_with_catalog(goal: &str, apps: Option<&AppCatalog>) -> Option<(&'s
     }
 
     let cmd = command(goal);
-    if let Some(action) = instant_scroll(&cmd).or_else(|| instant_nav_hotkey(&cmd)) {
+    if let Some(action) = switch_target_action(&cmd, is_final, apps) {
+        return Some(action);
+    }
+    // CRITICAL: instant browser nav hotkeys ("go back" -> alt+left, "close tab" -> ctrl+w)
+    // MUST ONLY fire on a finalized utterance! On a live partial ("Now go back."), the user may
+    // still be saying "...to WhatsApp", so firing alt+left mid-sentence breaks the current tab!
+    if let Some(action) = instant_scroll(&cmd).or_else(|| is_final.then(|| instant_nav_hotkey(&cmd)).flatten()) {
         return Some(action);
     }
     let name = cmd
@@ -203,7 +420,12 @@ pub fn launch_with_catalog(goal: &str, apps: Option<&AppCatalog>) -> Option<(&'s
                 ));
             }
             // Dynamically match any installed Windows app in AppCatalog (exact or clean prefix match, >= 4 chars)
-            if name.len() >= 4 && !name.contains('.') && !name.starts_with("my ") && !name.starts_with("the ") {
+            if name.len() >= 4
+                && !is_self_app_alias(name)
+                && !name.contains('.')
+                && !name.starts_with("my ")
+                && !name.starts_with("the ")
+            {
                 if let Some(catalog) = apps {
                     if let Some(best) = catalog.search(Some(name), 1).into_iter().next() {
                         let best_low = best.name.to_ascii_lowercase();
@@ -405,7 +627,7 @@ pub fn early_launch(input: &buadive_core::SteerEvent, apps: Option<&AppCatalog>)
     if let Some(special) = direct_folder_or_web_search(&input.text, input.is_final) {
         return Some(special);
     }
-    if let Some((tool, args)) = launch_with_catalog(&input.text, apps) {
+    if let Some((tool, args)) = launch_with_catalog_state(&input.text, input.is_final, apps) {
         return Some(LocalLaunch {
             tool,
             args,
@@ -422,7 +644,7 @@ pub fn early_launch(input: &buadive_core::SteerEvent, apps: Option<&AppCatalog>)
     for suffix in [" and", " then", ","] {
         if let Some(head) = low.strip_suffix(suffix) {
             let head_raw = &raw[..head.len()];
-            if let Some((tool, args)) = launch_with_catalog(head_raw.trim_end_matches(','), apps) {
+            if let Some((tool, args)) = launch_with_catalog_state(head_raw.trim_end_matches(','), false, apps) {
                 return Some(LocalLaunch {
                     tool,
                     args,
@@ -431,13 +653,13 @@ pub fn early_launch(input: &buadive_core::SteerEvent, apps: Option<&AppCatalog>)
             }
         }
     }
-    // 2. Multi-clause sentence: "open google docs and type what's up" / "open blender, dismiss splash"
+    // 2. Multi-clause sentence: "open google docs and type what's up" / "go back to whatsapp and message saim"
     for sep in [" and ", " then ", ", "] {
         if let Some(pos) = low.find(sep) {
             let head_raw = &raw[..pos];
             let tail = &raw[pos + sep.len()..];
             if !tail.trim().is_empty() {
-                if let Some((tool, args)) = launch_with_catalog(head_raw.trim_end_matches(','), apps) {
+                if let Some((tool, args)) = launch_with_catalog_state(head_raw.trim_end_matches(','), input.is_final, apps) {
                     return Some(LocalLaunch {
                         tool,
                         args,
@@ -697,5 +919,49 @@ mod tests {
         let kr = early_launch(&final_ev("Can you open grillian in this."), None).unwrap();
         assert_eq!(kr.tool, "open_url");
         assert_eq!(kr.args["url"], "https://krillion.io/");
+    }
+
+    #[test]
+    fn disambiguates_go_back_history_vs_go_back_to_target_and_blocks_partial_alt_left() {
+        use buadive_core::SteerEvent;
+        let partial = |text| SteerEvent::voice_partial(text, text, 3);
+        let final_ev = |text| SteerEvent::voice_final(text, 5);
+
+        // CRITICAL: Mid-sentence partial "Now go back." MUST NOT fire alt+left!
+        assert!(early_launch(&partial("Now go back."), None).is_none());
+        assert!(early_launch(&partial("Go back"), None).is_none());
+        // Partial STT mishearing "Now go back to our screen" MUST NOT fire!
+        assert!(early_launch(&partial("Now go back to our"), None).is_none());
+        assert!(early_launch(&final_ev("Now go back to our screen"), None).is_none());
+
+        // Finalized pure "Now go back." or "Go back to the previous page" DOES use alt+left
+        let hist = early_launch(&final_ev("Now go back."), None).unwrap();
+        assert_eq!(hist.tool, "hotkey");
+        assert_eq!(hist.args["keys"], "alt+left");
+        let prev_pg = early_launch(&final_ev("Go back to the previous page"), None).unwrap();
+        assert_eq!(prev_pg.tool, "hotkey");
+        assert_eq!(prev_pg.args["keys"], "alt+left");
+
+        // "Now go back to WhatsApp." MUST route to switch_tab (never alt+left, never blind duplicate open_url!)
+        let wa = early_launch(&final_ev("Now go back to WhatsApp."), None).unwrap();
+        assert_eq!(wa.tool, "switch_tab");
+        assert_eq!(wa.args["target"], "whatsapp");
+        assert_eq!(wa.args["fallback_url"], "https://web.whatsapp.com/");
+        assert!(!wa.has_trailing_clause);
+
+        // Multi-clause "Go back to WhatsApp and message Saim" switches tab immediately and continues!
+        let wa_multi = early_launch(&final_ev("Go back to WhatsApp and message Saim"), None).unwrap();
+        assert_eq!(wa_multi.tool, "switch_tab");
+        assert_eq!(wa_multi.args["target"], "whatsapp");
+        assert!(wa_multi.has_trailing_clause);
+
+        // Returning to desktop app or browser works too, and NEVER targets BUA Dive itself!
+        let paint = early_launch(&final_ev("Switch back to Paint"), None).unwrap();
+        assert_eq!(paint.tool, "switch_tab");
+        assert_eq!(paint.args["fallback_app"], "paint");
+        let br = early_launch(&final_ev("Go back to my browser"), None).unwrap();
+        assert_eq!(br.tool, "window_control");
+        assert_eq!(br.args["title"], "browser");
+        assert!(early_launch(&final_ev("Go back to BUA Dive"), None).is_none());
     }
 }
