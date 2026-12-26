@@ -1542,7 +1542,7 @@ fn capture_visual_verify_frame(
     .ok()?;
     let kb = (shot.size_bytes + 512) / 1024;
     let note = format!(
-        "[VISUAL VERIFY CHECKPOINT (PASS {}/{}) — 360p FRAME ({}x{}, {}KB)]: Screen origin=({},{}), original size={}x{}. Convert image pixel (ix,iy) to screen coords: x = {} + ix*{}/{}, y = {} + iy*{}/{}.\nClosely inspect this fresh 360p screenshot of what you just created! Check for:\n1) Unfilled white slivers/gaps/seams or leaked bucket fills\n2) Missing details, crooked lines, asymmetry, or awkward placement/proportions\n3) Any unfinished part of the user's request\nIf you spot ANY visible defect, fix ALL defects in ONE clean polish batch now using exact coordinates from this 360p frame. ONLY reply with {{\"done\":\"<verified summary>\"}} once the result visually looks genuinely clean and complete!",
+        "[VISUAL VERIFY CHECKPOINT (PASS {}/{}) — 360p FRAME ({}x{}, {}KB)]: Screen origin=({},{}), original size={}x{}. Convert image pixel (ix,iy) to screen coords: x = {} + ix*{}/{}, y = {} + iy*{}/{}.\nClosely inspect this fresh 360p screenshot of what you just created! Check for:\n1) Unfilled white slivers/gaps/seams or leaked bucket fills\n2) Missing details, crooked lines, asymmetry, or awkward placement/proportions\n3) Any unfinished part of the user's request (including 3D camera rotation/angle/framing in Blender)\nIf you spot ANY visible defect, fix ALL defects in ONE clean polish batch now using exact coordinates from this 360p frame. ONLY reply with {{\"done\":\"<verified summary>\"}} once the result visually looks genuinely clean and complete!",
         pass,
         max_passes,
         shot.img_width,
