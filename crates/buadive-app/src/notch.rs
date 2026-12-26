@@ -1008,7 +1008,7 @@ fn paint_notch(
     }
 
     let row_specs = [
-        (1, "Think", rows.thinking, (156, 156, 164)),
+        (1, "Plan", rows.thinking, (215, 215, 220)),
         (2, "Tools", rows.tools, (184, 184, 192)),
         (3, "Reply", rows.output, (238, 238, 244)),
     ];

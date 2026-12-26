@@ -1484,6 +1484,10 @@ fn build_top_composer(s: &CompanionState, k: &Kit) -> El {
         else if !s.voice_ui.partial_transcript.is_empty() { Some(&s.voice_ui.partial_transcript) }
         else { s.toast.as_ref() };
     let mut panel = col().w_full().px(24.).pb(22.).pt(10.).gap(10.);
+    if s.live_status.running && !s.live_status.thinking_text.is_empty() {
+        panel = panel.child(text(format!("Thinking  ·  {}", s.live_status.thinking_text))
+            .font(inter_style(13., 500.)).color(text_primary()).truncate());
+    }
     if let Some(msg) = message {
         panel = panel.child(text(msg.clone()).font(inter_style(12., 450.)).color(text_muted()).truncate());
     }
@@ -1537,6 +1541,7 @@ fn build_timeline_pane(s: &CompanionState, k: &Kit) -> El {
                 TraceEventKind::ContextHandoff => ("Handoff", ev.content.as_str()),
                 TraceEventKind::WordSteer => ("Update", ev.content.split(" | New:").next()
                     .unwrap_or_default().trim_start_matches("Full: ").trim_matches('"')),
+                TraceEventKind::ModelThought if ev.title == "Plan Thought" => ("Thinking", ev.content.as_str()),
                 TraceEventKind::ToolResult => ("Action", ev.content.as_str()),
                 TraceEventKind::Error => ("Error", ev.content.as_str()),
                 TraceEventKind::RunCompleted => ("Done", ev.content.as_str()),

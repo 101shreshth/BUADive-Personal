@@ -1087,7 +1087,11 @@ impl AgentHarness {
                     Activity::Thinking
                 };
                 st.action_flash = None;
-                st.thinking_text.clear();
+                st.thinking_text = if st.activity == Activity::Verifying {
+                    "Checking the result against your request…".into()
+                } else {
+                    format!("Planning the next step with {model_label}…")
+                };
                 st.status_text = format!("Step {step} · {:?}", st.activity);
             }
 
@@ -1126,16 +1130,14 @@ impl AgentHarness {
             let (delta_tx, mut delta_rx) = mpsc::unbounded_channel::<TurnDelta>();
             let status_arc = Arc::clone(&self.live_status);
             let stream_watcher = tokio::spawn(async move {
-                let mut acc_thought = String::new();
+                let mut json = String::new();
                 while let Some(d) = delta_rx.recv().await {
-                    if let TurnDelta::Thought(th) = d {
-                        acc_thought.push_str(&th);
-                        let clean = acc_thought.trim();
-                        if !clean.is_empty() {
-                            let mut st = status_arc.write();
-                            st.thinking_text = clean.to_string();
-                            let snippet: String = clean.chars().take(48).collect();
-                            st.status_text = format!("Thinking: {}…", snippet);
+                    if let TurnDelta::Text(t) = d {
+                        if json.len() > 4096 { continue; }
+                        json.push_str(&t);
+                        if let Some(plan) = public_plan(&json) {
+                            status_arc.write().thinking_text = plan;
+                            break;
                         }
                     }
                 }
@@ -1276,7 +1278,7 @@ impl AgentHarness {
             };
 
             if !resp.thoughts.trim().is_empty() {
-                self.live_status.write().thinking_text = resp.thoughts.trim().to_string();
+
                 self.traces.push_event(
                     &run_id,
                     TraceEvent::new(
@@ -2905,6 +2907,14 @@ fn productive_tasks_continue_beyond_24_but_idle_plans_stop() {
     }
     assert!(progress.stalled("organize"));
     assert!(!progress.stalled("new request"));
+}
+
+// Display only the short user-facing action plan in the response envelope.
+fn public_plan(raw: &str) -> Option<String> {
+    let fields = raw.trim_start().strip_prefix('{')?.trim_start().strip_prefix("\"thought\"")?;
+    let value = fields.trim_start().strip_prefix(':')?.trim_start();
+    let plan = serde_json::Deserializer::from_str(value).into_iter::<String>().next()?.ok()?;
+    (!plan.trim().is_empty()).then(|| plan.trim().chars().take(240).collect())
 }
 
 fn model_error(raw: &str, model: &str) -> String {
