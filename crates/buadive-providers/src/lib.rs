@@ -1,4 +1,6 @@
 pub mod acp;
+pub mod byok;
+pub mod claude_stream;
 pub mod cli_runners;
 pub mod codex_app;
 pub mod decision;

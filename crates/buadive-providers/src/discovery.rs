@@ -91,13 +91,17 @@ pub fn login_command_for_provider(kind: &ProviderKind) -> &'static str {
 
 pub fn protocol_for_provider(kind: &ProviderKind) -> &'static str {
     match kind {
-        ProviderKind::Antigravity | ProviderKind::Cursor | ProviderKind::Kiro => "acp",
-        ProviderKind::OpenCode => "opencode run",
+        ProviderKind::Antigravity
+        | ProviderKind::Cursor
+        | ProviderKind::Kiro
+        | ProviderKind::OpenCode => "acp",
         ProviderKind::Codex => "codex app-server",
-        ProviderKind::Claude => "claude-stream-json",
-        ProviderKind::Grok => "grok-cli",
+        ProviderKind::Claude => "claude stream-json",
+        ProviderKind::Grok => "grok-session",
         ProviderKind::Pi => "pi-cli",
-        ProviderKind::OpenAiByok | ProviderKind::AnthropicByok | ProviderKind::GeminiByok => "byok-http",
+        ProviderKind::OpenAiByok | ProviderKind::AnthropicByok | ProviderKind::GeminiByok => {
+            "byok-http-sse"
+        }
     }
 }
 
@@ -287,7 +291,9 @@ async fn discover_account(kind: ProviderKind, live_discover: bool, id: Option<uu
         ProviderKind::Antigravity => (true, vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()]),
         ProviderKind::Codex => (true, vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()]),
         ProviderKind::Claude => (true, vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()]),
+        ProviderKind::Grok => (true, vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()]),
         ProviderKind::OpenCode | ProviderKind::Pi => (true, vec!["low".into(), "medium".into(), "high".into()]),
+        ProviderKind::OpenAiByok | ProviderKind::GeminiByok => (true, vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()]),
         _ => (false, vec![]),
     };
     let supports_vision = !matches!(kind, ProviderKind::Grok | ProviderKind::Kiro | ProviderKind::Pi);

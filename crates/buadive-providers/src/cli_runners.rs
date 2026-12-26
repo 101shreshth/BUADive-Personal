@@ -1,13 +1,22 @@
 use crate::discovery::{account_env, command_for_provider, resolve_executable, spawn_cli_command};
 use crate::types::{TurnDelta, TurnRequest, TurnResponse};
 use anyhow::{anyhow, Context, Result};
-use buadive_core::{ByokConfig, ProviderKind, ReasoningEffort};
+use buadive_core::{ByokConfig, ProviderKind};
 use base64::Engine;
 use serde_json::{json, Value};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
+
+#[derive(Debug, Clone, Default)]
+pub struct CliTurnOptions {
+    /// For session-capable CLIs like Grok (`--session-id` / `--resume`): `(session_uuid, is_resume)`.
+    pub resume_session: Option<(String, bool)>,
+    /// Optional cancel notifier that immediately aborts the child process on Stop/steer.
+    pub cancel_notify: Option<Arc<Notify>>,
+}
 
 /// Executes a turn via non-ACP subscription CLI (`codex exec`, `claude -p --output-format stream-json`,
 /// `opencode run`, `cursor-agent -p`, `grok`, `pi`).
@@ -16,6 +25,16 @@ pub async fn run_cli_turn(
     account: Option<uuid::Uuid>,
     req: &TurnRequest,
     delta_tx: Option<mpsc::UnboundedSender<TurnDelta>>,
+) -> Result<TurnResponse> {
+    run_cli_turn_with_opts(kind, account, req, delta_tx, CliTurnOptions::default()).await
+}
+
+pub async fn run_cli_turn_with_opts(
+    kind: &ProviderKind,
+    account: Option<uuid::Uuid>,
+    req: &TurnRequest,
+    delta_tx: Option<mpsc::UnboundedSender<TurnDelta>>,
+    opts: CliTurnOptions,
 ) -> Result<TurnResponse> {
     let started = Instant::now();
     let cmd_name = command_for_provider(kind);
@@ -78,20 +97,19 @@ pub async fn run_cli_turn(
             args.push("-".into());
         }
         ProviderKind::Claude => {
-            let claude_eff = match req.effort {
-                ReasoningEffort::XHigh => "high",
-                other => other.as_str(),
-            };
             args.extend([
                 "-p".into(),
                 "--tools".into(),
                 "".into(),
+                "--strict-mcp-config".into(),
+                "--disable-slash-commands".into(),
+                "--no-session-persistence".into(),
                 "--output-format".into(),
                 "stream-json".into(),
                 "--verbose".into(),
                 "--include-partial-messages".into(),
                 "--effort".into(),
-                claude_eff.into(),
+                req.effort.as_str().into(),
             ]);
             if !req.model.is_empty() && req.model != "default" {
                 args.push("--model".into());
@@ -113,15 +131,40 @@ pub async fn run_cli_turn(
             }
         }
         ProviderKind::Grok => {
+            let is_resume = opts
+                .resume_session
+                .as_ref()
+                .is_some_and(|(_, resuming)| *resuming);
+            let prompt_body = if is_resume {
+                &req.prompt
+            } else {
+                &combined_prompt
+            };
             let prompt_file = workdir.join("task.txt");
-            std::fs::write(&prompt_file, &combined_prompt)?;
+            std::fs::write(&prompt_file, prompt_body)?;
             args.extend([
-                "--no-auto-update".into(),
                 "--tools".into(),
                 "".into(),
+                "--disable-web-search".into(),
+                "--no-memory".into(),
+                "--no-plan".into(),
+                "--no-subagents".into(),
+                "--reasoning-effort".into(),
+                req.effort.as_str().into(),
                 "--prompt-file".into(),
                 prompt_file.to_string_lossy().to_string(),
             ]);
+            if let Some((ref sid, resuming)) = opts.resume_session {
+                if resuming {
+                    args.push("--resume".into());
+                    args.push(sid.clone());
+                } else {
+                    args.push("--session-id".into());
+                    args.push(sid.clone());
+                    args.push("--system-prompt-override".into());
+                    args.push("You are BUA Dive, a fast Windows desktop automation planner. Reply only with one raw JSON object. Never call built-in CLI tools.".into());
+                }
+            }
             if !req.model.is_empty() && req.model != "default" {
                 args.push("--model".into());
                 args.push(req.model.clone());
@@ -168,7 +211,7 @@ pub async fn run_cli_turn(
     let mut raw_text = String::new();
     let mut thoughts = String::new();
 
-    let read_res = tokio::time::timeout(Duration::from_secs(45), async {
+    let read_future = async {
         while let Some(line) = lines.next_line().await? {
             if matches!(kind, ProviderKind::Claude) {
                 let t = line.trim();
@@ -216,8 +259,21 @@ pub async fn run_cli_turn(
             }
         }
         Ok::<_, anyhow::Error>(())
-    })
-    .await;
+    };
+
+    let read_res = if let Some(ref cancel) = opts.cancel_notify {
+        let notified = cancel.notified();
+        tokio::select! {
+            biased;
+            _ = notified => {
+                let _ = child.kill().await;
+                return Err(anyhow!("{} turn cancelled", kind.short_name()));
+            }
+            r = tokio::time::timeout(Duration::from_secs(45), read_future) => r,
+        }
+    } else {
+        tokio::time::timeout(Duration::from_secs(45), read_future).await
+    };
 
     // Propagate the timeout before waiting. A stalled CLI used to keep the
     // notch running indefinitely even after the response deadline expired.
