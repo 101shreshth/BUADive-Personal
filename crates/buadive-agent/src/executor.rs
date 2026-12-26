@@ -9,7 +9,7 @@ use buadive_cursor::{
     AnnotationItem, AppCatalog, BatchCursorScope, ClipboardContent, CursorAnimator, DragOptions,
     MouseButton, ScreenResolution, ScreenshotScope, WindowAction,
 };
-use buadive_cursor::input::{mouse_drag_drop_tracked, mouse_drag_ext_tracked, mouse_draw_strokes_tracked};
+use buadive_cursor::input::{mouse_drag_drop_tracked, mouse_drag_ext_tracked, draw_paced};
 use buadive_providers::ChatImage;
 use buadive_uia::{BrowserTab, UiNode, UiSnapshot, UiaEngine, WindowInfo};
 use serde_json::Value;
@@ -1147,7 +1147,8 @@ impl ToolExecutor {
                 let strokes = parse_draw_strokes_args(args)?;
                 summary = format!("Drawing {} stroke(s)", strokes.len());
                 cue(strokes.iter().flatten().next().copied(), "Drawing", false)?;
-                let drawn = mouse_draw_strokes_tracked(window, &strokes, smooth, cursor)?;
+                let browser = last_snap.is_some_and(|s| is_chromium_or_browser(&s.window.process_name));
+                let drawn = draw_paced(window, &strokes, smooth, cursor, browser)?;
                 output = format!("Drew {} smooth stroke(s) on canvas.", drawn);
                 need_dom_refresh = true;
                 settle_ms = 24;

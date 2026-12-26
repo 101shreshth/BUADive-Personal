@@ -758,6 +758,16 @@ pub fn mouse_draw_strokes_tracked(
     smooth: bool,
     cursor: Option<&crate::CursorAnimator>,
 ) -> Result<usize> {
+    draw_paced(window, strokes, smooth, cursor, false)
+}
+
+pub fn draw_paced(
+    window: isize,
+    strokes: &[Vec<(i32, i32)>],
+    smooth: bool,
+    cursor: Option<&crate::CursorAnimator>,
+    browser: bool,
+) -> Result<usize> {
     if strokes.is_empty() {
         return Err(anyhow!("draw_strokes requires at least one stroke"));
     }
@@ -797,7 +807,16 @@ pub fn mouse_draw_strokes_tracked(
             packet.push(mouse_abs_input(px, py, MOUSEEVENTF_MOVE_NOCOALESCE));
         }
         packet.push(mouse_abs_input(last.0, last.1, MOUSEEVENTF_LEFTUP));
-        if let Err(err) = send_inputs(&packet) {
+        // Browser canvases coalesce pointer moves into animation frames. Preserve
+        // corners and endpoints instead of delivering a whole path in one frame.
+        let sent = if browser {
+            packet.chunks(1).try_for_each(|sample| {
+                send_inputs(sample)?;
+                std::thread::sleep(Duration::from_millis(12));
+                Ok::<(),anyhow::Error>(())
+            })
+        } else { send_inputs(&packet) };
+        if let Err(err) = sent {
             let _ = send_inputs(&[mouse_abs_input(last.0, last.1, MOUSEEVENTF_LEFTUP)]);
             return Err(err);
         }
