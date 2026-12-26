@@ -503,3 +503,31 @@ mod tests {
         assert!(w <= 256 && h <= 144 && w >= 240);
     }
 }
+
+/// Detect a blank Paint canvas in an already captured preview. Require near-solid
+/// white interior and nonwhite margins so we never recenter edits to an existing scene.
+impl ScreenshotResult {
+    pub fn blank_paper(&self) -> Option<[i32; 4]> {
+        let bytes = base64::engine::general_purpose::STANDARD.decode(&self.base64_data).ok()?;
+        let pixels = image::load_from_memory(&bytes).ok()?.to_rgb8();
+        let (w, h) = pixels.dimensions();
+        if w < 48 || h < 48 { return None; }
+        let white = |x,y| pixels.get_pixel(x,y).0.iter().all(|v| *v >= 243);
+        let (cx,cy) = (w/2, h*3/5);
+        let mut l = cx;
+        let mut r = cx;
+        let mut t = cy;
+        let mut b = cy;
+        while l > 0 && white(l-1,cy) { l -= 1; }
+        while r+1 < w && white(r+1,cy) { r += 1; }
+        while t > 0 && white(cx,t-1) { t -= 1; }
+        while b+1 < h && white(cx,b+1) { b += 1; }
+        if r-l < w/4 || b-t < h/4 || t < h/10 || l == 0 || r+1 == w || b+1 == h {
+            return None;
+        }
+        if (t+2..b-2).any(|y| (l+2..r-2).any(|x| !white(x,y))) { return None; }
+        let x = |v:u32| self.orig_left + v as i32 * self.orig_width / w as i32;
+        let y = |v:u32| self.orig_top + v as i32 * self.orig_height / h as i32;
+        Some([x(l+3), y(t+3), x(r-3), y(b-3)])
+    }
+}

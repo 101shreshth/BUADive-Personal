@@ -1590,7 +1590,38 @@ fn parse_points_array(val: &Value) -> Vec<(i32, i32)> {
         .collect()
 }
 
-fn parse_draw_strokes_args(args: &Value) -> Result<Vec<Vec<(i32, i32)>>> {
+/// Recenter out-of-bounds geometry on new blank paper only. Use one transform
+/// for every stroke so wheel centers and shared edges stay aligned.
+pub(crate) fn fit_paper(args: &mut Value, [l,t,r,b]: [i32;4]) {
+    let Ok(mut lines) = parse_draw_strokes_args(args) else { return };
+    let mut bounds = [i32::MAX, i32::MAX, i32::MIN, i32::MIN];
+    for &(x,y) in lines.iter().flatten() {
+        bounds = [bounds[0].min(x),bounds[1].min(y),bounds[2].max(x),bounds[3].max(y)];
+    }
+    let [x0,y0,x1,y1] = bounds;
+    if x0 >= l && y0 >= t && x1 <= r && y1 <= b { return; }
+    let w = (x1 as f64 - x0 as f64).max(1.);
+    let h = (y1 as f64 - y0 as f64).max(1.);
+    let k = (0.88 * ((r-l) as f64/w).min((b-t) as f64/h)).min(1.);
+    for (x,y) in lines.iter_mut().flatten() {
+        *x = (((l+r) as f64 + k*(2.* *x as f64-x0 as f64-x1 as f64))*0.5).round() as i32;
+        *y = (((t+b) as f64 + k*(2.* *y as f64-y0 as f64-y1 as f64))*0.5).round() as i32;
+    }
+    // The points already include tessellated circles and arcs.
+    let smooth = args["smooth"].as_bool().unwrap_or(true);
+    *args = serde_json::json!({"strokes":lines,"smooth":smooth});
+}
+
+#[test]
+fn keeps_an_oversized_sketch_inside_blank_paper() {
+    let mut args = serde_json::json!({"strokes":[[[100,100],[1500,500]]],"smooth":false});
+    fit_paper(&mut args, [800,600,1800,1200]);
+    let points = parse_draw_strokes_args(&args).unwrap();
+    assert!(points[0].iter().all(|&(x,y)| x>800 && x<1800 && y>600 && y<1200));
+    assert_eq!(points[0][0].0+points[0][1].0,2600);
+}
+
+pub(crate) fn parse_draw_strokes_args(args: &Value) -> Result<Vec<Vec<(i32, i32)>>> {
     let mut strokes: Vec<Vec<(i32, i32)>> = Vec::new();
 
     if let Some(raw_strokes) = args.get("strokes").and_then(|v| v.as_array()) {

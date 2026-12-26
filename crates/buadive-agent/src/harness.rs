@@ -632,6 +632,7 @@ impl AgentHarness {
             //   Blender/Paint/games), a browser/native visual canvas (Excalidraw, Figma, Miro,
             //   Tldraw, Canva), or a Turn-1 spatial drawing/annotation request.
             let mut auto_shot_note = String::new();
+            let mut paper = None;
             if pending_images.is_empty()
                 && needs_visual_verify
                 && verify_passes < MAX_VISUAL_VERIFY_PASSES
@@ -673,6 +674,9 @@ impl AgentHarness {
                             buadive_cursor::ScreenshotScope::Window,
                             &[],
                         ) {
+                            if snap.window.process_name.eq_ignore_ascii_case("mspaint.exe") && drawing_request(&input.text) {
+                                paper = shot.blank_paper();
+                            }
                             auto_shot_note = format!(
                                 "[AUTO-VISION 240p FRAME ({}x{}, {}KB)]: Screen origin=({},{}), original size={}x{}. Convert image pixel (ix,iy) to screen coords: x = {} + ix*{}/{}, y = {} + iy*{}/{}.\n",
                                 shot.img_width,
@@ -696,6 +700,10 @@ impl AgentHarness {
                         }
                     }
                 }
+            }
+
+            if let Some([l,t,r,b]) = paper {
+                auto_shot_note.push_str(&format!("Blank Paint canvas: SCREEN pixels x={l}..{r}, y={t}..{b}. Center artwork at ({},{}). Leave a margin on all sides.\n", (l+r)/2, (t+b)/2));
             }
 
             // Build compact prompt for this step
@@ -789,8 +797,14 @@ impl AgentHarness {
             let paint_plan = matches!(cfg.provider, buadive_core::ProviderKind::Codex)
                 && last_snap.as_ref().is_some_and(|s| s.window.process_name.eq_ignore_ascii_case("mspaint.exe"))
                 && drawing_request(&input.text);
+            let reviewing_paint = paint_plan && verify_passes > 0 && !pending_images.is_empty();
+            if reviewing_paint {
+                turn_prompt = format!("Review only. Goal: {}\nExecuted: {}\n{}\nReturn one JSON object. Do not repeat the drawing.",
+                    input.text, last_action_report, auto_shot_note.lines().next().unwrap_or(""));
+            }
             let req = TurnRequest {
-                system_prompt: if paint_plan { crate::prompt::PAINT_PLAN } else { SYSTEM_PROMPT }.to_string(),
+                system_prompt: if reviewing_paint { crate::prompt::PAINT_REVIEW }
+                    else if paint_plan { crate::prompt::PAINT_PLAN } else { SYSTEM_PROMPT }.to_string(),
                 prompt: turn_prompt,
                 images: std::mem::take(&mut pending_images),
                 model: cfg.model.clone(),
@@ -1174,6 +1188,17 @@ impl AgentHarness {
                 }
 
                 AgentDecision::Steps { thought, steps } => {
+                    if reviewing_paint {
+                        let small_fix = steps.len() == 1 && steps[0].tool == "draw_strokes"
+                            && crate::executor::parse_draw_strokes_args(&steps[0].args)
+                                .is_ok_and(|lines| lines.len() <= 3 && lines.iter().map(Vec::len).sum::<usize>() <= 32);
+                        if !small_fix || verify_passes >= MAX_VISUAL_VERIFY_PASSES {
+                            final_summary = "Drawing made. Verification requested another redraw, so I stopped to preserve the canvas.".into();
+                            self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::Error,
+                                "Prevented repeated drawing", &final_summary));
+                            break;
+                        }
+                    }
                     if let Some(th) = thought {
                         self.live_status.write().thinking_text = th.clone();
                         self.traces.push_event(
@@ -1193,6 +1218,11 @@ impl AgentHarness {
                     let pre_batch_snap = last_snap.clone();
                     let batch_steps = steps;
                     let batch_len = batch_steps.len();
+                    // Don't transform outlines independently of subsequent bucket fills.
+                    if batch_steps.iter().skip_while(|s| s.tool != "draw_strokes").skip(1)
+                        .any(|s| matches!(s.tool.as_str(), "click" | "drag" | "draw_strokes")) {
+                        paper = None;
+                    }
                     let in_static_canvas = pre_batch_snap
                         .as_ref()
                         .is_some_and(|s| is_canvas_app_snap(s));
@@ -1387,6 +1417,11 @@ impl AgentHarness {
                             }
                         }
 
+                        if planned.tool == "draw_strokes" {
+                            if let Some(bounds) = paper {
+                                crate::executor::fit_paper(&mut planned.args, bounds);
+                            }
+                        }
                         // Loop guard check (allow repeated passive `wait`/`watch_dom` monitors in continuous mode)
                         let is_passive_watch = continuous_mode
                             && matches!(planned.tool.as_str(), "wait" | "watch_dom")
@@ -2002,6 +2037,7 @@ fn is_clarification_or_incomplete(summary: &str) -> bool {
     let low = s.to_ascii_lowercase();
     s.ends_with('?')
         || missing_draw_tool(s)
+        || low.starts_with("incomplete:")
         || low.contains("is incomplete")
         || low.contains("please specify")
         || low.contains("haven't said what")
