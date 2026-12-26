@@ -2599,7 +2599,7 @@ pub(crate) fn is_chess_game_over(snap: &UiSnapshot) -> bool {
             || low.contains("by checkmate")
             || low.contains("stalemate")
             || low.contains("draw by")
-            || low.ends_with('#')
+            || (is_chess_san_move(n.name.trim()) && low.ends_with('#'))
     })
 }
 
@@ -2608,7 +2608,8 @@ fn should_reject_premature_chess_done(snap: &UiSnapshot, goal: &str) -> bool {
         return false;
     }
     let g = goal.to_ascii_lowercase();
-    g.contains("checkmate") || g.contains("mate") || g.contains("beat ") || g.contains("win")
+    g.split(|c: char| !c.is_alphanumeric())
+        .any(|w| matches!(w, "checkmate" | "mate" | "beat" | "win"))
 }
 
 /// Extracts the visible algebraic move list and turn/game-over state from a live Chess.com /
@@ -2616,7 +2617,7 @@ fn should_reject_premature_chess_done(snap: &UiSnapshot, goal: &str) -> bool {
 /// White's turn!
 fn chess_live_game_state(snap: &UiSnapshot) -> String {
     if is_chess_game_over(snap) {
-        return "LIVE GAME STATE: GAME OVER (Checkmate/Rematch detected) — return {\"done\":\"...\"} immediately!\n".into();
+        return "LIVE GAME STATE: GAME OVER. Verify the result and winner. A rematch button alone does not establish a win.\n".into();
     }
 
     let mut pairs: Vec<(String, Vec<String>)> = Vec::new();
@@ -2641,6 +2642,9 @@ fn chess_live_game_state(snap: &UiSnapshot) -> String {
     }
 
     if pairs.is_empty() {
+        if !snap.nodes.iter().any(|n| n.name.trim() == "Starting Position") {
+            return "LIVE GAME STATE: No readable move list. Verify turn from the board.\n".into();
+        }
         return "LIVE GAME STATE: New game (no moves yet) | WHITE TO MOVE NOW — play your opening move IMMEDIATELY!\n".into();
     }
 
@@ -2665,7 +2669,10 @@ fn chess_live_game_state(snap: &UiSnapshot) -> String {
         .and_then(|(_, m)| m.last())
         .map(String::as_str)
         .unwrap_or("");
-    if last_count == 2 || last_count == 0 {
+    if last_count == 0 {
+        return format!("LIVE GAME STATE: Incomplete row [{tail_str}]. Verify turn from the board.\n");
+    }
+    if last_count == 2 {
         format!(
             "LIVE GAME STATE: Recent moves [{tail_str}] | WHITE TO MOVE NOW (opponent already replied '{last_move}') — play your next move IMMEDIATELY; NEVER emit a standalone wait turn!\n"
         )
@@ -3287,7 +3294,12 @@ mod tests {
             runtime_id: vec![],
         };
         let mut snap = UiSnapshot::default();
+        assert!(chess_live_game_state(&snap).contains("No readable move list"));
+        snap.nodes.push(txt("Starting Position"));
         assert!(chess_live_game_state(&snap).contains("WHITE TO MOVE NOW"));
+        snap.nodes.push(txt("1."));
+        assert!(chess_live_game_state(&snap).contains("Incomplete row"));
+        snap.nodes.clear();
 
         snap.nodes.extend([txt("1."), txt("e4"), txt("c5"), txt("2."), txt("Bc4")]);
         assert!(chess_live_game_state(&snap).contains("White 'Bc4'"));
@@ -3315,6 +3327,7 @@ mod tests {
             "Checkmate the bot as fast as you can"
         ));
         assert!(!should_reject_premature_chess_done(&snap, "Open Chess.com"));
+        assert!(!should_reject_premature_chess_done(&snap, "Estimate window size"));
 
         snap.nodes.push(UiNode {
             id: "e50".into(),
