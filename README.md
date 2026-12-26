@@ -4,7 +4,7 @@
 
 # BUA Dive
 
-**A super-fast computer-use agent for Windows, built in Rust.**
+**A Ultra Fast Computer Use Agent For Windows, built in RUST.**
 
 **Completely free to use with your existing subscriptions.** BUA Dive adds no subscription fee or per-task charge.
 
