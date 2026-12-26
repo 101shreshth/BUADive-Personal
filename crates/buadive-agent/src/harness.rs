@@ -1157,6 +1157,7 @@ impl AgentHarness {
             let mut interrupted_by_steer: Option<SteerEvent> = None;
             let mut restarted_for_steer = false;
             let mut dom_changed_mid_turn = false;
+            let provider_started = Instant::now();
             let slow_turn = tokio::time::sleep(std::time::Duration::from_secs(6));
             tokio::pin!(slow_turn);
             let mut slow_shown = false;
@@ -1265,7 +1266,10 @@ impl AgentHarness {
             }
 
             let resp = match turn_res {
-                Some(Ok(r)) => r,
+                Some(Ok(mut r)) => {
+                    r.elapsed_ms = provider_started.elapsed().as_millis() as u64;
+                    r
+                }
                 Some(Err(e)) => {
                     let error = format!("{e:#}");
                     let limit = provider_limit(&error, cfg.provider.display_name());
@@ -1273,7 +1277,8 @@ impl AgentHarness {
                     let msg = limit.unwrap_or_else(|| model_error(&error, &model_label));
                     self.traces.push_event(
                         &run_id,
-                        TraceEvent::new(step, TraceEventKind::Error, "Provider Error", &msg),
+                        TraceEvent::new(step, TraceEventKind::Error, "Provider Error", &msg)
+                            .with_duration(provider_started.elapsed().as_millis() as u64),
                     );
                     final_summary = msg;
                     break;

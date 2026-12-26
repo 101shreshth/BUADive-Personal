@@ -592,7 +592,11 @@ impl WarmAcpClient {
                         "sessionId": session_id,
                         "prompt": content_blocks
                     }),
-                    Duration::from_secs(45),
+                    if req.effort == ReasoningEffort::Low && req.images.is_empty() {
+                        Duration::from_secs(22)
+                    } else {
+                        Duration::from_secs(45)
+                    },
                 )
                 .await;
 

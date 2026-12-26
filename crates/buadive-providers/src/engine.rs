@@ -239,6 +239,11 @@ impl ProviderEngine {
                                 .lock()
                                 .await
                                 .remove(&(kind.clone(), self.account));
+                            // An expired prompt already consumed its time budget. Replaying it
+                            // with a fresh session hides the delay and loses the user's context.
+                            if first_err.to_string().contains("timed out") {
+                                return Err(first_err);
+                            }
                             if let Ok(fresh) = self.get_or_connect_acp(kind.clone()).await {
                                 let mut retry_req = req.clone();
                                 retry_req.new_session = true;
