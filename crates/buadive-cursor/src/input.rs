@@ -734,15 +734,19 @@ pub fn mouse_draw_strokes_tracked(
         send_inputs(&[mouse_abs_input(first.0, first.1, MOUSEEVENTF_LEFTDOWN)])?;
         std::thread::sleep(Duration::from_millis(6));
 
-        for (idx, &(px, py)) in dense[1..].iter().enumerate() {
-            send_inputs(&[mouse_abs_input(px, py, Default::default())])?;
-            if let Some(c) = cursor { c.follow(px, py); }
-            if idx % 3 == 0 {
-                std::thread::sleep(Duration::from_millis(1));
-            }
+        // One SendInput packet per stroke prevents physical mouse moves from being
+        // interleaved between vertices. Keep each vertex visible to WM_MOUSEMOVE.
+        use windows::Win32::UI::Input::KeyboardAndMouse::MOUSEEVENTF_MOVE_NOCOALESCE;
+        let mut packet = Vec::with_capacity(dense.len() + 1);
+        for &(px, py) in &dense[1..] {
+            packet.push(mouse_abs_input(px, py, MOUSEEVENTF_MOVE_NOCOALESCE));
         }
-
-        send_inputs(&[mouse_abs_input(last.0, last.1, MOUSEEVENTF_LEFTUP)])?;
+        packet.push(mouse_abs_input(last.0, last.1, MOUSEEVENTF_LEFTUP));
+        if let Err(err) = send_inputs(&packet) {
+            let _ = send_inputs(&[mouse_abs_input(last.0, last.1, MOUSEEVENTF_LEFTUP)]);
+            return Err(err);
+        }
+        if let Some(c) = cursor { c.follow(last.0, last.1); }
         std::thread::sleep(Duration::from_millis(10));
         drawn += 1;
     }

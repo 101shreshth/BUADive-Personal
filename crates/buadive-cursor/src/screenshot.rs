@@ -525,7 +525,10 @@ impl ScreenshotResult {
         if r-l < w/4 || b-t < h/4 || t < h/10 || l == 0 || r+1 == w || b+1 == h {
             return None;
         }
-        if (t+2..b-2).any(|y| (l+2..r-2).any(|x| !white(x,y))) { return None; }
+        // Ignore JPEG ringing on the edges and a small pointer over the page.
+        let area = (b-t-6) * (r-l-6);
+        let ink: usize = (t+3..b-3).map(|y| (l+3..r-3).filter(|&x| !white(x,y)).count()).sum();
+        if ink > (area / 1000) as usize { return None; }
         let x = |v:u32| self.orig_left + v as i32 * self.orig_width / w as i32;
         let y = |v:u32| self.orig_top + v as i32 * self.orig_height / h as i32;
         Some([x(l+3), y(t+3), x(r-3), y(b-3)])
