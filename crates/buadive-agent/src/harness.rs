@@ -683,7 +683,7 @@ impl AgentHarness {
                     self.live_status.write().thinking_text = format!("Checking {model_label}…");
                     let probe = TurnRequest {
                         model: cfg.model.clone(), effort: cfg.reasoning_effort, new_session: true,
-                        system_prompt: SYSTEM_PROMPT.into(),
+                        system_prompt: "No tools. Respond only to this connection check.".into(),
                         prompt: r#"Connection check only. No actions. Return exactly {"done":"READY"}."#.into(), images: vec![],
                     };
                     let result = tokio::select! {
@@ -1016,7 +1016,7 @@ impl AgentHarness {
                     turn_prompt.push_str(&format!("LAST RESULT:\n{}\n", last_action_report));
                 }
             }
-            if round == 1 || needs_session {
+            if pinned_hwnd.is_none() && (round == 1 || needs_session) {
                 let mem_ctx = self.executor.memory.compact_prompt_context(1400);
                 if !mem_ctx.is_empty() {
                     turn_prompt.push_str(&mem_ctx);
@@ -1118,8 +1118,18 @@ impl AgentHarness {
             } else {
                 cfg.reasoning_effort
             };
+            let native_form = cfg.provider == buadive_core::ProviderKind::Antigravity
+                && pending_images.is_empty() && last_snap.as_ref().is_some_and(|snap| {
+                    let goal = input.text.to_ascii_lowercase();
+                    !snap.nodes.iter().any(|n| n.role == "doc")
+                        && snap.nodes.iter().any(|n| matches!(n.role.as_str(), "edit"|"chk"|"combo"))
+                        && ["type ", "click ", "toggle ", "select "].iter().any(|v|goal.contains(v))
+                        && !["open ", "launch ", "switch ", "draw ", "paste ", "file ", "search "]
+                            .iter().any(|v|goal.contains(v))
+                });
             let req = TurnRequest {
-                system_prompt: if reviewing_paint { crate::prompt::PAINT_REVIEW }
+                system_prompt: if native_form { crate::prompt::CONTROLS }
+                    else if reviewing_paint { crate::prompt::PAINT_REVIEW }
                     else if paint_plan { crate::prompt::PAINT_PLAN } else { SYSTEM_PROMPT }.to_string(),
                 prompt: turn_prompt,
                 images: std::mem::take(&mut pending_images),
