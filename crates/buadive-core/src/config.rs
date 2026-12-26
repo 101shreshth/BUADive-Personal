@@ -307,7 +307,23 @@ pub struct ByokConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProviderAccount {
+    pub id: uuid::Uuid,
+    pub name: String,
+    pub kind: ProviderKind,
+    pub selected: bool,
+    pub model: String,
+    pub effort: ReasoningEffort,
+    #[serde(default)]
+    pub api: ByokConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
+    #[serde(default)]
+    pub accounts: Vec<ProviderAccount>,
+    #[serde(default)]
+    pub default_models: std::collections::HashMap<ProviderKind, (String, ReasoningEffort)>,
     pub provider: ProviderKind,
     pub model: String,
     pub reasoning_effort: ReasoningEffort,
@@ -326,6 +342,8 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            accounts: Vec::new(),
+            default_models: Default::default(),
             provider: ProviderKind::Antigravity,
             model: "gemini-helium".to_string(),
             reasoning_effort: ReasoningEffort::Low,
@@ -343,6 +361,54 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    pub fn account(&self, kind: &ProviderKind) -> Option<&ProviderAccount> {
+        self.accounts.iter().find(|a| &a.kind == kind && a.selected)
+    }
+
+    pub fn account_id(&self, kind: &ProviderKind) -> Option<uuid::Uuid> {
+        self.account(kind).map(|a| a.id)
+    }
+
+    pub fn api(&self) -> &ByokConfig {
+        self.account(&self.provider).filter(|a| a.kind.is_byok()).map_or(&self.byok, |a| &a.api)
+    }
+
+    pub fn save_model(&mut self) {
+        if let Some(a) = self.accounts.iter_mut().find(|a| a.kind == self.provider && a.selected) {
+            a.model = self.model.clone();
+            a.effort = self.reasoning_effort;
+        } else {
+            self.default_models.insert(self.provider.clone(), (self.model.clone(), self.reasoning_effort));
+        }
+    }
+
+    pub fn select_account(&mut self, kind: ProviderKind, id: Option<uuid::Uuid>, fallback: &str) {
+        self.save_model();
+        for a in self.accounts.iter_mut().filter(|a| a.kind == kind) {
+            a.selected = Some(a.id) == id;
+        }
+        let (model, effort) = self.account(&kind).map(|a| (a.model.clone(), a.effort))
+            .or_else(|| self.default_models.get(&kind).cloned())
+            .unwrap_or((fallback.to_string(), self.reasoning_effort));
+        self.provider = kind;
+        self.model = model;
+        self.reasoning_effort = effort;
+    }
+
+    pub fn add_account(&mut self, kind: ProviderKind, name: &str, model: &str) -> Result<()> {
+        let name = name.trim();
+        anyhow::ensure!(!name.is_empty() && name.chars().count() <= 40, "Enter a name of up to 40 characters.");
+        anyhow::ensure!(!name.eq_ignore_ascii_case("Default") && !self.accounts.iter()
+            .any(|a| a.kind == kind && a.name.eq_ignore_ascii_case(name)), "Choose another account name.");
+        let id = uuid::Uuid::new_v4();
+        self.accounts.push(ProviderAccount {
+            id, name: name.into(), kind: kind.clone(), selected: false, model: model.into(),
+            effort: self.reasoning_effort, api: ByokConfig::default(),
+        });
+        self.select_account(kind, Some(id), model);
+        Ok(())
+    }
+
     pub fn config_path() -> PathBuf {
         let base = std::env::var("APPDATA")
             .map(PathBuf::from)
@@ -458,13 +524,32 @@ impl AppConfig {
     }
 
     pub fn model_pill_label(&self) -> String {
-        format!("{} · {}", self.provider.short_name(), self.model_effort_label())
+        format!("{} · {}", self.account(&self.provider).map_or(self.provider.short_name(), |a| a.name.as_str()), self.model_effort_label())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn accounts_keep_separate_models_and_api_settings() {
+        let mut c = AppConfig::default();
+        c.provider = ProviderKind::Codex;
+        c.model = "gpt-6-luna".into();
+        c.add_account(ProviderKind::Codex, "Work", "gpt-6-astra").unwrap();
+        assert!(c.add_account(ProviderKind::Codex, "work", "duplicate").is_err());
+        let id = c.account_id(&ProviderKind::Codex);
+        c.select_account(ProviderKind::Codex, None, "unused");
+        assert_eq!(c.model, "gpt-6-luna");
+        c.select_account(ProviderKind::Codex, id, "unused");
+        assert_eq!(c.model, "gpt-6-astra");
+        c.byok.openai_api_key = "default-only".into();
+        c.add_account(ProviderKind::OpenAiByok, "Gateway", "custom").unwrap();
+        let c: AppConfig = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
+        assert!(c.api().openai_api_key.is_empty());
+        assert_eq!(c.account_id(&ProviderKind::Codex), id);
+    }
 
     #[test]
     fn default_config_uses_helium_low_and_safe_hotkey() {
