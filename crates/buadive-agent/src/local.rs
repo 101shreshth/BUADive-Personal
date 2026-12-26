@@ -131,9 +131,28 @@ pub fn launch_with_catalog(goal: &str, apps: Option<&AppCatalog>) -> Option<(&'s
         "google drive" | "drive" => Some(("open_url", json!({"url":"https://drive.google.com/"}))),
         "google calendar" | "calendar" => Some(("open_url", json!({"url":"https://calendar.google.com/"}))),
         "google maps" | "maps" => Some(("open_url", json!({"url":"https://maps.google.com/"}))),
+        "chess" | "chess.com" | "chess dot com" => Some(("open_url", json!({"url":"https://www.chess.com/"}))),
+        "downloads" | "my downloads" | "downloads folder" | "file explorer downloads" => {
+            Some(("open_path", json!({"path":"Downloads"})))
+        }
+        "desktop" | "my desktop" | "desktop folder" => Some(("open_path", json!({"path":"Desktop"}))),
+        "documents" | "my documents" | "documents folder" => {
+            Some(("open_path", json!({"path":"Documents"})))
+        }
+        "pictures" | "my pictures" | "pictures folder" => {
+            Some(("open_path", json!({"path":"Pictures"})))
+        }
+        "videos" | "my videos" | "videos folder" => Some(("open_path", json!({"path":"Videos"}))),
+        "music" | "my music" | "music folder" => Some(("open_path", json!({"path":"Music"}))),
+        "file explorer" | "my file explorer" | "files" => Some(("open_app", json!({"app":"explorer"}))),
         "calculator" | "calc" | "notepad" | "spotify" | "discord" | "explorer" | "settings"
-        | "paint" | "blender" | "audacity" | "capcut" | "terminal" | "powershell" => {
-            Some(("open_app", json!({"app": name})))
+        | "paint" | "ms paint" | "microsoft paint" | "blender" | "audacity" | "capcut"
+        | "terminal" | "powershell" => {
+            let app_key = match name {
+                "ms paint" | "microsoft paint" => "paint",
+                other => other,
+            };
+            Some(("open_app", json!({"app": app_key})))
         }
         _ => {
             // Direct bare domain like "excalidraw.com", "krea.ai", "rust-lang.org"
@@ -304,10 +323,56 @@ fn encode_query_param(s: &str) -> String {
     out
 }
 
+/// Instant <15ms fast-path for `"open (my) file explorer and go to downloads/desktop/documents"`
+/// and `"search <query> on google"` / `"google <query>"` (when final).
+fn direct_folder_or_web_search(goal: &str, is_final: bool) -> Option<LocalLaunch> {
+    let cmd = command(goal);
+    for (needle, folder) in [
+        ("go to downloads", "Downloads"),
+        ("to downloads", "Downloads"),
+        ("go to desktop", "Desktop"),
+        ("go to documents", "Documents"),
+        ("go to pictures", "Pictures"),
+        ("go to videos", "Videos"),
+    ] {
+        if cmd.contains("explorer") && cmd.ends_with(needle) {
+            return Some(LocalLaunch {
+                tool: "open_path",
+                args: json!({"path": folder}),
+                has_trailing_clause: !is_final,
+            });
+        }
+    }
+    if is_final {
+        let google_q = cmd
+            .strip_prefix("google ")
+            .or_else(|| cmd.strip_prefix("search google for "))
+            .or_else(|| cmd.strip_prefix("search on google for "))
+            .or_else(|| {
+                cmd.strip_suffix(" on google").and_then(|h| {
+                    h.strip_prefix("search ")
+                        .or_else(|| h.strip_prefix("search for "))
+                        .or_else(|| h.strip_prefix("look up "))
+                })
+            });
+        if let Some(q) = google_q.map(str::trim).filter(|q| q.len() >= 2) {
+            return Some(LocalLaunch {
+                tool: "open_url",
+                args: json!({"url": format!("https://www.google.com/search?q={}", encode_query_param(q))}),
+                has_trailing_clause: false,
+            });
+        }
+    }
+    None
+}
+
 /// Dispatches unambiguous launches immediately — including mid-sentence prefixes like
 /// "open google docs and", "open calculator and", or "open blender, delete the cube"
 /// so the browser or desktop app opens in <25ms WHILE the user keeps speaking!
 pub fn early_launch(input: &buadive_core::SteerEvent, apps: Option<&AppCatalog>) -> Option<LocalLaunch> {
+    if let Some(special) = direct_folder_or_web_search(&input.text, input.is_final) {
+        return Some(special);
+    }
     if let Some((tool, args)) = launch_with_catalog(&input.text, apps) {
         return Some(LocalLaunch {
             tool,
@@ -478,5 +543,16 @@ mod tests {
 
         let bare = early_launch(&final_ev("Open krea.ai"), None).unwrap();
         assert_eq!(bare.args["url"], "https://krea.ai");
+
+        let dl = early_launch(&final_ev("Can you open my file explorer and go to downloads"), None).unwrap();
+        assert_eq!(dl.tool, "open_path");
+        assert_eq!(dl.args["path"], "Downloads");
+        assert!(!dl.has_trailing_clause);
+
+        let chess = early_launch(&final_ev("Open chess.com"), None).unwrap();
+        assert_eq!(chess.args["url"], "https://www.chess.com/");
+
+        let g = early_launch(&final_ev("Search rust async on google"), None).unwrap();
+        assert_eq!(g.args["url"], "https://www.google.com/search?q=rust+async");
     }
 }
