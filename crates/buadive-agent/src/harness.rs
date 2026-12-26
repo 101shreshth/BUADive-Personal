@@ -814,8 +814,11 @@ impl AgentHarness {
                     // Pre-resolve IDs against the snapshot this batch was planned on so mid-batch
                     // DOM insertions (like Calculator's Expression label) never cause ID shifts!
                     let pre_batch_snap = last_snap.clone();
-                    let batch_steps: Vec<_> = steps.into_iter().take(10).collect();
+                    let batch_steps: Vec<_> = steps.into_iter().take(30).collect();
                     let batch_len = batch_steps.len();
+                    let in_static_canvas = pre_batch_snap
+                        .as_ref()
+                        .is_some_and(|s| is_canvas_app_snap(s));
                     let step_needs_observe: Vec<bool> = (0..batch_len)
                         .map(|i| {
                             if i + 1 == batch_len {
@@ -827,9 +830,6 @@ impl AgentHarness {
                                     // 450–1950ms on a CV + UIA snapshot that gets discarded!
                                     return false;
                                 }
-                                let next_needs_dom = next.args.get("id").is_some()
-                                    || next.args.get("name").is_some()
-                                    || matches!(next.tool.as_str(), "screenshot" | "snippet");
                                 let curr_navigates = matches!(
                                     batch_steps[i].tool.as_str(),
                                     "open_url"
@@ -838,8 +838,21 @@ impl AgentHarness {
                                         | "window_control"
                                         | "focus_window"
                                         | "wait"
+                                        | "watch_dom"
                                         | "inspect"
                                 );
+                                // Inside Paint/Excalidraw/Figma/Blender, toolbar buttons stay fixed
+                                // across clicks/draws — execute the entire drawing + fill batch in
+                                // ONE fluid sweep and observe/verify ONCE at the end!
+                                if in_static_canvas
+                                    && !curr_navigates
+                                    && !matches!(next.tool.as_str(), "screenshot" | "snippet")
+                                {
+                                    return false;
+                                }
+                                let next_needs_dom = next.args.get("id").is_some()
+                                    || next.args.get("name").is_some()
+                                    || matches!(next.tool.as_str(), "screenshot" | "snippet");
                                 next_needs_dom || curr_navigates
                             }
                         })
@@ -1314,6 +1327,8 @@ fn is_continuous_until_stop_goal(goal: &str) -> bool {
         "keep texting",
         "keep replying",
         "keep playing",
+        "keep diving",
+        "endless mode",
         "forever until",
         "nonstop until",
         "don't stop until",
@@ -1325,11 +1340,7 @@ fn is_continuous_until_stop_goal(goal: &str) -> bool {
     .any(|p| g.contains(p))
 }
 
-fn needs_canvas_vision(snap: &UiSnapshot, goal: &str, round: usize) -> bool {
-    let interactive_count = snap.nodes.iter().filter(|n| n.is_interactive()).count();
-    if interactive_count <= 8 {
-        return true;
-    }
+fn is_canvas_app_snap(snap: &UiSnapshot) -> bool {
     let title = snap.window.title.to_ascii_lowercase();
     let proc = snap.window.process_name.to_ascii_lowercase();
     let doc_url = snap
@@ -1339,14 +1350,18 @@ fn needs_canvas_vision(snap: &UiSnapshot, goal: &str, round: usize) -> bool {
         .and_then(|n| n.value.as_deref())
         .unwrap_or("")
         .to_ascii_lowercase();
-    let canvas_app = [
+    [
         "excalidraw", "figma", "figjam", "tldraw", "miro", "canva", "whiteboard", "photopea",
         "photoshop", "krita", "gimp", "mspaint", "paint", "blender", "draw.io", "diagrams.net",
         "lucidchart", "illustrator", "chess.com", "lichess",
     ]
     .iter()
-    .any(|k| title.contains(k) || proc.contains(k) || doc_url.contains(k));
-    if canvas_app {
+    .any(|k| title.contains(k) || proc.contains(k) || doc_url.contains(k))
+}
+
+fn needs_canvas_vision(snap: &UiSnapshot, goal: &str, round: usize) -> bool {
+    let interactive_count = snap.nodes.iter().filter(|n| n.is_interactive()).count();
+    if interactive_count <= 8 || is_canvas_app_snap(snap) {
         return true;
     }
     if round == 1 {

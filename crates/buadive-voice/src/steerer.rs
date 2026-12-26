@@ -226,6 +226,7 @@ fn is_filler_word(clean: &str) -> bool {
         "uh" | "um"
             | "erm"
             | "ah"
+            | "oh"
             | "hmm"
             | "hm"
             | "like"
