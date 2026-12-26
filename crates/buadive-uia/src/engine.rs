@@ -563,7 +563,7 @@ fn capture_window_snapshot(
         let mut idx = 1usize;
         let mut item_count = 0usize;
         let mut repeated_btn_names: HashMap<String, usize> = HashMap::new();
-        let mut repeated_text_names: HashMap<String, usize> = HashMap::new();
+        let mut repeated_text_names: HashMap<(String, (i32, i32)), usize> = HashMap::new();
         let max_list_items = (max_nodes / 5).max(12);
         let reserve_for_compose = (max_nodes / 5).clamp(12, 18);
         let reserve_for_controls = (max_nodes / 4).min(24);
@@ -626,7 +626,7 @@ fn capture_window_snapshot(
                 // Cap repetitive identical static `text` nodes (e.g. Chess.com's 45 stacked SVG
                 // "1.00" nodes at the same coordinate) so they never starve the UIA node budget!
                 if node.role == "text" && !node.name.is_empty() && !node.has_focus {
-                    let count = repeated_text_names.entry(node.name.clone()).or_insert(0);
+                    let count = repeated_text_names.entry((node.name.clone(), rect.center())).or_insert(0);
                     *count += 1;
                     if *count > 2 {
                         continue;
