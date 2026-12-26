@@ -210,8 +210,6 @@ impl ToolExecutor {
                 };
 
                 if let Some((win, tab)) = reused_tab {
-                    self.memory
-                        .record_visit(Some(url), &tab.title, &win.title, &win.process_name);
                     summary = format!("Switched to {}", short_label(&tab.title, 22));
                     output = format!(
                         "Switched to already-open tab \"{}\" in {} (avoided duplicate tab for {})",
@@ -281,12 +279,6 @@ impl ToolExecutor {
                     .try_activate_existing_tab(raw_target, fallback_url)
                     .await
                 {
-                    self.memory.record_visit(
-                        fallback_url,
-                        &tab.title,
-                        &win.title,
-                        &win.process_name,
-                    );
                     summary = format!("Switched to {}", short_label(&tab.title, 22));
                     output = format!(
                         "Switched to existing browser tab \"{}\" in {}",
@@ -1617,6 +1609,7 @@ impl ToolExecutor {
 
     /// Searches all open desktop browser windows (Dia/Arc/Chrome/Edge/Brave/Firefox) for an
     /// already-open tab matching `query`, known site aliases, or remembered `MemoryStore` tab titles.
+    /// Direct tab-title & active-window-title matches ALWAYS take priority over memory-recalled aliases.
     /// If found, focuses/restores that browser window and activates that exact tab via UIA
     /// (`SelectionItemPattern::Select` / `InvokePattern::Invoke`) without opening a duplicate tab!
     async fn try_activate_existing_tab(
@@ -1624,8 +1617,9 @@ impl ToolExecutor {
         query: &str,
         url_hint: Option<&str>,
     ) -> Option<(WindowInfo, BrowserTab)> {
-        let candidates = self.build_tab_search_candidates(query, url_hint);
-        if candidates.is_empty() {
+        let (direct_candidates, memory_candidates) =
+            self.build_tab_search_candidates(query, url_hint);
+        if direct_candidates.is_empty() && memory_candidates.is_empty() {
             return None;
         }
         let mut wins = self.uia.list_windows().await.ok()?;
@@ -1633,15 +1627,38 @@ impl ToolExecutor {
         // Check foreground browser window first
         wins.sort_by_key(|w| !w.is_foreground);
 
-        let mut best: Option<(usize, WindowInfo, BrowserTab)> = None;
+        let mut all_tabs: Vec<(WindowInfo, BrowserTab)> = Vec::new();
         for win in wins {
-            let Ok(tabs) = self.uia.list_browser_tabs(win.hwnd).await else {
-                continue;
-            };
-            for tab in tabs {
-                let score = buadive_uia::score_browser_tab_match(&tab.title, &candidates);
+            if let Ok(tabs) = self.uia.list_browser_tabs(win.hwnd).await {
+                for tab in tabs {
+                    all_tabs.push((win.clone(), tab));
+                }
+            }
+        }
+
+        // Pass 1: Direct match against live tab titles (or the active tab's browser window title,
+        // e.g. Dia tab "(39) lofi music" whose window title is "Main: (39) lofi music - YouTube").
+        let mut best: Option<(usize, WindowInfo, BrowserTab)> = None;
+        for (win, tab) in &all_tabs {
+            let mut score = buadive_uia::score_browser_tab_match(&tab.title, &direct_candidates);
+            if score == 0 && tab.is_selected {
+                let win_score =
+                    buadive_uia::score_browser_tab_match(&win.title, &direct_candidates);
+                if win_score > 0 {
+                    score = win_score.min(72);
+                }
+            }
+            if score > 0 && best.as_ref().is_none_or(|(bs, _, _)| score > *bs) {
+                best = Some((score, win.clone(), tab.clone()));
+            }
+        }
+
+        // Pass 2: Memory-recalled tab titles (e.g. "youtube" -> "(39) lofi music" from recent-tabs.json)
+        if best.is_none() && !memory_candidates.is_empty() {
+            for (win, tab) in &all_tabs {
+                let score = buadive_uia::score_browser_tab_match(&tab.title, &memory_candidates);
                 if score > 0 && best.as_ref().is_none_or(|(bs, _, _)| score > *bs) {
-                    best = Some((score, win.clone(), tab));
+                    best = Some((score, win.clone(), tab.clone()));
                 }
             }
         }
@@ -1657,42 +1674,68 @@ impl ToolExecutor {
                 .uia
                 .activate_browser_tab(win.hwnd, vec![tab.title.clone()])
                 .await;
+            tokio::time::sleep(Duration::from_millis(80)).await;
         }
+        // Read the POST-switch window title so recent-tabs.json ALWAYS pairs `tab.title` with
+        // its own live window title (e.g. "(39) lofi music" <-> "Main: (39) lofi music - YouTube")
+        // and NEVER pollutes it with the previous tab's title!
+        let fresh_win_title = self
+            .uia
+            .list_windows()
+            .await
+            .ok()
+            .and_then(|ws| ws.into_iter().find(|w| w.hwnd == win.hwnd))
+            .map(|w| w.title)
+            .filter(|t| t != &win.title || tab.is_selected)
+            .unwrap_or_else(|| tab.title.clone());
+        self.memory
+            .record_visit(url_hint, &tab.title, &fresh_win_title, &win.process_name);
         Some((win, tab))
     }
 
-    fn build_tab_search_candidates(&self, query: &str, url_hint: Option<&str>) -> Vec<String> {
-        let mut out: Vec<String> = Vec::new();
-        let mut push_unique = |s: &str| {
+    fn build_tab_search_candidates(
+        &self,
+        query: &str,
+        url_hint: Option<&str>,
+    ) -> (Vec<String>, Vec<String>) {
+        let mut direct: Vec<String> = Vec::new();
+        let mut memory: Vec<String> = Vec::new();
+        let push_unique = |list: &mut Vec<String>, s: &str| {
             let t = s.trim();
-            if t.len() >= 2 && !out.iter().any(|x| x.eq_ignore_ascii_case(t)) {
-                out.push(t.to_string());
+            if t.len() >= 2 && !list.iter().any(|x| x.eq_ignore_ascii_case(t)) {
+                list.push(t.to_string());
             }
         };
 
         let q_low = query.trim().to_ascii_lowercase();
-        push_unique(&q_low);
+        push_unique(&mut direct, &q_low);
         for alias in site_tab_title_aliases(&q_low) {
-            push_unique(alias);
+            push_unique(&mut direct, alias);
         }
         for remembered in self.memory.lookup_recent_tab_titles(&q_low) {
-            push_unique(&remembered);
+            if !direct.iter().any(|d| d.eq_ignore_ascii_case(&remembered)) {
+                push_unique(&mut memory, &remembered);
+            }
         }
         if let Some(url) = url_hint {
             if let Some(site_key) = site_key_from_url(url) {
-                push_unique(&site_key);
+                push_unique(&mut direct, &site_key);
                 for alias in site_tab_title_aliases(&site_key) {
-                    push_unique(alias);
+                    push_unique(&mut direct, alias);
                 }
                 for remembered in self.memory.lookup_recent_tab_titles(&site_key) {
-                    push_unique(&remembered);
+                    if !direct.iter().any(|d| d.eq_ignore_ascii_case(&remembered)) {
+                        push_unique(&mut memory, &remembered);
+                    }
                 }
             }
             for remembered in self.memory.lookup_recent_tab_titles(url) {
-                push_unique(&remembered);
+                if !direct.iter().any(|d| d.eq_ignore_ascii_case(&remembered)) {
+                    push_unique(&mut memory, &remembered);
+                }
             }
         }
-        out
+        (direct, memory)
     }
 }
 
