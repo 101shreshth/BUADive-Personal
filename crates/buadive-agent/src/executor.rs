@@ -919,12 +919,13 @@ impl ToolExecutor {
                 let append = args.get("append").and_then(|v| v.as_bool()).unwrap_or(false);
                 let items = parse_annotation_args(args, last_snap)?;
                 let anchor = items.first().and_then(|item| match item {
-                    AnnotationItem::Box { x, y, .. } | AnnotationItem::Label { x, y, .. } => Some((*x, *y)),
+                    AnnotationItem::Box { x, y, width, height, .. } => Some((x + width, y + height)),
+                    AnnotationItem::Label { x, y, .. } => Some((*x, y + 32)),
                     AnnotationItem::Arrow { to_x, to_y, .. } => Some((*to_x, *to_y)),
                     AnnotationItem::Circle { cx, cy, .. } => Some((*cx, *cy)),
                     AnnotationItem::Line { points, .. } => points.first().copied(),
                 });
-                cue(anchor, action_label(tool), false)?;
+                cue(anchor, "", false)?;
                 let count = show_screen_annotations(items, duration_ms, append)?;
                 summary = format!("Highlighted {} item(s) on screen", count);
                 output = if duration_ms == 0 {
@@ -1791,10 +1792,10 @@ fn parse_single_annotation(obj: &Value, last_snap: Option<&UiSnapshot>) -> Optio
                     height: h,
                     color: color.clone(),
                     label: lbl,
-                    fill_alpha: Some(42),
+                    fill_alpha: None,
                 });
             }
-            if obj.get("arrow").and_then(|v| v.as_bool()).unwrap_or(true) {
+            if obj.get("arrow").and_then(|v| v.as_bool()).unwrap_or(false) {
                 out.push(AnnotationItem::Arrow {
                     from_x: x - 68,
                     from_y: y - 34,
@@ -2259,7 +2260,7 @@ mod tests {
             runtime_id: Vec::new(),
         });
         let ann = parse_annotation_args(
-            &serde_json::json!({"id": "e18", "color": "green", "label": "setup.exe is here"}),
+            &serde_json::json!({"id": "e18", "color": "green", "label": "setup.exe is here", "arrow": true}),
             Some(&snap),
         )
         .unwrap();
