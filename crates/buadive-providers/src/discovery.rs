@@ -93,7 +93,7 @@ pub fn protocol_for_provider(kind: &ProviderKind) -> &'static str {
     match kind {
         ProviderKind::Antigravity | ProviderKind::Cursor | ProviderKind::Kiro => "acp",
         ProviderKind::OpenCode => "opencode run",
-        ProviderKind::Codex => "codex exec",
+        ProviderKind::Codex => "codex app-server",
         ProviderKind::Claude => "claude-stream-json",
         ProviderKind::Grok => "grok-cli",
         ProviderKind::Pi => "pi-cli",
