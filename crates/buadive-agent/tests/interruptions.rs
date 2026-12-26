@@ -30,9 +30,16 @@ fn event(n: u64, goal: &str) -> SteerEvent {
         .in_utterance(n)
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Scenario {
+    Nested,
+    Discard,
+    Stop,
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "Starts a temporary Windows sandbox and a scripted loopback provider"]
-async fn interruptions_resume_in_reverse_order_without_replaying_steps() {
+async fn resume_discard_and_stop_during_interruptions() {
     let root = std::path::PathBuf::from(std::env::var_os("APPDATA").unwrap());
     assert!(
         root.file_name()
@@ -63,6 +70,12 @@ async fn interruptions_resume_in_reverse_order_without_replaying_steps() {
     })
     .await
     .unwrap();
+    for scenario in [Scenario::Nested, Scenario::Discard, Scenario::Stop] {
+        exercise_interrupt(hwnd, scenario).await;
+    }
+}
+
+async fn exercise_interrupt(hwnd: isize, scenario: Scenario) {
     let hub = SteeringHub::new();
     let traces = TraceStore::new();
     let mut trace = traces.subscribe();
@@ -81,7 +94,12 @@ async fn interruptions_resume_in_reverse_order_without_replaying_steps() {
     cfg.animate_cursor = false;
 
     let server = async {
-        for n in 0..5 {
+        let requests = match scenario {
+            Scenario::Nested => 5,
+            Scenario::Discard => 3,
+            Scenario::Stop => 2,
+        };
+        for n in 0..requests {
             let mut stream = BufReader::new(listener.accept().await.unwrap().0);
             let mut length = 0;
             loop {
@@ -103,11 +121,15 @@ async fn interruptions_resume_in_reverse_order_without_replaying_steps() {
                     {"tool":"wait","args":{"wait_for":"IMPOSSIBLE_TEST_MARKER","ms":30000}}]}),
                 1 => {
                     assert!(prompt.contains("USER GOAL: Check the second item"));
-                    hub.send(event(3, "Check the third item"));
+                    match scenario {
+                        Scenario::Nested => hub.send(event(3, "Check the third item")),
+                        Scenario::Discard => hub.send(event(3, "Scratch that")),
+                        Scenario::Stop => hub.request_cancel(),
+                    };
                     tokio::time::sleep(Duration::from_millis(100)).await;
                     continue;
                 }
-                2 => {
+                2 if scenario == Scenario::Nested => {
                     assert!(prompt.contains("USER GOAL: Check the third item"));
                     json!({"steps":[{"tool":"done","args":{"summary":"Third item checked"}}]})
                 }
@@ -160,15 +182,33 @@ async fn interruptions_resume_in_reverse_order_without_replaying_steps() {
         .await
         .unwrap();
     let result = result.unwrap();
+    let run = harness.traces.latest_run().unwrap();
+    if scenario == Scenario::Stop {
+        assert!(!result.success);
+        assert!(result.summary.contains("Cancelled"));
+        assert!(!run.events.iter().any(|e| e.title == "Resuming task"));
+        return;
+    }
     assert!(result.success);
     assert_eq!(result.summary, "First item checked");
-    let run = harness.traces.latest_run().unwrap();
+    if scenario == Scenario::Discard {
+        assert!(
+            run.events
+                .iter()
+                .any(|e| e.title == "Discarded current task")
+        );
+        assert!(
+            !run.events
+                .iter()
+                .any(|e| e.title == "Interruption completed")
+        );
+    }
     assert_eq!(
         run.events
             .iter()
             .filter(|e| e.title == "Resuming task")
             .count(),
-        2
+        if scenario == Scenario::Nested { 2 } else { 1 }
     );
     assert_eq!(
         run.events
