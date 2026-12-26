@@ -194,6 +194,8 @@ pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
         "change it ",
         "change the ",
         "use ",
+        "click use ",
+        "like use ",
         "no ",
         "no, ",
         "wait no",
@@ -243,6 +245,7 @@ mod tests {
             Some(Change::DropOriginal)
         ));
         assert!(route(&first, &voice(2, "make it red")).is_none());
+        assert!(route(&first, &voice(2, "Click use proper shapes")).is_none());
         assert!(route(&first, &SteerEvent::dom_change("scratch that")).is_none());
         assert!(matches!(
             route(&first, &SteerEvent::text_final("Open Calculator", 2)),
