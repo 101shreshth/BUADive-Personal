@@ -442,6 +442,7 @@ impl AgentHarness {
                             break;
                         }
                         Err(e) => {
+                            self.live_status.write().action_flash = None;
                             self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::Error,
                                 "Local action failed", e.to_string()));
                             last_snap = self.executor.uia.snapshot_foreground(90).await.ok();
@@ -600,6 +601,7 @@ impl AgentHarness {
             {
                 let mut st = self.live_status.write();
                 st.activity = if pending_images.is_empty() { Activity::Thinking } else { Activity::Verifying };
+                st.action_flash = None;
                 st.thinking_text.clear();
                 st.status_text = format!("Step {step} · {:?}", st.activity);
             }
@@ -1281,6 +1283,7 @@ impl AgentHarness {
                                 }
                             }
                             Err(err) => {
+                                self.live_status.write().action_flash = None;
                                 let emsg = format!("Error in {}: {err:#}", planned.tool);
                                 self.traces.push_event(
                                     &run_id,

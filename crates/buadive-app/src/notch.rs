@@ -421,7 +421,26 @@ unsafe extern "system" fn notch_wnd_proc(
             handle_notch_click(hwnd, x, y);
             LRESULT(0)
         }
-        WM_NCHITTEST => LRESULT(HTCLIENT as isize),
+        WM_NCHITTEST => {
+            // The luminous margin extends beyond the controls. Let clicks there reach the desktop.
+            let mut pt = POINT {
+                x: (lparam.0 & 0xffff) as i16 as i32,
+                y: ((lparam.0 >> 16) & 0xffff) as i16 as i32,
+            };
+            if unsafe { ScreenToClient(hwnd, &mut pt) }.as_bool() {
+                if let Some(guard) = state_slot().try_lock() {
+                    if let Some(st) = guard.as_ref().filter(|s| s.glow_pad > 0) {
+                        let t = st.anim_progress;
+                        let w = (IDLE_W as f32 + (EXP_W - IDLE_W) as f32 * t) * st.scale;
+                        let h = (IDLE_H as f32 + (EXP_BASE_H - IDLE_H) as f32 * t + st.extra_h * t) * st.scale;
+                        if pt.x < st.glow_pad || pt.x >= st.glow_pad + w.round() as i32 || pt.y >= h.round() as i32 {
+                            return LRESULT(windows::Win32::UI::WindowsAndMessaging::HTTRANSPARENT as isize);
+                        }
+                    }
+                }
+            }
+            LRESULT(HTCLIENT as isize)
+        }
         WM_SETCURSOR => {
             let hand = is_cursor_over_interactive(hwnd);
             if let Ok(cur) = unsafe { LoadCursorW(None, if hand { IDC_HAND } else { IDC_ARROW }) } {
@@ -760,7 +779,8 @@ fn render_and_present(hwnd: HWND) {
         speech: &speech,
         flash: live.action_flash.as_ref().and_then(|(start, last, label)| {
             let strength = flash_strength(start.elapsed().as_secs_f32(), last.elapsed().as_secs_f32());
-            (strength > 0. && !st.tracking_mouse && st.expanded_row.is_none()
+            (strength > 0. && matches!(live.activity, Activity::Acting | Activity::Idle)
+                && !st.tracking_mouse && st.expanded_row.is_none()
                 && !st.shared.hub.is_cancelled()).then_some((label.as_str(), strength))
         }),
         activity: live.activity,
@@ -1486,19 +1506,19 @@ pub fn preview(path: &str) -> Result<()> {
         0.1, 0.2, 0.45, 0.32, 0.9, 0.62, 0.25, 0.15, 0.72, 0.9, 0.52, 0.2, 0.16, 0.36, 0.21, 0.1,
     ];
     let history = vec![
-        "screenshot 144p (16ms)".to_string(),
-        "click \"Gmail\" (34ms)".to_string(),
+        "Opening Paint".to_string(),
+        "Drawing the roof and windows".to_string(),
     ];
     let rows = NotchRows {
         flash: None,
         activity: Activity::Idle,
         clock: "14:08:37",
         seconds: 0.35,
-        speech: "Check if there's anything important in my Gmail inbox",
-        thinking: "Primary inbox is visible in UIA; summarizing top unread priority messages.",
-        tools: "click \"Gmail\" (34ms)",
+        speech: "Draw a house with a red roof",
+        thinking: "Checking the roof and windows against the canvas.",
+        tools: "Drawing the roof and windows",
         tool_history: &history,
-        output: "Top priority: 1) NayaPay failed international transaction alert (00:22). 2) Unread direct message from Jorge Reis-Filho (21:04).",
+        output: "Drew the house in Paint with a red roof and two windows.",
         running: false,
         listening: true,
     };
@@ -1522,9 +1542,9 @@ pub fn preview(path: &str) -> Result<()> {
     for (activity, name) in [(Activity::Thinking, "thinking"), (Activity::Acting, "acting"),
         (Activity::Verifying, "verifying"), (Activity::Watching, "watching")] {
         let sample = NotchRows {
-            flash: (activity == Activity::Acting).then_some(("Opening Gmail", 1.)),
+            flash: (activity == Activity::Acting).then_some(("Drawing the house", 1.)),
             activity, running: true, output: "", clock: "", thinking: "",
-            tools: if activity == Activity::Watching { "Watching for changes…" } else { "Opening Gmail…" },
+            tools: if activity == Activity::Watching { "Watching for changes…" } else { "Drawing the house…" },
             ..rows
         };
         paint_notch(1., 0., 1.5, &levels, &sample, None, None, false, false,
