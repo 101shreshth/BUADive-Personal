@@ -520,6 +520,9 @@ fn get_mouse_pos() -> (i32, i32) {
 }
 
 fn is_escape_pressed() -> bool {
+    if crate::input::is_synthetic_escape_active() {
+        return false;
+    }
     unsafe { (GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16 & 0x8000) != 0 }
 }
 

@@ -1,7 +1,7 @@
 use anyhow::{anyhow, Result};
 use parking_lot::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
@@ -28,7 +28,21 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 static SYNTHETIC_POINTER_ACTIVE: AtomicBool = AtomicBool::new(false);
+static SYNTHETIC_ESCAPE_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
 static BATCH_CURSOR_STATE: Mutex<Option<(usize, Option<POINT>)>> = Mutex::new(None);
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Returns `true` while BUADive itself is sending a synthetic `Escape` hotkey (plus a 180ms
+/// settle window) so the Notch & Cursor emergency-cancel Escape pollers never self-cancel runs!
+pub fn is_synthetic_escape_active() -> bool {
+    now_epoch_ms() <= SYNTHETIC_ESCAPE_UNTIL_MS.load(Ordering::Acquire)
+}
 
 /// Returns `true` during synthetic save-restore pointer batches so the cursor overlay's
 /// human-override detector never misinterprets our own synthetic click as user mouse motion.
@@ -778,10 +792,17 @@ fn parse_hotkey_vks(combo: &str) -> Result<Vec<VIRTUAL_KEY>> {
 /// and Chromium register every shortcut cleanly!
 pub fn send_hotkey(combo: &str) -> Result<()> {
     let vks = parse_hotkey_vks(combo)?;
+    let sends_escape = vks.contains(&VK_ESCAPE);
+    if sends_escape {
+        SYNTHETIC_ESCAPE_UNTIL_MS.store(now_epoch_ms().saturating_add(220), Ordering::Release);
+    }
     if vks.len() == 1 {
         send_inputs(&[vk_input(vks[0], false)])?;
         std::thread::sleep(Duration::from_millis(8));
         send_inputs(&[vk_input(vks[0], true)])?;
+        if sends_escape {
+            SYNTHETIC_ESCAPE_UNTIL_MS.store(now_epoch_ms().saturating_add(180), Ordering::Release);
+        }
         return Ok(());
     }
 
@@ -798,7 +819,11 @@ pub fn send_hotkey(combo: &str) -> Result<()> {
     std::thread::sleep(Duration::from_millis(6));
 
     let mod_ups: Vec<INPUT> = mods.iter().rev().map(|&vk| vk_input(vk, true)).collect();
-    send_inputs(&mod_ups)
+    let res = send_inputs(&mod_ups);
+    if sends_escape {
+        SYNTHETIC_ESCAPE_UNTIL_MS.store(now_epoch_ms().saturating_add(180), Ordering::Release);
+    }
+    res
 }
 
 fn is_extended_vk(vk: VIRTUAL_KEY) -> bool {

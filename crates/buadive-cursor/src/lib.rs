@@ -18,9 +18,10 @@ pub use cv_watch::{
 };
 pub use input::{
     catmull_rom_resample, focus_window_by_hwnd, foreground_window_rect, generate_arc_points,
-    generate_ellipse_points, generate_star_points, hover_point, manage_window_hwnd, mouse_click,
-    mouse_drag, mouse_drag_drop, mouse_draw_strokes, mouse_scroll, send_hotkey, subdivide_polyline,
-    type_unicode_text, BatchCursorScope, WindowAction,
+    generate_ellipse_points, generate_star_points, hover_point, is_synthetic_escape_active,
+    manage_window_hwnd, mouse_click, mouse_drag, mouse_drag_drop, mouse_draw_strokes,
+    mouse_scroll, send_hotkey, subdivide_polyline, type_unicode_text, BatchCursorScope,
+    WindowAction,
 };
 pub use overlay::{CursorAnimator, CursorState};
 pub use screenshot::{

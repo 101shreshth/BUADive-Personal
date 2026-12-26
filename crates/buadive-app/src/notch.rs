@@ -471,10 +471,10 @@ fn toggle_mic(hwnd: HWND) {
 
 fn stop_icon_bounds(anim_progress: f32) -> (f32, f32, f32, f32) {
     let w = IDLE_W as f32 + (EXP_W - IDLE_W) as f32 * anim_progress;
-    // Compact 24x24 circular stop icon button on top-right (Row 1), with comfortable hit margin
+    // Compact 24x24 circular stop icon button on top-right (Row 1), with generous click target
     let cx = w - 22.0;
     let cy = ROW1_Y0 + ROW1_H * 0.5;
-    (cx - 16.0, cy - 15.0, cx + 16.0, cy + 15.0)
+    (cx - 20.0, cy - 17.0, cx + 20.0, cy + 17.0)
 }
 
 fn compute_row_geometry(expanded_row: Option<usize>, extra_h: f32) -> RowGeometry {
@@ -553,16 +553,22 @@ fn handle_notch_click(hwnd: HWND, x: i32, y: i32) {
         let (over_stop, over_row) = hit_test_expanded(st, x, y);
         if over_stop {
             let live = st.shared.harness.status();
+            let already_stopping = st.shared.hub.is_cancelled();
             st.shared.hub.request_cancel();
-            if !live.running && st.shared.voice.is_listening() {
-                st.shared.voice.stop_listening();
-            }
-            // If neither running nor listening (notch stayed open for Output hold), Stop dismisses cleanly!
-            if !live.running {
+            st.expanded_row = None;
+            if live.running {
+                st.shared.harness.set_status_text("Stopping…");
+                // A second Stop click while cancelling also mutes the mic cleanly
+                if already_stopping && st.shared.voice.is_listening() {
+                    st.shared.voice.stop_listening();
+                }
+            } else {
+                if st.shared.voice.is_listening() {
+                    st.shared.voice.stop_listening();
+                }
                 st.dismissed_output_at = live.output_updated_at;
-                st.expanded_row = None;
             }
-            st.stop_flash_until = Some(Instant::now() + Duration::from_millis(240));
+            st.stop_flash_until = Some(Instant::now() + Duration::from_millis(280));
             st.last_tick = Instant::now();
             ensure_timer(hwnd, st, true);
             drop(guard);
@@ -640,7 +646,10 @@ fn tick_notch_animation(hwnd: HWND) {
         st.last_tick = Instant::now();
         let voice = st.shared.voice.ui_state();
         let live = st.shared.harness.status();
-        if live.running && unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) } < 0 {
+        if live.running
+            && !buadive_cursor::is_synthetic_escape_active()
+            && unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) } < 0
+        {
             st.shared.hub.request_cancel();
         }
         let listening = st.shared.voice.is_listening();
