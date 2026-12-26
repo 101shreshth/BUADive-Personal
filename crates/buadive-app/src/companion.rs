@@ -2883,6 +2883,34 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
                     tokio::time::sleep(Duration::from_secs(6 * 60 * 60)).await;
                 }
             });
+            // Reconcile external CLI sign-ins as well as browser callbacks after the login terminal exits.
+            let auth_handle = ready_handle.clone();
+            let auth_deps = Arc::clone(&ready_deps);
+            ready_deps.runtime.spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(15)).await;
+                    let kind = ProviderKind::Antigravity;
+                    let cfg = auth_deps.config.read().clone();
+                    if cfg.provider != kind || auth_deps.harness.status().running { continue; }
+                    let id = cfg.account_id(&kind);
+                    let fresh = buadive_providers::discovery::discover_provider(kind.clone(), false).await;
+                    if fresh.signed_in.is_none() { continue; }
+                    auth_handle.update(move |s, _| {
+                        if s.connecting.is_some() || s.live_status.running || s.cfg_snapshot.provider != kind
+                            || s.cfg_snapshot.account_id(&kind) != id { return; }
+                        let Some(old) = s.providers.iter_mut().find(|p| p.kind == kind) else { return };
+                        if old.signed_in == fresh.signed_in && old.account_email == fresh.account_email {return;}
+                        *old = fresh;
+                        s.connection_note = None;
+                        s.reset_session();
+                        if let Some(deps) = &s.deps {
+                            let engine = deps.harness.providers.for_account(id);
+                            deps.runtime.spawn(async move { engine.disconnect(&kind).await; });
+                        }
+                        s.trigger_provider_discovery(true);
+                    });
+                }
+            });
             // 1. Initial fast CLI probe + automatic background live model discovery
             let probe_handle = ready_handle.clone();
             let probe_deps = Arc::clone(&ready_deps);

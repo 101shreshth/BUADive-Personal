@@ -106,7 +106,19 @@ pub async fn setup(kind: &ProviderKind, installed: bool, id: Option<buadive_core
     // tokens in the UI, command line, trace, or the parent process environment.
     cmd.current_dir(std::env::temp_dir()).env_clear().envs(account_env(kind, id)?)
         .creation_flags(0x00000010); // CREATE_NEW_CONSOLE
-    let status = cmd.status().await.context("Could not open the provider window")?;
+    let mut child = cmd.spawn().context("Could not open the provider window")?;
+    // OAuth may have completed while the CLI is still waiting for its terminal to close.
+    let status = loop {
+        tokio::select! {
+            status = child.wait() => break status?,
+            _ = tokio::time::sleep(std::time::Duration::from_secs(2)), if *kind == ProviderKind::Antigravity => {
+                if signed_in(kind, &path, id).await == Some(!logout) {
+                    tokio::spawn(async move { let _ = child.wait().await; });
+                    return Ok(if logout {"Signed out."} else {"Signed in."}.into());
+                }
+            }
+        }
+    };
     let confirmed = signed_in(kind, &path, id).await;
     ensure!(confirmed.map_or(status.success(), |yes| yes != logout),
         "Account change unfinished. Try again or refresh models.");
