@@ -64,15 +64,20 @@ impl ToolExecutor {
         let mut settle_ms: u64 = 24;
         let mut refresh_budget = 0;
         let mut wait_until_change = false;
+        let mut dom_watch_spec: Option<DomWatchSpec> = None;
         let mut aborted_by_user = false;
         let summary: String;
         let mut output: String;
 
         let window = last_snap.map_or(0, |s| s.window.hwnd);
+        let has_dom_watch_args = matches!(tool, "wait" | "watch_dom")
+            && parse_dom_watch_spec(args, last_snap).is_some();
         // Capture a 96x54 luma+edge baseline (~3-5ms) before visual UI actions so the pure-Rust
         // temporal CV watcher can detect exact transition onset & settle immediately after.
-        // If GPU readback is slow (>85ms, e.g. 4K OpenGL Blender), skip CV polling cleanly!
+        // Skip CV baseline when watching a semantic parsed-DOM predicate (zero false pixel wakeups!)
+        // or if GPU readback is slow (>85ms, e.g. 4K OpenGL Blender).
         let cv_baseline = if observe_after
+            && !has_dom_watch_args
             && matches!(
                 tool,
                 "click"
@@ -832,27 +837,43 @@ impl ToolExecutor {
                 output = "Cleared all on-screen highlights and drawings.".into();
             }
 
-            "wait" => {
+            "wait" | "watch_dom" => {
+                dom_watch_spec = parse_dom_watch_spec(args, last_snap);
                 wait_until_change = args
                     .get("until_change")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                let default_ms = if wait_until_change { 15_000 } else { 500 };
-                let max_ms = if wait_until_change { 30_000 } else { 4_000 };
+                let has_watch = dom_watch_spec.is_some();
+                let default_ms = if has_watch {
+                    12_000
+                } else if wait_until_change {
+                    15_000
+                } else {
+                    500
+                };
+                let max_ms = if has_watch || wait_until_change {
+                    30_000
+                } else {
+                    4_000
+                };
                 let ms = args
                     .get("ms")
                     .and_then(|v| v.as_u64())
                     .or_else(|| args.get("seconds").and_then(|v| v.as_u64()).map(|s| s * 1000))
                     .unwrap_or(default_ms)
                     .clamp(16, max_ms);
-                summary = if wait_until_change {
+                summary = if let Some(ref spec) = dom_watch_spec {
+                    format!("Watching DOM: {}", short_label(&spec.describe(), 24))
+                } else if wait_until_change {
                     "Watching for next reply/update".into()
                 } else {
                     "Waiting for state settle".into()
                 };
                 need_dom_refresh = true;
                 settle_ms = ms.min(60);
-                output = if wait_until_change {
+                output = if let Some(ref spec) = dom_watch_spec {
+                    format!("Watching parsed DOM for {} (timeout {ms}ms)", spec.describe())
+                } else if wait_until_change {
                     format!("Monitored screen for new message/change (window {ms}ms)")
                 } else {
                     format!("Waited for visual settle (budget {ms}ms)")
@@ -992,7 +1013,57 @@ impl ToolExecutor {
             }
         }
 
-        let new_snapshot = if need_dom_refresh && observe_after {
+        let new_snapshot = if let Some(spec) = dom_watch_spec.filter(|_| observe_after) {
+            // Code-level parsed-DOM element-change trigger: polls UIA DOM in pure Rust with
+            // zero LLM turns and triggers the EXACT millisecond the target element appears,
+            // disappears, or changes from its baseline value (instantly cancellable via Stop!).
+            let deadline = Instant::now() + Duration::from_millis(refresh_budget.max(100));
+            let mut latest: Option<UiSnapshot> = None;
+            let mut triggered_msg: Option<String> = None;
+            loop {
+                if cancel_hub.as_ref().is_some_and(|h| h.is_cancelled()) {
+                    aborted_by_user = true;
+                    break;
+                }
+                if let Ok(snap) = self.uia.snapshot_foreground(90).await {
+                    if let Some(hit) = eval_dom_watch_predicate(&spec, &snap, last_snap) {
+                        triggered_msg = Some(hit);
+                        latest = Some(snap);
+                        break;
+                    }
+                    latest = Some(snap);
+                }
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                let sleep_dur = Duration::from_millis(110).min(deadline - now);
+                if let Some(ref hub) = cancel_hub {
+                    tokio::select! {
+                        biased;
+                        _ = hub.cancelled() => {
+                            aborted_by_user = true;
+                            break;
+                        }
+                        _ = tokio::time::sleep(sleep_dur) => {}
+                    }
+                } else {
+                    tokio::time::sleep(sleep_dur).await;
+                }
+            }
+            let elapsed_ms = started.elapsed().as_millis();
+            if aborted_by_user {
+                output = format!("DOM watch cancelled after {elapsed_ms}ms.");
+            } else if let Some(hit) = triggered_msg {
+                output = format!("[DOM TRIGGERED in {elapsed_ms}ms]: {hit}");
+            } else {
+                output = format!(
+                    "[DOM WATCH TIMEOUT after {elapsed_ms}ms]: Condition ({}) did not trigger yet.",
+                    spec.describe()
+                );
+            }
+            latest
+        } else if need_dom_refresh && observe_after {
             // Pure-Rust temporal CV transition watcher: exits the INSTANT the new screen state
             // paints and stabilizes instead of sleeping fixed multi-second delays!
             let cv_report = if let Some(base) = cv_baseline {
@@ -1550,6 +1621,200 @@ fn parse_annotation_args(args: &Value, last_snap: Option<&UiSnapshot>) -> Result
     Ok(out)
 }
 
+#[derive(Debug, Clone)]
+struct DomWatchSpec {
+    wait_for: Option<String>,
+    wait_gone: Option<String>,
+    watch_id: Option<String>,
+    watch_name: Option<String>,
+    watch_text: Option<String>,
+    current_value: Option<String>,
+}
+
+impl DomWatchSpec {
+    fn describe(&self) -> String {
+        if let Some(ref s) = self.wait_for {
+            return format!("appear '{s}'");
+        }
+        if let Some(ref s) = self.wait_gone {
+            return format!("disappear '{s}'");
+        }
+        if let Some(ref s) = self.watch_text {
+            return format!("change/new reply after '{s}'");
+        }
+        let target = self
+            .watch_name
+            .as_deref()
+            .or(self.watch_id.as_deref())
+            .unwrap_or("element");
+        if let Some(ref cur) = self.current_value {
+            format!("'{target}' change from '{cur}'")
+        } else {
+            format!("'{target}' change")
+        }
+    }
+}
+
+fn node_matches_substring(node: &UiNode, needle_low: &str) -> bool {
+    node.name.to_ascii_lowercase().contains(needle_low)
+        || node
+            .value
+            .as_deref()
+            .is_some_and(|v| v.to_ascii_lowercase().contains(needle_low))
+        || node.automation_id.to_ascii_lowercase().contains(needle_low)
+}
+
+fn node_state_signature(node: &UiNode) -> String {
+    format!(
+        "{}|{}|{}",
+        node.name.trim(),
+        node.value.as_deref().unwrap_or("").trim(),
+        node.state.as_deref().unwrap_or("").trim()
+    )
+}
+
+fn parse_dom_watch_spec(args: &Value, last_snap: Option<&UiSnapshot>) -> Option<DomWatchSpec> {
+    let get_str = |keys: &[&str]| -> Option<String> {
+        keys.iter().find_map(|k| {
+            args.get(*k)
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+        })
+    };
+    let wait_for = get_str(&["wait_for", "until_appears", "appear"]);
+    let wait_gone = get_str(&["wait_gone", "until_gone", "disappear"]);
+    let watch_id = get_str(&["watch_id", "id"]);
+    let watch_name = get_str(&["watch_name", "name"]);
+    let watch_text = get_str(&["watch_text", "last_message"]);
+    let mut current_value = get_str(&["current_value", "current", "from_value"]);
+
+    if wait_for.is_none()
+        && wait_gone.is_none()
+        && watch_id.is_none()
+        && watch_name.is_none()
+        && watch_text.is_none()
+    {
+        return None;
+    }
+
+    // If caller passed watch_id/watch_name without explicit current_value, snapshot its current
+    // text/value/state from `last_snap` automatically!
+    if current_value.is_none() && (watch_id.is_some() || watch_name.is_some()) {
+        if let Some(node) = last_snap.and_then(|s| s.find_node(watch_id.as_deref(), watch_name.as_deref())) {
+            current_value = Some(node_state_signature(node));
+        }
+    }
+
+    Some(DomWatchSpec {
+        wait_for,
+        wait_gone,
+        watch_id,
+        watch_name,
+        watch_text,
+        current_value,
+    })
+}
+
+/// Evaluates a semantic parsed-DOM watch condition against a live `UiSnapshot`.
+/// Returns `Some(reason)` the exact instant the condition triggers, or `None` to keep polling.
+fn eval_dom_watch_predicate(
+    spec: &DomWatchSpec,
+    snap: &UiSnapshot,
+    baseline: Option<&UiSnapshot>,
+) -> Option<String> {
+    if let Some(ref needle) = spec.wait_for {
+        let low = needle.to_ascii_lowercase();
+        if snap.window.title.to_ascii_lowercase().contains(&low) {
+            return Some(format!("Window title now matches '{needle}': \"{}\"", snap.window.title));
+        }
+        if let Some(node) = snap.nodes.iter().find(|n| node_matches_substring(n, &low)) {
+            return Some(format!(
+                "Element matching '{needle}' appeared: {} {} \"{}\"",
+                node.id, node.role, node.name
+            ));
+        }
+        return None;
+    }
+
+    if let Some(ref needle) = spec.wait_gone {
+        let low = needle.to_ascii_lowercase();
+        let still_present = snap.window.title.to_ascii_lowercase().contains(&low)
+            || snap.nodes.iter().any(|n| node_matches_substring(n, &low));
+        if !still_present {
+            return Some(format!("Element matching '{needle}' disappeared from DOM."));
+        }
+        return None;
+    }
+
+    if let Some(ref anchor) = spec.watch_text {
+        let low = anchor.to_ascii_lowercase();
+        let tail_after = |s: &UiSnapshot| -> Option<Vec<String>> {
+            let pos = s.nodes.iter().rposition(|n| node_matches_substring(n, &low))?;
+            Some(
+                s.nodes[(pos + 1)..]
+                    .iter()
+                    .filter(|n| !n.name.trim().is_empty())
+                    .map(|n| format!("{}:{}", n.role, n.name.trim()))
+                    .collect(),
+            )
+        };
+        let base_tail = baseline.and_then(tail_after);
+        let curr_tail = tail_after(snap);
+        match (base_tail, curr_tail) {
+            (Some(bt), Some(ct)) if ct != bt => {
+                let newest = ct.last().cloned().unwrap_or_default();
+                return Some(format!(
+                    "New content appeared after '{anchor}' (latest: {newest})."
+                ));
+            }
+            (Some(_), None) => {
+                return Some(format!("Watched text '{anchor}' scrolled/changed in DOM."));
+            }
+            (None, _) => {
+                if let Some(prev) = baseline {
+                    if let Some(diff) = snap.diff_from(prev) {
+                        return Some(format!("DOM changed while watching '{anchor}': {diff}"));
+                    }
+                }
+            }
+            _ => {}
+        }
+        return None;
+    }
+
+    // Element value/text/state change watch (`watch_id` / `watch_name` + `current_value`)
+    let target_node = snap.find_node(spec.watch_id.as_deref(), spec.watch_name.as_deref());
+    match (target_node, spec.current_value.as_deref()) {
+        (Some(node), Some(cur)) => {
+            let cur_low = cur.trim().to_ascii_lowercase();
+            let sig = node_state_signature(node);
+            let unchanged = sig.to_ascii_lowercase() == cur_low
+                || node.name.trim().eq_ignore_ascii_case(cur.trim())
+                || node
+                    .value
+                    .as_deref()
+                    .is_some_and(|v| v.trim().eq_ignore_ascii_case(cur.trim()))
+                || node
+                    .state
+                    .as_deref()
+                    .is_some_and(|s| s.trim().eq_ignore_ascii_case(cur.trim()));
+            if !unchanged {
+                return Some(format!(
+                    "Watched element {} ({}) changed from '{}' -> '{}'",
+                    node.id, node.role, cur, sig
+                ));
+            }
+            None
+        }
+        (None, Some(cur)) => Some(format!(
+            "Watched element (was '{cur}') is no longer present / replaced in DOM."
+        )),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1620,5 +1885,62 @@ mod tests {
 
         let reg = parse_region_scope(&serde_json::json!({"name": "setup.exe"}), Some(&snap)).unwrap();
         assert!(matches!(reg, ScreenshotScope::Region { left: 384, top: 304, .. }));
+    }
+
+    #[test]
+    fn evaluates_parsed_dom_watch_predicates_for_appear_gone_change_and_chat_reply() {
+        let mk_node = |id: &str, role: &str, name: &str, val: Option<&str>| UiNode {
+            id: id.into(),
+            role: role.into(),
+            name: name.into(),
+            automation_id: String::new(),
+            value: val.map(|s| s.into()),
+            state: None,
+            rect: Rect::default(),
+            actions: vec![],
+            has_focus: false,
+            is_enabled: true,
+            runtime_id: vec![],
+        };
+
+        // 1. wait_for: triggers exact moment "DESCEND" button appears
+        let mut s1 = UiSnapshot::default();
+        s1.nodes.push(mk_node("e1", "text", "RARE · 60", None));
+        let spec_appear = parse_dom_watch_spec(&serde_json::json!({"wait_for": "DESCEND"}), Some(&s1)).unwrap();
+        assert!(eval_dom_watch_predicate(&spec_appear, &s1, Some(&s1)).is_none());
+        let mut s2 = s1.clone();
+        s2.nodes.push(mk_node("e2", "btn", "DESCEND ▼", None));
+        assert!(eval_dom_watch_predicate(&spec_appear, &s2, Some(&s1)).is_some());
+
+        // 2. wait_gone: triggers exact moment countdown disappears
+        let mut c1 = UiSnapshot::default();
+        c1.nodes.push(mk_node("e1", "text", "descending · the clock starts in 2", None));
+        let spec_gone = parse_dom_watch_spec(&serde_json::json!({"wait_gone": "clock starts in"}), Some(&c1)).unwrap();
+        assert!(eval_dom_watch_predicate(&spec_gone, &c1, Some(&c1)).is_none());
+        let c2 = UiSnapshot::default();
+        assert!(eval_dom_watch_predicate(&spec_gone, &c2, Some(&c1)).is_some());
+
+        // 3. watch_id + current_value: triggers exact moment score changes from 205 -> 290
+        let mut g1 = UiSnapshot::default();
+        g1.nodes.push(mk_node("e28", "text", "205", None));
+        let spec_chg = parse_dom_watch_spec(
+            &serde_json::json!({"watch_id": "e28", "current_value": "205"}),
+            Some(&g1),
+        )
+        .unwrap();
+        assert!(eval_dom_watch_predicate(&spec_chg, &g1, Some(&g1)).is_none());
+        let mut g2 = UiSnapshot::default();
+        g2.nodes.push(mk_node("e28", "text", "290", None));
+        assert!(eval_dom_watch_predicate(&spec_chg, &g2, Some(&g1)).is_some());
+
+        // 4. watch_text: chat reply triggers exact moment new message arrives after our last text
+        let mut chat1 = UiSnapshot::default();
+        chat1.nodes.push(mk_node("e10", "text", "Hey what's up", None));
+        let spec_chat = parse_dom_watch_spec(&serde_json::json!({"watch_text": "Hey what's up"}), Some(&chat1)).unwrap();
+        assert!(eval_dom_watch_predicate(&spec_chat, &chat1, Some(&chat1)).is_none());
+        let mut chat2 = chat1.clone();
+        chat2.nodes.push(mk_node("e11", "text", "Yo not much, you?", None));
+        let hit = eval_dom_watch_predicate(&spec_chat, &chat2, Some(&chat1)).unwrap();
+        assert!(hit.contains("Yo not much, you?"));
     }
 }

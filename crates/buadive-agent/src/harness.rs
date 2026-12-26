@@ -944,10 +944,15 @@ impl AgentHarness {
                             }
                         }
 
-                        // Loop guard check (allow repeated passive `wait(until_change=true)` in continuous mode)
+                        // Loop guard check (allow repeated passive `wait`/`watch_dom` monitors in continuous mode)
                         let is_passive_watch = continuous_mode
-                            && planned.tool == "wait"
-                            && planned.args.get("until_change").and_then(|v| v.as_bool()).unwrap_or(false);
+                            && matches!(planned.tool.as_str(), "wait" | "watch_dom")
+                            && (planned.args.get("until_change").and_then(|v| v.as_bool()).unwrap_or(false)
+                                || planned.args.get("watch_text").is_some()
+                                || planned.args.get("wait_for").is_some()
+                                || planned.args.get("wait_gone").is_some()
+                                || planned.args.get("watch_id").is_some()
+                                || planned.args.get("watch_name").is_some());
                         let sig = format!("{}:{}", planned.tool, planned.args);
                         if sig == last_tool_sig && !is_passive_watch {
                             repeat_count += 1;
