@@ -247,6 +247,9 @@ impl AgentHarness {
         }
 
         let mut pending_images: Vec<ChatImage> = Vec::new();
+        let mut verification_frame = false;
+        let mut parse_failures = 0;
+        let mut provider_blocked = false;
         let mut last_action_report = String::new();
         let mut last_tool_sig = String::new();
         let mut repeat_count = 0usize;
@@ -399,6 +402,8 @@ impl AgentHarness {
                     }
                 }
                 pending_images.clear();
+                verification_frame = false;
+                parse_failures = 0;
                 last_tool_sig.clear();
                 repeat_count = 0;
                 handoff_packet = None;
@@ -621,6 +626,7 @@ impl AgentHarness {
                 if let Some((img, note, detail)) =
                     capture_visual_verify_frame(verify_passes, MAX_VISUAL_VERIFY_PASSES)
                 {
+                    verification_frame = true;
                     auto_shot_note = format!("{}\n", note);
                     pending_images.push(img);
                     self.set_status_text(format!(
@@ -749,7 +755,12 @@ impl AgentHarness {
 
             {
                 let mut st = self.live_status.write();
-                st.activity = if pending_images.is_empty() { Activity::Thinking } else { Activity::Verifying };
+                // A canvas preview gives the planner context. Only a post-action check is verification.
+                st.activity = if std::mem::take(&mut verification_frame) {
+                    Activity::Verifying
+                } else {
+                    Activity::Thinking
+                };
                 st.action_flash = None;
                 st.thinking_text.clear();
                 st.status_text = format!("Step {step} · {:?}", st.activity);
@@ -897,7 +908,10 @@ impl AgentHarness {
             let resp = match turn_res {
                 Some(Ok(r)) => r,
                 Some(Err(e)) => {
-                    let msg = format!("Model turn error: {e:#}");
+                    let error = format!("{e:#}");
+                    let limit = provider_limit(&error, cfg.provider.display_name());
+                    provider_blocked = limit.is_some();
+                    let msg = limit.unwrap_or_else(|| format!("Model turn error: {error}"));
                     self.traces.push_event(
                         &run_id,
                         TraceEvent::new(step, TraceEventKind::Error, "Provider Error", &msg),
@@ -923,8 +937,28 @@ impl AgentHarness {
             }
 
             let decision = match extract_decision(&resp.raw_text) {
-                Ok(d) => d,
+                Ok(d) => {
+                    parse_failures = 0;
+                    d
+                }
                 Err(e) => {
+                    // ACP can return a quota warning as a successful text completion.
+                    if let Some(msg) = provider_limit(&resp.raw_text, cfg.provider.display_name()) {
+                        provider_blocked = true;
+                        self.traces.push_event(&run_id, TraceEvent::new(
+                            step, TraceEventKind::Error, "Provider limit", &msg,
+                        ).with_duration(resp.elapsed_ms));
+                        final_summary = msg;
+                        break;
+                    }
+                    parse_failures += 1;
+                    if parse_failures >= 2 {
+                        final_summary = format!("{} returned two unreadable plans. Try again or switch models.", cfg.provider.display_name());
+                        self.traces.push_event(&run_id, TraceEvent::new(
+                            step, TraceEventKind::Error, "Invalid model response", &final_summary,
+                        ).with_duration(resp.elapsed_ms));
+                        break;
+                    }
                     self.traces.push_event(
                         &run_id,
                         TraceEvent::new(
@@ -1062,6 +1096,7 @@ impl AgentHarness {
                         {
                             pending_images.clear();
                             pending_images.push(img);
+                            verification_frame = true;
                             recovery_note = note;
                             self.set_status_text(format!(
                                 "Step {} · Visual verify ({}/{})",
@@ -1262,6 +1297,7 @@ impl AgentHarness {
                                 ) {
                                     pending_images.clear();
                                     pending_images.push(img);
+                                    verification_frame = true;
                                     recovery_note = note;
                                     self.set_status_text(format!(
                                         "Step {} · Visual verify ({}/{})",
@@ -1423,6 +1459,7 @@ impl AgentHarness {
                                         && matches!(planned.tool.as_str(), "screenshot" | "snippet")
                                     {
                                         needs_visual_verify = false;
+                                        verification_frame = true;
                                         self.live_status.write().activity = Activity::Verifying;
                                         verify_passes += 1;
                                         if recovery_note.is_empty() {
@@ -1534,6 +1571,9 @@ impl AgentHarness {
         self.traces.push_event(&run_id, TraceEvent::new(offset + steps_taken,
             TraceEventKind::StatusUpdate, "Ready", "").with_duration(total_ms));
 
+        if provider_blocked {
+            used_provider = false;
+        }
         if used_provider {
             // Pre-warm the NEXT standby ACP session in the background so the next command has 0ms setup!
             let bg_providers = self.providers.clone();
@@ -1872,6 +1912,29 @@ fn needs_canvas_vision(snap: &UiSnapshot, goal: &str, round: usize) -> bool {
     false
 }
 
+fn provider_limit(raw: &str, provider: &str) -> Option<String> {
+    let lower = raw.to_ascii_lowercase();
+    let label = if ["quota reached", "quota exceeded", "quota exhausted", "insufficient_quota",
+        "usage limit reached", "hit your usage limit", "exceeded your current quota"]
+        .iter().any(|p| lower.contains(p)) {
+        "quota reached"
+    } else if ["rate limit reached", "rate limit exceeded", "rate_limit_exceeded",
+        "too many requests", "http 429"].iter().any(|p| lower.contains(p)) {
+        "rate limited"
+    } else {
+        return None;
+    };
+    let reset = lower.split_once("resets in ").and_then(|(_, s)| s.split_whitespace().next())
+        .map(|s| s.trim_end_matches(['.', ',', '"']))
+        .filter(|s| s.len() <= 24 && s.starts_with(|c: char| c.is_ascii_digit())
+            && s.ends_with(['s', 'm', 'h', 'd'])
+            && s.chars().all(|c| c.is_ascii_digit() || "smhd".contains(c)));
+    Some(match reset {
+        Some(delay) => format!("{provider} {label}. Resets in {delay}. Switch providers or retry later."),
+        None => format!("{provider} {label}. Switch providers or retry later."),
+    })
+}
+
 fn is_placeholder_done(summary: &str) -> bool {
     let s = summary.trim();
     if s.is_empty() {
@@ -1899,6 +1962,15 @@ fn is_clarification_or_incomplete(summary: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn quota_notices_keep_the_reset_time_and_drop_the_upsell() {
+        let warning = "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h13m56s.";
+        assert_eq!(super::provider_limit(warning, "Antigravity").unwrap(),
+            "Antigravity quota reached. Resets in 1h13m56s. Switch providers or retry later.");
+        assert!(super::provider_limit("HTTP 429 Too Many Requests", "API").is_some());
+        assert!(super::provider_limit("invalid JSON", "API").is_none());
+    }
+
     #[test]
     fn activity_and_reply_clock_are_independent() {
         let mut live = super::LiveStatus::default();
