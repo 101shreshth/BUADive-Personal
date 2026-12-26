@@ -55,6 +55,10 @@ pub struct UiaActionResult {
 }
 
 enum UiaCommand {
+    ReadTextRows {
+        element_id: String,
+        reply: oneshot::Sender<Result<Vec<String>>>,
+    },
     SnapshotForeground {
         observe_only: bool,
         max_nodes: usize,
@@ -158,6 +162,28 @@ impl UiaEngine {
 
                 while let Ok(cmd) = rx.recv() {
                     match cmd {
+                        UiaCommand::ReadTextRows { element_id, reply } => {
+                            let result = (|| -> Result<Vec<String>> {
+                                let (root, _) = element_cache.get(&element_id)
+                                    .ok_or_else(|| anyhow!("Text container is no longer available"))?;
+                                unsafe {
+                                    let cond = automation.CreatePropertyCondition(
+                                        UIA_ControlTypePropertyId,
+                                        &windows::core::VARIANT::from(UIA_TextControlTypeId.0),
+                                    )?;
+                                    let rows = root.FindAllBuildCache(TreeScope_Descendants, &cond, &cache_req)?;
+                                    let mut names = Vec::new();
+                                    for i in 0..rows.Length()?.min(640) {
+                                        let name = rows.GetElement(i)?.CachedName()?.to_string();
+                                        if !name.is_empty() && name.len() <= 96 {
+                                            names.push(name);
+                                        }
+                                    }
+                                    Ok(names)
+                                }
+                            })();
+                            let _ = reply.send(result);
+                        }
                         UiaCommand::SnapshotForeground { observe_only, max_nodes, reply } => {
                             let hwnd = unsafe { GetForegroundWindow() };
                             let mut scratch = HashMap::new();
@@ -284,6 +310,14 @@ impl UiaEngine {
             Ok(Err(_)) => Err(anyhow!("UIA {op} cancelled")),
             Err(_) => Err(anyhow!("UIA {op} timed out after {}ms", limit.as_millis())),
         }
+    }
+
+    /// Read short text rows including scrolled history without exposing offscreen click targets.
+    pub async fn read_text_rows(&self, element_id: String) -> Result<Vec<String>> {
+        let (reply, rx) = oneshot::channel();
+        self.tx.send(UiaCommand::ReadTextRows { element_id, reply })
+            .map_err(|_| anyhow!("UIA worker disconnected"))?;
+        Self::await_reply(rx, "read_text_rows", Duration::from_millis(2500)).await
     }
 
     pub async fn snapshot_foreground(&self, max_nodes: usize) -> Result<UiSnapshot> {
