@@ -292,13 +292,27 @@ pub fn capture_snippet(
     copy_to_clipboard: bool,
     save_path: Option<&str>,
 ) -> Result<SnippetResult> {
+    capture_snippet_sized(resolution, scope, copy_to_clipboard, save_path, 1920)
+}
+
+/// Captures a cropped region / window / screen snippet with a configurable clipboard/PNG max
+/// dimension (`max_dim`, e.g. 720–900 for clean side-by-side whiteboard pasting or 1920 for HD).
+pub fn capture_snippet_sized(
+    resolution: ScreenResolution,
+    scope: ScreenshotScope,
+    copy_to_clipboard: bool,
+    save_path: Option<&str>,
+    max_dim: u32,
+) -> Result<SnippetResult> {
     let screenshot = capture_screenshot(resolution, scope, &[])?;
     let mut copied_to_clipboard = false;
     let mut saved_path: Option<String> = None;
 
     if copy_to_clipboard || save_path.is_some() {
         let (target_hwnd, left, top, width, height) = resolve_scope_bounds(scope);
-        let (hi_w, hi_h) = fit_dimensions(width as u32, height as u32, 1920, 1080);
+        let cap_w = max_dim.clamp(200, 1920);
+        let cap_h = ((cap_w as u64 * 9) / 16).max(cap_w as u64 * 3 / 4).min(1080) as u32;
+        let (hi_w, hi_h) = fit_dimensions(width as u32, height as u32, cap_w, cap_h.max(cap_w));
         let bgra = capture_scaled_bgra(
             target_hwnd,
             left,

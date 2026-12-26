@@ -27,6 +27,6 @@ pub use input::{
 };
 pub use overlay::{CursorAnimator, CursorState};
 pub use screenshot::{
-    capture_screenshot, capture_snippet, ScreenResolution, ScreenshotResult, ScreenshotScope,
-    SnippetResult,
+    capture_screenshot, capture_snippet, capture_snippet_sized, ScreenResolution, ScreenshotResult,
+    ScreenshotScope, SnippetResult,
 };

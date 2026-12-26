@@ -22,6 +22,8 @@ pub struct FileEntry {
     pub path: String,
     pub is_dir: bool,
     pub size_bytes: u64,
+    #[serde(default)]
+    pub modified_secs: u64,
 }
 
 /// Fast in-memory catalog of installed Windows Win32, Start Menu `.lnk`, App Paths, and UWP Store apps.
@@ -228,6 +230,64 @@ impl AppCatalog {
         Ok(format!("Opened URL {}", normalized))
     }
 
+    /// Launches a fresh incognito / private browser window directly to `url` (Chrome `--incognito`,
+    /// Edge `--inprivate`, or Firefox `-private-window`) — ideal for clean sessions or daily web
+    /// games already completed in the user's primary browser.
+    pub fn open_url_incognito(url: &str) -> Result<String> {
+        let trimmed = url.trim();
+        let normalized = if trimmed.contains("://") {
+            trimmed.to_string()
+        } else {
+            format!("https://{}", trimmed)
+        };
+        let candidates: &[(&str, &[&str], &str)] = &[
+            (
+                r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+                &["--incognito", "--new-window"],
+                "Chrome Incognito",
+            ),
+            (
+                r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+                &["--incognito", "--new-window"],
+                "Chrome Incognito",
+            ),
+            (
+                r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+                &["--inprivate", "--new-window"],
+                "Edge InPrivate",
+            ),
+            (
+                r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+                &["--inprivate", "--new-window"],
+                "Edge InPrivate",
+            ),
+            (
+                r"C:\Program Files\Mozilla Firefox\firefox.exe",
+                &["-private-window"],
+                "Firefox Private",
+            ),
+        ];
+        for (exe, flags, label) in candidates {
+            if Path::new(exe).exists() {
+                let mut cmd = Command::new(exe);
+                cmd.args(*flags).arg(&normalized);
+                cmd.spawn()
+                    .with_context(|| format!("failed to launch {} for {}", label, normalized))?;
+                return Ok(format!("Opened {} in {}", normalized, label));
+            }
+        }
+        // Fallback: try `chrome.exe` or `msedge.exe` on PATH
+        for (exe, flag, label) in [
+            ("chrome.exe", "--incognito", "Chrome Incognito"),
+            ("msedge.exe", "--inprivate", "Edge InPrivate"),
+        ] {
+            if Command::new(exe).args([flag, &normalized]).spawn().is_ok() {
+                return Ok(format!("Opened {} in {}", normalized, label));
+            }
+        }
+        Self::open_url(&normalized)
+    }
+
     pub fn resolve_known_path(raw: &str) -> PathBuf {
         let trimmed = raw.trim().trim_matches('"');
         let userprofile = std::env::var("USERPROFILE").unwrap_or_else(|_| r"C:\Users\Public".into());
@@ -274,6 +334,17 @@ impl AppCatalog {
         query: Option<&str>,
         max_results: usize,
     ) -> Result<(PathBuf, Vec<FileEntry>)> {
+        let default_newest = raw_path
+            .is_some_and(|p| p.trim().eq_ignore_ascii_case("downloads"));
+        Self::list_files_sorted(raw_path, query, max_results, default_newest)
+    }
+
+    pub fn list_files_sorted(
+        raw_path: Option<&str>,
+        query: Option<&str>,
+        max_results: usize,
+        sort_newest: bool,
+    ) -> Result<(PathBuf, Vec<FileEntry>)> {
         let root = Self::resolve_known_path(raw_path.unwrap_or("Desktop"));
         if !root.exists() {
             return Err(anyhow!("directory not found: {}", root.display()));
@@ -281,8 +352,27 @@ impl AppCatalog {
         let q = query.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
         let mut entries = Vec::new();
         let max_depth = if q.is_some() { 3 } else { 1 };
-        collect_files(&root, 0, max_depth, q.as_deref(), max_results.clamp(1, 80), &mut entries);
-        entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase())));
+        // Scan up to 240 candidates before sorting by modified_secs so the newest file is NEVER missed!
+        let scan_cap = if sort_newest {
+            max_results.clamp(1, 80).max(240)
+        } else {
+            max_results.clamp(1, 80)
+        };
+        collect_files(&root, 0, max_depth, q.as_deref(), scan_cap, &mut entries);
+        if sort_newest {
+            entries.sort_by(|a, b| {
+                b.modified_secs
+                    .cmp(&a.modified_secs)
+                    .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+            });
+        } else {
+            entries.sort_by(|a, b| {
+                b.is_dir
+                    .cmp(&a.is_dir)
+                    .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+            });
+        }
+        entries.truncate(max_results.clamp(1, 80));
         Ok((root, entries))
     }
 
@@ -368,6 +458,12 @@ fn collect_files(
         let meta = entry.metadata().ok();
         let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
         let size_bytes = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+        let modified_secs = meta
+            .as_ref()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
 
         let matches = match query {
             Some(q) => name.to_ascii_lowercase().contains(q),
@@ -379,6 +475,7 @@ fn collect_files(
                 path: path.to_string_lossy().to_string(),
                 is_dir,
                 size_bytes,
+                modified_secs,
             });
         }
         if is_dir && depth + 1 < max_depth {
