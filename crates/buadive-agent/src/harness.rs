@@ -683,8 +683,8 @@ impl AgentHarness {
                     self.live_status.write().thinking_text = format!("Checking {model_label}…");
                     let probe = TurnRequest {
                         model: cfg.model.clone(), effort: cfg.reasoning_effort, new_session: true,
-                        system_prompt: "Connection check only. Do not use tools. Reply READY.".into(),
-                        prompt: "Reply with exactly READY".into(), images: vec![],
+                        system_prompt: SYSTEM_PROMPT.into(),
+                        prompt: r#"Connection check only. No actions. Return exactly {"done":"READY"}."#.into(), images: vec![],
                     };
                     let result = tokio::select! {
                         biased;
@@ -697,7 +697,7 @@ impl AgentHarness {
                             providers.send_turn(&cfg.provider, cfg.api(), &probe, None)) => result,
                     };
                     let error = match result {
-                        Ok(Ok(r)) if r.raw_text.trim().trim_matches(['.', '"','\x60']).eq_ignore_ascii_case("ready") => None,
+                        Ok(Ok(r)) if ready_reply(&r.raw_text) => None,
                         Ok(Ok(r)) => Some(model_error(&r.raw_text, &model_label)),
                         Ok(Err(e)) => Some(model_error(&format!("{e:#}"), &model_label)),
                         Err(_) => {
@@ -717,7 +717,11 @@ impl AgentHarness {
                     model_ready = true;
                     self.live_status.write().thinking_text.clear();
                     // Re-read user steers that arrived during the check before dispatching.
-                    if !steer_rx.is_empty() { round = round.saturating_sub(1); continue; }
+                    if last_snap.is_some() || !steer_rx.is_empty() {
+                        if last_snap.is_some() { last_snap = self.executor.uia.snapshot_foreground(90).await.ok(); }
+                        round = round.saturating_sub(1);
+                        continue;
+                    }
                 }
                 if let Some(launch) = direct {
                     let tool = launch.tool;
@@ -2920,6 +2924,11 @@ fn public_plan(raw: &str) -> Option<String> {
     (!plan.trim().is_empty()).then(|| plan.trim().chars().take(240).collect())
 }
 
+fn ready_reply(raw: &str) -> bool {
+    raw.trim().eq_ignore_ascii_case("READY") ||
+        matches!(extract_decision(raw), Ok(AgentDecision::Done { summary, .. }) if summary.trim().eq_ignore_ascii_case("READY"))
+}
+
 fn model_error(raw: &str, model: &str) -> String {
     if let Some(quota) = provider_limit(raw, model) { return quota; }
     let low = raw.to_ascii_lowercase();
@@ -3000,6 +3009,18 @@ fn is_clarification_or_incomplete(summary: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn readiness_and_status_are_distinct() {
+        assert!(super::ready_reply(r#"{"done":"READY"}"#));
+        assert!(!super::ready_reply(r#"{"tool":"click","args":{}}"#));
+        assert!(!super::ready_reply("not ready"));
+        assert!(super::model_error("dns error", "Test").contains("Network"));
+        assert!(!super::model_error("quota exceeded", "Test").contains("Network"));
+        assert!(super::model_error("invalid model", "Test").contains("Settings"));
+        assert_eq!(super::public_plan(r#"{"thought":"Choose shapes","steps":["#).as_deref(),Some("Choose shapes"));
+        assert!(super::public_plan(r#"{"thought":"Choos"#).is_none());
+    }
+
     #[test]
     fn a_missing_canvas_report_is_not_success() {
         assert!(super::drawing_request("Open paint? And draw a Lamborghini"));
