@@ -3,7 +3,7 @@ use crate::types::{Rect, UiAction, UiNode, UiSnapshot, WindowInfo};
 use anyhow::{anyhow, Context, Result};
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 use windows::core::{BSTR, Interface, PWSTR};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT, WPARAM};
@@ -235,6 +235,18 @@ impl UiaEngine {
         Ok(Self { tx })
     }
 
+    async fn await_reply<T>(
+        rx: oneshot::Receiver<Result<T>>,
+        op: &str,
+        limit: Duration,
+    ) -> Result<T> {
+        match tokio::time::timeout(limit, rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => Err(anyhow!("UIA {op} cancelled")),
+            Err(_) => Err(anyhow!("UIA {op} timed out after {}ms", limit.as_millis())),
+        }
+    }
+
     pub async fn snapshot_foreground(&self, max_nodes: usize) -> Result<UiSnapshot> {
         self.capture_foreground(max_nodes, false).await
     }
@@ -249,7 +261,7 @@ impl UiaEngine {
                 reply: tx,
             })
             .map_err(|_| anyhow!("UIA worker disconnected"))?;
-        rx.await.map_err(|_| anyhow!("UIA snapshot cancelled"))?
+        Self::await_reply(rx, "snapshot_foreground", Duration::from_millis(4500)).await
     }
 
     pub async fn snapshot_window(&self, hwnd: isize, max_nodes: usize) -> Result<UiSnapshot> {
@@ -261,7 +273,7 @@ impl UiaEngine {
                 reply: tx,
             })
             .map_err(|_| anyhow!("UIA worker disconnected"))?;
-        rx.await.map_err(|_| anyhow!("UIA snapshot cancelled"))?
+        Self::await_reply(rx, "snapshot_window", Duration::from_millis(4500)).await
     }
 
     pub async fn list_windows(&self) -> Result<Vec<WindowInfo>> {
@@ -269,7 +281,7 @@ impl UiaEngine {
         self.tx
             .send(UiaCommand::ListWindows { reply: tx })
             .map_err(|_| anyhow!("UIA worker disconnected"))?;
-        rx.await.map_err(|_| anyhow!("UIA list_windows cancelled"))?
+        Self::await_reply(rx, "list_windows", Duration::from_millis(3000)).await
     }
 
     pub async fn invoke(&self, element_id: &str) -> Result<UiaActionResult> {
@@ -280,7 +292,7 @@ impl UiaEngine {
                 reply: tx,
             })
             .map_err(|_| anyhow!("UIA worker disconnected"))?;
-        rx.await.map_err(|_| anyhow!("UIA invoke cancelled"))?
+        Self::await_reply(rx, "invoke", Duration::from_millis(2500)).await
     }
 
     pub async fn set_value(&self, element_id: &str, value: &str) -> Result<UiaActionResult> {
@@ -292,7 +304,7 @@ impl UiaEngine {
                 reply: tx,
             })
             .map_err(|_| anyhow!("UIA worker disconnected"))?;
-        rx.await.map_err(|_| anyhow!("UIA set_value cancelled"))?
+        Self::await_reply(rx, "set_value", Duration::from_millis(2500)).await
     }
 
     pub async fn toggle(&self, element_id: &str) -> Result<UiaActionResult> {
@@ -303,7 +315,7 @@ impl UiaEngine {
                 reply: tx,
             })
             .map_err(|_| anyhow!("UIA worker disconnected"))?;
-        rx.await.map_err(|_| anyhow!("UIA toggle cancelled"))?
+        Self::await_reply(rx, "toggle", Duration::from_millis(2500)).await
     }
 
     pub async fn select(&self, element_id: &str) -> Result<UiaActionResult> {
@@ -314,7 +326,7 @@ impl UiaEngine {
                 reply: tx,
             })
             .map_err(|_| anyhow!("UIA worker disconnected"))?;
-        rx.await.map_err(|_| anyhow!("UIA select cancelled"))?
+        Self::await_reply(rx, "select", Duration::from_millis(2500)).await
     }
 
     pub async fn expand(&self, element_id: &str, expand: bool) -> Result<UiaActionResult> {
@@ -326,7 +338,7 @@ impl UiaEngine {
                 reply: tx,
             })
             .map_err(|_| anyhow!("UIA worker disconnected"))?;
-        rx.await.map_err(|_| anyhow!("UIA expand cancelled"))?
+        Self::await_reply(rx, "expand", Duration::from_millis(2500)).await
     }
 
     pub async fn focus(&self, element_id: &str) -> Result<UiaActionResult> {
@@ -337,7 +349,7 @@ impl UiaEngine {
                 reply: tx,
             })
             .map_err(|_| anyhow!("UIA worker disconnected"))?;
-        rx.await.map_err(|_| anyhow!("UIA focus cancelled"))?
+        Self::await_reply(rx, "focus", Duration::from_millis(2500)).await
     }
 
     pub async fn scroll(&self, element_id: &str, direction: &str) -> Result<UiaActionResult> {
@@ -349,7 +361,7 @@ impl UiaEngine {
                 reply: tx,
             })
             .map_err(|_| anyhow!("UIA worker disconnected"))?;
-        rx.await.map_err(|_| anyhow!("UIA scroll cancelled"))?
+        Self::await_reply(rx, "scroll", Duration::from_millis(2500)).await
     }
 }
 
