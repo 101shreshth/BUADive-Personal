@@ -566,14 +566,32 @@ impl ToolExecutor {
 
                 let (dst_hwnd, default_dst_xy) = if let Some(ref q) = to_window_q {
                     let wins = self.uia.list_windows().await?;
+                    let is_generic_browser = matches!(q.as_str(), "browser" | "my browser" | "web browser");
                     let target_win = wins
-                        .into_iter()
+                        .iter()
                         .find(|w| {
                             w.hwnd != window
-                                && (w.title.to_ascii_lowercase().contains(q)
-                                    || w.process_name.to_ascii_lowercase().contains(q))
+                                && (if is_generic_browser {
+                                    is_chromium_or_browser(&w.process_name)
+                                } else {
+                                    w.title.to_ascii_lowercase().contains(q)
+                                        || w.process_name.to_ascii_lowercase().contains(q)
+                                })
                         })
-                        .ok_or_else(|| anyhow!("no destination window matching '{}'", q))?;
+                        .cloned()
+                        .ok_or_else(|| {
+                            let open_list: Vec<String> = wins
+                                .iter()
+                                .filter(|w| w.hwnd != window && !w.title.is_empty())
+                                .take(6)
+                                .map(|w| format!("\"{}\"", short_label(&w.title, 28)))
+                                .collect();
+                            anyhow!(
+                                "no destination window matching '{}' (open windows: {})",
+                                q,
+                                open_list.join(", ")
+                            )
+                        })?;
                     (Some(target_win.hwnd), Some(target_win.rect.center()))
                 } else {
                     (None, None)

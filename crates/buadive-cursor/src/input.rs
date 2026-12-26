@@ -472,9 +472,9 @@ pub fn mouse_draw_strokes(
             continue;
         }
         let dense = if smooth && raw.len() >= 3 {
-            catmull_rom_resample(raw, 10.0)
+            catmull_rom_resample(raw, 14.0)
         } else {
-            subdivide_polyline(raw, 12.0)
+            subdivide_polyline(raw, 16.0)
         };
         if dense.len() < 2 {
             continue;
@@ -488,9 +488,11 @@ pub fn mouse_draw_strokes(
         send_inputs(&[mouse_abs_input(first.0, first.1, MOUSEEVENTF_LEFTDOWN)])?;
         std::thread::sleep(Duration::from_millis(6));
 
-        for &(px, py) in &dense[1..] {
+        for (idx, &(px, py)) in dense[1..].iter().enumerate() {
             send_inputs(&[mouse_abs_input(px, py, Default::default())])?;
-            std::thread::sleep(Duration::from_millis(2));
+            if idx % 3 == 0 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
         }
 
         send_inputs(&[mouse_abs_input(last.0, last.1, MOUSEEVENTF_LEFTUP)])?;

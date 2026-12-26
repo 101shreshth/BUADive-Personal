@@ -132,6 +132,9 @@ pub fn launch_with_catalog(goal: &str, apps: Option<&AppCatalog>) -> Option<(&'s
         "google calendar" | "calendar" => Some(("open_url", json!({"url":"https://calendar.google.com/"}))),
         "google maps" | "maps" => Some(("open_url", json!({"url":"https://maps.google.com/"}))),
         "chess" | "chess.com" | "chess dot com" => Some(("open_url", json!({"url":"https://www.chess.com/"}))),
+        "krillion" | "krillian" | "krilion" | "krillion game" => {
+            Some(("open_url", json!({"url":"https://krillion.io/"})))
+        }
         "downloads" | "my downloads" | "downloads folder" | "file explorer downloads" => {
             Some(("open_path", json!({"path":"Downloads"})))
         }
@@ -535,8 +538,12 @@ mod tests {
 
         let browser_q = early_launch(&final_ev("Can you open Krillian on my browser?"), None).unwrap();
         assert_eq!(browser_q.tool, "open_url");
-        assert_eq!(browser_q.args["url"], "https://www.google.com/search?q=krillian");
+        assert_eq!(browser_q.args["url"], "https://krillion.io/");
         assert!(!browser_q.has_trailing_clause);
+
+        let browser_other = early_launch(&final_ev("Can you open zombocom on my browser?"), None).unwrap();
+        assert_eq!(browser_other.tool, "open_url");
+        assert_eq!(browser_other.args["url"], "https://www.google.com/search?q=zombocom");
 
         let excal = early_launch(&final_ev("Open excalidraw"), None).unwrap();
         assert_eq!(excal.args["url"], "https://excalidraw.com/");
