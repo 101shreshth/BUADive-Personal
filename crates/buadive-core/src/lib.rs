@@ -10,3 +10,5 @@ pub use config::{
 pub use memory::{MemoryHit, MemoryStore};
 pub use steer::{SteerEvent, SteerSource, SteeringHub};
 pub use trace::{RunTrace, TraceEvent, TraceEventKind, TraceStore};
+
+pub use uuid::Uuid;

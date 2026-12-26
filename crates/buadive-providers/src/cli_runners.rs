@@ -1,4 +1,4 @@
-use crate::discovery::{clean_provider_env, command_for_provider, resolve_executable, spawn_cli_command};
+use crate::discovery::{account_env, command_for_provider, resolve_executable, spawn_cli_command};
 use crate::types::{TurnDelta, TurnRequest, TurnResponse};
 use anyhow::{anyhow, Context, Result};
 use buadive_core::{ByokConfig, ProviderKind, ReasoningEffort};
@@ -13,6 +13,7 @@ use tokio::sync::mpsc;
 /// `opencode run`, `cursor-agent -p`, `grok`, `pi`).
 pub async fn run_cli_turn(
     kind: &ProviderKind,
+    account: Option<uuid::Uuid>,
     req: &TurnRequest,
     delta_tx: Option<mpsc::UnboundedSender<TurnDelta>>,
 ) -> Result<TurnResponse> {
@@ -139,7 +140,8 @@ pub async fn run_cli_turn(
     let mut cmd = spawn_cli_command(&exe, &arg_refs);
     cmd.current_dir(&workdir)
         .env_clear()
-        .envs(clean_provider_env())
+        .envs(account_env(kind, account)?)
+        .kill_on_drop(true)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());

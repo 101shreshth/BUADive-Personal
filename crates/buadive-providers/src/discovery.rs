@@ -32,6 +32,31 @@ pub fn clean_provider_env() -> HashMap<String, String> {
     env
 }
 
+/// Profile names are display-only. A generated UUID selects the same private
+/// CLI directory for sign-in, model discovery, account status, and inference.
+pub fn account_env(kind: &ProviderKind, id: Option<uuid::Uuid>) -> anyhow::Result<HashMap<String, String>> {
+    let mut env = clean_provider_env();
+    let Some(id) = id else { return Ok(env) };
+    let var = match kind {
+        ProviderKind::Codex => "CODEX_HOME",
+        ProviderKind::Claude => "CLAUDE_CONFIG_DIR",
+        ProviderKind::Antigravity => "GEMINI_HOME",
+        _ => anyhow::bail!("This CLI does not support separate account directories"),
+    };
+    let dir = buadive_core::AppConfig::config_path().with_file_name("accounts")
+        .join(kind.id()).join(id.to_string());
+    std::fs::create_dir_all(&dir)?;
+    env.retain(|name, _| ![var, "OPENAI_API_KEY", "CODEX_API_KEY", "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "GOOGLE_API_KEY", "GEMINI_API_KEY"]
+        .iter().any(|key| name.eq_ignore_ascii_case(key)));
+    env.insert(var.into(), dir.to_string_lossy().into_owned());
+    if matches!(kind, ProviderKind::Antigravity) {
+        env.insert("AGY_ACP_FORCE_FILE_STORAGE".into(), "1".into());
+        env.insert("AGY_CLI_FORCE_FILE_TOKEN_STORAGE".into(), "1".into());
+    }
+    Ok(env)
+}
+
 pub fn command_for_provider(kind: &ProviderKind) -> &'static str {
     match kind {
         ProviderKind::Antigravity => "agy",
@@ -55,7 +80,7 @@ pub fn login_command_for_provider(kind: &ProviderKind) -> &'static str {
         ProviderKind::Claude => "claude auth login",
         ProviderKind::Cursor => "cursor-agent login",
         ProviderKind::OpenCode => "opencode auth login",
-        ProviderKind::Grok => "grok auth login",
+        ProviderKind::Grok => "grok login",
         ProviderKind::Kiro => "kiro-cli login",
         ProviderKind::Pi => "pi login",
         ProviderKind::OpenAiByok => "Set OpenAI API key in Settings",
@@ -66,8 +91,9 @@ pub fn login_command_for_provider(kind: &ProviderKind) -> &'static str {
 
 pub fn protocol_for_provider(kind: &ProviderKind) -> &'static str {
     match kind {
-        ProviderKind::Antigravity | ProviderKind::Cursor | ProviderKind::OpenCode | ProviderKind::Kiro => "acp",
-        ProviderKind::Codex => "codex-app-server",
+        ProviderKind::Antigravity | ProviderKind::Cursor | ProviderKind::Kiro => "acp",
+        ProviderKind::OpenCode => "opencode run",
+        ProviderKind::Codex => "codex exec",
         ProviderKind::Claude => "claude-stream-json",
         ProviderKind::Grok => "grok-cli",
         ProviderKind::Pi => "pi-cli",
@@ -223,7 +249,7 @@ pub fn resolve_executable(command: &str) -> Option<PathBuf> {
     None
 }
 
-pub async fn signed_in(kind: &ProviderKind, path: &Path) -> Option<bool> {
+pub async fn signed_in(kind: &ProviderKind, path: &Path, id: Option<uuid::Uuid>) -> Option<bool> {
     let args: &[&str] = match kind {
         ProviderKind::Antigravity => &["login", "--status"],
         ProviderKind::Codex => &["login", "status"],
@@ -231,7 +257,7 @@ pub async fn signed_in(kind: &ProviderKind, path: &Path) -> Option<bool> {
         _ => return None,
     };
     let mut cmd = spawn_cli_command(path, args);
-    cmd.current_dir(std::env::temp_dir()).env_clear().envs(clean_provider_env())
+    cmd.current_dir(std::env::temp_dir()).env_clear().envs(account_env(kind, id).ok()?)
         .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true);
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000);
@@ -244,11 +270,16 @@ pub async fn signed_in(kind: &ProviderKind, path: &Path) -> Option<bool> {
 }
 
 pub async fn discover_provider(kind: ProviderKind, live_discover: bool) -> ProviderStatus {
+    let id = buadive_core::AppConfig::load().account_id(&kind);
+    discover_account(kind, live_discover, id).await
+}
+
+async fn discover_account(kind: ProviderKind, live_discover: bool, id: Option<uuid::Uuid>) -> ProviderStatus {
     let command = command_for_provider(&kind);
     let exe = resolve_executable(command);
     let installed = kind.is_byok() || exe.is_some();
     let signed_in = match &exe {
-        Some(path) => signed_in(&kind, path).await,
+        Some(path) => signed_in(&kind, path, id).await,
         None => None,
     };
 
@@ -264,9 +295,9 @@ pub async fn discover_provider(kind: ProviderKind, live_discover: bool) -> Provi
     let mut models = fallback_models(&kind);
     let mut source = "presets".to_string();
 
-    if live_discover && !kind.is_byok() {
+    if live_discover && !kind.is_byok() && signed_in != Some(false) {
         if let Some(ref exe_path) = exe {
-            if let Ok(Some(live)) = probe_live_models(&kind, exe_path).await {
+            if let Ok(Some(live)) = probe_live_models(&kind, exe_path, id).await {
                 if !live.is_empty() {
                     models = live;
                     source = "CLI".to_string();
@@ -295,10 +326,12 @@ pub async fn discover_provider(kind: ProviderKind, live_discover: bool) -> Provi
 }
 
 pub async fn probe_all_providers(live_discover: bool) -> Vec<ProviderStatus> {
+    let cfg = buadive_core::AppConfig::load();
     let mut handles = Vec::new();
     for kind in ProviderKind::all().iter().cloned() {
+        let id = cfg.account_id(&kind);
         handles.push(tokio::spawn(async move {
-            discover_provider(kind, live_discover).await
+            discover_account(kind, live_discover, id).await
         }));
     }
     let mut out = Vec::new();
@@ -310,22 +343,22 @@ pub async fn probe_all_providers(live_discover: bool) -> Vec<ProviderStatus> {
     out
 }
 
-async fn probe_live_models(kind: &ProviderKind, exe: &Path) -> Result<Option<Vec<ModelInfo>>, anyhow::Error> {
+async fn probe_live_models(kind: &ProviderKind, exe: &Path, id: Option<uuid::Uuid>) -> Result<Option<Vec<ModelInfo>>, anyhow::Error> {
     match kind {
         ProviderKind::Antigravity | ProviderKind::OpenCode | ProviderKind::Cursor | ProviderKind::Kiro => {
-            probe_acp_models(kind, exe).await
+            probe_acp_models(kind, exe, id).await
         }
-        ProviderKind::Codex => probe_codex_models(exe).await,
+        ProviderKind::Codex => probe_codex_models(exe, id).await,
         _ => Ok(None),
     }
 }
 
-async fn probe_acp_models(kind: &ProviderKind, exe: &Path) -> Result<Option<Vec<ModelInfo>>, anyhow::Error> {
+async fn probe_acp_models(kind: &ProviderKind, exe: &Path, id: Option<uuid::Uuid>) -> Result<Option<Vec<ModelInfo>>, anyhow::Error> {
     let cwd = std::env::temp_dir();
     let mut cmd = spawn_cli_command(exe, &["acp"]);
     cmd.current_dir(&cwd)
         .env_clear()
-        .envs(clean_provider_env())
+        .envs(account_env(kind, id)?)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -463,12 +496,12 @@ fn strip_effort_paren(name: &str) -> &str {
     name
 }
 
-async fn probe_codex_models(exe: &Path) -> Result<Option<Vec<ModelInfo>>, anyhow::Error> {
+async fn probe_codex_models(exe: &Path, id: Option<uuid::Uuid>) -> Result<Option<Vec<ModelInfo>>, anyhow::Error> {
     let cwd = std::env::temp_dir();
     let mut cmd = spawn_cli_command(exe, &["app-server", "--listen", "stdio://"]);
     cmd.current_dir(&cwd)
         .env_clear()
-        .envs(clean_provider_env())
+        .envs(account_env(&ProviderKind::Codex, id)?)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());

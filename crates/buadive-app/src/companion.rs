@@ -1,3 +1,4 @@
+mod accounts;
 use buadive_agent::{
     run_sandbox_deterministic_tests, run_test_case, AgentHarness, LiveStatus, TestCaseResult,
     TestMode,
@@ -141,6 +142,12 @@ pub struct CompanionState {
     update_status: String,
     checking: bool,
     connecting: Option<ProviderKind>,
+    signout_confirm: Option<ProviderKind>,
+    logging_out: bool,
+    account_name: TextEdit,
+    adding_account: Option<ProviderKind>,
+    remove_confirm: bool,
+    discovery_version: u64,
     connection_note: Option<String>,
     installing: Option<u8>,
     setup_error: Option<String>,
@@ -170,12 +177,12 @@ impl CompanionState {
             custom_test_edit: TextEdit::new("Open Calculator and compute 57 * 8"),
             model_edit: TextEdit::new(&cfg.model),
             hotkey_edit: TextEdit::new(&cfg.hotkeys.toggle_notch),
-            openai_key_edit: TextEdit::new(&cfg.byok.openai_api_key),
-            openai_url_edit: TextEdit::new(&cfg.byok.openai_base_url),
-            anthropic_key_edit: TextEdit::new(&cfg.byok.anthropic_api_key),
-            anthropic_url_edit: TextEdit::new(&cfg.byok.anthropic_base_url),
-            gemini_key_edit: TextEdit::new(&cfg.byok.gemini_api_key),
-            gemini_url_edit: TextEdit::new(&cfg.byok.gemini_base_url),
+            openai_key_edit: TextEdit::new(&cfg.api().openai_api_key),
+            openai_url_edit: TextEdit::new(&cfg.api().openai_base_url),
+            anthropic_key_edit: TextEdit::new(&cfg.api().anthropic_api_key),
+            anthropic_url_edit: TextEdit::new(&cfg.api().anthropic_base_url),
+            gemini_key_edit: TextEdit::new(&cfg.api().gemini_api_key),
+            gemini_url_edit: TextEdit::new(&cfg.api().gemini_base_url),
             recording_hotkey: false,
             hotkey_error: None,
             byok_testing: false,
@@ -189,6 +196,12 @@ impl CompanionState {
             update_status: "Automatic updates enabled".into(),
             checking: false,
             connecting: None,
+            signout_confirm: None,
+            logging_out: false,
+            account_name: TextEdit::new(""),
+            adding_account: None,
+            remove_confirm: false,
+            discovery_version: 0,
             connection_note: None,
             installing: None,
             setup_error: None,
@@ -308,6 +321,12 @@ impl CompanionState {
             update_status: "Automatic updates enabled".into(),
             checking: false,
             connecting: None,
+            signout_confirm: None,
+            logging_out: false,
+            account_name: TextEdit::new(""),
+            adding_account: None,
+            remove_confirm: false,
+            discovery_version: 0,
             connection_note: None,
             installing: None,
             setup_error: None,
@@ -511,23 +530,41 @@ impl CompanionState {
         self.settings_page = 0;
     }
 
-    fn connect_provider(&mut self, kind: ProviderKind, installed: bool) {
+    fn connect_provider(&mut self, kind: ProviderKind, installed: bool, logout: bool) {
         let (Some(deps), Some(handle)) = (self.deps.clone(), self.app_handle.clone()) else { return };
-        if self.connecting.is_some() { return; }
-        self.connection_note = None;
+        if self.connecting.is_some() || deps.harness.status().running { return; }
+        if logout && self.signout_confirm.as_ref() != Some(&kind) {
+            self.signout_confirm = Some(kind.clone());
+            self.connection_note = Some(if self.cfg_snapshot.account(&kind).is_none() {
+                format!("Sign out of the shared {} CLI? This affects other apps using it.", kind.short_name())
+            } else {
+                format!("Sign out of this {} account?", kind.short_name())
+            });
+            return;
+        }
+        self.signout_confirm = None;
+        self.logging_out = logout;
+        self.discovery_version += 1;
+        self.discovering_providers = false;
+        self.connection_note = if kind == ProviderKind::Pi {
+            Some("Use /login or /logout in Pi, then close the terminal.".into())
+        } else { None };
+        let id = self.cfg_snapshot.account_id(&kind);
+        let engine = deps.harness.providers.for_account(id);
         self.connecting = Some(kind.clone());
         let onboarding = self.setup_page.is_some();
         deps.runtime.spawn(async move {
-            let result = crate::dependencies::setup(&kind, installed).await;
+            engine.disconnect(&kind).await;
+            let result = crate::dependencies::setup(&kind, installed, id, logout).await;
             let list = probe_all_providers(false).await;
             handle.update(move |s, _| {
                 s.connecting = None;
+                s.logging_out = false;
                 s.providers = list;
+                if result.is_ok() && installed { s.reset_session(); }
                 if onboarding && result.is_ok() && s.setup_page.is_some() {
-                    if let Some(p) = s.providers.iter().find(|p| p.kind == kind && p.installed) {
-                        s.cfg_snapshot.provider = kind;
-                        if let Some(model) = p.models.first() { s.model_edit = TextEdit::new(&model.id); }
-                        s.commit_config(true);
+                    if s.providers.iter().any(|p| p.kind == kind && p.installed) {
+                        s.choose_account(kind, id);
                     }
                 }
                 s.connection_note = Some(result.unwrap_or_else(|e| format!("{e:#}")));
@@ -617,7 +654,7 @@ impl CompanionState {
         if self.byok_testing { return; }
         self.commit_config(true);
         let kind = self.cfg_snapshot.provider.clone();
-        let byok = self.cfg_snapshot.byok.clone();
+        let byok = self.cfg_snapshot.api().clone();
         let model = self.cfg_snapshot.model.clone();
         self.byok_testing = true;
         self.byok_test_status = None;
@@ -667,7 +704,7 @@ impl CompanionState {
 
     fn prewarm_selected_provider(&self) {
         let Some(ref deps) = self.deps else { return };
-        let providers = deps.harness.providers.clone();
+        let providers = deps.harness.providers.for_account(self.cfg_snapshot.account_id(&self.cfg_snapshot.provider));
         let kind = self.cfg_snapshot.provider.clone();
         let model = self.cfg_snapshot.model.clone();
         let effort = self.cfg_snapshot.reasoning_effort;
@@ -721,12 +758,16 @@ impl CompanionState {
         self.cfg_snapshot.model = self.model_edit.text.trim().to_string();
         self.cfg_snapshot.normalize_model_variant();
         self.model_edit = TextEdit::new(&self.cfg_snapshot.model);
-        self.cfg_snapshot.byok.openai_api_key = self.openai_key_edit.text.trim().to_string();
-        self.cfg_snapshot.byok.openai_base_url = self.openai_url_edit.text.trim().to_string();
-        self.cfg_snapshot.byok.anthropic_api_key = self.anthropic_key_edit.text.trim().to_string();
-        self.cfg_snapshot.byok.anthropic_base_url = self.anthropic_url_edit.text.trim().to_string();
-        self.cfg_snapshot.byok.gemini_api_key = self.gemini_key_edit.text.trim().to_string();
-        self.cfg_snapshot.byok.gemini_base_url = self.gemini_url_edit.text.trim().to_string();
+        self.cfg_snapshot.save_model();
+        let api = self.cfg_snapshot.accounts.iter_mut()
+            .find(|a| a.kind.is_byok() && a.kind == self.cfg_snapshot.provider && a.selected)
+            .map_or(&mut self.cfg_snapshot.byok, |a| &mut a.api);
+        api.openai_api_key = self.openai_key_edit.text.trim().to_string();
+        api.openai_base_url = self.openai_url_edit.text.trim().to_string();
+        api.anthropic_api_key = self.anthropic_key_edit.text.trim().to_string();
+        api.anthropic_base_url = self.anthropic_url_edit.text.trim().to_string();
+        api.gemini_api_key = self.gemini_key_edit.text.trim().to_string();
+        api.gemini_base_url = self.gemini_url_edit.text.trim().to_string();
 
         if let Some(ref deps) = self.deps {
             *deps.config.write() = self.cfg_snapshot.clone();
@@ -742,6 +783,8 @@ impl CompanionState {
     fn trigger_provider_discovery(&mut self, live: bool) {
         let Some(deps) = self.deps.clone() else { return };
         let Some(handle) = self.app_handle.clone() else { return };
+        self.discovery_version += 1;
+        let version = self.discovery_version;
         self.discovering_providers = true;
         if live {
             self.toast = Some("Probing installed CLIs via ACP / app-server...".into());
@@ -749,6 +792,7 @@ impl CompanionState {
         deps.runtime.spawn(async move {
             let list = probe_all_providers(live).await;
             handle.update(move |s, _| {
+                if version != s.discovery_version { return; }
                 s.providers = list;
                 s.discovering_providers = false;
                 if live {
@@ -1615,20 +1659,9 @@ fn provider_button(s: &CompanionState, p: &ProviderStatus, k: &Kit, prefix: &str
         return Button::new("Configure API")
             .variant(ButtonVariant::Neutral)
             .on_press(move |s: &mut CompanionState| {
-                s.cfg_snapshot.provider = pk.clone();
-                if let Some(first) = s
-                    .providers
-                    .iter()
-                    .find(|st| st.kind == pk)
-                    .and_then(|st| st.models.first().cloned())
-                    .or_else(|| fallback_models(&pk).into_iter().next())
-                {
-                    s.cfg_snapshot.model = first.id.clone();
-                    s.model_edit = TextEdit::new(&first.id);
-                }
-                s.byok_test_status = None;
+                let id = s.cfg_snapshot.account_id(&pk);
+                s.choose_account(pk.clone(), id);
                 s.settings_page = 0;
-                s.commit_config(true);
             })
             .build(k)
             .key(format!("{prefix}-{}", p.id));
@@ -1636,7 +1669,7 @@ fn provider_button(s: &CompanionState, p: &ProviderStatus, k: &Kit, prefix: &str
     let installed = p.installed;
     let is_signed_in = p.signed_in == Some(true);
     let verb = if s.connecting.as_ref() == Some(&kind) {
-        if installed { "Signing in…" } else { "Installing…" }
+        if s.logging_out { "Signing out…" } else if installed { "Signing in…" } else { "Installing…" }
     } else if is_signed_in {
         "Signed in"
     } else if installed {
@@ -1653,8 +1686,8 @@ fn provider_button(s: &CompanionState, p: &ProviderStatus, k: &Kit, prefix: &str
     };
     Button::new(label)
         .variant(if is_signed_in { ButtonVariant::GhostMuted } else { ButtonVariant::Neutral })
-        .disabled(is_signed_in || s.connecting.is_some() || s.discovering_providers)
-        .on_press(move |s: &mut CompanionState| s.connect_provider(kind.clone(), installed))
+        .disabled(is_signed_in || s.connecting.is_some() || s.discovering_providers || s.live_status.running)
+        .on_press(move |s: &mut CompanionState| s.connect_provider(kind.clone(), installed, false))
         .build(k)
         .key(format!("{prefix}-{}", p.id))
 }
@@ -1803,34 +1836,8 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                 )
                 .hover(bg_hover())
                 .on_press(move |s: &mut CompanionState| {
-                    s.cfg_snapshot.provider = pk.clone();
-                    let first_model = s
-                        .providers
-                        .iter()
-                        .find(|st| st.kind == pk)
-                        .and_then(|st| st.models.first().cloned())
-                        .or_else(|| fallback_models(&pk).into_iter().next());
-                    if let Some(first) = first_model {
-                        s.cfg_snapshot.model = first.id.clone();
-                        s.model_edit = TextEdit::new(&first.id);
-                        if !first.supported_efforts.is_empty()
-                            && !first
-                                .supported_efforts
-                                .iter()
-                                .any(|e| e.eq_ignore_ascii_case(s.cfg_snapshot.reasoning_effort.as_str()))
-                        {
-                            if let Some(eff) = first
-                                .supported_efforts
-                                .first()
-                                .and_then(|e| ReasoningEffort::from_str_loose(e))
-                            {
-                                s.cfg_snapshot.reasoning_effort = eff;
-                            }
-                        }
-                    }
-                    s.byok_test_status = None;
-                    s.commit_config(true);
-                    s.prewarm_selected_provider();
+                    let id = s.cfg_snapshot.account_id(&pk);
+                    s.choose_account(pk.clone(), id);
                 })
                 .child(
                     text(p.short_name())
@@ -1894,6 +1901,7 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
             .w_full()
             .gap(12.0)
             .child(prov_chips)
+            .child(accounts::picker(s, k, &s.cfg_snapshot.provider, "model"))
             .child(
                 row()
                     .w_full()
@@ -1944,10 +1952,11 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
             .child(if s.cfg_snapshot.provider.is_byok() {
                 build_byok_config_section(s, k)
             } else if let Some(p) = s.providers.iter().find(|p| p.kind == s.cfg_snapshot.provider) {
-                row().gap(12.).items_center().child(provider_button(s,p,k,"selected"))
+                row().gap(12.).items_center().child(accounts::controls(s,p,k,"selected"))
                     .child(field_label(s.connection_note.as_deref().unwrap_or(
                         if p.signed_in == Some(true) { "Signed in and ready on this PC." }
-                        else if p.installed { "CLI installed — click Sign in to connect your account." }
+                        else if p.signed_in == Some(false) { "Sign in to connect your account." }
+                        else if p.installed { "Installed. Manage access in the provider window." }
                         else if crate::dependencies::package(&p.kind).is_some() { "Windows Package Manager will install the CLI and dependencies." }
                         else { "Follow the setup guide, then refresh models." })))
             } else {el()}),
@@ -1994,12 +2003,14 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                 .child(text(format!("{}  ·  {} models", p.protocol, p.models.len()))
                     .font(inter_style(11.5, 400.).lh(15.)).color(text_muted())
                     .truncate().grow(1.).shrink().min_w(0.))
-                .child(provider_button(s, p, k, "roster")),
+                .child(accounts::controls(s, p, k, "roster")),
         );
     }
-    let roster_card = section_card("Provider availability", col().w_full().gap(10.)
-        .child(field_label(s.connection_note.as_deref().unwrap_or("Install one provider, then sign in. Windows handles package dependencies.")))
-        .child(roster));
+    let roster_card = col().w_full().gap(14.)
+        .child(accounts::panel(s, k))
+        .child(section_card("Provider availability", col().w_full().gap(10.)
+            .child(field_label(s.connection_note.as_deref().unwrap_or("Access applies to the selected account for each provider.")))
+            .child(roster)));
 
     // Microphone & Always-On Voice selector card
     let mut mic_chips = row().w_full().flex_wrap().gap(6.0);
@@ -2864,11 +2875,13 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
             probe_deps.runtime.spawn(async move {
                 let quick = probe_all_providers(false).await;
                 probe_handle.update(move |s, _| {
+                    if s.discovery_version != 0 { return; }
                     s.providers = quick;
                     s.discovering_providers = false;
                 });
                 let live = probe_all_providers(true).await;
                 probe_handle.update(move |s, _| {
+                    if s.discovery_version != 0 { return; }
                     s.providers = live;
                 });
             });

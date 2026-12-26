@@ -1,4 +1,4 @@
-use crate::discovery::{clean_provider_env, command_for_provider, resolve_executable, spawn_cli_command};
+use crate::discovery::{account_env, command_for_provider, resolve_executable, spawn_cli_command};
 use crate::types::{TurnDelta, TurnRequest, TurnResponse};
 use anyhow::{anyhow, Context, Result};
 use buadive_core::{ProviderKind, ReasoningEffort};
@@ -43,7 +43,7 @@ pub struct WarmAcpClient {
 }
 
 impl WarmAcpClient {
-    pub async fn connect(kind: ProviderKind) -> Result<Self> {
+    pub async fn connect(kind: ProviderKind, account: Option<uuid::Uuid>) -> Result<Self> {
         let cmd_name = command_for_provider(&kind);
         let exe = resolve_executable(cmd_name)
             .ok_or_else(|| anyhow!("CLI '{}' not found in PATH", cmd_name))?;
@@ -53,7 +53,7 @@ impl WarmAcpClient {
         let mut cmd = spawn_cli_command(&exe, &["acp"]);
         cmd.current_dir(&cwd)
             .env_clear()
-            .envs(clean_provider_env())
+            .envs(account_env(&kind, account)?)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());

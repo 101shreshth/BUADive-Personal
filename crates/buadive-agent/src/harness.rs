@@ -263,8 +263,10 @@ impl AgentHarness {
         let mut steps_taken = 0usize;
         let mut committed_prefix = String::new();
 
+        let account = cfg.account_id(&cfg.provider);
+        let providers = self.providers.for_account(account);
         let model_signature = format!(
-            "{}:{}:{}",
+            "{}:{}:{}:{account:?}",
             cfg.provider.id(),
             cfg.model,
             cfg.reasoning_effort.as_str()
@@ -844,9 +846,8 @@ impl AgentHarness {
             // Race model turn against live user-steer interrupt or cancel!
             let turn_started_final = input.is_final;
             let turn_started_words = input.word_count;
-            let turn_future = self
-                .providers
-                .send_turn(&cfg.provider, &cfg.byok, &req, Some(delta_tx));
+            let turn_future = providers
+                .send_turn(&cfg.provider, cfg.api(), &req, Some(delta_tx));
             tokio::pin!(turn_future);
 
             let mut interrupted_by_steer: Option<SteerEvent> = None;
@@ -856,7 +857,7 @@ impl AgentHarness {
                 if self.hub.is_cancelled() {
                     let _ = tokio::time::timeout(
                         std::time::Duration::from_millis(800),
-                        self.providers.cancel_inflight(&cfg.provider),
+                        providers.cancel_inflight(&cfg.provider),
                     )
                     .await;
                     break None;
@@ -866,7 +867,7 @@ impl AgentHarness {
                     _ = self.hub.cancelled() => {
                         let _ = tokio::time::timeout(
                             std::time::Duration::from_millis(800),
-                            self.providers.cancel_inflight(&cfg.provider),
+                            providers.cancel_inflight(&cfg.provider),
                         )
                         .await;
                         break None;
@@ -876,7 +877,7 @@ impl AgentHarness {
                         if self.hub.is_cancelled() {
                             let _ = tokio::time::timeout(
                                 std::time::Duration::from_millis(800),
-                                self.providers.cancel_inflight(&cfg.provider),
+                                providers.cancel_inflight(&cfg.provider),
                             )
                             .await;
                             break None;
@@ -888,7 +889,7 @@ impl AgentHarness {
                                 if let Some(change) = agenda::route(&input, &ev) {
                                     transition = Some(change);
                                     let _ = tokio::time::timeout(std::time::Duration::from_millis(800),
-                                        self.providers.cancel_inflight(&cfg.provider)).await;
+                                        providers.cancel_inflight(&cfg.provider)).await;
                                     break None;
                                 }
                                 self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes);
@@ -908,7 +909,7 @@ impl AgentHarness {
                                     // partial superseded by full utterance: cancel obsolete turn immediately!
                                     let _ = tokio::time::timeout(
                                         std::time::Duration::from_millis(800),
-                                        self.providers.cancel_inflight(&cfg.provider),
+                                        providers.cancel_inflight(&cfg.provider),
                                     )
                                     .await;
                                     restarted_for_steer = true;
@@ -1655,7 +1656,7 @@ impl AgentHarness {
         }
         if used_provider {
             // Pre-warm the NEXT standby ACP session in the background so the next command has 0ms setup!
-            let bg_providers = self.providers.clone();
+            let bg_providers = providers.clone();
             let bg_provider = cfg.provider.clone();
             let bg_model = cfg.model.clone();
             let bg_effort = cfg.reasoning_effort;

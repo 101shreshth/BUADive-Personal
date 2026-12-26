@@ -10,10 +10,20 @@ use tokio::sync::{mpsc, Mutex};
 /// Unified multi-subscription BYOS + BYOK provider engine with persistent warm ACP sessions.
 #[derive(Clone, Default)]
 pub struct ProviderEngine {
-    warm_acp: Arc<Mutex<HashMap<ProviderKind, Arc<WarmAcpClient>>>>,
+    account: Option<uuid::Uuid>,
+    warm_acp: Arc<Mutex<HashMap<(ProviderKind, Option<uuid::Uuid>), Arc<WarmAcpClient>>>>,
 }
 
 impl ProviderEngine {
+    pub fn for_account(&self, account: Option<uuid::Uuid>) -> Self {
+        Self { account, warm_acp: self.warm_acp.clone() }
+    }
+
+    pub async fn disconnect(&self, kind: &ProviderKind) {
+        let client = self.warm_acp.lock().await.remove(&(kind.clone(), self.account));
+        if let Some(client) = client { client.shutdown().await; }
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -30,7 +40,6 @@ impl ProviderEngine {
         if matches!(
             kind,
             ProviderKind::Antigravity
-                | ProviderKind::OpenCode
                 | ProviderKind::Cursor
                 | ProviderKind::Kiro
         ) {
@@ -45,7 +54,6 @@ impl ProviderEngine {
         if matches!(
             kind,
             ProviderKind::Antigravity
-                | ProviderKind::OpenCode
                 | ProviderKind::Cursor
                 | ProviderKind::Kiro
         ) {
@@ -76,7 +84,7 @@ impl ProviderEngine {
                 Err(first_err) => {
                     // If the warm process died, reconnect once cleanly
                     if !client.is_alive().await {
-                        self.warm_acp.lock().await.remove(kind);
+                        self.warm_acp.lock().await.remove(&(kind.clone(), self.account));
                         let fresh = self.get_or_connect_acp(kind.clone()).await?;
                         let mut retry_req = req.clone();
                         retry_req.new_session = true;
@@ -87,11 +95,11 @@ impl ProviderEngine {
             }
         }
 
-        run_cli_turn(kind, req, delta_tx).await
+        run_cli_turn(kind, self.account, req, delta_tx).await
     }
 
     pub async fn cancel_inflight(&self, kind: &ProviderKind) {
-        let client = self.warm_acp.lock().await.get(kind).cloned();
+        let client = self.warm_acp.lock().await.get(&(kind.clone(), self.account)).cloned();
         if let Some(c) = client {
             c.cancel_active_turn().await;
         }
@@ -107,18 +115,18 @@ impl ProviderEngine {
     async fn get_or_connect_acp(&self, kind: ProviderKind) -> Result<Arc<WarmAcpClient>> {
         {
             let guard = self.warm_acp.lock().await;
-            if let Some(existing) = guard.get(&kind) {
+            if let Some(existing) = guard.get(&(kind.clone(), self.account)) {
                 if existing.is_alive().await {
                     return Ok(Arc::clone(existing));
                 }
             }
         }
 
-        let connected = Arc::new(WarmAcpClient::connect(kind.clone()).await?);
+        let connected = Arc::new(WarmAcpClient::connect(kind.clone(), self.account).await?);
         self.warm_acp
             .lock()
             .await
-            .insert(kind, Arc::clone(&connected));
+            .insert((kind, self.account), Arc::clone(&connected));
         Ok(connected)
     }
 }

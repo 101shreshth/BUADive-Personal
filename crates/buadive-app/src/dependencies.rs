@@ -3,7 +3,7 @@ use anyhow::{Context, Result, ensure};
 use buadive_core::ProviderKind;
 use buadive_cursor::AppCatalog;
 use buadive_providers::{
-    discovery::{command_for_provider, login_command_for_provider, signed_in},
+    discovery::{account_env, command_for_provider, login_command_for_provider, signed_in, spawn_cli_command},
     resolve_executable,
 };
 
@@ -77,7 +77,8 @@ pub async fn speech_runtime() -> Result<()> {
     Ok(())
 }
 
-pub async fn setup(kind: &ProviderKind, installed: bool) -> Result<String> {
+pub async fn setup(kind: &ProviderKind, installed: bool, id: Option<buadive_core::Uuid>, logout: bool) -> Result<String> {
+    ensure!(installed || !logout, "Provider not installed.");
     let command = command_for_provider(kind);
     if !installed {
         if let Some(id) = package(kind) {
@@ -96,49 +97,49 @@ pub async fn setup(kind: &ProviderKind, installed: bool) -> Result<String> {
     }
     let path = resolve_executable(command)
         .context("Provider missing. Refresh models and install it again.")?;
-    let login = login_command_for_provider(kind);
-    if signed_in(kind, &path).await == Some(true) {
+    if !logout && signed_in(kind, &path, id).await == Some(true) {
         return Ok(format!("{} is signed in.", kind.short_name()));
     }
-    let args = login.split_once(' ').context("Missing login arguments")?.1;
-    let executable = path.clone();
-    let ok = tokio::task::spawn_blocking(move || interactive_login(&executable, args)).await??;
-    let confirmed = signed_in(kind, &path).await;
-    ensure!(confirmed.unwrap_or(ok), "Sign-in unfinished. Run `{login}` in a terminal, then Refresh models.");
-    Ok(format!("{} sign-in finished.", kind.short_name()))
+    let args = auth_args(kind, logout)?;
+    let mut cmd = spawn_cli_command(&path, &args);
+    // The vendor owns the interactive OAuth browser/device flow. Never put
+    // tokens in the UI, command line, trace, or the parent process environment.
+    cmd.current_dir(std::env::temp_dir()).env_clear().envs(account_env(kind, id)?)
+        .creation_flags(0x00000010); // CREATE_NEW_CONSOLE
+    let status = cmd.status().await.context("Could not open the provider window")?;
+    let confirmed = signed_in(kind, &path, id).await;
+    ensure!(confirmed.map_or(status.success(), |yes| yes != logout),
+        "Account change unfinished. Try again or refresh models.");
+    let label = match (logout, confirmed) {
+        (_, None) => "account window closed. Check your provider to confirm.",
+        (true, _) => "signed out.",
+        _ => "signed in.",
+    };
+    Ok(format!("{} {label}", kind.short_name()))
 }
 
-// A detached GUI has no usable console handles to inherit. Ask the Windows
-// shell to open the vendor CLI (including npm .cmd shims) interactively.
-fn interactive_login(exe: &std::path::Path, args: &str) -> Result<bool> {
-    use windows::core::{HSTRING,PCWSTR};
-    use windows::Win32::{
-        Foundation::{CloseHandle, WAIT_OBJECT_0},
-        System::{Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED},
-                 Threading::{GetExitCodeProcess, WaitForSingleObject}},
-        UI::Shell::{ShellExecuteExW, SHELLEXECUTEINFOW, SEE_MASK_NOCLOSEPROCESS, SEE_MASK_NOASYNC},
-    };
-    let file = HSTRING::from(exe);
-    let params = HSTRING::from(args);
-    let dir = HSTRING::from(std::env::temp_dir().as_path());
-    unsafe {
-        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
-        let mut info = SHELLEXECUTEINFOW {
-            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
-            fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
-            lpFile: PCWSTR(file.as_ptr()), lpParameters: PCWSTR(params.as_ptr()),
-            lpDirectory: PCWSTR(dir.as_ptr()), nShow: 1, ..Default::default()
-        };
-        let launched = ShellExecuteExW(&mut info);
-        CoUninitialize();
-        launched.context("Could not open the provider sign-in window")?;
-        if info.hProcess.is_invalid() { return Ok(false); }
-        let mut code = 1;
-        let complete = WaitForSingleObject(info.hProcess, 300_000) == WAIT_OBJECT_0
-            && GetExitCodeProcess(info.hProcess, &mut code).is_ok();
-        let _ = CloseHandle(info.hProcess);
-        Ok(complete && code == 0)
+fn auth_args(kind: &ProviderKind, logout: bool) -> Result<Vec<&'static str>> {
+    ensure!(!kind.is_byok(), "Use API settings for this provider.");
+    // Pi uses interactive /login and /logout commands inside its terminal.
+    if *kind == ProviderKind::Pi { return Ok(vec![]); }
+    let mut args: Vec<_> = login_command_for_provider(kind).split_whitespace().skip(1).collect();
+    ensure!(args.last() == Some(&"login"), "Unsupported authentication command.");
+    if logout { *args.last_mut().unwrap() = "logout"; }
+    Ok(args)
+}
+
+#[test]
+fn auth_commands_use_the_vendor_entrypoint() {
+    use ProviderKind::*;
+    for kind in [Antigravity, Codex, Cursor, Grok, Kiro] {
+        assert_eq!(auth_args(&kind, true).unwrap(), ["logout"]);
+        assert_eq!(auth_args(&kind, false).unwrap(), ["login"]);
     }
+    for kind in [Claude, OpenCode] {
+        assert_eq!(auth_args(&kind, true).unwrap(), ["auth", "logout"]);
+        assert_eq!(auth_args(&kind, false).unwrap(), ["auth", "login"]);
+    }
+    assert!(auth_args(&OpenAiByok, true).is_err());
 }
 
 #[test]
