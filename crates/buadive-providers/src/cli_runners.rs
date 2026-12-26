@@ -24,6 +24,12 @@ pub async fn run_cli_turn(
 
     let workdir = std::env::temp_dir().join(format!("buadive-cli-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&workdir)?;
+    // Also dispose of temporary screen captures when a steer drops this future.
+    struct Scratch(std::path::PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+    }
+    let _cleanup = Scratch(workdir.clone());
 
     let combined_prompt = if req.system_prompt.is_empty() {
         req.prompt.clone()
@@ -151,7 +157,8 @@ pub async fn run_cli_turn(
     let mut child = cmd.spawn().with_context(|| format!("spawn {} failed", exe.display()))?;
     if let Some(mut stdin) = child.stdin.take() {
         if !matches!(kind, ProviderKind::Grok) {
-            let _ = stdin.write_all(combined_prompt.as_bytes()).await;
+            tokio::time::timeout(Duration::from_secs(10), stdin.write_all(combined_prompt.as_bytes()))
+                .await.context("Provider did not accept its prompt in time")??;
         }
         let _ = stdin.shutdown().await;
     }
@@ -161,7 +168,7 @@ pub async fn run_cli_turn(
     let mut raw_text = String::new();
     let mut thoughts = String::new();
 
-    let read_res = tokio::time::timeout(Duration::from_secs(90), async {
+    let read_res = tokio::time::timeout(Duration::from_secs(45), async {
         while let Some(line) = lines.next_line().await? {
             if matches!(kind, ProviderKind::Claude) {
                 let t = line.trim();
@@ -212,10 +219,13 @@ pub async fn run_cli_turn(
     })
     .await;
 
-    let _ = child.wait().await;
-    let _ = std::fs::remove_dir_all(&workdir);
-
-    read_res??;
+    // Propagate the timeout before waiting. A stalled CLI used to keep the
+    // notch running indefinitely even after the response deadline expired.
+    read_res.context("Provider took more than 45 seconds to respond")??;
+    let status = tokio::time::timeout(Duration::from_secs(3), child.wait())
+        .await.context("Provider did not close after returning its response")??;
+    anyhow::ensure!(status.success() || !raw_text.trim().is_empty(),
+        "{} exited with {status}. Check sign-in under Settings → Providers.", kind.short_name());
     Ok(TurnResponse {
         raw_text,
         thoughts,
