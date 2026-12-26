@@ -1655,13 +1655,51 @@ impl DomWatchSpec {
     }
 }
 
+fn text_matches_needle(haystack: &str, needle: &str) -> bool {
+    let n = needle.trim().to_ascii_lowercase();
+    if n.is_empty() {
+        return false;
+    }
+    let h = haystack.to_ascii_lowercase();
+    // For short single alphanumeric words (e.g. "RARE", "PLAY", "DONE"), require word boundaries
+    // so "RARE" matches "RARE · 60" but NEVER falsely matches "rarer"!
+    let single_short_word = n.len() <= 7 && n.chars().all(|c| c.is_ascii_alphanumeric());
+    if single_short_word {
+        let bytes = h.as_bytes();
+        let nb = n.as_bytes();
+        let mut start = 0usize;
+        while let Some(pos) = h[start..].find(&n) {
+            let abs = start + pos;
+            let end = abs + nb.len();
+            let left_ok = abs == 0 || !bytes[abs - 1].is_ascii_alphanumeric();
+            let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+            if left_ok && right_ok {
+                return true;
+            }
+            start = abs + 1;
+        }
+        return false;
+    }
+    h.contains(&n)
+}
+
+fn node_matches_any_needle(node: &UiNode, spec_pattern: &str) -> Option<String> {
+    for part in spec_pattern.split('|').map(str::trim).filter(|s| !s.is_empty()) {
+        if text_matches_needle(&node.name, part)
+            || node
+                .value
+                .as_deref()
+                .is_some_and(|v| text_matches_needle(v, part))
+            || text_matches_needle(&node.automation_id, part)
+        {
+            return Some(part.to_string());
+        }
+    }
+    None
+}
+
 fn node_matches_substring(node: &UiNode, needle_low: &str) -> bool {
-    node.name.to_ascii_lowercase().contains(needle_low)
-        || node
-            .value
-            .as_deref()
-            .is_some_and(|v| v.to_ascii_lowercase().contains(needle_low))
-        || node.automation_id.to_ascii_lowercase().contains(needle_low)
+    node_matches_any_needle(node, needle_low).is_some()
 }
 
 fn node_state_signature(node: &UiNode) -> String {
@@ -1683,8 +1721,25 @@ fn parse_dom_watch_spec(args: &Value, last_snap: Option<&UiSnapshot>) -> Option<
                 .map(|s| s.to_string())
         })
     };
-    let wait_for = get_str(&["wait_for", "until_appears", "appear"]);
-    let wait_gone = get_str(&["wait_gone", "until_gone", "disappear"]);
+    let get_str_or_pipe = |keys: &[&str]| -> Option<String> {
+        keys.iter().find_map(|k| {
+            let val = args.get(*k)?;
+            if let Some(s) = val.as_str() {
+                let t = s.trim();
+                return (!t.is_empty()).then(|| t.to_string());
+            }
+            if let Some(arr) = val.as_array() {
+                let joined: Vec<&str> = arr
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
+                    .collect();
+                return (!joined.is_empty()).then(|| joined.join("|"));
+            }
+            None
+        })
+    };
+    let wait_for = get_str_or_pipe(&["wait_for", "until_appears", "appear"]);
+    let wait_gone = get_str_or_pipe(&["wait_gone", "until_gone", "disappear"]);
     let watch_id = get_str(&["watch_id", "id"]);
     let watch_name = get_str(&["watch_name", "name"]);
     let watch_text = get_str(&["watch_text", "last_message"]);
@@ -1725,23 +1780,33 @@ fn eval_dom_watch_predicate(
     baseline: Option<&UiSnapshot>,
 ) -> Option<String> {
     if let Some(ref needle) = spec.wait_for {
-        let low = needle.to_ascii_lowercase();
-        if snap.window.title.to_ascii_lowercase().contains(&low) {
-            return Some(format!("Window title now matches '{needle}': \"{}\"", snap.window.title));
+        for part in needle.split('|').map(str::trim).filter(|s| !s.is_empty()) {
+            if text_matches_needle(&snap.window.title, part) {
+                return Some(format!("Window title now matches '{part}': \"{}\"", snap.window.title));
+            }
         }
-        if let Some(node) = snap.nodes.iter().find(|n| node_matches_substring(n, &low)) {
-            return Some(format!(
-                "Element matching '{needle}' appeared: {} {} \"{}\"",
-                node.id, node.role, node.name
-            ));
+        for node in &snap.nodes {
+            if let Some(matched) = node_matches_any_needle(node, needle) {
+                return Some(format!(
+                    "Element matching '{matched}' appeared: {} {} \"{}\"",
+                    node.id, node.role, node.name
+                ));
+            }
         }
         return None;
     }
 
     if let Some(ref needle) = spec.wait_gone {
-        let low = needle.to_ascii_lowercase();
-        let still_present = snap.window.title.to_ascii_lowercase().contains(&low)
-            || snap.nodes.iter().any(|n| node_matches_substring(n, &low));
+        let title_matches = needle
+            .split('|')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .any(|part| text_matches_needle(&snap.window.title, part));
+        let still_present = title_matches
+            || snap
+                .nodes
+                .iter()
+                .any(|n| node_matches_any_needle(n, needle).is_some());
         if !still_present {
             return Some(format!("Element matching '{needle}' disappeared from DOM."));
         }
@@ -1942,5 +2007,21 @@ mod tests {
         chat2.nodes.push(mk_node("e11", "text", "Yo not much, you?", None));
         let hit = eval_dom_watch_predicate(&spec_chat, &chat2, Some(&chat1)).unwrap();
         assert!(hit.contains("Yo not much, you?"));
+
+        // 5. Word-boundary guard: wait_gone "RARE" MUST NOT be blocked by "▼ rarer answers sink deeper ▼"!
+        let mut r_snap = UiSnapshot::default();
+        r_snap.nodes.push(mk_node("e22", "text", "▼ rarer answers sink deeper ▼", None));
+        let spec_rare = parse_dom_watch_spec(&serde_json::json!({"wait_gone": "RARE"}), Some(&r_snap)).unwrap();
+        assert!(eval_dom_watch_predicate(&spec_rare, &r_snap, Some(&r_snap)).is_some());
+
+        // 6. Multi-target pipe/array wait_for ("DESCEND|SURFACE")
+        let mut sf_snap = UiSnapshot::default();
+        sf_snap.nodes.push(mk_node("e34", "btn", "SURFACE ▲", None));
+        let spec_multi = parse_dom_watch_spec(
+            &serde_json::json!({"wait_for": "DESCEND|SURFACE"}),
+            Some(&s1),
+        )
+        .unwrap();
+        assert!(eval_dom_watch_predicate(&spec_multi, &sf_snap, Some(&s1)).is_some());
     }
 }
