@@ -333,7 +333,7 @@ impl Default for AppConfig {
             cursor_glide_ms: 180,
             dom_event_steering: true,
             dom_debounce_ms: 85,
-            human_override_enabled: true,
+            human_override_enabled: false,
             hotkeys: HotkeyConfig::default(),
             voice: VoiceConfig::default(),
             byok: ByokConfig::default(),

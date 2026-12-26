@@ -277,9 +277,11 @@ pub fn mouse_click(window: isize, x: i32, y: i32, right: bool, double: bool) -> 
     }
     send_inputs(&events)?;
 
-    // Brief 6ms yield so Chromium/Electron/Blender hit-testing reads the click coordinate
-    std::thread::sleep(Duration::from_millis(6));
+    // Ultra-brief 2ms settle then immediately snap physical pointer back to the user's exact live
+    // coordinates so the user can keep using their own mouse independently without feeling hijacked!
     if have_saved {
+        std::thread::sleep(Duration::from_millis(2));
+        let _ = send_inputs(&[mouse_abs_input(saved.x, saved.y, Default::default())]);
         unsafe {
             let _ = SetCursorPos(saved.x, saved.y);
         }
@@ -647,12 +649,19 @@ pub fn mouse_scroll(window: isize, (x, y): (i32, i32), direction: &str, ticks: i
             },
         },
     };
-    send_inputs(&[mouse_abs_input(x, y, Default::default()), wheel_input])?;
-    std::thread::sleep(Duration::from_millis(8));
+    // Atomic single-syscall move -> wheel -> restore in <0.1ms so the user's physical mouse
+    // cursor never visibly jumps or gets pulled away while scrolling!
     if have_saved {
+        send_inputs(&[
+            mouse_abs_input(x, y, Default::default()),
+            wheel_input,
+            mouse_abs_input(saved.x, saved.y, Default::default()),
+        ])?;
         unsafe {
             let _ = SetCursorPos(saved.x, saved.y);
         }
+    } else {
+        send_inputs(&[mouse_abs_input(x, y, Default::default()), wheel_input])?;
     }
     Ok(())
 }

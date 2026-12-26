@@ -165,12 +165,7 @@ fn run_overlay_loop(
         if let Some((start, from, to, duration, ref label, ripple)) = motion {
             let elapsed = start.elapsed().as_secs_f32() * 1000.0;
             let t = (elapsed / duration as f32).min(1.0);
-            if human_override && t < 1.0 && !crate::input::is_synthetic_pointer_active() {
-                let m = get_mouse_pos();
-                if ((m.0 - origin.0) as f32).hypot((m.1 - origin.1) as f32) > 130.0 {
-                    hub.request_cancel();
-                }
-            }
+            let _ = (human_override, origin); // Keep user's physical mouse independent — cancel via Escape or Notch Stop!
             let u = t * t * (3.0 - 2.0 * t);
             let (dx, dy) = (to.0 - from.0, to.1 - from.1);
             let arc = 4.0 * u * (1.0 - u) * (0.09f32).min(42.0 / dx.hypot(dy).max(1.0));
