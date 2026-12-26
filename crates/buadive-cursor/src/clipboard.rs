@@ -100,6 +100,22 @@ pub fn clipboard_write_image_rgba(width: usize, height: usize, rgba: Vec<u8>) ->
     .context("failed to write image to Windows clipboard")
 }
 
+/// Decodes a PNG or JPEG image file from disk (supports `"Downloads\\file.jpg"` shorthand!) and
+/// copies its RGBA pixels directly onto the Windows clipboard (`CF_DIB`), ready for instant
+/// `Ctrl+V` pasting into Excalidraw, Figma, Paint, Google Docs, Discord, or WhatsApp!
+pub fn clipboard_write_image_file(raw_path: &str) -> Result<(PathBuf, u32, u32)> {
+    let p = resolve_user_file_path(raw_path);
+    if !p.exists() {
+        return Err(anyhow!("image file not found: {}", p.display()));
+    }
+    let img = image::open(&p)
+        .with_context(|| format!("failed to decode image file {}", p.display()))?
+        .to_rgba8();
+    let (w, h) = img.dimensions();
+    clipboard_write_image_rgba(w as usize, h as usize, img.into_raw())?;
+    Ok((p, w, h))
+}
+
 /// Places one or more existing file/folder paths on the Windows clipboard in standard `CF_HDROP`
 /// format (identical to Ctrl+C in File Explorer), ready for instant `Ctrl+V` file paste into
 /// Discord, WhatsApp, Slack, Gmail, File Explorer, or any file-accepting app!

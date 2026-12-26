@@ -353,34 +353,35 @@ pub fn mouse_drag_drop(
 ) -> Result<()> {
     if src_hwnd != 0 {
         let _ = focus_window_by_hwnd(src_hwnd);
-        std::thread::sleep(Duration::from_millis(25));
+        std::thread::sleep(Duration::from_millis(35));
     }
     let in_batch = BATCH_CURSOR_STATE.lock().is_some();
     let _guard = SyntheticPointerGuard::enter();
     let mut saved = POINT::default();
     let have_saved = !in_batch && unsafe { GetCursorPos(&mut saved).is_ok() };
 
-    // 1. Hover & grab the item cleanly
+    // 1. Hover & grab the item cleanly (85ms press hold for Windows 11 Explorer DirectUIHWND)
     send_inputs(&[mouse_abs_input(fx, fy, Default::default())])?;
-    std::thread::sleep(Duration::from_millis(14));
+    std::thread::sleep(Duration::from_millis(18));
     send_inputs(&[mouse_abs_input(fx, fy, MOUSEEVENTF_LEFTDOWN)])?;
-    std::thread::sleep(Duration::from_millis(65));
+    std::thread::sleep(Duration::from_millis(85));
 
-    // 2. Break Windows' SM_CXDRAG / SM_CYDRAG threshold (~14px) so File Explorer starts OLE DoDragDrop!
+    // 2. Break Windows' SM_CXDRAG / SM_CYDRAG threshold (~24px over 6 steps) so File Explorer
+    //    definitively initiates OLE SHDoDragDrop instead of a click or marquee box!
     let dx = (tx - fx) as f64;
     let dy = (ty - fy) as f64;
     let dist = dx.hypot(dy).max(1.0);
     let ux = dx / dist;
     let uy = dy / dist;
-    let kick = 16.0f64.min(dist * 0.25).max(8.0);
+    let kick = 24.0f64.min(dist * 0.25).max(12.0);
     let mut cur_x = fx;
     let mut cur_y = fy;
-    for i in 1..=3 {
-        let step_d = kick * (i as f64 / 3.0);
+    for i in 1..=6 {
+        let step_d = kick * (i as f64 / 6.0);
         cur_x = (fx as f64 + ux * step_d).round() as i32;
         cur_y = (fy as f64 + uy * step_d).round() as i32;
         send_inputs(&[mouse_abs_input(cur_x, cur_y, Default::default())])?;
-        std::thread::sleep(Duration::from_millis(12));
+        std::thread::sleep(Duration::from_millis(10));
     }
 
     // 3. For cross-window drops, raise destination window to top WITHOUT breaking OLE drag capture!
@@ -420,25 +421,29 @@ pub fn mouse_drag_drop(
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
         }
-        std::thread::sleep(Duration::from_millis(55));
+        std::thread::sleep(Duration::from_millis(60));
     }
 
-    // 4. Smooth glide into destination so HTML5 / OLE DragEnter + DragOver fire cleanly
-    let glide_steps = ((dist / 36.0).ceil() as i32).clamp(16, 32);
+    // 4. Smooth multi-monitor glide into destination (40 steps across large distances so DPI
+    //    monitor crossings never skip Chromium's OLE IDropTarget::DragEnter!)
+    let glide_steps = ((dist / 30.0).ceil() as i32).clamp(20, 44);
     for i in 1..=glide_steps {
         let t = i as f64 / glide_steps as f64;
         let ix = (cur_x as f64 + (tx - cur_x) as f64 * t).round() as i32;
         let iy = (cur_y as f64 + (ty - cur_y) as f64 * t).round() as i32;
         send_inputs(&[mouse_abs_input(ix, iy, Default::default())])?;
-        std::thread::sleep(Duration::from_millis(6));
+        std::thread::sleep(Duration::from_millis(5));
     }
 
-    // 5. Dwell briefly over drop zone (lets Google Drive / Chromium activate its upload overlay!)
-    std::thread::sleep(Duration::from_millis(130));
-    send_inputs(&[mouse_abs_input(tx, ty, MOUSEEVENTF_LEFTUP)])?;
-    std::thread::sleep(Duration::from_millis(30));
+    // 5. Dwell over drop zone + 3px nudge so Chromium/Excalidraw/Drive activates its drop overlay!
+    std::thread::sleep(Duration::from_millis(150));
+    send_inputs(&[mouse_abs_input(tx + 3, ty, Default::default())])?;
+    std::thread::sleep(Duration::from_millis(40));
+    send_inputs(&[mouse_abs_input(tx + 3, ty, MOUSEEVENTF_LEFTUP)])?;
+    std::thread::sleep(Duration::from_millis(45));
 
     if have_saved {
+        let _ = send_inputs(&[mouse_abs_input(saved.x, saved.y, Default::default())]);
         unsafe {
             let _ = SetCursorPos(saved.x, saved.y);
         }

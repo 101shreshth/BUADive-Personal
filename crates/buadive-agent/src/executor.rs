@@ -2,13 +2,13 @@ use anyhow::{anyhow, Result};
 use buadive_core::{AppConfig, MemoryStore, SteeringHub};
 use buadive_cursor::{
     capture_cv_frame, capture_screenshot, capture_snippet, clear_screen_annotations,
-    clipboard_read, clipboard_write_files, clipboard_write_text, focus_window_by_hwnd,
-    foreground_window_rect, generate_arc_points, generate_ellipse_points, generate_star_points,
-    hover_point, manage_window_hwnd, mouse_click, mouse_drag, mouse_drag_drop, mouse_draw_strokes,
-    mouse_scroll, send_hotkey, show_screen_annotations, type_unicode_text,
-    wait_for_visual_transition, wait_for_visual_transition_cancellable, AnnotationItem, AppCatalog,
-    BatchCursorScope, ClipboardContent, CursorAnimator, ScreenResolution, ScreenshotScope,
-    WindowAction,
+    clipboard_read, clipboard_write_files, clipboard_write_image_file, clipboard_write_text,
+    focus_window_by_hwnd, foreground_window_rect, generate_arc_points, generate_ellipse_points,
+    generate_star_points, hover_point, manage_window_hwnd, mouse_click, mouse_drag,
+    mouse_drag_drop, mouse_draw_strokes, mouse_scroll, send_hotkey, show_screen_annotations,
+    type_unicode_text, wait_for_visual_transition, wait_for_visual_transition_cancellable,
+    AnnotationItem, AppCatalog, BatchCursorScope, ClipboardContent, CursorAnimator,
+    ScreenResolution, ScreenshotScope, WindowAction,
 };
 use buadive_providers::ChatImage;
 use buadive_uia::{UiNode, UiSnapshot, UiaEngine};
@@ -632,30 +632,57 @@ impl ToolExecutor {
                     }
                 }
                 let paste = args.get("paste").and_then(|v| v.as_bool()).unwrap_or(false);
-                let resolved = clipboard_write_files(&paths)?;
-                summary = if paste {
-                    format!("Pasting {} file(s)", resolved.len())
-                } else {
-                    format!("Copied {} file(s)", resolved.len())
+                let as_image = args.get("as_image").and_then(|v| v.as_bool()).unwrap_or(false);
+                let single_img = paths.len() == 1 && {
+                    let low = paths[0].to_ascii_lowercase();
+                    low.ends_with(".png") || low.ends_with(".jpg") || low.ends_with(".jpeg")
                 };
-                if paste {
-                    if window != 0 {
-                        let _ = focus_window_by_hwnd(window);
+                if as_image && single_img {
+                    let (p, w, h) = clipboard_write_image_file(&paths[0])?;
+                    summary = if paste {
+                        format!("Pasting image ({w}x{h})")
+                    } else {
+                        format!("Copied image ({w}x{h})")
+                    };
+                    if paste {
+                        if window != 0 {
+                            let _ = focus_window_by_hwnd(window);
+                        }
+                        send_hotkey("ctrl+v")?;
+                        need_dom_refresh = true;
+                        settle_ms = 50;
                     }
-                    send_hotkey("ctrl+v")?;
-                    need_dom_refresh = true;
-                    settle_ms = 50;
+                    output = format!(
+                        "Copied image pixels ({w}x{h}) from {} to clipboard{}.",
+                        p.display(),
+                        if paste { " and pressed Ctrl+V" } else { "" }
+                    );
+                } else {
+                    let resolved = clipboard_write_files(&paths)?;
+                    summary = if paste {
+                        format!("Pasting {} file(s)", resolved.len())
+                    } else {
+                        format!("Copied {} file(s)", resolved.len())
+                    };
+                    if paste {
+                        if window != 0 {
+                            let _ = focus_window_by_hwnd(window);
+                        }
+                        send_hotkey("ctrl+v")?;
+                        need_dom_refresh = true;
+                        settle_ms = 50;
+                    }
+                    let names: Vec<String> = resolved
+                        .iter()
+                        .map(|p| p.display().to_string())
+                        .collect();
+                    output = format!(
+                        "Placed {} file(s) on Windows clipboard (CF_HDROP){}: {}",
+                        resolved.len(),
+                        if paste { " and pressed Ctrl+V" } else { "" },
+                        names.join(", ")
+                    );
                 }
-                let names: Vec<String> = resolved
-                    .iter()
-                    .map(|p| p.display().to_string())
-                    .collect();
-                output = format!(
-                    "Placed {} file(s) on Windows clipboard (CF_HDROP){}: {}",
-                    resolved.len(),
-                    if paste { " and pressed Ctrl+V" } else { "" },
-                    names.join(", ")
-                );
             }
 
             "draw_strokes" => {
