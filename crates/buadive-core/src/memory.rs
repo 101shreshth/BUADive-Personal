@@ -1,5 +1,6 @@
 use anyhow::{anyhow, Context, Result};
-use chrono::Local;
+use chrono::{Local, NaiveDateTime, TimeZone};
+use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -10,6 +11,20 @@ pub struct MemoryHit {
     pub heading: String,
     pub snippet: String,
     pub score: usize,
+}
+
+/// Compact working-memory entry tracking a browser tab, URL, or desktop window recently visited
+/// by the user or agent so `"go back to <site/app>"` and 5–30 minute recall never lose track of open tabs.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RecentVisit {
+    pub timestamp_epoch: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    pub tab_title: String,
+    pub window_title: String,
+    pub process_name: String,
 }
 
 /// Persistent human-readable Markdown memory & scratchpad store (`%APPDATA%\BUADive-Computer\memory\`).
@@ -232,10 +247,145 @@ impl MemoryStore {
         Ok(hits)
     }
 
-    /// Returns a compact summary of active `scratchpad.md` sections + recent `memory.md` headings
-    /// for lightweight prompt injection (< 900 chars).
+    /// Records a visited browser tab, URL, or desktop window into `recent-tabs.json`
+    /// so returning to a tab/app 5–30 minutes later resolves its exact live tab title instantly.
+    pub fn record_visit(
+        &self,
+        url: Option<&str>,
+        tab_title: &str,
+        window_title: &str,
+        process_name: &str,
+    ) {
+        let proc_low = process_name.trim().to_ascii_lowercase();
+        let win_trim = window_title.trim();
+        let tab_trim = tab_title.trim();
+        if proc_low == "buadive.exe"
+            || win_trim.eq_ignore_ascii_case("bua dive")
+            || (tab_trim.is_empty() && win_trim.is_empty() && url.is_none())
+        {
+            return;
+        }
+        let _ = self.ensure_initialized();
+        let now = Local::now().timestamp();
+        let clean_url = url
+            .map(str::trim)
+            .filter(|u| !u.is_empty() && (u.contains("://") || u.contains('.')))
+            .map(|u| u.to_string());
+        let host = clean_url.as_deref().and_then(extract_url_host);
+        let effective_tab = if !tab_trim.is_empty() {
+            tab_trim.to_string()
+        } else {
+            strip_browser_space_prefix(win_trim)
+        };
+        if effective_tab.eq_ignore_ascii_case("New Tab") && host.is_none() {
+            return;
+        }
+
+        let mut visits = self.load_recent_visits();
+        // Prune stale visits older than 6 hours
+        visits.retain(|v| now.saturating_sub(v.timestamp_epoch) <= 6 * 3600);
+
+        let eff_low = effective_tab.to_ascii_lowercase();
+        let mut preserved_url = clean_url.clone();
+        let mut preserved_host = host.clone();
+        if let Some(pos) = visits.iter().position(|v| {
+            let same_host = host.is_some() && v.host == host && v.tab_title.eq_ignore_ascii_case(&effective_tab);
+            let same_tab = !eff_low.is_empty()
+                && v.tab_title.to_ascii_lowercase() == eff_low
+                && v.process_name.eq_ignore_ascii_case(process_name.trim());
+            let same_url = clean_url.is_some() && v.url == clean_url;
+            same_host || same_tab || same_url
+        }) {
+            let old = visits.remove(pos);
+            if preserved_url.is_none() {
+                preserved_url = old.url;
+            }
+            if preserved_host.is_none() {
+                preserved_host = old.host;
+            }
+        }
+
+        visits.push(RecentVisit {
+            timestamp_epoch: now,
+            url: preserved_url,
+            host: preserved_host,
+            tab_title: effective_tab,
+            window_title: win_trim.to_string(),
+            process_name: process_name.trim().to_string(),
+        });
+        if visits.len() > 30 {
+            let drop_n = visits.len() - 30;
+            visits.drain(0..drop_n);
+        }
+        let path = self.root.join("recent-tabs.json");
+        if let Ok(json) = serde_json::to_string_pretty(&visits) {
+            let _ = fs::write(path, json);
+        }
+    }
+
+    fn load_recent_visits(&self) -> Vec<RecentVisit> {
+        let path = self.root.join("recent-tabs.json");
+        fs::read_to_string(path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Vec<RecentVisit>>(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    /// Returns recent visited tabs/windows within `max_age_secs`, newest first.
+    pub fn recent_visits(&self, max_age_secs: i64, limit: usize) -> Vec<RecentVisit> {
+        let now = Local::now().timestamp();
+        self.load_recent_visits()
+            .into_iter()
+            .rev()
+            .filter(|v| now.saturating_sub(v.timestamp_epoch) <= max_age_secs)
+            .take(limit)
+            .collect()
+    }
+
+    /// Looks up recently observed tab titles matching a site name, domain, or keyword
+    /// (e.g. `"youtube"` -> `["(39) lofi music"]`, `"github"` -> `["AliSharjeell/BUADive..."]`),
+    /// newest first, so `switch_tab` finds existing tabs even when the tab title omits the brand name!
+    pub fn lookup_recent_tab_titles(&self, query: &str) -> Vec<String> {
+        let q = query.trim().to_ascii_lowercase();
+        if q.len() < 2 {
+            return Vec::new();
+        }
+        let expanded = expand_site_aliases(&q);
+        let mut titles = Vec::new();
+        for visit in self.recent_visits(6 * 3600, 30) {
+            let haystack = format!(
+                "{} {} {} {}",
+                visit.url.as_deref().unwrap_or(""),
+                visit.host.as_deref().unwrap_or(""),
+                visit.tab_title,
+                visit.window_title
+            )
+            .to_ascii_lowercase();
+            let matched = expanded.iter().any(|term| haystack.contains(term));
+            if !matched {
+                continue;
+            }
+            if !visit.tab_title.is_empty()
+                && !titles.iter().any(|t: &String| t.eq_ignore_ascii_case(&visit.tab_title))
+            {
+                titles.push(visit.tab_title.clone());
+            }
+            let stripped = strip_browser_space_prefix(&visit.window_title);
+            if !stripped.is_empty()
+                && !titles.iter().any(|t: &String| t.eq_ignore_ascii_case(&stripped))
+            {
+                titles.push(stripped);
+            }
+        }
+        titles
+    }
+
+    /// Returns a compact, high-signal summary of working scratchpad, saved memory facts (with values!),
+    /// recently visited tabs/apps, and recent session turns (last 30 minutes) for prompt injection.
     pub fn compact_prompt_context(&self, max_chars: usize) -> String {
         let mut out = String::new();
+        let now = Local::now().timestamp();
+
         if let Ok(scratch) = fs::read_to_string(self.root.join("scratchpad.md")) {
             let blocks = split_markdown_blocks(&scratch);
             let mut active: Vec<String> = blocks
@@ -244,7 +394,7 @@ impl MemoryStore {
                 .rev()
                 .take(4)
                 .map(|(h, b)| {
-                    let body_short: String = b.trim().replace('\n', " ").chars().take(160).collect();
+                    let body_short: String = b.trim().replace('\n', " ").chars().take(150).collect();
                     format!("- {}: {}", h.trim_start_matches('#').trim(), body_short)
                 })
                 .collect();
@@ -255,26 +405,163 @@ impl MemoryStore {
                 out.push('\n');
             }
         }
+
         if let Ok(mem) = fs::read_to_string(self.root.join("memory.md")) {
-            let headings: Vec<String> = mem
-                .lines()
-                .filter(|l| l.starts_with("## "))
+            let blocks = split_markdown_blocks(&mem);
+            let mut saved: Vec<String> = blocks
+                .into_iter()
+                .filter(|(h, b)| h.starts_with("## ") && !b.trim().is_empty())
                 .rev()
-                .take(6)
-                .map(|l| l.trim_start_matches('#').trim().to_string())
+                .take(4)
+                .map(|(h, b)| {
+                    let clean_h = h.trim_start_matches('#').trim();
+                    let body_short: String = b.trim().replace('\n', " ").chars().take(120).collect();
+                    format!("- {}: {}", clean_h, body_short)
+                })
                 .collect();
-            if !headings.is_empty() {
-                out.push_str("[SAVED MEMORY KEYS (use memory_search to recall)]: ");
-                out.push_str(&headings.join(" | "));
+            saved.reverse();
+            if !saved.is_empty() {
+                out.push_str("[SAVED MEMORY (memory.md — use memory_search for older entries)]:\n");
+                out.push_str(&saved.join("\n"));
                 out.push('\n');
             }
         }
+
+        let recent_tabs = self.recent_visits(30 * 60, 6);
+        if !recent_tabs.is_empty() {
+            let items: Vec<String> = recent_tabs
+                .into_iter()
+                .map(|v| {
+                    let age = format_relative_age(now.saturating_sub(v.timestamp_epoch));
+                    let title: String = v.tab_title.chars().take(36).collect();
+                    if let Some(host) = v.host {
+                        format!("\"{}\" ({}, {})", title, host, age)
+                    } else {
+                        format!("\"{}\" ({}, {})", title, v.process_name, age)
+                    }
+                })
+                .collect();
+            out.push_str("[RECENT TABS & APPS (last 30m — prefer switch_tab over opening duplicate tabs)]: ");
+            out.push_str(&items.join(" | "));
+            out.push('\n');
+        }
+
+        if let Ok(log) = fs::read_to_string(self.root.join("session-log.md")) {
+            let mut recent_turns: Vec<String> = log
+                .lines()
+                .rev()
+                .filter(|l| l.starts_with("- ["))
+                .filter_map(|line| {
+                    let age_secs = parse_session_log_age_secs(line, now)?;
+                    if age_secs > 30 * 60 {
+                        return None;
+                    }
+                    let rest = line.split_once("] ").map(|(_, r)| r).unwrap_or(line);
+                    let compact: String = rest
+                        .replace("**Goal**: ", "")
+                        .replace(" | **Result**: ", " -> ")
+                        .chars()
+                        .take(120)
+                        .collect();
+                    Some(format!("- [{}] {}", format_relative_age(age_secs), compact))
+                })
+                .take(5)
+                .collect();
+            recent_turns.reverse();
+            if !recent_turns.is_empty() {
+                out.push_str("[RECENT SESSION MEMORY (last 30m)]:\n");
+                out.push_str(&recent_turns.join("\n"));
+                out.push('\n');
+            }
+        }
+
         if out.chars().count() > max_chars {
             out.chars().take(max_chars).collect()
         } else {
             out
         }
     }
+}
+
+fn extract_url_host(url: &str) -> Option<String> {
+    let after_scheme = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let host_port = after_scheme.split(['/', '?', '#']).next()?.trim();
+    let host = host_port
+        .rsplit('@')
+        .next()?
+        .split(':')
+        .next()?
+        .trim()
+        .trim_start_matches("www.")
+        .to_ascii_lowercase();
+    if host.is_empty() || !host.contains('.') {
+        None
+    } else {
+        Some(host)
+    }
+}
+
+fn strip_browser_space_prefix(title: &str) -> String {
+    let t = title.trim();
+    // Dia / Arc prefix window titles with the Space name, e.g. "Main: (170) WhatsApp"
+    if let Some((prefix, rest)) = t.split_once(": ") {
+        if prefix.len() <= 20 && !prefix.contains("http") && !rest.trim().is_empty() {
+            return rest.trim().to_string();
+        }
+    }
+    t.to_string()
+}
+
+fn expand_site_aliases(q: &str) -> Vec<String> {
+    let mut terms = vec![q.to_string()];
+    let extras: &[&str] = match q {
+        "whatsapp" | "whats app" => &["web.whatsapp.com", "whatsapp"],
+        "youtube" | "you tube" | "yt" => &["youtube.com", "youtu.be", "youtube"],
+        "gmail" | "google mail" | "email" | "mail" => &["mail.google.com", "gmail", "inbox"],
+        "docs" | "google docs" | "google doc" => &["docs.google.com", "google docs"],
+        "sheets" | "google sheets" => &["sheets.google.com", "google sheets"],
+        "slides" | "google slides" => &["slides.google.com", "google slides"],
+        "drive" | "google drive" => &["drive.google.com", "google drive"],
+        "calendar" | "google calendar" => &["calendar.google.com", "google calendar"],
+        "x" | "twitter" => &["x.com", "twitter.com", "/ x"],
+        "github" | "git hub" => &["github.com", "github"],
+        "excalidraw" => &["excalidraw.com", "excalidraw"],
+        "linkedin" | "linked in" => &["linkedin.com", "linkedin"],
+        "chess" | "chess.com" => &["chess.com", "chess"],
+        "krillion" | "krillian" => &["krillion.io", "krillion"],
+        "chatgpt" | "chat gpt" => &["chatgpt.com", "chatgpt"],
+        "claude" => &["claude.ai", "claude"],
+        "gemini" => &["gemini.google.com", "gemini"],
+        "notion" => &["notion.so", "notion"],
+        "figma" => &["figma.com", "figma"],
+        "reddit" => &["reddit.com", "reddit"],
+        "netflix" => &["netflix.com", "netflix"],
+        _ => &[],
+    };
+    for e in extras {
+        if !terms.iter().any(|t| t == e) {
+            terms.push((*e).to_string());
+        }
+    }
+    terms
+}
+
+fn format_relative_age(secs: i64) -> String {
+    if secs < 60 {
+        "just now".to_string()
+    } else if secs < 3600 {
+        format!("{}m ago", secs / 60)
+    } else {
+        format!("{}h ago", secs / 3600)
+    }
+}
+
+fn parse_session_log_age_secs(line: &str, now_epoch: i64) -> Option<i64> {
+    let inner = line.strip_prefix("- [")?;
+    let (stamp, _) = inner.split_once(']')?;
+    let naive = NaiveDateTime::parse_from_str(stamp.trim(), "%Y-%m-%d %H:%M:%S").ok()?;
+    let dt = Local.from_local_datetime(&naive).single()?;
+    Some(now_epoch.saturating_sub(dt.timestamp()))
 }
 
 fn sanitize_slug(raw: &str) -> String {
@@ -391,9 +678,37 @@ mod tests {
         let log_hits = store.search("NayaPay Gmail", 5).unwrap();
         assert!(log_hits.iter().any(|h| h.file == "session-log.md"));
 
-        let ctx = store.compact_prompt_context(900);
+        let ctx = store.compact_prompt_context(1400);
         assert!(ctx.contains("Active Task"));
         assert!(ctx.contains("Message for Ahmad"));
+        assert!(ctx.contains("8 PM sharp"));
+        assert!(ctx.contains("Open Gmail -> Summarized 4 emails"));
+
+        // Verify recent-tabs working memory remembers URL -> non-brand tab titles!
+        store.record_visit(
+            Some("https://web.whatsapp.com/"),
+            "WhatsApp",
+            "Main: (170) WhatsApp",
+            "Dia.exe",
+        );
+        store.record_visit(
+            Some("https://www.youtube.com/watch?v=12345"),
+            "(39) lofi music",
+            "Main: (39) lofi music - YouTube",
+            "Dia.exe",
+        );
+        store.record_visit(None, "BUA Dive", "BUA Dive", "buadive.exe");
+
+        let yt_tabs = store.lookup_recent_tab_titles("youtube");
+        assert!(yt_tabs.iter().any(|t| t == "(39) lofi music"));
+        let wa_tabs = store.lookup_recent_tab_titles("whatsapp");
+        assert!(wa_tabs.iter().any(|t| t == "WhatsApp"));
+
+        let ctx2 = store.compact_prompt_context(1600);
+        assert!(ctx2.contains("[RECENT TABS & APPS"));
+        assert!(ctx2.contains("web.whatsapp.com"));
+        assert!(ctx2.contains("(39) lofi music"));
+        assert!(!ctx2.contains("BUA Dive"));
 
         let _ = fs::remove_dir_all(&dir);
     }
