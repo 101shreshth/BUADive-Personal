@@ -25,6 +25,8 @@ pub struct ProviderStatus {
     /// None for unsupported probes, timeouts and unrecognized CLI errors.
     #[serde(default)]
     pub signed_in: Option<bool>,
+    #[serde(skip)]
+    pub account_email: Option<String>,
     pub login_command: String,
     pub protocol: String,
     pub supports_effort: bool,

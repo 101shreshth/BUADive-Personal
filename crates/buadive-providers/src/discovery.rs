@@ -254,6 +254,10 @@ pub fn resolve_executable(command: &str) -> Option<PathBuf> {
 }
 
 pub async fn signed_in(kind: &ProviderKind, path: &Path, id: Option<uuid::Uuid>) -> Option<bool> {
+    login_info(kind,path,id).await.map(|v| v.0)
+}
+
+pub async fn login_info(kind: &ProviderKind, path: &Path, id: Option<uuid::Uuid>) -> Option<(bool,Option<String>)> {
     let args: &[&str] = match kind {
         ProviderKind::Antigravity => &["login", "--status"],
         ProviderKind::Codex => &["login", "status"],
@@ -262,13 +266,22 @@ pub async fn signed_in(kind: &ProviderKind, path: &Path, id: Option<uuid::Uuid>)
     };
     let mut cmd = spawn_cli_command(path, args);
     cmd.current_dir(std::env::temp_dir()).env_clear().envs(account_env(kind, id).ok()?)
-        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true);
+        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000);
-    let status = tokio::time::timeout(Duration::from_secs(6), cmd.status()).await.ok()?.ok()?;
-    match status.code() {
-        Some(0) => Some(true),
-        Some(1) => Some(false),
+    let out = tokio::time::timeout(Duration::from_secs(6), cmd.output()).await.ok()?.ok()?;
+    match out.status.code() {
+        Some(0) => {
+            let email = if *kind == ProviderKind::Antigravity {
+                [&out.stdout,&out.stderr].into_iter().find_map(|bytes| {
+                    let text = String::from_utf8_lossy(bytes);
+                    let email = text.lines().find_map(|l| l.trim().strip_prefix("Signed in as "))?.split_whitespace().next()?;
+                    (email.contains('@') && email.len() <= 254 && !email.chars().any(char::is_control)).then(||email.to_owned())
+                })
+            } else {None};
+            Some((true,email))
+        }
+        Some(1) => Some((false,None)),
         _ => None,
     }
 }
@@ -282,11 +295,12 @@ async fn discover_account(kind: ProviderKind, live_discover: bool, id: Option<uu
     let command = command_for_provider(&kind);
     let exe = resolve_executable(command);
     let installed = kind.is_byok() || exe.is_some();
-    let signed_in = match &exe {
-        Some(path) => signed_in(&kind, path, id).await,
+    let login = match &exe {
+        Some(path) => login_info(&kind, path, id).await,
         None => None,
     };
 
+    let signed_in = login.as_ref().map(|v|v.0);
     let (supports_effort, effort_levels) = match kind {
         ProviderKind::Antigravity => (true, vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()]),
         ProviderKind::Codex => (true, vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()]),
@@ -320,6 +334,7 @@ async fn discover_account(kind: ProviderKind, live_discover: bool, id: Option<uu
         executable_path: exe.map(|p| p.to_string_lossy().to_string()),
         installed,
         signed_in,
+        account_email: login.and_then(|v|v.1),
         login_command: login_command_for_provider(&kind).to_string(),
         protocol: protocol_for_provider(&kind).to_string(),
         supports_effort,

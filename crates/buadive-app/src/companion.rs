@@ -372,6 +372,7 @@ impl CompanionState {
                     command: "agy".into(),
                     installed: true,
                     signed_in: Some(true),
+                    account_email: None,
                     executable_path: Some(r"C:\Users\alish\AppData\Local\agy\bin\agy.EXE".into()),
                     protocol: "acp-stdio (warm)".into(),
                     login_command: "agy acp --login".into(),
@@ -408,6 +409,7 @@ impl CompanionState {
                     command: "codex".into(),
                     installed: true,
                     signed_in: Some(true),
+                    account_email: None,
                     executable_path: Some(r"C:\Users\alish\AppData\Roaming\npm\codex.cmd".into()),
                     protocol: "codex exec".into(),
                     login_command: "codex login".into(),
@@ -430,6 +432,7 @@ impl CompanionState {
                     command: "claude".into(),
                     installed: true,
                     signed_in: Some(true),
+                    account_email: None,
                     executable_path: Some(r"C:\Users\alish\AppData\Roaming\npm\claude.cmd".into()),
                     protocol: "stream-json".into(),
                     login_command: "claude auth login".into(),
@@ -556,6 +559,7 @@ impl CompanionState {
         deps.runtime.spawn(async move {
             engine.disconnect(&kind).await;
             let result = crate::dependencies::setup(&kind, installed, id, logout).await;
+            engine.disconnect(&kind).await;
             let list = probe_all_providers(false).await;
             handle.update(move |s, _| {
                 s.connecting = None;
@@ -567,7 +571,14 @@ impl CompanionState {
                         s.choose_account(kind, id);
                     }
                 }
-                s.connection_note = Some(result.unwrap_or_else(|e| format!("{e:#}")));
+                s.connection_note = match result {
+                    Ok(_) if installed && !logout => {
+                        s.prewarm_selected_provider();
+                        s.trigger_provider_discovery(true);
+                        None
+                    }
+                    other => Some(other.unwrap_or_else(|e| format!("{e:#}"))),
+                };
             });
         });
     }
@@ -794,6 +805,7 @@ impl CompanionState {
             handle.update(move |s, _| {
                 if version != s.discovery_version { return; }
                 s.providers = list;
+                s.connection_note = None;
                 s.discovering_providers = false;
                 if live {
                     s.toast = Some("Discovered live subscription models".into());
@@ -1954,7 +1966,7 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
             } else if let Some(p) = s.providers.iter().find(|p| p.kind == s.cfg_snapshot.provider) {
                 row().gap(12.).items_center().child(accounts::controls(s,p,k,"selected"))
                     .child(field_label(s.connection_note.as_deref().unwrap_or(
-                        if p.signed_in == Some(true) { "Signed in and ready on this PC." }
+                        if p.signed_in == Some(true) { p.account_email.as_deref().unwrap_or("Signed in and ready on this PC.") }
                         else if p.signed_in == Some(false) { "Sign in to connect your account." }
                         else if p.installed { "Installed. Manage access in the provider window." }
                         else if crate::dependencies::package(&p.kind).is_some() { "Windows Package Manager will install the CLI and dependencies." }
