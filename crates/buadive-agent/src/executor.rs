@@ -245,13 +245,15 @@ impl ToolExecutor {
                 } else {
                     summary = format!("Opening {}", short_label(app, 22));
                     output = self.apps.launch_app(app, extra_args)?;
-                    if observe_after && is_slow_launch_app(&app_low) {
-                        let deadline = Instant::now() + Duration::from_millis(4500);
+                    if observe_after {
+                        let wait_budget_ms = if is_slow_launch_app(&app_low) { 4500 } else { 1500 };
+                        let settle_after_ms = if is_slow_launch_app(&app_low) { 500 } else { 260 };
+                        let deadline = Instant::now() + Duration::from_millis(wait_budget_ms);
                         while Instant::now() < deadline {
                             if cancel_hub.as_ref().is_some_and(|h| h.is_cancelled()) {
                                 break;
                             }
-                            tokio::time::sleep(Duration::from_millis(220)).await;
+                            tokio::time::sleep(Duration::from_millis(180)).await;
                             if let Ok(wins) = self.uia.list_windows().await {
                                 if let Some(launched) = wins.into_iter().find(|w| {
                                     !w.title.is_empty()
@@ -259,7 +261,7 @@ impl ToolExecutor {
                                             || w.process_name.to_ascii_lowercase().contains(&app_low))
                                 }) {
                                     let _ = manage_window_hwnd(launched.hwnd, WindowAction::Focus);
-                                    tokio::time::sleep(Duration::from_millis(450)).await;
+                                    tokio::time::sleep(Duration::from_millis(settle_after_ms)).await;
                                     break;
                                 }
                             }
