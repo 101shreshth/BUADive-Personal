@@ -368,9 +368,15 @@ impl AgentHarness {
             .map(|p| p.pending_tasks.clone()).unwrap_or_default();
         let mut transition: Option<Change> = None;
         let mut round = 0usize;
+        let mut model_ready = false;
         let mut bot_game: Option<crate::bot::Game> = None;
         let mut progress = Progress::default();
         'planning: loop {
+            if cfg.model.trim().is_empty() {
+                final_summary = "No model selected. Choose a model in Settings.".into();
+                self.traces.push_event(&run_id, TraceEvent::new(offset,TraceEventKind::Error,"Model required",&final_summary));
+                break;
+            }
             if self.hub.is_cancelled() {
                 final_success = false;
                 final_summary = "Cancelled by user.".into();
@@ -670,6 +676,49 @@ impl AgentHarness {
                             }
                         })
                     });
+                if !model_ready && (direct.is_some() || crate::bot::requested(&input.text)) {
+                    // A local launch can otherwise mutate the desktop before an expired
+                    // subscription or a bad model is detected. Never execute the probe output.
+                    let check = Instant::now();
+                    self.live_status.write().thinking_text = format!("Checking {model_label}…");
+                    let probe = TurnRequest {
+                        model: cfg.model.clone(), effort: cfg.reasoning_effort, new_session: true,
+                        system_prompt: "Connection check only. Do not use tools. Reply READY.".into(),
+                        prompt: "Reply with exactly READY".into(), images: vec![],
+                    };
+                    let result = tokio::select! {
+                        biased;
+                        _ = self.hub.cancelled() => {
+                            providers.cancel_inflight(&cfg.provider).await;
+                            final_summary = "Cancelled by user.".into();
+                            break;
+                        }
+                        result = tokio::time::timeout(std::time::Duration::from_secs(18),
+                            providers.send_turn(&cfg.provider, cfg.api(), &probe, None)) => result,
+                    };
+                    let error = match result {
+                        Ok(Ok(r)) if r.raw_text.trim().trim_matches(['.', '"','\x60']).eq_ignore_ascii_case("ready") => None,
+                        Ok(Ok(r)) => Some(model_error(&r.raw_text, &model_label)),
+                        Ok(Err(e)) => Some(model_error(&format!("{e:#}"), &model_label)),
+                        Err(_) => {
+                            providers.cancel_inflight(&cfg.provider).await;
+                            Some("Model check timed out. Check your connection or choose a model in Settings.".to_owned())
+                        }
+                    };
+                    if let Some(msg) = error {
+                        final_summary = msg;
+                        self.traces.push_event(&run_id, TraceEvent::new(step,TraceEventKind::Error,
+                            "Model unavailable",&final_summary).with_duration(check.elapsed().as_millis() as u64));
+                        break;
+                    }
+                    self.traces.push_event(&run_id, TraceEvent::new(step,TraceEventKind::StatusUpdate,
+                        "Model ready",&model_label).with_duration(check.elapsed().as_millis() as u64));
+                    needs_session = true;
+                    model_ready = true;
+                    self.live_status.write().thinking_text.clear();
+                    // Re-read user steers that arrived during the check before dispatching.
+                    if !steer_rx.is_empty() { round = round.saturating_sub(1); continue; }
+                }
                 if let Some(launch) = direct {
                     let tool = launch.tool;
                     let args = launch.args;
@@ -1102,6 +1151,9 @@ impl AgentHarness {
             let mut interrupted_by_steer: Option<SteerEvent> = None;
             let mut restarted_for_steer = false;
             let mut dom_changed_mid_turn = false;
+            let slow_turn = tokio::time::sleep(std::time::Duration::from_secs(6));
+            tokio::pin!(slow_turn);
+            let mut slow_shown = false;
             let turn_res = loop {
                 if self.hub.is_cancelled() {
                     let _ = tokio::time::timeout(
@@ -1122,6 +1174,12 @@ impl AgentHarness {
                         break None;
                     }
                     res = &mut turn_future => break Some(res),
+                    _ = &mut slow_turn, if !slow_shown => {
+                        slow_shown = true;
+                        let mut status = self.live_status.write();
+                        status.status_text = format!("Waiting for {model_label} · over 6 seconds");
+                        status.thinking_text = status.status_text.clone();
+                    }
                     ev_res = steer_rx.recv() => {
                         if self.hub.is_cancelled() {
                             let _ = tokio::time::timeout(
@@ -1206,7 +1264,7 @@ impl AgentHarness {
                     let error = format!("{e:#}");
                     let limit = provider_limit(&error, cfg.provider.display_name());
                     provider_blocked = limit.is_some();
-                    let msg = limit.unwrap_or_else(|| format!("Model turn error: {error}"));
+                    let msg = limit.unwrap_or_else(|| model_error(&error, &model_label));
                     self.traces.push_event(
                         &run_id,
                         TraceEvent::new(step, TraceEventKind::Error, "Provider Error", &msg),
@@ -1233,6 +1291,7 @@ impl AgentHarness {
 
             let decision = match extract_decision(&resp.raw_text) {
                 Ok(d) => {
+                    model_ready = true;
                     parse_failures = 0;
                     d
                 }
@@ -2846,6 +2905,23 @@ fn productive_tasks_continue_beyond_24_but_idle_plans_stop() {
     }
     assert!(progress.stalled("organize"));
     assert!(!progress.stalled("new request"));
+}
+
+fn model_error(raw: &str, model: &str) -> String {
+    if let Some(quota) = provider_limit(raw, model) { return quota; }
+    let low = raw.to_ascii_lowercase();
+    if ["network is unreachable","connection refused","connection reset","dns error",
+        "failed to connect","error sending request","no such host","internet disconnected",
+        "network error","connection timed out"].iter().any(|e|low.contains(e)) {
+        return "Network connection weak or unavailable. Check your internet and retry.".into();
+    }
+    if low.contains("timeout") || low.contains("timed out") {
+        return "Model took too long. Check the connection or choose another model in Settings.".into();
+    }
+    if ["unauthorized","sign in","not authenticated","401","invalid api key"].iter().any(|e|low.contains(e)) {
+        return format!("Sign in again for {model} in Settings.");
+    }
+    format!("{model} unavailable. Choose a working model in Settings.")
 }
 
 fn provider_limit(raw: &str, provider: &str) -> Option<String> {
