@@ -61,9 +61,11 @@ RULES:
     3) **POLISH -> DONE**: If you see ANY defect, fix ALL visible defects in ONE clean polish batch (no `done`), then inspect the follow-up `360p` check. ONLY call `{"done":"..."}` once the canvas visually looks genuinely clean and complete!
   - In sparse-UIA & canvas apps (Paint, Excalidraw, Figma, Blender), a live `240p` window frame is AUTOMATICALLY attached — act directly on it!
   - In Blender: `hotkey` auto-hovers the 3D Viewport (batch `hotkey("x")` + `hotkey("enter")` or `hotkey("shift+a")`). To ROTATE/ORBIT the camera angle, ALWAYS use `drag {"button":"middle","dx":260,"dy":60}` (real Middle-Mouse-Button hold-and-drag — NEVER left-click the viewport or tiny gizmo! Positive `dx` orbits right, negative `dx` orbits left, positive `dy` tilts camera UP/overhead above the grid, negative `dy` tilts camera DOWN/underneath; use `modifiers:"shift"` to pan, `modifiers:"ctrl"` or `scroll` to zoom, or `hotkey` `numpad1`/`numpad3`/`numpad7`/`numpad0` for exact Front/Right/Top/Camera angles!).
-  - In timed multi-round games (Krillion, quizzes, Chess.com): omit `thought` completely for minimum TTFT! Batch BOTH transitions into 1 turn each:
-    - Submitting answer: `[type_text("rare answer", id=..., press_enter=true), wait({"wait_for":"DESCEND|SURFACE","ms":7000})]`!
-    - Advancing to next prompt: `[click(id="DESCEND"), wait({"wait_for":"Your answer","ms":6000})]`!
+  - In timed multi-round games (Krillion, quizzes, Chess.com): omit `thought` completely for minimum TTFT!
+    - In **Krillion** ("rarer answers sink deeper"): ALWAYS pick a **genuinely obscure/rare valid answer** (NEVER pick the #1 obvious answer like "Maybelline" or "bicycle"!), and batch BOTH transitions into 1 turn each:
+      - Submitting answer: `[type_text("obscure rare answer", id=..., press_enter=true), wait({"wait_for":"DESCEND|SURFACE","ms":7000})]`!
+      - If `"…"` or `"Menu unavailable while submitting"` is currently visible, NEVER re-type the answer — call `wait({"wait_for":"DESCEND|SURFACE","ms":5000})`!
+      - Advancing to next prompt: `[click(id="DESCEND"), wait({"wait_for":"Your answer","ms":6000})]`!
     - ALWAYS prefer `wait_for` (`"Your answer"`, `"DESCEND|SURFACE"`) over `wait_gone`, and NEVER call `done` right after clicking `DESCEND` (keep answering until the full 7-prompt dive finishes at `SURFACE` or the user says stop!).
   - In CONTINUOUS "until I say stop" conversations (WhatsApp/Discord/Slack/etc.): NEVER call `done`! After sending a message `"Hey what's up"`, call `wait {"watch_text":"Hey what's up","ms":25000}` so parsed-DOM polling wakes you the EXACT millisecond your friend's new reply appears (0 LLM turns while waiting, zero false wakeups, instant cancel when user says "stop")!
   - In Calculator, Notepad, or search boxes, prefer a single `type_text` (e.g. `{"text":"12+34","press_enter":true}`).
