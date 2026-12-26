@@ -10,6 +10,8 @@
 
 Speak while it works. Change your mind mid-task. See every move.
 
+[Try the eight-part voice demo](DEMO.md)
+
 [Get started](#install-on-windows-x64) · [How it works](#how-it-works) · [Build from source](#developer-quick-start) · [Benchmarks](#benchmarks)
 
 <img src="assets/notch-action.png" width="510" alt="BUA Dive’s notch showing the current action, Drawing the house">
@@ -34,13 +36,19 @@ For an API connection, choose **OpenAI compatible**, **Anthropic** or **Gemini**
 
 **Sign out** asks for confirmation. Signing out of **Default** affects other apps using that same CLI login. **Remove** forgets a named connection in BUA Dive and leaves its local CLI files in place. Sign out first if you want to disconnect the login.
 
+## Check your connection
+
+Settings shows the email reported by Antigravity for the selected account. After switching accounts, allow a few seconds for the CLI to confirm the change. The notch shows a short plan while a task runs. The timeline keeps the plan with the actions it led to.
+
+If the model is slow, the notch reports the wait after six seconds. A connection error, an authentication failure and a quota limit have separate messages. Choose an available model in Settings before retrying.
+
 ## How it works
 
-BUA Dive saves time by deciding which work Windows can do locally and which decisions need a model. A simple scroll can skip both the initial screen scan and the provider. A drawing can take a whole sequence of actions before the agent checks its work.
+BUA Dive saves time by deciding which work Windows can do locally and which decisions need a model. Before the first local action in a run, the selected model must answer a short readiness check. This request can add latency and count against your provider quota. A model-planned run uses its first valid plan as the check. A drawing can take a whole sequence of actions before the agent checks its work.
 
 | What you ask for | What runs under the hood |
 | --- | --- |
-| “Open Downloads” | The [local command router](crates/buadive-agent/src/local.rs) recognizes a clear destination and opens it directly. No model turn. |
+| “Open Downloads” | The [local command router](crates/buadive-agent/src/local.rs) recognizes a clear destination and opens it locally after the model check. |
 | “Select the Save button” | [Windows UI Automation](crates/buadive-uia/src/types.rs) gives the model a compact, DOM-like list of controls with short IDs, positions, state and supported actions. Rust can invoke the control directly. |
 | “Wait until Uploading disappears” | [Semantic waits](crates/buadive-agent/src/executor.rs) check a specific element, value or phrase locally. The model can move on as soon as the condition is observed, without spending turns asking if the screen changed. |
 | “Draw a house with a red roof” | The [agent loop](crates/buadive-agent/src/harness.rs) batches drawing commands, skips redundant checks between strokes, then sends a 360p verification frame so the model can spot and repair mistakes. |
@@ -64,7 +72,7 @@ While BUA Dive is drawing a house, say **“Open Calculator.”** It pauses the 
 
 ### Built for low-effort models
 
-> **Recommended model:** BUA Dive **works best with Antigravity · Gemini Helium (Low)** — it is our primary tuning target and delivers the fastest, most reliable UIA tool calling, multi-step batching, and canvas/visual execution. **GPT-6 Luna (Low) currently does not perform as well** on BUA Dive (lower multi-step spatial accuracy and more hesitant tool planning at Low effort); if you use Codex, expect best results on higher-capability models or switch to **Gemini Helium (Low)** when available.
+Gemini Helium (Low) is the primary tuning target. Response times vary by account and service conditions. The timeline separates model and tool durations.
 
 The design keeps the model’s job small. It chooses a target and a sequence of tools. Rust handles coordinate resolution, input pacing, wait conditions, existing-tab switching, and change detection.
 
