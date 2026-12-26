@@ -6,7 +6,7 @@ use buadive_core::{
     TraceStore,
 };
 use buadive_providers::{
-    extract_decision, AgentDecision, ChatImage, ProviderEngine, TurnDelta, TurnRequest,
+    extract_decision, AgentDecision, ChatImage, PlannedStep, ProviderEngine, TurnDelta, TurnRequest,
 };
 use buadive_uia::UiSnapshot;
 use parking_lot::RwLock;
@@ -203,6 +203,9 @@ impl AgentHarness {
         let mut last_tool_sig = String::new();
         let mut repeat_count = 0usize;
         let mut recovery_note = String::new();
+        let mut needs_visual_verify = false;
+        let mut verify_passes = 0usize;
+        const MAX_VISUAL_VERIFY_PASSES: usize = 2;
         let mut final_success = false;
         let mut final_summary = String::new();
         let mut steps_taken = 0usize;
@@ -406,12 +409,45 @@ impl AgentHarness {
                 last_snap = self.executor.uia.snapshot_foreground(90).await.ok();
             }
 
-            // Skydive-style hybrid vision-DOM: auto-attach a blazing-fast 240p GDI StretchBlt frame
-            // (~15ms, ~12KB!) directly into this turn when the app is sparse-UIA (<= 8 interactive
-            // nodes, e.g. Blender/Paint/games), a browser/native visual canvas (Excalidraw, Figma,
-            // Miro, Tldraw, Canva), or a Turn-1 spatial drawing/annotation request — so Turn 1 acts
-            // IMMEDIATELY mid-sentence instead of wasting a 4s round-trip asking for a screenshot!
+            // Skydive-style hybrid vision-DOM:
+            // - After a visual creation/drawing batch (`needs_visual_verify`), auto-capture a crisp
+            //   360p verification frame so the model inspects its own artwork for seams/gaps/defects
+            //   (coding-agent Build -> Verify -> Polish loop).
+            // - Otherwise, auto-attach a blazing-fast 240p GDI StretchBlt frame (~15ms, ~12KB!)
+            //   directly into this turn when the app is sparse-UIA (<= 8 interactive nodes, e.g.
+            //   Blender/Paint/games), a browser/native visual canvas (Excalidraw, Figma, Miro,
+            //   Tldraw, Canva), or a Turn-1 spatial drawing/annotation request.
             let mut auto_shot_note = String::new();
+            if pending_images.is_empty()
+                && needs_visual_verify
+                && verify_passes < MAX_VISUAL_VERIFY_PASSES
+            {
+                verify_passes += 1;
+                needs_visual_verify = false;
+                if let Some(ref c) = self.executor.cursor {
+                    c.hide();
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                if let Some((img, note, detail)) =
+                    capture_visual_verify_frame(verify_passes, MAX_VISUAL_VERIFY_PASSES)
+                {
+                    auto_shot_note = format!("{}\n", note);
+                    pending_images.push(img);
+                    self.set_status_text(format!(
+                        "Step {} · Visual verify ({}/{})",
+                        step, verify_passes, MAX_VISUAL_VERIFY_PASSES
+                    ));
+                    self.traces.push_event(
+                        &run_id,
+                        TraceEvent::new(
+                            step,
+                            TraceEventKind::StatusUpdate,
+                            format!("Visual Verify (360p · {}/{})", verify_passes, MAX_VISUAL_VERIFY_PASSES),
+                            detail,
+                        ),
+                    );
+                }
+            }
             if pending_images.is_empty() {
                 if let Some(ref snap) = last_snap {
                     let is_self = snap.window.process_name.eq_ignore_ascii_case("buadive.exe");
@@ -498,7 +534,12 @@ impl AgentHarness {
                 turn_prompt.push('\n');
             }
             if !recovery_note.is_empty() {
-                turn_prompt.push_str(&format!("[RECOVERY]: {}\n", recovery_note));
+                if recovery_note.starts_with('[') {
+                    turn_prompt.push_str(&recovery_note);
+                    turn_prompt.push('\n');
+                } else {
+                    turn_prompt.push_str(&format!("[RECOVERY]: {}\n", recovery_note));
+                }
                 recovery_note.clear();
             }
             if !auto_shot_note.is_empty() {
@@ -785,6 +826,42 @@ impl AgentHarness {
                         recovery_note = "Continuous mode is still active until the user says stop. Check the latest messages/screen and continue replying or call wait({\"ms\":15000,\"until_change\":true}) if still waiting.".into();
                         continue;
                     }
+                    if needs_visual_verify
+                        && verify_passes < MAX_VISUAL_VERIFY_PASSES
+                        && !self.hub.is_cancelled()
+                        && !is_clarification_or_incomplete(&summary)
+                    {
+                        verify_passes += 1;
+                        needs_visual_verify = false;
+                        if let Some(ref c) = self.executor.cursor {
+                            c.hide();
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                        if let Some((img, note, detail)) =
+                            capture_visual_verify_frame(verify_passes, MAX_VISUAL_VERIFY_PASSES)
+                        {
+                            pending_images.clear();
+                            pending_images.push(img);
+                            recovery_note = note;
+                            self.set_status_text(format!(
+                                "Step {} · Visual verify ({}/{})",
+                                step, verify_passes, MAX_VISUAL_VERIFY_PASSES
+                            ));
+                            self.traces.push_event(
+                                &run_id,
+                                TraceEvent::new(
+                                    step,
+                                    TraceEventKind::StatusUpdate,
+                                    format!(
+                                        "Visual Verify (360p · {}/{})",
+                                        verify_passes, MAX_VISUAL_VERIFY_PASSES
+                                    ),
+                                    detail,
+                                ),
+                            );
+                            continue;
+                        }
+                    }
                     final_success = !is_clarification_or_incomplete(&summary);
                     final_summary = summary;
                     self.traces.push_event(
@@ -827,6 +904,9 @@ impl AgentHarness {
                     let in_static_canvas = pre_batch_snap
                         .as_ref()
                         .is_some_and(|s| is_canvas_app_snap(s));
+                    let batch_needs_verify =
+                        is_visual_creation_batch(&batch_steps, in_static_canvas, &input.text)
+                            && verify_passes < MAX_VISUAL_VERIFY_PASSES;
                     let step_needs_observe: Vec<bool> = (0..batch_len)
                         .map(|i| {
                             if i + 1 == batch_len {
@@ -932,6 +1012,42 @@ impl AgentHarness {
                             if continuous_mode && !self.hub.is_cancelled() {
                                 recovery_note = "Continuous mode is active until the user says stop — do NOT call done; call wait({\"ms\":15000,\"until_change\":true}) to watch for the next reply!".into();
                                 break;
+                            }
+                            if needs_visual_verify
+                                && verify_passes < MAX_VISUAL_VERIFY_PASSES
+                                && !self.hub.is_cancelled()
+                            {
+                                verify_passes += 1;
+                                needs_visual_verify = false;
+                                if let Some(ref c) = self.executor.cursor {
+                                    c.hide();
+                                }
+                                tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                                if let Some((img, note, detail)) = capture_visual_verify_frame(
+                                    verify_passes,
+                                    MAX_VISUAL_VERIFY_PASSES,
+                                ) {
+                                    pending_images.clear();
+                                    pending_images.push(img);
+                                    recovery_note = note;
+                                    self.set_status_text(format!(
+                                        "Step {} · Visual verify ({}/{})",
+                                        step, verify_passes, MAX_VISUAL_VERIFY_PASSES
+                                    ));
+                                    self.traces.push_event(
+                                        &run_id,
+                                        TraceEvent::new(
+                                            step,
+                                            TraceEventKind::StatusUpdate,
+                                            format!(
+                                                "Visual Verify (360p · {}/{})",
+                                                verify_passes, MAX_VISUAL_VERIFY_PASSES
+                                            ),
+                                            detail,
+                                        ),
+                                    );
+                                    break;
+                                }
                             }
                             final_success = true;
                             final_summary = planned
@@ -1056,6 +1172,31 @@ impl AgentHarness {
 
                                 if let Some(img) = exec.attached_image {
                                     pending_images.push(img);
+                                    if needs_visual_verify
+                                        && matches!(planned.tool.as_str(), "screenshot" | "snippet")
+                                    {
+                                        needs_visual_verify = false;
+                                        verify_passes += 1;
+                                        if recovery_note.is_empty() {
+                                            recovery_note = format!(
+                                                "[VISUAL VERIFY CHECKPOINT (PASS {}/{})]: Closely inspect the screenshot you just captured for unfilled gaps, seams, asymmetry, or missing details. Fix ALL visible defects in ONE polish batch now, or reply with {{\"done\":\"<verified summary>\"}} only if it visually looks clean and complete!",
+                                                verify_passes, MAX_VISUAL_VERIFY_PASSES
+                                            );
+                                        }
+                                    }
+                                } else if batch_needs_verify
+                                    && !matches!(
+                                        planned.tool.as_str(),
+                                        "screenshot"
+                                            | "snippet"
+                                            | "inspect"
+                                            | "wait"
+                                            | "memory_save"
+                                            | "memory_read"
+                                            | "memory_search"
+                                    )
+                                {
+                                    needs_visual_verify = true;
                                 }
                                 if let Some(new_snap) = exec.new_snapshot {
                                     if idx + 1 == batch_len {
@@ -1348,6 +1489,90 @@ fn is_continuous_until_stop_goal(goal: &str) -> bool {
     .any(|p| g.contains(p))
 }
 
+fn is_visual_creation_step(tool: &str, in_canvas_app: bool) -> bool {
+    tool == "draw_strokes" || (in_canvas_app && tool == "drag")
+}
+
+fn is_visual_creation_batch(
+    steps: &[PlannedStep],
+    in_canvas_app: bool,
+    goal: &str,
+) -> bool {
+    if steps
+        .iter()
+        .any(|s| is_visual_creation_step(&s.tool, in_canvas_app))
+    {
+        return true;
+    }
+    if !in_canvas_app {
+        return false;
+    }
+    let g = goal.to_ascii_lowercase();
+    let creation_goal = [
+        "draw", "paint", "sketch", "color", "colour", "fill", "design", "illustrat",
+        "diagram", "model", "sculpt", "build", "make a ", "create a ", "add a ",
+        "3d ", "house", "scene", "mesh", "donut", "torus", "cube", "shape",
+    ]
+    .iter()
+    .any(|k| g.contains(k));
+    if !creation_goal {
+        return false;
+    }
+    let mutating_canvas_steps = steps
+        .iter()
+        .filter(|s| {
+            matches!(
+                s.tool.as_str(),
+                "click" | "drag" | "draw_strokes" | "hotkey" | "type_text"
+            )
+        })
+        .count();
+    mutating_canvas_steps >= 2
+}
+
+fn capture_visual_verify_frame(
+    pass: usize,
+    max_passes: usize,
+) -> Option<(ChatImage, String, String)> {
+    let shot = buadive_cursor::capture_screenshot(
+        buadive_cursor::ScreenResolution::P360,
+        buadive_cursor::ScreenshotScope::Window,
+        &[],
+    )
+    .ok()?;
+    let kb = (shot.size_bytes + 512) / 1024;
+    let note = format!(
+        "[VISUAL VERIFY CHECKPOINT (PASS {}/{}) — 360p FRAME ({}x{}, {}KB)]: Screen origin=({},{}), original size={}x{}. Convert image pixel (ix,iy) to screen coords: x = {} + ix*{}/{}, y = {} + iy*{}/{}.\nClosely inspect this fresh 360p screenshot of what you just created! Check for:\n1) Unfilled white slivers/gaps/seams or leaked bucket fills\n2) Missing details, crooked lines, asymmetry, or awkward placement/proportions\n3) Any unfinished part of the user's request\nIf you spot ANY visible defect, fix ALL defects in ONE clean polish batch now using exact coordinates from this 360p frame. ONLY reply with {{\"done\":\"<verified summary>\"}} once the result visually looks genuinely clean and complete!",
+        pass,
+        max_passes,
+        shot.img_width,
+        shot.img_height,
+        kb,
+        shot.orig_left,
+        shot.orig_top,
+        shot.orig_width,
+        shot.orig_height,
+        shot.orig_left,
+        shot.orig_width,
+        shot.img_width.max(1),
+        shot.orig_top,
+        shot.orig_height,
+        shot.img_height.max(1),
+    );
+    let detail = format!(
+        "Captured 360p verify frame ({}x{}, {}KB) — pass {}/{}",
+        shot.img_width, shot.img_height, kb, pass, max_passes
+    );
+    Some((
+        ChatImage {
+            mime_type: shot.mime_type,
+            base64_data: shot.base64_data,
+        },
+        note,
+        detail,
+    ))
+}
+
 fn is_canvas_app_snap(snap: &UiSnapshot) -> bool {
     let title = snap.window.title.to_ascii_lowercase();
     let proc = snap.window.process_name.to_ascii_lowercase();
@@ -1491,6 +1716,50 @@ mod tests {
         snap.window.title = "Main: LinkedIn Feed".into();
         assert!(!needs_canvas_vision(&snap, "Scroll down", 1));
         assert!(needs_canvas_vision(&snap, "Highlight the setup.exe file", 1));
+    }
+
+    #[test]
+    fn requires_visual_verify_for_drawing_and_canvas_creation_batches_only() {
+        let step = |tool: &str| PlannedStep {
+            tool: tool.into(),
+            args: serde_json::json!({}),
+        };
+
+        // Any draw_strokes batch (even with trailing done!) MUST trigger visual verification
+        assert!(is_visual_creation_batch(
+            &[step("click"), step("draw_strokes"), step("click"), step("done")],
+            true,
+            "Make a 3D house colored",
+        ));
+        assert!(is_visual_creation_batch(
+            &[step("draw_strokes"), step("done")],
+            false,
+            "Sketch a star",
+        ));
+
+        // Canvas drag or multi-step Blender hotkey creation triggers visual verify
+        assert!(is_visual_creation_batch(
+            &[step("drag"), step("done")],
+            true,
+            "Draw a box",
+        ));
+        assert!(is_visual_creation_batch(
+            &[step("hotkey"), step("hotkey"), step("hotkey"), step("done")],
+            true,
+            "Build a 3D house mesh in Blender",
+        ));
+
+        // Non-creation 1-step canvas actions and non-canvas apps stay 0ms overhead!
+        assert!(!is_visual_creation_batch(
+            &[step("hotkey"), step("done")],
+            true,
+            "Undo in Paint",
+        ));
+        assert!(!is_visual_creation_batch(
+            &[step("click"), step("type_text"), step("done")],
+            false,
+            "Search LinkedIn",
+        ));
     }
 
     #[test]
