@@ -4,12 +4,13 @@ use buadive_cursor::{
     capture_cv_frame, capture_screenshot, capture_snippet, clear_screen_annotations,
     clipboard_read, clipboard_write_files, clipboard_write_image_file, clipboard_write_text,
     focus_window_by_hwnd, foreground_window_rect, generate_arc_points, generate_ellipse_points,
-    generate_star_points, hover_point, manage_window_hwnd, mouse_click, mouse_drag_drop,
-    mouse_drag_ext, mouse_draw_strokes, mouse_scroll, send_hotkey, show_screen_annotations,
+    generate_star_points, hover_point, manage_window_hwnd, mouse_click,
+    mouse_scroll, send_hotkey, show_screen_annotations,
     type_unicode_text, wait_for_visual_transition, wait_for_visual_transition_cancellable,
     AnnotationItem, AppCatalog, BatchCursorScope, ClipboardContent, CursorAnimator, DragOptions,
     MouseButton, ScreenResolution, ScreenshotScope, WindowAction,
 };
+use buadive_cursor::input::{mouse_drag_drop_tracked, mouse_drag_ext_tracked, mouse_draw_strokes_tracked};
 use buadive_providers::ChatImage;
 use buadive_uia::{UiNode, UiSnapshot, UiaEngine};
 use serde_json::Value;
@@ -156,6 +157,34 @@ impl ToolExecutor {
         } else {
             None
         };
+        let cursor = self.cursor.as_ref().filter(|_| cfg.animate_cursor);
+        let cue = |target: Option<(i32, i32)>, label: &str, ripple: bool| -> Result<()> {
+            if let Some(c) = cursor {
+                let (x, y) = target.unwrap_or_else(|| action_anchor(last_snap));
+                anyhow::ensure!(c.glide_to(x, y, cfg.cursor_glide_ms, label, ripple), "Cancelled by user");
+            }
+            Ok(())
+        };
+        let focus = || last_snap.and_then(|s| s.nodes.iter()
+            .find(|n| n.has_focus && !n.rect.is_empty()).map(UiNode::center));
+        // Cues for non-spatial tools also run on the zero-model-turn path.
+        if cursor.is_some() {
+            match tool {
+                "open_app" | "open_url" | "open_path" | "list_windows" | "list_apps"
+                | "list_files" | "read_file" | "memory_search" | "memory_read" | "memory_save"
+                | "inspect" | "clear_annotations" | "wait" | "watch_dom" => {
+                    cue(None, &action_caption(tool, args), false)?;
+                }
+                "clipboard_read" | "clipboard_write" | "clipboard_copy_files" => {
+                    cue(focus(), &action_caption(tool, args), false)?;
+                }
+                // Capture before showing a new cue, including full-screen and region snippets.
+                "screenshot" | "snippet" => {
+                    if let Some(c) = cursor { c.hide(); }
+                }
+                _ => {}
+            }
+        }
         match tool {
             "open_url" => {
                 let url = args.get("url").and_then(|v| v.as_str()).unwrap_or("").trim();
@@ -163,9 +192,6 @@ impl ToolExecutor {
                     return Err(anyhow!("open_url requires non-empty 'url'"));
                 }
                 summary = format!("Opening {}", short_label(url, 26));
-                if let Some(ref c) = self.cursor {
-                    c.set_label(&summary);
-                }
                 output = AppCatalog::open_url(url)?;
                 need_dom_refresh = true;
                 settle_ms = 85;
@@ -178,9 +204,6 @@ impl ToolExecutor {
                     return Err(anyhow!("open_app requires 'app'"));
                 }
                 summary = format!("Opening {}", short_label(app, 22));
-                if let Some(ref c) = self.cursor {
-                    c.set_label(&summary);
-                }
                 output = self.apps.launch_app(app, extra_args)?;
                 need_dom_refresh = true;
                 settle_ms = 85;
@@ -281,6 +304,8 @@ impl ToolExecutor {
                     "close" => WindowAction::Close,
                     _ => WindowAction::Focus,
                 };
+                cue((!target.is_minimized && !target.rect.is_empty()).then(|| target.rect.center()),
+                    action_label(tool), false)?;
                 manage_window_hwnd(target.hwnd, action)?;
                 summary = format!("{} \"{}\"", action_str, short_label(&target.title, 20));
                 output = format!("Window action '{}' applied to \"{}\"", action_str, target.title);
@@ -374,7 +399,7 @@ impl ToolExecutor {
                     let (cx, cy) = node.center();
                     if cfg.animate_cursor {
                         if let Some(ref animator) = self.cursor {
-                            let ok = animator.glide_to(cx, cy, cfg.cursor_glide_ms, &summary, false);
+                            let ok = animator.glide_to(cx, cy, cfg.cursor_glide_ms, "Typing", false);
                             if !ok {
                                 aborted_by_user = true;
                             }
@@ -401,9 +426,7 @@ impl ToolExecutor {
                     if window != 0 {
                         let _ = focus_window_by_hwnd(window);
                     }
-                    if let Some(ref animator) = self.cursor {
-                        animator.set_label(&summary);
-                    }
+                    cue(focus(), "Typing", false)?;
                 }
 
                 if aborted_by_user {
@@ -467,6 +490,7 @@ impl ToolExecutor {
                     .and_then(|s| s.find_node(id, name))
                     .ok_or_else(|| anyhow!("select target not found"))?;
                 summary = format!("Selecting \"{}\"", short_label(&node.name, 20));
+                cue(Some(node.center()), &summary, true)?;
                 match self.uia.select(&node.id).await {
                     Ok(res) if res.used_pattern => output = res.message,
                     _ => {
@@ -487,6 +511,7 @@ impl ToolExecutor {
                     .and_then(|s| s.find_node(id, name))
                     .ok_or_else(|| anyhow!("expand target not found"))?;
                 summary = format!("{} \"{}\"", if expand { "Expanding" } else { "Collapsing" }, short_label(&node.name, 18));
+                cue(Some(node.center()), &summary, true)?;
                 match self.uia.expand(&node.id, expand).await {
                     Ok(res) if res.used_pattern => output = res.message,
                     _ => {
@@ -519,9 +544,7 @@ impl ToolExecutor {
                     last_snap.and_then(|snap| viewport_hover_point(snap))
                 });
                 summary = format!("Pressing {}", keys);
-                if let Some(ref c) = self.cursor {
-                    c.set_label(&summary);
-                }
+                cue(hover_xy.or_else(focus), &summary, false)?;
                 if window != 0 {
                     let _ = focus_window_by_hwnd(window);
                 }
@@ -553,6 +576,7 @@ impl ToolExecutor {
                     } else {
                         snap.window.rect.center()
                     };
+                    cue(Some(point), &summary, false)?;
                     // Chromium/Electron UIA ScrollPattern frequently reports success without moving
                     // web scrollers (e.g. LinkedIn/YouTube/Dia). Use hardware SendInput wheel at target
                     // directly for browser/Electron hosts, and UIA ScrollPattern for native Win32 lists.
@@ -579,6 +603,7 @@ impl ToolExecutor {
                     let (fg_hwnd, l, t, r, b) = foreground_window_rect()
                         .ok_or_else(|| anyhow!("Scroll requires an active foreground window"))?;
                     let center = ((l + r) / 2, (t + b) / 2);
+                    cue(Some(center), &summary, false)?;
                     mouse_scroll(fg_hwnd, center, dir, amount)?;
                     output = format!("Sent scroll {} x{}", dir, amount);
                 } else {
@@ -609,9 +634,6 @@ impl ToolExecutor {
                 } else {
                     format!("Dragging ({},{})->({},{})", req.fx, req.fy, req.tx, req.ty)
                 };
-                if let Some(ref c) = self.cursor {
-                    c.set_label(&summary);
-                }
                 let opts = DragOptions {
                     button: Some(req.button),
                     modifiers: req.modifiers.as_deref(),
@@ -620,7 +642,8 @@ impl ToolExecutor {
                     steps: req.steps,
                     relative: req.relative,
                 };
-                mouse_drag_ext(window, req.fx, req.fy, req.tx, req.ty, &opts)?;
+                cue(Some((req.fx, req.fy)), &format!("{} drag", req.button.label()), false)?;
+                mouse_drag_ext_tracked(window, req.fx, req.fy, req.tx, req.ty, &opts, cursor)?;
                 output = summary.clone();
                 need_dom_refresh = true;
                 settle_ms = if req.is_3d { 48 } else { 24 };
@@ -708,10 +731,8 @@ impl ToolExecutor {
                     .or_else(|| to_node.map(|n| short_label(&n.name, 16)))
                     .unwrap_or_else(|| format!("({tx},{ty})"));
                 summary = format!("Dropping {} -> {}", src_label, dst_label);
-                if let Some(ref c) = self.cursor {
-                    c.set_label(&summary);
-                }
-                mouse_drag_drop(window, fx, fy, dst_hwnd, tx, ty)?;
+                cue(Some((fx, fy)), "Dragging to destination", false)?;
+                mouse_drag_drop_tracked(window, fx, fy, dst_hwnd, tx, ty, cursor)?;
                 output = format!(
                     "Dragged {} from ({},{}) and dropped onto {} at ({},{}).",
                     src_label, fx, fy, dst_label, tx, ty
@@ -791,10 +812,8 @@ impl ToolExecutor {
                 let smooth = args.get("smooth").and_then(|v| v.as_bool()).unwrap_or(true);
                 let strokes = parse_draw_strokes_args(args)?;
                 summary = format!("Drawing {} stroke(s)", strokes.len());
-                if let Some(ref c) = self.cursor {
-                    c.set_label(&summary);
-                }
-                let drawn = mouse_draw_strokes(window, &strokes, smooth)?;
+                cue(strokes.iter().flatten().next().copied(), "Drawing", false)?;
+                let drawn = mouse_draw_strokes_tracked(window, &strokes, smooth, cursor)?;
                 output = format!("Drew {} smooth stroke(s) on canvas.", drawn);
                 need_dom_refresh = true;
                 settle_ms = 24;
@@ -884,6 +903,8 @@ impl ToolExecutor {
                     shot.img_height.max(1),
                     extra.join(" ")
                 );
+                cue(Some((shot.orig_left + shot.orig_width as i32 / 2,
+                    shot.orig_top + shot.orig_height as i32 / 2)), action_label(tool), false)?;
                 attached_image = Some(ChatImage {
                     mime_type: shot.mime_type,
                     base64_data: shot.base64_data,
@@ -897,6 +918,13 @@ impl ToolExecutor {
                     .unwrap_or(9000);
                 let append = args.get("append").and_then(|v| v.as_bool()).unwrap_or(false);
                 let items = parse_annotation_args(args, last_snap)?;
+                let anchor = items.first().and_then(|item| match item {
+                    AnnotationItem::Box { x, y, .. } | AnnotationItem::Label { x, y, .. } => Some((*x, *y)),
+                    AnnotationItem::Arrow { to_x, to_y, .. } => Some((*to_x, *to_y)),
+                    AnnotationItem::Circle { cx, cy, .. } => Some((*cx, *cy)),
+                    AnnotationItem::Line { points, .. } => points.first().copied(),
+                });
+                cue(anchor, action_label(tool), false)?;
                 let count = show_screen_annotations(items, duration_ms, append)?;
                 summary = format!("Highlighted {} item(s) on screen", count);
                 output = if duration_ms == 0 {
@@ -1044,6 +1072,8 @@ impl ToolExecutor {
                     shot.img_height.max(1),
                     if extra_note.is_empty() { String::new() } else { format!(" {extra_note}") }
                 );
+                cue(Some((shot.orig_left + shot.orig_width as i32 / 2,
+                    shot.orig_top + shot.orig_height as i32 / 2)), action_label(tool), false)?;
                 attached_image = Some(ChatImage {
                     mime_type: shot.mime_type,
                     base64_data: shot.base64_data,
@@ -1657,6 +1687,16 @@ fn parse_draw_strokes_args(args: &Value) -> Result<Vec<Vec<(i32, i32)>>> {
     Ok(strokes)
 }
 
+// Non-spatial actions appear near the upper-left of the active window, away from the notch.
+fn action_anchor(snap: Option<&UiSnapshot>) -> (i32, i32) {
+    let bounds = snap.map(|s| &s.window).filter(|w| !w.is_minimized && !w.rect.is_empty())
+        .map(|w| (w.rect.left, w.rect.top, w.rect.right, w.rect.bottom))
+        .or_else(|| foreground_window_rect().map(|(_, l, t, r, b)| (l, t, r, b)));
+    bounds.map_or((96, 144), |(l, t, r, b)| {
+        (l + ((r - l) / 4).min(96), t + ((b - t) / 3).min(154))
+    })
+}
+
 fn parse_region_scope(args: &Value, last_snap: Option<&UiSnapshot>) -> Option<ScreenshotScope> {
     if let Some(arr) = args.get("region").and_then(|v| v.as_array()) {
         if arr.len() >= 4 {
@@ -2100,6 +2140,19 @@ fn eval_dom_watch_predicate(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn action_captions_do_not_echo_typed_text_clipboard_or_url_secrets() {
+        use super::action_caption;
+        let args = serde_json::json!({
+            "url": "https://user:secret@www.example.com/private?token=key",
+            "text": "secret", "paste": true, "direction": "down"
+        });
+        assert_eq!(action_caption("open_url", &args), "Opening example.com");
+        assert_eq!(action_caption("type_text", &args), "Typing");
+        assert_eq!(action_caption("clipboard_write", &args), "Pasting");
+        assert_eq!(action_caption("scroll", &args), "Scrolling down");
+    }
+
     use super::*;
     use buadive_uia::{Rect, WindowInfo};
 

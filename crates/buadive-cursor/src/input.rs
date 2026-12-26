@@ -447,6 +447,18 @@ pub fn mouse_drag_ext(
     ty: i32,
     opts: &DragOptions<'_>,
 ) -> Result<()> {
+    mouse_drag_ext_tracked(window, fx, fy, tx, ty, opts, None)
+}
+
+pub fn mouse_drag_ext_tracked(
+    window: isize,
+    fx: i32,
+    fy: i32,
+    tx: i32,
+    ty: i32,
+    opts: &DragOptions<'_>,
+    cursor: Option<&crate::CursorAnimator>,
+) -> Result<()> {
     let button = opts.button.unwrap_or(MouseButton::Left);
     let use_relative = opts.relative || button == MouseButton::Middle;
     let _start = PointerTarget::at(window, fx, fy)?;
@@ -511,9 +523,13 @@ pub fn mouse_drag_ext(
     // 4. Smoothly drag across intermediate steps
     if use_relative {
         let deltas = compute_relative_drag_steps(tx - fx, ty - fy, steps);
+        let (mut x, mut y) = (fx, fy);
         for (sdx, sdy) in deltas {
             if sdx != 0 || sdy != 0 {
                 send_inputs(&[mouse_rel_move_input(sdx, sdy)])?;
+                x += sdx;
+                y += sdy;
+                if let Some(c) = cursor { c.follow(x, y); }
             }
             std::thread::sleep(Duration::from_millis(step_ms));
         }
@@ -522,6 +538,7 @@ pub fn mouse_drag_ext(
             let ix = fx + (tx - fx) * i / steps;
             let iy = fy + (ty - fy) * i / steps;
             send_inputs(&[mouse_abs_input(ix, iy, Default::default())])?;
+            if let Some(c) = cursor { c.follow(ix, iy); }
             std::thread::sleep(Duration::from_millis(step_ms));
         }
     }
@@ -556,6 +573,18 @@ pub fn mouse_drag_drop(
     tx: i32,
     ty: i32,
 ) -> Result<()> {
+    mouse_drag_drop_tracked(src_hwnd, fx, fy, dst_hwnd, tx, ty, None)
+}
+
+pub fn mouse_drag_drop_tracked(
+    src_hwnd: isize,
+    fx: i32,
+    fy: i32,
+    dst_hwnd: Option<isize>,
+    tx: i32,
+    ty: i32,
+    cursor: Option<&crate::CursorAnimator>,
+) -> Result<()> {
     if src_hwnd != 0 {
         let _ = focus_window_by_hwnd(src_hwnd);
         std::thread::sleep(Duration::from_millis(35));
@@ -586,6 +615,7 @@ pub fn mouse_drag_drop(
         cur_x = (fx as f64 + ux * step_d).round() as i32;
         cur_y = (fy as f64 + uy * step_d).round() as i32;
         send_inputs(&[mouse_abs_input(cur_x, cur_y, Default::default())])?;
+        if let Some(c) = cursor { c.follow(cur_x, cur_y); }
         std::thread::sleep(Duration::from_millis(10));
     }
 
@@ -637,6 +667,7 @@ pub fn mouse_drag_drop(
         let ix = (cur_x as f64 + (tx - cur_x) as f64 * t).round() as i32;
         let iy = (cur_y as f64 + (ty - cur_y) as f64 * t).round() as i32;
         send_inputs(&[mouse_abs_input(ix, iy, Default::default())])?;
+        if let Some(c) = cursor { c.follow(ix, iy); }
         std::thread::sleep(Duration::from_millis(5));
     }
 
@@ -662,6 +693,15 @@ pub fn mouse_draw_strokes(
     window: isize,
     strokes: &[Vec<(i32, i32)>],
     smooth: bool,
+) -> Result<usize> {
+    mouse_draw_strokes_tracked(window, strokes, smooth, None)
+}
+
+pub fn mouse_draw_strokes_tracked(
+    window: isize,
+    strokes: &[Vec<(i32, i32)>],
+    smooth: bool,
+    cursor: Option<&crate::CursorAnimator>,
 ) -> Result<usize> {
     if strokes.is_empty() {
         return Err(anyhow!("draw_strokes requires at least one stroke"));
@@ -689,12 +729,14 @@ pub fn mouse_draw_strokes(
         let _ = PointerTarget::at(window, first.0, first.1)?;
 
         send_inputs(&[mouse_abs_input(first.0, first.1, Default::default())])?;
+        if let Some(c) = cursor { c.follow(first.0, first.1); }
         std::thread::sleep(Duration::from_millis(5));
         send_inputs(&[mouse_abs_input(first.0, first.1, MOUSEEVENTF_LEFTDOWN)])?;
         std::thread::sleep(Duration::from_millis(6));
 
         for (idx, &(px, py)) in dense[1..].iter().enumerate() {
             send_inputs(&[mouse_abs_input(px, py, Default::default())])?;
+            if let Some(c) = cursor { c.follow(px, py); }
             if idx % 3 == 0 {
                 std::thread::sleep(Duration::from_millis(1));
             }
