@@ -182,7 +182,6 @@ impl PointerTarget {
         }
     }
 
-    #[allow(dead_code)]
     fn client(&self, x: i32, y: i32) -> Result<LPARAM> {
         let mut point = POINT { x, y };
         unsafe {
@@ -191,13 +190,30 @@ impl PointerTarget {
         packed(point.x, point.y)
     }
 
-    #[allow(dead_code)]
     fn post(&self, msg: u32, keys: usize, point: LPARAM) -> Result<()> {
         unsafe {
             PostMessageW(self.0, msg, WPARAM(keys), point)?;
         }
         Ok(())
     }
+}
+
+/// Dispatch a click to a verified child window without changing the desktop pointer.
+/// Callers must confirm the resulting application state before sending another action.
+pub fn window_click(window: isize, x: i32, y: i32) -> Result<()> {
+    use windows::Win32::UI::WindowsAndMessaging::{WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE};
+    let target = PointerTarget::at(window, x, y)?;
+    unsafe {
+        if window == 0 || GetForegroundWindow().0 as isize != window
+            || GetAncestor(target.0, GA_ROOT).0 as isize != window
+        {
+            return Err(anyhow!("Target window changed before click."));
+        }
+    }
+    let point = target.client(x, y)?;
+    target.post(WM_MOUSEMOVE, 0, point)?;
+    target.post(WM_LBUTTONDOWN, 1, point)?;
+    target.post(WM_LBUTTONUP, 0, point)
 }
 
 /// Maps physical screen coordinates `(x, y)` (including negative multi-monitor coordinates!)
