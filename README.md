@@ -12,7 +12,7 @@ Speak while it works. Change your mind mid-task. See every move.
 
 [Get started](#install-on-windows-x64) · [How it works](#how-it-works) · [Build from source](#developer-quick-start) · [Benchmarks](#benchmarks)
 
-<img src="assets/notch-action.png" width="510" alt="BUA Dive’s glowing notch showing the current action, Drawing the house">
+<img src="assets/notch-action.png" width="510" alt="BUA Dive’s notch showing the current action, Drawing the house">
 
 </div>
 
@@ -40,6 +40,14 @@ BUA Dive saves time by deciding which work Windows can do locally and which deci
 ### Three words at a time
 
 The [voice steerer](crates/buadive-voice/src/steerer.rs) listens for partial transcripts from local speech recognition. Roughly every three words, it sends the **sentence so far** into the active run. It holds incomplete lead-ins like “Can you open” for a destination. Silence flushes the last few words. A clear local command can interrupt a pending first model turn.
+
+### Interrupt a task and come back to it
+
+While BUA Dive is drawing a house, say **“Open Calculator.”** It pauses the drawing, handles the interruption, then checks the screen again before continuing the house. **“Make it red”** updates the drawing in place. The [task list](crates/buadive-agent/src/agenda.rs) lives in memory for the current session. Nested interruptions resume most recent first.
+
+- **“Scratch that”** drops the active task and returns to the previous one.
+- **“Don’t do the previous task”** removes the most recently paused task while keeping the current one.
+- **Stop** or **Esc** cancels the run and clears paused work.
 
 ### Two ways to see change
 
