@@ -160,16 +160,21 @@ impl UiSnapshot {
             }
             let (cx, cy) = node.center();
             let mut line = format!("{} {} ", node.id, node.role);
+            let name_limit = if matches!(node.role.as_str(), "text" | "item" | "link" | "edit") {
+                120
+            } else {
+                64
+            };
             if !node.name.is_empty() {
-                line.push_str(&format!("\"{}\"", truncate_str(&node.name, 48)));
+                line.push_str(&format!("\"{}\"", truncate_str(&node.name, name_limit)));
             } else if !node.automation_id.is_empty() {
-                line.push_str(&format!("#{}", truncate_str(&node.automation_id, 30)));
+                line.push_str(&format!("#{}", truncate_str(&node.automation_id, 36)));
             } else {
                 line.push_str("\"\"");
             }
             if let Some(val) = &node.value {
                 if !val.is_empty() && val != &node.name {
-                    line.push_str(&format!(" val=\"{}\"", truncate_str(val, 40)));
+                    line.push_str(&format!(" val=\"{}\"", truncate_str(val, 64)));
                 }
             }
             if let Some(st) = &node.state {
@@ -251,7 +256,7 @@ impl UiSnapshot {
                     "+ {} {} \"{}\"",
                     node.id,
                     node.role,
-                    truncate_str(&node.name, 36)
+                    truncate_str(&node.name, 96)
                 ));
             }
         }
