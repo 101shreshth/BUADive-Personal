@@ -58,6 +58,35 @@ impl WarmByokClient {
         self.sessions.lock().await.remove(kind);
     }
 
+    /// Runs a stateless, lock-free sidecar prompt over the existing HTTP/2 pool (used for
+    /// background pre-compaction without touching the active session's history or cancel signal).
+    pub async fn run_sidecar_prompt(
+        &self,
+        kind: &ProviderKind,
+        byok: &ByokConfig,
+        model: &str,
+        effort: ReasoningEffort,
+        system_prompt: &str,
+        prompt: &str,
+    ) -> Result<String> {
+        let req = TurnRequest {
+            system_prompt: system_prompt.to_string(),
+            prompt: prompt.to_string(),
+            images: Vec::new(),
+            model: model.to_string(),
+            effort,
+            new_session: true,
+        };
+        let empty: Vec<(String, String)> = Vec::new();
+        let (raw_text, _) = match kind {
+            ProviderKind::OpenAiByok => self.send_openai(byok, &req, &empty, None).await?,
+            ProviderKind::AnthropicByok => self.send_anthropic(byok, &req, &empty, None).await?,
+            ProviderKind::GeminiByok => self.send_gemini(byok, &req, &empty, None).await?,
+            _ => return Err(anyhow!("not a BYOK provider")),
+        };
+        Ok(raw_text.trim().to_string())
+    }
+
     pub async fn send_turn(
         &self,
         kind: &ProviderKind,

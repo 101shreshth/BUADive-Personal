@@ -78,6 +78,16 @@ pub struct SessionTurn {
     pub summary: String,
 }
 
+/// Watermarked summary generated asynchronously in the background before context rollover
+/// so rotating to a fresh session swaps in compressed history + verbatim delta turns with 0ms stall.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CompactedMemory {
+    pub summary: String,
+    pub covered_turns: usize,
+    pub covered_actions: usize,
+    pub elapsed_ms: u64,
+}
+
 #[derive(Debug, Clone)]
 pub struct AgentRunOutcome {
     pub run_id: String,
@@ -87,6 +97,8 @@ pub struct AgentRunOutcome {
     pub model_signature: String,
     pub model_label: String,
     pub history: Vec<SessionTurn>,
+    pub total_history_turns: usize,
+    pub compacted: Option<CompactedMemory>,
     pub recent_actions: Vec<String>,
     pub success: bool,
     pub summary: String,
@@ -274,9 +286,10 @@ impl AgentHarness {
         );
         let model_label = cfg.model_pill_label();
         // Roll over the underlying ACP LLM context every 10 turns (or on model switch) so turn #92
-        // stays just as fast as turn #1 (~2s instead of 14s!), while the UI stays in ONE continuous session
-        // and long-term context is preserved seamlessly via scratchpad.md + memory.md + session history!
+        // stays just as fast as turn #1 (~2s instead of 14s!). At turn 7 (70% full), fire an async
+        // background sidecar pre-compactor + standby session pre-warm so Turn 10 swaps with 0ms stall!
         const MAX_ACP_TURNS_BEFORE_ROLLOVER: usize = 10;
+        const PRECOMPACT_TRIGGER_TURN: usize = 7;
         let switched_model = resume.filter(|p| p.run_id == run_id && p.model_signature != model_signature);
         let same_acp_context = resume.is_some_and(|p| {
             p.used_provider
@@ -294,9 +307,18 @@ impl AgentHarness {
         let mut prior_history: Vec<SessionTurn> = resume
             .map(|p| p.history.clone())
             .unwrap_or_default();
+        let mut total_history_turns: usize = resume
+            .map(|p| p.total_history_turns.max(p.history.len()))
+            .unwrap_or(0);
+        let mut compacted_memory: Option<CompactedMemory> = resume
+            .filter(|p| p.run_id == run_id)
+            .and_then(|p| p.compacted.clone());
+        let precompact_slot: Arc<RwLock<Option<CompactedMemory>>> = Arc::new(RwLock::new(None));
+        let mut precompact_launched = false;
         let mut recent_actions: Vec<String> = resume
             .map(|p| p.recent_actions.clone())
             .unwrap_or_default();
+        let mut total_actions_count: usize = recent_actions.len();
 
         // T3-style Provider Context Handoff when user switches provider/model mid-session!
         let mut handoff_packet: Option<String> = None;
@@ -378,6 +400,7 @@ impl AgentHarness {
                     Change::Discard | Change::Finished => {
                         if final_success {
                             prior_history.push(SessionTurn { goal: input.text.clone(), summary: final_summary.clone() });
+                            total_history_turns += 1;
                             self.executor.memory.append_session_turn(&input.text, &final_summary);
                             log("Interruption completed", &final_summary);
                             self.live_status.write().publish_reply(&final_summary);
@@ -421,6 +444,7 @@ impl AgentHarness {
                 handoff_packet = None;
                 needs_session = true;
                 provider_turns_in_session = 0;
+                precompact_launched = false;
                 final_success = false;
                 final_summary.clear();
                 if let Some(old) = restore {
@@ -495,12 +519,92 @@ impl AgentHarness {
                 break;
             }
 
-            // In long-running continuous tasks ("hold a convo until I say stop"), automatically
-            // roll over the underlying ACP session every 12 turns so turn #100 stays just as fast
-            // (~2s) as turn #1 without overflowing provider context!
+            // Background watermarked pre-compaction + standby session pre-warm at 70% of rollover
+            // budget (turn 7 of 10). Runs concurrently on an isolated sidecar session so turns 8-10
+            // execute with ZERO interruption, and Turn 10 swaps in the compressed memory + verbatim
+            // delta turns with 0ms stall!
+            if provider_turns_in_session >= PRECOMPACT_TRIGGER_TURN
+                && provider_turns_in_session < MAX_ACP_TURNS_BEFORE_ROLLOVER
+                && !precompact_launched
+                && used_provider
+            {
+                precompact_launched = true;
+                // 1) Pre-warm the NEXT standby session so Turn 10 rollover skips ~1.2s session/new!
+                let warm_providers = providers.clone();
+                let warm_kind = cfg.provider.clone();
+                let warm_model = cfg.model.clone();
+                let warm_effort = cfg.reasoning_effort;
+                tokio::spawn(async move {
+                    let _ = warm_providers
+                        .warm_up_session(warm_kind, &warm_model, warm_effort, SYSTEM_PROMPT)
+                        .await;
+                });
+
+                // 2) Compact older turns/actions in the background if there is real state to distill
+                if let Some(digest_prompt) = build_precompaction_input(
+                    compacted_memory.as_ref(),
+                    &prior_history,
+                    total_history_turns,
+                    &recent_actions,
+                    total_actions_count,
+                    &input.text,
+                ) {
+                    let slot = Arc::clone(&precompact_slot);
+                    let bg_providers = providers.clone();
+                    let bg_kind = cfg.provider.clone();
+                    let bg_byok = cfg.api().clone();
+                    let bg_model = cfg.model.clone();
+                    let snap_turns = total_history_turns;
+                    let snap_actions = total_actions_count;
+                    tokio::spawn(async move {
+                        let t0 = Instant::now();
+                        if let Ok(Some(summary)) = bg_providers
+                            .compact_context(
+                                &bg_kind,
+                                &bg_byok,
+                                &bg_model,
+                                crate::prompt::COMPACTION_SYSTEM_PROMPT,
+                                &digest_prompt,
+                            )
+                            .await
+                        {
+                            let clean = summary.trim();
+                            if !clean.is_empty() && clean.len() <= 1400 {
+                                *slot.write() = Some(CompactedMemory {
+                                    summary: clean.to_string(),
+                                    covered_turns: snap_turns,
+                                    covered_actions: snap_actions,
+                                    elapsed_ms: t0.elapsed().as_millis() as u64,
+                                });
+                            }
+                        }
+                    });
+                }
+            }
+
+            // In long-running sessions, roll over the underlying ACP session every 10 turns so
+            // turn #100 stays just as fast (~2s) as turn #1 without overflowing provider context!
+            // Never block waiting for background pre-compaction: swap instantaneously if ready!
             if provider_turns_in_session >= MAX_ACP_TURNS_BEFORE_ROLLOVER {
                 needs_session = true;
                 provider_turns_in_session = 0;
+                precompact_launched = false;
+                if let Some(ready) = precompact_slot.write().take() {
+                    let detail = format!(
+                        "Swapped pre-compacted summary (0ms main-loop stall · background {}ms · covered {} turns, {} actions)",
+                        ready.elapsed_ms, ready.covered_turns, ready.covered_actions
+                    );
+                    self.traces.push_event(
+                        &run_id,
+                        TraceEvent::new(
+                            step,
+                            TraceEventKind::ContextHandoff,
+                            "Pre-compacted context swapped (0ms stall)",
+                            detail,
+                        ),
+                    );
+                    compacted_memory = Some(ready);
+                }
             }
 
             self.live_status.write().step = step;
@@ -590,6 +694,7 @@ impl AgentHarness {
                             self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::ToolResult,
                                 &action.summary, &action.output).with_duration(action.duration_ms));
                             recent_actions.push(format!("{}: {}", action.summary, action.output.chars().take(120).collect::<String>()));
+                            total_actions_count += 1;
                             if recent_actions.len() > 10 { recent_actions.remove(0); }
                             last_action_report = action.output;
                             if let Some(ref s) = action.new_snapshot {
@@ -769,15 +874,24 @@ impl AgentHarness {
             if !pending.is_empty() {
                 turn_prompt.push_str("[TASK STACK] Work only on the active goal. Earlier tasks are paused. Return done for this goal only and the runtime will resume them.\n");
             }
-            if !prior_history.is_empty() && (round == 1 || needs_session) && switched_model.is_none() {
-                turn_prompt.push_str("[PRIOR TURNS IN THIS SESSION]:\n");
-                for (i, h) in prior_history.iter().rev().take(6).rev().enumerate() {
-                    turn_prompt.push_str(&format!(
-                        "{}. User: \"{}\" -> {}\n",
-                        i + 1,
-                        h.goal,
-                        h.summary
-                    ));
+            if (round == 1 || needs_session) && switched_model.is_none() {
+                // Promote any completed background pre-compaction even if rollover was triggered
+                // by a task transition or cross-turn continuation!
+                if needs_session {
+                    if let Some(ready) = precompact_slot.write().take() {
+                        compacted_memory = Some(ready);
+                    }
+                }
+                let session_mem = format_session_memory_block(
+                    compacted_memory.as_ref(),
+                    &prior_history,
+                    total_history_turns,
+                    &recent_actions,
+                    total_actions_count,
+                    needs_session || continuous_mode,
+                );
+                if !session_mem.is_empty() {
+                    turn_prompt.push_str(&session_mem);
                 }
             }
             if let Some(prev) = continuation.filter(|prev| prev.success && input.extends(&prev.latest_input)) {
@@ -791,12 +905,6 @@ impl AgentHarness {
             }
             if continuous_mode {
                 turn_prompt.push_str("[CONTINUOUS MODE — RUN FOREVER UNTIL USER SAYS STOP]: Do NOT call done! Keep the conversation/task going continuously. After sending a message or completing a turn, call wait({\"ms\":15000,\"until_change\":true}) so CV passively watches for the next reply/update (0 wasted turns, instant cancel when user says 'stop'), then respond again.\n");
-                if needs_session && !recent_actions.is_empty() {
-                    turn_prompt.push_str("[RECENT ACTIONS CARRIED OVER]:\n");
-                    for act in recent_actions.iter().rev().take(6).rev() {
-                        turn_prompt.push_str(&format!("- {}\n", act));
-                    }
-                }
             }
             if !steer_notes.is_empty() {
                 turn_prompt.push_str(&steer_notes.join("\n"));
@@ -1581,6 +1689,7 @@ impl AgentHarness {
                                 progress.observe(&planned, changed);
                                 batch_reports.push(format!("- {}: {}", exec.tool, exec.output));
                                 recent_actions.push(format!("{}: {}", exec.summary, exec.output.chars().take(120).collect::<String>()));
+                                total_actions_count += 1;
                                 if recent_actions.len() > 10 {
                                     recent_actions.remove(0);
                                 }
@@ -1720,6 +1829,12 @@ impl AgentHarness {
             });
         }
 
+        // Promote any background pre-compaction that completed before the run ended so the NEXT
+        // utterance in this continuous session inherits it immediately!
+        if let Some(ready) = precompact_slot.write().take() {
+            compacted_memory = Some(ready);
+        }
+
         let mut history = prior_history;
         if !input.text.trim().is_empty()
             && !final_summary.trim().is_empty()
@@ -1729,6 +1844,7 @@ impl AgentHarness {
                 goal: input.text.clone(),
                 summary: final_summary.clone(),
             });
+            total_history_turns += 1;
             if history.len() > 14 {
                 let drop_n = history.len() - 14;
                 history.drain(0..drop_n);
@@ -1743,6 +1859,8 @@ impl AgentHarness {
             model_signature,
             model_label,
             history,
+            total_history_turns,
+            compacted: compacted_memory,
             recent_actions,
             success: final_success,
             summary: final_summary,
@@ -2080,6 +2198,137 @@ fn paint_palette_hint(snap: &UiSnapshot) -> Option<String> {
         r1.join(" "),
         r2.join(" ")
     ))
+}
+
+/// Builds a compact digest input for the background sidecar pre-compactor.
+/// Returns `None` when there is too little uncovered state (< 3 turns+actions) so short
+/// tasks pay $0 extra tokens and zero sidecar calls.
+fn build_precompaction_input(
+    existing: Option<&CompactedMemory>,
+    prior_history: &[SessionTurn],
+    total_history_turns: usize,
+    recent_actions: &[String],
+    total_actions_count: usize,
+    active_goal: &str,
+) -> Option<String> {
+    let covered_turns = existing.map_or(0, |c| c.covered_turns);
+    let covered_actions = existing.map_or(0, |c| c.covered_actions);
+    let uncovered_turns_n = total_history_turns.saturating_sub(covered_turns);
+    let uncovered_actions_n = total_actions_count.saturating_sub(covered_actions);
+
+    if uncovered_turns_n + uncovered_actions_n < 3 {
+        return None;
+    }
+
+    let mut out = String::with_capacity(1200);
+    if let Some(prev) = existing {
+        if !prev.summary.trim().is_empty() {
+            out.push_str("PRIOR COMPACTED SUMMARY:\n");
+            out.push_str(prev.summary.trim());
+            out.push_str("\n\n");
+        }
+    }
+
+    let take_turns = uncovered_turns_n.min(prior_history.len());
+    if take_turns > 0 {
+        out.push_str("NEW COMPLETED TURNS:\n");
+        let start = prior_history.len() - take_turns;
+        for (i, h) in prior_history[start..].iter().enumerate() {
+            out.push_str(&format!(
+                "{}. User: \"{}\" -> {}\n",
+                covered_turns + i + 1,
+                h.goal,
+                h.summary
+            ));
+        }
+        out.push('\n');
+    }
+
+    let take_actions = uncovered_actions_n.min(recent_actions.len());
+    if take_actions > 0 {
+        out.push_str("RECENT EXECUTED ACTIONS:\n");
+        let start = recent_actions.len() - take_actions;
+        for act in &recent_actions[start..] {
+            out.push_str(&format!("- {}\n", act));
+        }
+        out.push('\n');
+    }
+
+    if !active_goal.trim().is_empty() {
+        out.push_str(&format!("CURRENT ACTIVE GOAL: {}\n", active_goal.trim()));
+    }
+    Some(out)
+}
+
+/// Formats session memory for Turn 1 or after a context rollover.
+/// When a watermarked `CompactedMemory` is present, emits the dense pre-compacted summary
+/// PLUS ONLY the verbatim delta turns & actions executed after the compaction watermark
+/// (zero lost state, zero duplicate tokens, 0ms rollover stall!).
+fn format_session_memory_block(
+    compacted: Option<&CompactedMemory>,
+    prior_history: &[SessionTurn],
+    total_history_turns: usize,
+    recent_actions: &[String],
+    total_actions_count: usize,
+    include_recent_actions: bool,
+) -> String {
+    let mut out = String::new();
+    if let Some(comp) = compacted {
+        if !comp.summary.trim().is_empty() {
+            out.push_str(&format!(
+                "[PRE-COMPACTED SESSION SUMMARY (through turn {})]:\n{}\n",
+                comp.covered_turns,
+                comp.summary.trim()
+            ));
+            let delta_turns = total_history_turns
+                .saturating_sub(comp.covered_turns)
+                .min(prior_history.len());
+            if delta_turns > 0 {
+                out.push_str("[RECENT TURNS SINCE COMPACTION]:\n");
+                let start = prior_history.len() - delta_turns;
+                for (i, h) in prior_history[start..].iter().enumerate() {
+                    out.push_str(&format!(
+                        "{}. User: \"{}\" -> {}\n",
+                        comp.covered_turns + i + 1,
+                        h.goal,
+                        h.summary
+                    ));
+                }
+            }
+            if include_recent_actions {
+                let delta_actions = total_actions_count
+                    .saturating_sub(comp.covered_actions)
+                    .min(recent_actions.len());
+                if delta_actions > 0 {
+                    out.push_str("[RECENT ACTIONS SINCE COMPACTION]:\n");
+                    let start = recent_actions.len() - delta_actions;
+                    for act in &recent_actions[start..] {
+                        out.push_str(&format!("- {}\n", act));
+                    }
+                }
+            }
+            return out;
+        }
+    }
+
+    if !prior_history.is_empty() {
+        out.push_str("[PRIOR TURNS IN THIS SESSION]:\n");
+        for (i, h) in prior_history.iter().rev().take(6).rev().enumerate() {
+            out.push_str(&format!(
+                "{}. User: \"{}\" -> {}\n",
+                i + 1,
+                h.goal,
+                h.summary
+            ));
+        }
+    }
+    if include_recent_actions && !recent_actions.is_empty() {
+        out.push_str("[RECENT ACTIONS CARRIED OVER]:\n");
+        for act in recent_actions.iter().rev().take(6).rev() {
+            out.push_str(&format!("- {}\n", act));
+        }
+    }
+    out
 }
 
 fn is_canvas_app_snap(snap: &UiSnapshot) -> bool {
@@ -2443,5 +2692,59 @@ mod tests {
         assert!(is_placeholder_done("…"));
         assert!(is_placeholder_done(""));
         assert!(!is_placeholder_done("Opened Downloads."));
+    }
+
+    #[test]
+    fn watermarked_precompaction_preserves_inflight_delta_and_skips_short_runs() {
+        let turn = |g: &str, s: &str| SessionTurn {
+            goal: g.into(),
+            summary: s.into(),
+        };
+
+        // Short 1-turn run pays zero background compaction overhead
+        assert!(build_precompaction_input(
+            None,
+            &[turn("Open WhatsApp", "Opened WhatsApp")],
+            1,
+            &["open_url: WhatsApp".into()],
+            1,
+            "Open WhatsApp",
+        )
+        .is_none());
+
+        // Long session builds compact digest across turns + actions
+        let history = vec![
+            turn("Open WhatsApp", "Opened WhatsApp Web tab"),
+            turn("Message Saim", "Sent 'meeting at 8pm' to Saim"),
+            turn("Open YouTube", "Playing Lofi Girl"),
+            turn("Open Excalidraw", "Drew architecture boxes"),
+        ];
+        let actions = vec![
+            "open_url: WhatsApp".into(),
+            "type_text: meeting at 8pm".into(),
+            "open_url: YouTube".into(),
+            "draw_strokes: 2 boxes".into(),
+        ];
+        let digest = build_precompaction_input(None, &history, 4, &actions, 4, "Color boxes").unwrap();
+        assert!(digest.contains("Message Saim"));
+        assert!(digest.contains("meeting at 8pm"));
+
+        // Suppose background compaction captured turns 1..2 (actions 1..2), while turns 3..4 ran concurrently!
+        let compacted = CompactedMemory {
+            summary: "- Opened WhatsApp Web and told Saim 'meeting at 8pm'".into(),
+            covered_turns: 2,
+            covered_actions: 2,
+            elapsed_ms: 950,
+        };
+        let rendered = format_session_memory_block(Some(&compacted), &history, 4, &actions, 4, true);
+        assert!(rendered.contains("[PRE-COMPACTED SESSION SUMMARY (through turn 2)]"));
+        assert!(rendered.contains("meeting at 8pm"));
+        assert!(rendered.contains("[RECENT TURNS SINCE COMPACTION]"));
+        assert!(rendered.contains("3. User: \"Open YouTube\""));
+        assert!(rendered.contains("4. User: \"Open Excalidraw\""));
+        // Turns 1..2 MUST NOT be duplicated verbatim after the summary
+        assert!(!rendered.contains("1. User: \"Open WhatsApp\""));
+        assert!(rendered.contains("draw_strokes: 2 boxes"));
+        assert!(!rendered.contains("open_url: WhatsApp"));
     }
 }

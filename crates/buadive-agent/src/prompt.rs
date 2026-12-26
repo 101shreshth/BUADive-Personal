@@ -108,3 +108,13 @@ Example structure (replace coords with real canvas & swatch coords):
 {"steps":[{"tool":"click","args":{"name":"Pencil"}},{"tool":"click","args":{"x":1810,"y":376}},{"tool":"draw_strokes","args":{"smooth":false,"strokes":[[[1000,950],[1600,950],[1600,1400],[1000,1400],[1000,950]]]}},{"tool":"click","args":{"name":"Fill"}},{"tool":"click","args":{"x":1955,"y":376}},{"tool":"click","args":{"x":1300,"y":850}}]}"#;
 
 pub const PAINT_REVIEW: &str = r#"Review an existing image from Microsoft Paint. The external renderer has already executed the drawing. Compare the screenshot pixel-by-pixel to the goal. Check EVERY face (front gable roof, side roof, front wall, side wall, door, chimney, and EVERY individual window pane) — if ANY requested face or window pane is still white/unfilled or leaked across the background, DO NOT return done yet! Return ONE fill batch using click {"name":"Fill"} (if a Shape tool was active, click {"name":"Pencil"} first) followed by exact swatch coords from `EXACT MS PAINT COLOR SWATCH COORDS` and interior clicks for every unfilled face/pane (use White to fix any leaked background fill). Never rebuild, retrace or clear the whole drawing. Only return {"done":"brief factual description"} once EVERY requested region and window pane is cleanly colored! Only if the canvas is completely hidden or blank return {"done":"Incomplete: explain the problem"}."#;
+
+/// Ultra-compact system prompt for the non-blocking background pre-compaction sidecar.
+/// Distills prior desktop turns/actions into dense working memory before the 10-turn rollover.
+pub const COMPACTION_SYSTEM_PROMPT: &str = r#"You are a silent background memory compactor for BUA Dive (a Windows desktop agent).
+Compress the session log into 4-6 crisp bullet points (<=120 words total, plain text, NO JSON, NO preamble, NO markdown headers):
+- Exact completed goals & key outcomes (do NOT repeat these)
+- Open apps, browser tabs, URLs, files, or contacts mentioned
+- Any specific names, numbers, messages, scores, or user preferences stated
+- Active unfinished goal & current progress (if any)
+Preserve exact proper nouns, numbers, filenames, and URLs. Drop chatter and retries."#;

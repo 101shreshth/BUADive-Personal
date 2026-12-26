@@ -27,7 +27,7 @@ pub struct WarmAcpClient {
     cwd: PathBuf,
     stdin: Arc<Mutex<ChildStdin>>,
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>>,
-    active_stream: Arc<Mutex<Option<mpsc::UnboundedSender<TurnDelta>>>>,
+    session_streams: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<TurnDelta>>>>,
     next_id: AtomicU64,
     /// Tracks the JSON-RPC request ID of an in-flight `session/prompt` (0 = none).
     /// Cleared by the stdout reader thread when its response arrives — even if the caller dropped
@@ -68,15 +68,17 @@ impl WarmAcpClient {
 
         let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>> =
             Arc::new(Mutex::new(HashMap::new()));
-        let active_stream: Arc<Mutex<Option<mpsc::UnboundedSender<TurnDelta>>>> =
-            Arc::new(Mutex::new(None));
+        let session_streams: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<TurnDelta>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
         let inflight_prompt_id = Arc::new(AtomicU64::new(0));
         let prompt_done_notify = Arc::new(Notify::new());
+        let active_session_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
-        // Background stdout reader dispatching JSON-RPC responses, streaming session/updates,
-        // and auto-rejecting any unsolicited native tool permissions so the planner stays pure!
+        // Background stdout reader dispatching JSON-RPC responses, per-session streaming
+        // `session/update` notifications, and rejecting unsolicited native tool permissions.
         let pending_bg = Arc::clone(&pending);
-        let stream_bg = Arc::clone(&active_stream);
+        let streams_bg = Arc::clone(&session_streams);
+        let active_sid_bg = Arc::clone(&active_session_id);
         let stdin_bg = Arc::clone(&stdin);
         let inflight_bg = Arc::clone(&inflight_prompt_id);
         let notify_bg = Arc::clone(&prompt_done_notify);
@@ -140,11 +142,17 @@ impl WarmAcpClient {
                     continue;
                 }
 
-                // Notification: session/update
+                // Notification: session/update (routed strictly by `params.sessionId` so a concurrent
+                // background pre-compaction sidecar session NEVER mixes chunks into the main session!)
                 if msg.get("method").and_then(|m| m.as_str()) == Some("session/update") {
                     let update = msg
                         .pointer("/params/update")
                         .or_else(|| msg.get("params"));
+                    let msg_sid = msg
+                        .pointer("/params/sessionId")
+                        .or_else(|| msg.pointer("/params/update/sessionId"))
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string());
                     if let Some(upd) = update {
                         let kind = upd
                             .get("sessionUpdate")
@@ -156,11 +164,17 @@ impl WarmAcpClient {
                             .and_then(|v| v.as_str())
                             .unwrap_or("");
                         if !text.is_empty() {
-                            if let Some(tx) = stream_bg.lock().await.as_ref() {
-                                if kind == "agent_thought_chunk" {
-                                    let _ = tx.send(TurnDelta::Thought(text.to_string()));
-                                } else if kind == "agent_message_chunk" {
-                                    let _ = tx.send(TurnDelta::Text(text.to_string()));
+                            let target_sid = match msg_sid {
+                                Some(s) => Some(s),
+                                None => active_sid_bg.lock().await.clone(),
+                            };
+                            if let Some(sid) = target_sid {
+                                if let Some(tx) = streams_bg.lock().await.get(&sid) {
+                                    if kind == "agent_thought_chunk" {
+                                        let _ = tx.send(TurnDelta::Thought(text.to_string()));
+                                    } else if kind == "agent_message_chunk" {
+                                        let _ = tx.send(TurnDelta::Text(text.to_string()));
+                                    }
                                 }
                             }
                         }
@@ -182,12 +196,12 @@ impl WarmAcpClient {
             cwd,
             stdin,
             pending,
-            active_stream,
+            session_streams,
             next_id: AtomicU64::new(1),
             inflight_prompt_id,
             prompt_done_notify,
             child: Arc::new(Mutex::new(Some(child))),
-            active_session_id: Arc::new(Mutex::new(None)),
+            active_session_id,
             standby_session: Arc::new(Mutex::new(None)),
             current_model: Arc::new(Mutex::new(String::new())),
             current_effort: Arc::new(Mutex::new(ReasoningEffort::Low)),
@@ -235,8 +249,19 @@ impl WarmAcpClient {
     }
 
     pub async fn request(&self, method: &str, params: Value, timeout: Duration) -> Result<Value> {
+        self.request_inner(method, params, timeout, method == "session/prompt")
+            .await
+    }
+
+    async fn request_inner(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+        track_as_active_prompt: bool,
+    ) -> Result<Value> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
-        let is_prompt = method == "session/prompt";
+        let is_prompt = track_as_active_prompt;
         if is_prompt {
             self.inflight_prompt_id.store(id, Ordering::SeqCst);
         }
@@ -349,7 +374,9 @@ impl WarmAcpClient {
                 return Ok(());
             }
         }
-        let (sid, _) = self.create_configured_session(model, effort, system_prompt).await?;
+        let (sid, _) = self
+            .create_configured_session(model, effort, system_prompt, false)
+            .await?;
         *self.standby_session.lock().await = Some(StandbySession {
             session_id: sid,
             model: model.to_string(),
@@ -363,6 +390,7 @@ impl WarmAcpClient {
         model: &str,
         effort: ReasoningEffort,
         system_prompt: &str,
+        update_active_state: bool,
     ) -> Result<(String, Value)> {
         let mut params = json!({
             "cwd": self.cwd.to_string_lossy(),
@@ -390,8 +418,72 @@ impl WarmAcpClient {
             .ok_or_else(|| anyhow!("ACP session/new returned no sessionId"))?
             .to_string();
 
-        self.apply_model_and_effort(&sid, model, effort, &sess).await;
+        self.apply_model_and_effort(&sid, model, effort, &sess, update_active_state)
+            .await;
         Ok((sid, sess))
+    }
+
+    /// Runs an isolated, non-blocking sidecar prompt on a separate ACP `sessionId` over the same
+    /// already-authenticated ACP process (used for background pre-compaction while the main session
+    /// keeps executing). Never touches `active_session_id`, `standby_session`, or `inflight_prompt_id`.
+    pub async fn run_sidecar_prompt(
+        &self,
+        model: &str,
+        effort: ReasoningEffort,
+        system_prompt: &str,
+        prompt: &str,
+    ) -> Result<String> {
+        let (sid, _) = self
+            .create_configured_session(model, effort, system_prompt, false)
+            .await?;
+        let prompt_text = if !self.supports_sys_prompt_append && !system_prompt.is_empty() {
+            format!("{}\n\n{}", system_prompt, prompt)
+        } else {
+            prompt.to_string()
+        };
+
+        let (local_tx, mut local_rx) = mpsc::unbounded_channel::<TurnDelta>();
+        self.session_streams
+            .lock()
+            .await
+            .insert(sid.clone(), local_tx);
+
+        let collector = tokio::spawn(async move {
+            let mut text = String::new();
+            while let Some(d) = local_rx.recv().await {
+                if let TurnDelta::Text(t) = d {
+                    text.push_str(&t);
+                }
+            }
+            text
+        });
+
+        let turn_res = self
+            .request_inner(
+                "session/prompt",
+                json!({
+                    "sessionId": sid,
+                    "prompt": [{ "type": "text", "text": prompt_text }]
+                }),
+                Duration::from_secs(20),
+                false,
+            )
+            .await;
+
+        self.session_streams.lock().await.remove(&sid);
+        let mut text = collector.await.unwrap_or_default();
+
+        match turn_res {
+            Ok(res_val) => {
+                if text.trim().is_empty() {
+                    if let Some(fallback) = res_val.get("text").and_then(|v| v.as_str()) {
+                        text = fallback.to_string();
+                    }
+                }
+                Ok(text.trim().to_string())
+            }
+            Err(e) => Err(e),
+        }
     }
 
     pub async fn send_turn(
@@ -438,7 +530,7 @@ impl WarmAcpClient {
                     ready_sid
                 } else {
                     let (sid, _) = self
-                        .create_configured_session(&req.model, req.effort, &req.system_prompt)
+                        .create_configured_session(&req.model, req.effort, &req.system_prompt, true)
                         .await?;
                     sid
                 };
@@ -449,7 +541,7 @@ impl WarmAcpClient {
                 let model_changed = *self.current_model.lock().await != req.model;
                 let effort_changed = *self.current_effort.lock().await != req.effort;
                 if model_changed || effort_changed {
-                    self.apply_model_and_effort(&sid, &req.model, req.effort, &Value::Null)
+                    self.apply_model_and_effort(&sid, &req.model, req.effort, &Value::Null, true)
                         .await;
                 }
                 sid
@@ -472,7 +564,10 @@ impl WarmAcpClient {
             }
 
             let (local_tx, mut local_rx) = mpsc::unbounded_channel::<TurnDelta>();
-            *self.active_stream.lock().await = Some(local_tx);
+            self.session_streams
+                .lock()
+                .await
+                .insert(session_id.clone(), local_tx);
             let delta_fwd = delta_tx.clone();
 
             let collector = tokio::spawn(async move {
@@ -501,8 +596,8 @@ impl WarmAcpClient {
                 )
                 .await;
 
-            // Close local stream so collector finishes cleanly
-            *self.active_stream.lock().await = None;
+            // Close local stream for this session so collector finishes cleanly
+            self.session_streams.lock().await.remove(&session_id);
             let (mut text, thoughts) = collector.await.unwrap_or_default();
 
             match turn_res {
@@ -548,6 +643,7 @@ impl WarmAcpClient {
         model: &str,
         effort: ReasoningEffort,
         sess_info: &Value,
+        update_active_state: bool,
     ) {
         let base_family = strip_effort_suffix(model);
         let inferred_effort = infer_effort_from_model(model).unwrap_or(effort);
@@ -640,8 +736,10 @@ impl WarmAcpClient {
                 .await;
         }
 
-        *self.current_model.lock().await = base_family.to_string();
-        *self.current_effort.lock().await = inferred_effort;
+        if update_active_state {
+            *self.current_model.lock().await = base_family.to_string();
+            *self.current_effort.lock().await = inferred_effort;
+        }
     }
 
     pub async fn shutdown(&self) {

@@ -124,6 +124,34 @@ impl ProviderEngine {
         Ok(())
     }
 
+    /// Runs a lightweight concurrent background compaction prompt on an isolated sidecar session
+    /// (ACP sidecar `sessionId` or lock-free BYOK HTTP/2 call) without blocking or interfering
+    /// with the main active agent turn. Returns `Ok(None)` cleanly on providers without sidecar support.
+    pub async fn compact_context(
+        &self,
+        kind: &ProviderKind,
+        byok: &ByokConfig,
+        model: &str,
+        system_prompt: &str,
+        prompt: &str,
+    ) -> Result<Option<String>> {
+        if kind.is_byok() {
+            let text = self
+                .warm_byok
+                .run_sidecar_prompt(kind, byok, model, ReasoningEffort::Low, system_prompt, prompt)
+                .await?;
+            return Ok((!text.trim().is_empty()).then_some(text));
+        }
+        if is_acp_provider(kind) {
+            let client = self.get_or_connect_acp(kind.clone()).await?;
+            let text = client
+                .run_sidecar_prompt(model, ReasoningEffort::Low, system_prompt, prompt)
+                .await?;
+            return Ok((!text.trim().is_empty()).then_some(text));
+        }
+        Ok(None)
+    }
+
     pub async fn send_turn(
         &self,
         kind: &ProviderKind,
