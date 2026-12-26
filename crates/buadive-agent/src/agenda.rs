@@ -32,6 +32,15 @@ fn clean(s: &str) -> String {
         .replace('’', "'")
 }
 
+/// A VAD boundary after a determiner isn't a new task, even if the
+/// recognizer emitted a final transcript for the first half.
+pub(crate) fn unfinished_request(s: &str) -> bool {
+    let text = clean(s);
+    ["draw a", "draw an", "draw the", "paint a", "sketch a", "open the",
+     "find the", "search for", "show me where", "make a", "create a", "like a"]
+        .iter().any(|tail| text == *tail || text.ends_with(&format!(" {tail}")))
+}
+
 pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
     if !ev.is_user_intent() {
         return None;
@@ -143,6 +152,9 @@ pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
             return Some(Change::Interrupt(ev.clone()));
         }
     }
+    if active.session.is_some() && active.session == ev.session && unfinished_request(&active.text) {
+        return None;
+    }
     // Refinements and the next clause of a spoken command stay with the active goal.
     if [
         "and ",
@@ -209,6 +221,13 @@ mod tests {
             route(&first, &SteerEvent::text_final("Open Calculator", 2)),
             Some(Change::Interrupt(_))
         ));
+    }
+
+    #[test]
+    fn voice_pause_before_the_subject_does_not_push_a_task() {
+        assert!(route(&voice(1,"Can you draw a"), &voice(2,"car like a")).is_none());
+        assert!(route(&voice(2,"Can you draw a car like a"), &voice(3,"Lamborghini")).is_none());
+        assert!(!unfinished_request("Draw a Lamborghini"));
     }
 
     #[test]

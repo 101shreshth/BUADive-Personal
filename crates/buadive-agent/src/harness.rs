@@ -510,6 +510,24 @@ impl AgentHarness {
                     self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes);
                 }
             }
+            // Wait locally for a missing object instead of sending an incomplete drawing
+            // prompt and burning model turns inspecting an unchanged window.
+            while matches!(input.source, SteerSource::VoiceFinal | SteerSource::VoicePartial)
+                && agenda::unfinished_request(&input.text) {
+                self.live_status.write().activity = Activity::Watching;
+                tokio::select! {
+                    biased;
+                    _ = self.hub.cancelled() => continue 'planning,
+                    Some(ev) = next_user_intent(steer_rx) => {
+                        if let Some(change) = agenda::route(&input, &ev) {
+                            transition = Some(change);
+                            continue 'planning;
+                        }
+                        self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes);
+                    }
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(3000)) => break,
+                }
+            }
             let dom_len = dom_steers.len();
             for ev in dom_steers.into_iter().skip(dom_len.saturating_sub(2)) {
                 self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes);
@@ -1768,6 +1786,9 @@ fn merge_voice_clauses(existing: &str, addition: &str) -> String {
     if b_low.starts_with(&a_low) {
         return b.to_string();
     }
+    if agenda::unfinished_request(a) {
+        return format!("{} {}", a.trim_end_matches(['.', '!', '?', ',']), b);
+    }
     if a.ends_with(['.', '!', '?']) {
         format!("{} {}", a, b)
     } else {
@@ -2031,6 +2052,11 @@ mod tests {
         assert_eq!(m2, "Niko Omilana. And play his most popular video. And comment Good video.");
         assert!(is_explicit_correction("Actually open Spotify instead"));
         assert!(!is_explicit_correction("And play his most popular video"));
+    }
+
+    #[test]
+    fn join_voice_noun_phrase_across_silence() {
+        assert_eq!(super::merge_voice_clauses("Can you draw a", "car like a Lamborghini"), "Can you draw a car like a Lamborghini");
     }
 
     #[test]
