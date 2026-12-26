@@ -251,6 +251,59 @@ mod tests {
         assert!(replay("1. e5".split_whitespace(), &[]).is_none());
         assert!(replay("1. d4".split_whitespace(), &moves).is_none());
     }
+    fn match_app_dpi() {
+        use windows::Win32::UI::HiDpi::*;
+        unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "Requires a foreground Chess.com computer game. Captures only the board."]
+    async fn inspect_computer_board() -> Result<()> {
+        match_app_dpi();
+        let s = buadive_uia::UiaEngine::start()?
+            .snapshot_foreground(240)
+            .await?;
+        let game = Game::start(&s).ok_or_else(|| anyhow::anyhow!("No active computer game"))?;
+        let r = game.rect;
+        let shot = buadive_cursor::capture_screenshot(
+            buadive_cursor::ScreenResolution::P480,
+            buadive_cursor::ScreenshotScope::Region {
+                left: r.left,
+                top: r.top,
+                width: r.width(),
+                height: r.height(),
+            },
+            &[],
+        )?;
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/bot-board.b64");
+        std::fs::write(path, shot.base64_data)?;
+        println!("{} | {:?} | {:?}", game.board, r, game.color);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "Plays one actual move on the foreground Chess.com computer board"]
+    async fn live_bot_reply() -> Result<()> {
+        match_app_dpi();
+        let uia = buadive_uia::UiaEngine::start()?;
+        let s = uia.snapshot_foreground(240).await?;
+        let mut game = Game::start(&s).ok_or_else(|| anyhow::anyhow!("No active computer game"))?;
+        let mv = game.next();
+        let start = Instant::now();
+        println!("{} | {:?} | {:?}", game.board, game.rect, mv);
+        let (_, end) = game.play(mv, &uia).await?;
+        println!(
+            "Observed {:?} in {:?}; outcome {:?}",
+            game.moves,
+            start.elapsed(),
+            end
+        );
+        Ok(())
+    }
+
     #[test]
     fn require_game_instruction() {
         assert!(requested("Checkmate him as fast as you can!"));
