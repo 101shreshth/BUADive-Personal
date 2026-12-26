@@ -64,9 +64,11 @@ While BUA Dive is drawing a house, say **“Open Calculator.”** It pauses the 
 
 ### Built for low-effort models
 
-**Gemini Helium Low** is the default tuning target. You can also select **GPT-6 Luna** with Low effort when available through your provider. The design keeps the model’s job small. It chooses a target and a sequence of tools. Rust handles coordinate resolution, input pacing, wait conditions and change detection.
+> **Recommended model:** BUA Dive **works best with Antigravity · Gemini Helium (Low)** — it is our primary tuning target and delivers the fastest, most reliable UIA tool calling, multi-step batching, and canvas/visual execution. **GPT-6 Luna (Low) currently does not perform as well** on BUA Dive (lower multi-step spatial accuracy and more hesitant tool planning at Low effort); if you use Codex, expect best results on higher-capability models or switch to **Gemini Helium (Low)** when available.
 
-The [provider layer](crates/buadive-providers/src) keeps ACP connections warm for Antigravity, Cursor and Kiro. Other integrations use their native commands, including `codex exec`, `claude -p` and `opencode run`.
+The design keeps the model’s job small. It chooses a target and a sequence of tools. Rust handles coordinate resolution, input pacing, wait conditions, existing-tab switching, and change detection.
+
+The [provider layer](crates/buadive-providers/src) keeps persistent warm sessions running for Antigravity (`agy acp`), Codex (`codex app-server`), Claude Code (`claude -p --input-format stream-json --output-format stream-json`), OpenCode (`opencode acp`), Cursor, Kiro, and streaming HTTP/2 BYOK API clients.
 
 ### When a run stalls
 
@@ -102,9 +104,9 @@ Speech recognition runs locally. Model-based commands send the transcript, relev
 | Crate | Purpose |
 | --- | --- |
 | `buadive-core` | Shared types, persistent `%APPDATA%\BUADive-Computer\config.json`, `SteeringHub`, structured `TraceStore` + Markdown/JSON export |
-| `buadive-uia` | Native Windows UI Automation (UIA) DOM extractor, Chromium/Electron accessibility wake-up, bounded modal-safe pattern executor, and live event watcher |
+| `buadive-uia` | Native Windows UI Automation (UIA) DOM extractor, live browser tab discovery/switching (Dia, Chrome, Edge, Brave, Firefox), Chromium/Electron accessibility wake-up, bounded modal-safe pattern executor, and live event watcher |
 | `buadive-cursor` | Win32 cursor overlay, native input, screen annotation, clipboard, app discovery, screenshots and visual change detection |
-| `buadive-providers` | Persistent warm ACP (`agy acp`), `codex exec`, Claude stream-json, full BYOS CLI discovery, BYOK HTTP clients, and balanced-brace JSON decision parser |
+| `buadive-providers` | Persistent warm sessions for ACP (`agy acp`, `opencode acp`, Cursor, Kiro), `codex app-server`, Claude `stream-json`, streaming HTTP/2 BYOK clients, full BYOS CLI discovery, and balanced-brace JSON decision parser |
 | `buadive-voice` | Native ABI-verified FFI for `transcribe.dll` (Nemotron 3.5 streaming GGUF), WASAPI `cpal` capture, VAD, and 3-word incremental steerer |
 | `buadive-agent` | OpenBUA-inspired DOM-first computer-use agent loop, mid-flight steering merger, recovery guardrails, and out-of-process Win32 sandbox test target |
 | `buadive-app` | Dynamic Notch overlay, system tray, global hotkey (`Alt+Shift+Space`), full Companion Observability App, and CLI benchmark runner |
