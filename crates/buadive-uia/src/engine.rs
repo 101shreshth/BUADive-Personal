@@ -1,5 +1,5 @@
 use crate::chromium::wake_chromium_accessibility;
-use crate::types::{Rect, UiAction, UiNode, UiSnapshot, WindowInfo};
+use crate::types::{BrowserTab, Rect, UiAction, UiNode, UiSnapshot, WindowInfo};
 use anyhow::{anyhow, Context, Result};
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc;
@@ -21,7 +21,8 @@ use windows::Win32::UI::Accessibility::{
     IUIAutomationInvokePattern, IUIAutomationLegacyIAccessiblePattern, IUIAutomationScrollPattern,
     IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, IUIAutomationValuePattern,
     ScrollAmount_LargeDecrement, ScrollAmount_LargeIncrement, ScrollAmount_NoAmount,
-    ToggleState_On, TreeScope_Element, TreeScope_Subtree, UIA_AutomationIdPropertyId,
+    ToggleState_On, TreeScope_Children, TreeScope_Element, TreeScope_Subtree,
+    UIA_AutomationIdPropertyId,
     UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId,
     UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId, UIA_DataItemControlTypeId,
     UIA_DocumentControlTypeId, UIA_EditControlTypeId,
@@ -66,6 +67,15 @@ enum UiaCommand {
     },
     ListWindows {
         reply: oneshot::Sender<Result<Vec<WindowInfo>>>,
+    },
+    ListBrowserTabs {
+        hwnd: isize,
+        reply: oneshot::Sender<Result<Vec<BrowserTab>>>,
+    },
+    ActivateBrowserTab {
+        hwnd: isize,
+        queries: Vec<String>,
+        reply: oneshot::Sender<Result<Option<BrowserTab>>>,
     },
     Invoke {
         element_id: String,
@@ -180,6 +190,34 @@ impl UiaEngine {
                         UiaCommand::ListWindows { reply } => {
                             let _ = reply.send(Ok(enumerate_visible_windows()));
                         }
+                        UiaCommand::ListBrowserTabs { hwnd, reply } => {
+                            let h = HWND(hwnd as *mut core::ffi::c_void);
+                            let win = window_info_from_hwnd(h, false);
+                            let res = collect_browser_tab_elements(
+                                &automation,
+                                &cache_req,
+                                h,
+                                &win.process_name,
+                            )
+                            .map(|items| items.into_iter().map(|(tab, _, _)| tab).collect());
+                            let _ = reply.send(res);
+                        }
+                        UiaCommand::ActivateBrowserTab {
+                            hwnd,
+                            queries,
+                            reply,
+                        } => {
+                            let h = HWND(hwnd as *mut core::ffi::c_void);
+                            let win = window_info_from_hwnd(h, false);
+                            let res = activate_browser_tab_for_hwnd(
+                                &automation,
+                                &cache_req,
+                                h,
+                                &win.process_name,
+                                &queries,
+                            );
+                            let _ = reply.send(res);
+                        }
                         UiaCommand::Invoke { element_id, reply } => {
                             let res = exec_invoke(&element_cache, &element_id);
                             let _ = reply.send(res);
@@ -283,6 +321,30 @@ impl UiaEngine {
             .send(UiaCommand::ListWindows { reply: tx })
             .map_err(|_| anyhow!("UIA worker disconnected"))?;
         Self::await_reply(rx, "list_windows", Duration::from_millis(3000)).await
+    }
+
+    pub async fn list_browser_tabs(&self, hwnd: isize) -> Result<Vec<BrowserTab>> {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send(UiaCommand::ListBrowserTabs { hwnd, reply: tx })
+            .map_err(|_| anyhow!("UIA worker disconnected"))?;
+        Self::await_reply(rx, "list_browser_tabs", Duration::from_millis(2500)).await
+    }
+
+    pub async fn activate_browser_tab(
+        &self,
+        hwnd: isize,
+        queries: Vec<String>,
+    ) -> Result<Option<BrowserTab>> {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send(UiaCommand::ActivateBrowserTab {
+                hwnd,
+                queries,
+                reply: tx,
+            })
+            .map_err(|_| anyhow!("UIA worker disconnected"))?;
+        Self::await_reply(rx, "activate_browser_tab", Duration::from_millis(2500)).await
     }
 
     pub async fn invoke(&self, element_id: &str) -> Result<UiaActionResult> {
@@ -411,6 +473,7 @@ fn capture_window_snapshot(
         return Ok(UiSnapshot {
             window: win_info,
             open_windows,
+            browser_tabs: Vec::new(),
             nodes: Vec::new(),
             captured_ms: start.elapsed().as_millis() as u64,
             is_sparse: true,
@@ -527,10 +590,25 @@ fn capture_window_snapshot(
         }
     }
 
+    let browser_tabs = if is_browser_process(&win_info.process_name) {
+        collect_browser_tab_elements_from_root(
+            automation,
+            cache_req,
+            &root,
+            hwnd.0 as isize,
+            &win_info.process_name,
+        )
+        .map(|items| items.into_iter().map(|(tab, _, _)| tab).collect())
+        .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
     let interactive_count = nodes.iter().filter(|n| n.is_interactive()).count();
     Ok(UiSnapshot {
         window: win_info,
         open_windows,
+        browser_tabs,
         nodes,
         captured_ms: start.elapsed().as_millis() as u64,
         is_sparse: interactive_count < 3,
@@ -1096,6 +1174,300 @@ fn process_name_from_pid(pid: u32) -> String {
             .unwrap_or("")
             .to_string()
     }
+}
+
+/// Returns true for desktop web browsers whose open tabs can be enumerated and switched via UIA.
+pub fn is_browser_process(process_name: &str) -> bool {
+    let p = process_name.trim().to_ascii_lowercase();
+    if p.is_empty() || p.contains("webview") {
+        return false;
+    }
+    ["dia", "chrome", "msedge", "arc", "brave", "firefox", "opera", "vivaldi", "zen"]
+        .iter()
+        .any(|k| p.contains(k))
+}
+
+fn collect_browser_tab_elements(
+    automation: &IUIAutomation,
+    cache_req: &IUIAutomationCacheRequest,
+    hwnd: HWND,
+    process_name: &str,
+) -> Result<Vec<(BrowserTab, bool, IUIAutomationElement)>> {
+    if hwnd.0.is_null() {
+        return Ok(Vec::new());
+    }
+    let root = unsafe {
+        automation
+            .ElementFromHandleBuildCache(hwnd, cache_req)
+            .or_else(|_| automation.ElementFromHandle(hwnd))
+            .context("ElementFromHandle failed for browser tab scan")?
+    };
+    collect_browser_tab_elements_from_root(
+        automation,
+        cache_req,
+        &root,
+        hwnd.0 as isize,
+        process_name,
+    )
+}
+
+/// Fast shallow child walk (max depth 6, skipping web `Document` / `ArcWebContents` subtrees)
+/// that reads open browser tabs from Dia/Arc (`TabListScrollViewer` -> `ListItem`) and
+/// Chrome/Edge/Brave/Firefox (`TabItem`) even while the browser window is minimized or in the background.
+fn collect_browser_tab_elements_from_root(
+    automation: &IUIAutomation,
+    cache_req: &IUIAutomationCacheRequest,
+    root: &IUIAutomationElement,
+    hwnd: isize,
+    process_name: &str,
+) -> Result<Vec<(BrowserTab, bool, IUIAutomationElement)>> {
+    let true_cond = unsafe { automation.CreateTrueCondition()? };
+    let mut out: Vec<(BrowserTab, bool, IUIAutomationElement)> = Vec::new();
+    let mut visited = 0usize;
+
+    fn walk(
+        elem: &IUIAutomationElement,
+        true_cond: &windows::Win32::UI::Accessibility::IUIAutomationCondition,
+        cache_req: &IUIAutomationCacheRequest,
+        hwnd: isize,
+        process_name: &str,
+        depth: usize,
+        visited: &mut usize,
+        out: &mut Vec<(BrowserTab, bool, IUIAutomationElement)>,
+    ) {
+        if depth > 6 || *visited > 96 || out.len() >= 48 {
+            return;
+        }
+        *visited += 1;
+
+        let Ok(children) = (unsafe { elem.FindAllBuildCache(TreeScope_Children, true_cond, cache_req) }) else {
+            return;
+        };
+        let len = unsafe { children.Length().unwrap_or(0) }.min(80);
+        for i in 0..len {
+            let Ok(child) = (unsafe { children.GetElement(i) }) else {
+                continue;
+            };
+            let ct = unsafe { child.CachedControlType().map(|c| c.0).unwrap_or(0) };
+            if ct == UIA_DocumentControlTypeId.0
+                || ct == UIA_MenuBarControlTypeId.0
+                || ct == UIA_TextControlTypeId.0
+                || ct == UIA_ImageControlTypeId.0
+                || ct == UIA_EditControlTypeId.0
+                || ct == UIA_HyperlinkControlTypeId.0
+            {
+                continue;
+            }
+            let name = unsafe { child.CachedName().map(|b| b.to_string()).unwrap_or_default() };
+            let trimmed_name = name.trim();
+            if trimmed_name == "ArcWebContents" {
+                continue;
+            }
+            let aid = unsafe {
+                child
+                    .CachedAutomationId()
+                    .map(|b| b.to_string())
+                    .unwrap_or_default()
+            };
+
+            // Dia / Arc sidebar tab container: direct ListItem children are the browser's open tabs!
+            if aid == "TabListScrollViewer" {
+                if let Ok(tab_children) =
+                    unsafe { child.FindAllBuildCache(TreeScope_Children, true_cond, cache_req) }
+                {
+                    let tlen = unsafe { tab_children.Length().unwrap_or(0) }.min(48);
+                    for j in 0..tlen {
+                        let Ok(item) = (unsafe { tab_children.GetElement(j) }) else {
+                            continue;
+                        };
+                        let ict = unsafe { item.CachedControlType().map(|c| c.0).unwrap_or(0) };
+                        if ict != UIA_ListItemControlTypeId.0 {
+                            continue;
+                        }
+                        let tname = unsafe {
+                            item.CachedName()
+                                .map(|b| b.to_string())
+                                .unwrap_or_default()
+                                .trim()
+                                .to_string()
+                        };
+                        if tname.is_empty() || tname.eq_ignore_ascii_case("New Tab") {
+                            continue;
+                        }
+                        let is_selected =
+                            get_cached_bool(&item, UIA_SelectionItemIsSelectedPropertyId);
+                        let has_finite_rect = unsafe {
+                            item.CachedBoundingRectangle()
+                                .map(|r| r.right > r.left && r.bottom > r.top)
+                                .unwrap_or(false)
+                        };
+                        out.push((
+                            BrowserTab {
+                                title: tname,
+                                is_selected,
+                                hwnd,
+                                process_name: process_name.to_string(),
+                            },
+                            has_finite_rect,
+                            item,
+                        ));
+                    }
+                }
+                continue;
+            }
+
+            // Chrome / Edge / Brave / Firefox / Opera / Vivaldi TabItem controls
+            if ct == UIA_TabItemControlTypeId.0 {
+                if !trimmed_name.is_empty() && !trimmed_name.eq_ignore_ascii_case("New Tab") {
+                    let is_selected =
+                        get_cached_bool(&child, UIA_SelectionItemIsSelectedPropertyId);
+                    let has_finite_rect = unsafe {
+                        child
+                            .CachedBoundingRectangle()
+                            .map(|r| r.right > r.left && r.bottom > r.top)
+                            .unwrap_or(false)
+                    };
+                    out.push((
+                        BrowserTab {
+                            title: trimmed_name.to_string(),
+                            is_selected,
+                            hwnd,
+                            process_name: process_name.to_string(),
+                        },
+                        has_finite_rect,
+                        child,
+                    ));
+                }
+                continue;
+            }
+
+            if ct == UIA_ButtonControlTypeId.0 || ct == UIA_SplitButtonControlTypeId.0 {
+                continue;
+            }
+
+            walk(
+                &child,
+                true_cond,
+                cache_req,
+                hwnd,
+                process_name,
+                depth + 1,
+                visited,
+                out,
+            );
+        }
+    }
+
+    walk(
+        root,
+        &true_cond,
+        cache_req,
+        hwnd,
+        process_name,
+        0,
+        &mut visited,
+        &mut out,
+    );
+
+    // Prefer tabs from the currently active space/strip (finite rect) before background spaces
+    out.sort_by_key(|(_, has_rect, _)| !*has_rect);
+    Ok(out)
+}
+
+pub fn score_browser_tab_match(tab_title: &str, queries: &[String]) -> usize {
+    let title_low = tab_title.trim().to_ascii_lowercase();
+    if title_low.is_empty() {
+        return 0;
+    }
+    let mut best = 0usize;
+    for raw_q in queries {
+        let q = raw_q.trim().to_ascii_lowercase();
+        if q.len() < 2 {
+            continue;
+        }
+        let score = if title_low == q {
+            100
+        } else if title_low.starts_with(&q) || title_low.ends_with(&q) {
+            88
+        } else if title_low.contains(&q) {
+            74
+        } else {
+            let words: Vec<&str> = q
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|w| w.len() >= 2)
+                .collect();
+            if !words.is_empty() && words.iter().all(|w| title_low.contains(w)) {
+                60
+            } else {
+                0
+            }
+        };
+        if score > best {
+            best = score;
+        }
+    }
+    best
+}
+
+fn activate_browser_tab_for_hwnd(
+    automation: &IUIAutomation,
+    cache_req: &IUIAutomationCacheRequest,
+    hwnd: HWND,
+    process_name: &str,
+    queries: &[String],
+) -> Result<Option<BrowserTab>> {
+    let tabs = collect_browser_tab_elements(automation, cache_req, hwnd, process_name)?;
+    let mut best_match: Option<(usize, bool, BrowserTab, IUIAutomationElement)> = None;
+    for (tab, has_rect, elem) in tabs {
+        let score = score_browser_tab_match(&tab.title, queries);
+        if score == 0 {
+            continue;
+        }
+        let better = match &best_match {
+            None => true,
+            Some((best_score, best_rect, _, _)) => {
+                score > *best_score || (score == *best_score && has_rect && !*best_rect)
+            }
+        };
+        if better {
+            best_match = Some((score, has_rect, tab, elem));
+        }
+    }
+
+    let Some((_, _, tab, elem)) = best_match else {
+        return Ok(None);
+    };
+    if tab.is_selected {
+        return Ok(Some(tab));
+    }
+
+    unsafe {
+        if let Ok(unk) = elem.GetCurrentPattern(UIA_SelectionItemPatternId) {
+            if let Ok(pat) = unk.cast::<IUIAutomationSelectionItemPattern>() {
+                if pat.Select().is_ok() {
+                    return Ok(Some(tab));
+                }
+            }
+        }
+        if let Ok(unk) = elem.GetCurrentPattern(UIA_InvokePatternId) {
+            if let Ok(pat) = unk.cast::<IUIAutomationInvokePattern>() {
+                if pat.Invoke().is_ok() {
+                    return Ok(Some(tab));
+                }
+            }
+        }
+        if let Ok(unk) = elem.GetCurrentPattern(UIA_LegacyIAccessiblePatternId) {
+            if let Ok(pat) = unk.cast::<IUIAutomationLegacyIAccessiblePattern>() {
+                if pat.DoDefaultAction().is_ok() {
+                    return Ok(Some(tab));
+                }
+            }
+        }
+    }
+    Err(anyhow!(
+        "Matched browser tab '{}' but none of SelectionItem/Invoke/LegacyIAccessible succeeded",
+        tab.title
+    ))
 }
 
 /// Returns true for any window belonging to BUA Dive itself (`buadive.exe`, companion window,

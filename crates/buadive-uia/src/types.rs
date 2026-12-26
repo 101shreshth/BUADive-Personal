@@ -107,10 +107,23 @@ impl UiNode {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowserTab {
+    pub title: String,
+    #[serde(default)]
+    pub is_selected: bool,
+    #[serde(default)]
+    pub hwnd: isize,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub process_name: String,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct UiSnapshot {
     pub window: WindowInfo,
     pub open_windows: Vec<WindowInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub browser_tabs: Vec<BrowserTab>,
     pub nodes: Vec<UiNode>,
     pub captured_ms: u64,
     pub is_sparse: bool,
@@ -142,6 +155,22 @@ impl UiSnapshot {
             if !titles.is_empty() {
                 out.push_str(&format!("OPEN: [{}]\n", titles.join(", ")));
             }
+        }
+
+        if !self.browser_tabs.is_empty() {
+            let tab_labels: Vec<String> = self
+                .browser_tabs
+                .iter()
+                .take(12)
+                .map(|t| {
+                    if t.is_selected {
+                        format!("\"*ACTIVE* {}\"", truncate_str(&t.title, 34))
+                    } else {
+                        format!("\"{}\"", truncate_str(&t.title, 34))
+                    }
+                })
+                .collect();
+            out.push_str(&format!("TABS: [{}]\n", tab_labels.join(", ")));
         }
 
         let interactive_count = self.nodes.iter().filter(|n| n.is_interactive()).count();
@@ -360,6 +389,7 @@ mod tests {
                 ..Default::default()
             },
             open_windows: vec![],
+            browser_tabs: vec![],
             nodes: vec![
                 UiNode {
                     id: "e1".into(),
@@ -401,5 +431,57 @@ mod tests {
         snap2.nodes[1].value = Some("7".into());
         let diff = snap2.diff_from(&snap1).expect("should produce diff");
         assert!(diff.contains("val=\"7\""));
+    }
+
+    #[test]
+    fn prompt_renders_browser_tabs_and_hides_own_bua_dive_window() {
+        let snap = UiSnapshot {
+            window: WindowInfo {
+                hwnd: 10,
+                title: "Main: (39) lofi music - YouTube".into(),
+                process_name: "Dia.exe".into(),
+                rect: Rect { left: 0, top: 0, right: 1920, bottom: 1080 },
+                is_foreground: true,
+                ..Default::default()
+            },
+            open_windows: vec![
+                WindowInfo {
+                    hwnd: 10,
+                    title: "Main: (39) lofi music - YouTube".into(),
+                    process_name: "Dia.exe".into(),
+                    ..Default::default()
+                },
+                WindowInfo {
+                    hwnd: 99,
+                    title: "BUA Dive".into(),
+                    process_name: "buadive.exe".into(),
+                    ..Default::default()
+                },
+            ],
+            browser_tabs: vec![
+                BrowserTab {
+                    title: "WhatsApp".into(),
+                    is_selected: false,
+                    hwnd: 10,
+                    process_name: "Dia.exe".into(),
+                },
+                BrowserTab {
+                    title: "(39) lofi music".into(),
+                    is_selected: true,
+                    hwnd: 10,
+                    process_name: "Dia.exe".into(),
+                },
+            ],
+            nodes: vec![],
+            captured_ms: 8,
+            is_sparse: false,
+        };
+        let prompt = snap.to_compact_prompt(50);
+        assert!(!prompt.contains("\"BUA Dive\""));
+        assert!(prompt.contains("TABS: [\"WhatsApp\", \"*ACTIVE* (39) lofi music\"]"));
+        assert!(crate::score_browser_tab_match("WhatsApp", &["whatsapp".into()]) >= 90);
+        assert!(crate::score_browser_tab_match("(39) lofi music", &["lofi music".into()]) >= 70);
+        assert!(crate::is_browser_process("Dia.exe"));
+        assert!(!crate::is_browser_process("msedgewebview2.exe"));
     }
 }
