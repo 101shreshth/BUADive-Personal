@@ -1869,6 +1869,18 @@ impl AgentHarness {
                             .with_tool(&planned.tool, planned.args.clone()),
                         );
 
+                        // Pinned test actions must not follow a foreground switch, including
+                        // one that happened while the provider was still planning.
+                        if let Some(hwnd) = pinned_hwnd {
+                            if buadive_cursor::foreground_window_rect().map(|w|w.0) != Some(hwnd) {
+                                let _ = self.executor.focus_hwnd(hwnd);
+                                if buadive_cursor::foreground_window_rect().map(|w|w.0) != Some(hwnd) {
+                                    final_summary = "Sandbox lost focus. Stopped before sending input.".into();
+                                    aborted = true;
+                                    break;
+                                }
+                            }
+                        }
                         let observe_after = step_needs_observe[idx];
                         let exec_res = tokio::select! {
                             biased;
@@ -1963,7 +1975,20 @@ impl AgentHarness {
                                 {
                                     needs_visual_verify = true;
                                 }
-                                if let Some(new_snap) = exec.new_snapshot {
+                                let observed = match (pinned_hwnd, exec.new_snapshot) {
+                                    (Some(hwnd), Some(ref snap)) if snap.window.hwnd != hwnd => {
+                                        match self.executor.uia.snapshot_window(hwnd, 90).await {
+                                            Ok(pinned) => Some(pinned),
+                                            Err(_) => {
+                                                final_summary = "Sandbox window no longer available.".into();
+                                                aborted = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    (_, fresh) => fresh,
+                                };
+                                if let Some(new_snap) = observed {
                                     self.record_snapshot_visit(&new_snap);
                                     if idx + 1 == batch_len {
                                         if let Some(ref prev) = last_snap {
