@@ -2,7 +2,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, Notify};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -136,6 +136,7 @@ pub struct SteeringHub {
     tx: broadcast::Sender<SteerEvent>,
     cancel_flag: Arc<AtomicBool>,
     cancel_epoch: Arc<AtomicU64>,
+    cancel_notify: Arc<Notify>,
     paused_flag: Arc<AtomicBool>,
 }
 
@@ -152,6 +153,7 @@ impl SteeringHub {
             tx,
             cancel_flag: Arc::new(AtomicBool::new(false)),
             cancel_epoch: Arc::new(AtomicU64::new(0)),
+            cancel_notify: Arc::new(Notify::new()),
             paused_flag: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -175,11 +177,25 @@ impl SteeringHub {
 
     pub fn request_cancel(&self) {
         self.cancel_epoch.fetch_add(1, Ordering::SeqCst);
-        if !self.cancel_flag.swap(true, Ordering::SeqCst) {
-            // Wake model and tool waits immediately, even without a new transcript.
-            let mut wake = SteerEvent::dom_change("");
-            wake.source = SteerSource::SystemRecovery;
-            self.send(wake);
+        self.cancel_flag.store(true, Ordering::SeqCst);
+        // ALWAYS wake all async waiters and broadcast receivers — even on repeated Stop clicks!
+        self.cancel_notify.notify_waiters();
+        let mut wake = SteerEvent::dom_change("");
+        wake.source = SteerSource::SystemRecovery;
+        self.send(wake);
+    }
+
+    /// Resolves immediately if already cancelled, or the instant `request_cancel()` is called.
+    pub async fn cancelled(&self) {
+        loop {
+            if self.is_cancelled() {
+                return;
+            }
+            let notified = self.cancel_notify.notified();
+            if self.is_cancelled() {
+                return;
+            }
+            notified.await;
         }
     }
 
