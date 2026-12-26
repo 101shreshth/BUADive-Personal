@@ -395,6 +395,7 @@ async fn run_cli_task(
     }
 
     providers.shutdown_all().await;
+    anyhow::ensure!(outcome.success, "{}", outcome.summary);
     Ok(())
 }
 
