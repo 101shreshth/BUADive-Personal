@@ -11,6 +11,7 @@ buadive-providers.workspace = true
 buadive-uia.workspace = true
 buadive-voice.workspace = true
 chrono.workspace = true
+cozy-chess = "0.3.4"
 parking_lot.workspace = true
 serde.workspace = true
 serde_json.workspace = true
