@@ -93,17 +93,17 @@ impl ProviderEngine {
     ) -> Result<()> {
         if matches!(kind, ProviderKind::Codex) {
             let client = self.get_or_connect_codex().await?;
-            let _ = client.prewarm_session(model, effort, system_prompt).await;
+            client.prewarm_session(model, effort, system_prompt).await?;
             return Ok(());
         }
         if matches!(kind, ProviderKind::Claude) {
             let client = self.get_or_create_claude().await?;
-            let _ = client.prewarm_session(model, effort).await;
+            client.prewarm_session(model, effort).await?;
             return Ok(());
         }
         if is_acp_provider(&kind) {
             let client = self.get_or_connect_acp(kind).await?;
-            let _ = client.prewarm_session(model, effort, system_prompt).await;
+            client.prewarm_session(model, effort, system_prompt).await?;
         }
         Ok(())
     }

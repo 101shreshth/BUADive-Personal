@@ -419,7 +419,7 @@ impl WarmAcpClient {
             .to_string();
 
         self.apply_model_and_effort(&sid, model, effort, &sess, update_active_state)
-            .await;
+            .await?;
         Ok((sid, sess))
     }
 
@@ -542,7 +542,7 @@ impl WarmAcpClient {
                 let effort_changed = *self.current_effort.lock().await != req.effort;
                 if model_changed || effort_changed {
                     self.apply_model_and_effort(&sid, &req.model, req.effort, &Value::Null, true)
-                        .await;
+                        .await?;
                 }
                 sid
             };
@@ -644,7 +644,7 @@ impl WarmAcpClient {
         effort: ReasoningEffort,
         sess_info: &Value,
         update_active_state: bool,
-    ) {
+    ) -> Result<()> {
         let base_family = strip_effort_suffix(model);
         let inferred_effort = infer_effort_from_model(model).unwrap_or(effort);
 
@@ -687,13 +687,13 @@ impl WarmAcpClient {
                     Err(anyhow!("skip"))
                 };
                 if base_direct.is_err() {
-                    let _ = self
+                    self
                         .request(
                             "session/set_config_option",
                             json!({ "sessionId": session_id, "configId": "model", "value": base_family }),
                             Duration::from_secs(6),
                         )
-                        .await;
+                        .await.map_err(|e| anyhow!("Model {model} unavailable. Choose a working model in Settings. {e}"))?;
                 }
             }
         }
@@ -740,6 +740,7 @@ impl WarmAcpClient {
             *self.current_model.lock().await = base_family.to_string();
             *self.current_effort.lock().await = inferred_effort;
         }
+        Ok(())
     }
 
     pub async fn shutdown(&self) {
