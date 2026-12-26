@@ -1,14 +1,13 @@
 use anyhow::{anyhow, Result};
 use buadive_core::{AppConfig, MemoryStore, SteeringHub};
 use buadive_cursor::{
-    capture_cv_frame, capture_screenshot, capture_snippet, capture_snippet_sized,
-    clear_screen_annotations, clipboard_read, clipboard_write_files, clipboard_write_image_file,
-    clipboard_write_text, focus_window_by_hwnd, foreground_window_rect, generate_arc_points,
-    generate_ellipse_points, generate_star_points, hover_point, manage_window_hwnd, mouse_click,
-    mouse_scroll, send_hotkey, show_screen_annotations, type_unicode_text,
-    wait_for_visual_transition, wait_for_visual_transition_cancellable, AnnotationItem, AppCatalog,
-    BatchCursorScope, ClipboardContent, CursorAnimator, DragOptions, MouseButton, ScreenResolution,
-    ScreenshotScope, WindowAction,
+    capture_cv_region, capture_screenshot, capture_snippet, capture_snippet_sized,
+    clear_screen_annotations, clipboard_read, clipboard_write_files, clipboard_write_image_file, clipboard_write_text, focus_window_by_hwnd, foreground_window_rect,
+    generate_arc_points, generate_ellipse_points, generate_star_points, hover_point,
+    manage_window_hwnd, mouse_click, mouse_scroll, send_hotkey, show_screen_annotations,
+    type_unicode_text, wait_for_visual_transition, wait_for_visual_transition_cancellable,
+    AnnotationItem, AppCatalog, BatchCursorScope, ClipboardContent, CursorAnimator, DragOptions,
+    MouseButton, ScreenResolution, ScreenshotScope, WindowAction,
 };
 use buadive_cursor::input::{mouse_drag_drop_tracked, mouse_drag_ext_tracked, mouse_draw_strokes_tracked};
 use buadive_providers::ChatImage;
@@ -136,10 +135,15 @@ impl ToolExecutor {
         let window = last_snap.map_or(0, |s| s.window.hwnd);
         let has_dom_watch_args = matches!(tool, "wait" | "watch_dom")
             && parse_dom_watch_spec(args, last_snap).is_some();
-        // Optional pre-watch delay on `wait(until_change:true, delay_ms:260)` so an immediately
-        // preceding click/move animation (e.g. our own chess piece sliding to e4) finishes settling
+        let wait_until_change_arg = matches!(tool, "wait" | "watch_dom")
+            && args
+                .get("until_change")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+        // Optional pre-watch delay on `wait(until_change:true, delay_ms:450)` so an immediately
+        // preceding click/move animation (e.g. our own chess piece sliding) finishes settling
         // BEFORE capturing `cv_baseline` — preventing false wakeups before the opponent replies!
-        if matches!(tool, "wait" | "watch_dom") && !has_dom_watch_args {
+        if observe_after && matches!(tool, "wait" | "watch_dom") && !has_dom_watch_args {
             if let Some(delay) = args.get("delay_ms").and_then(|v| v.as_u64()) {
                 let clamped = delay.min(1500);
                 if clamped > 0 {
@@ -147,6 +151,15 @@ impl ToolExecutor {
                 }
             }
         }
+        // Optional screen-space CV watch crop: explicit `region:[x,y,w,h]` on `wait`, or automatic
+        // 8x8 board crop on Chess.com/Lichess so background YouTube PiP videos or ads in the same
+        // browser window NEVER trigger false CV wakeups!
+        let cv_region = if matches!(tool, "wait" | "watch_dom") && wait_until_change_arg {
+            parse_explicit_cv_region(args)
+                .or_else(|| last_snap.and_then(chess_board_cv_region))
+        } else {
+            None
+        };
         // Capture a 96x54 luma+edge baseline (~3-5ms) before visual UI actions so the pure-Rust
         // temporal CV watcher can detect exact transition onset & settle immediately after.
         // Skip CV baseline when watching a semantic parsed-DOM predicate (zero false pixel wakeups!)
@@ -170,7 +183,7 @@ impl ToolExecutor {
                     | "wait"
             ) {
             let t0 = Instant::now();
-            let frame = capture_cv_frame((window != 0).then_some(window)).ok();
+            let frame = capture_cv_region((window != 0).then_some(window), cv_region).ok();
             if t0.elapsed() > Duration::from_millis(85) && tool != "wait" {
                 None
             } else {
@@ -190,11 +203,13 @@ impl ToolExecutor {
         let focus = || last_snap.and_then(|s| s.nodes.iter()
             .find(|n| n.has_focus && !n.rect.is_empty()).map(UiNode::center));
         // Cues for non-spatial tools also run on the zero-model-turn path.
+        // Skip cursor glide on `wait` / `watch_dom` so passive waits add 0ms latency and never
+        // stall between `cv_baseline` capture and visual-change polling!
         if cursor.is_some() {
             match tool {
                 "open_app" | "open_url" | "switch_tab" | "open_path" | "list_windows" | "list_apps"
                 | "list_files" | "read_file" | "memory_search" | "memory_read" | "memory_save"
-                | "inspect" | "clear_annotations" | "wait" | "watch_dom" => {
+                | "inspect" | "clear_annotations" => {
                     cue(None, &action_caption(tool, args), false)?;
                 }
                 "clipboard_read" | "clipboard_write" | "clipboard_copy_files" => {
@@ -1370,16 +1385,34 @@ impl ToolExecutor {
                 } else {
                     "Waiting for state settle".into()
                 };
-                need_dom_refresh = true;
-                settle_ms = ms.min(60);
-                output = if let Some(ref spec) = dom_watch_spec {
-                    format!("Watching parsed DOM for {} (timeout {ms}ms)", spec.describe())
-                } else if wait_until_change {
-                    format!("Monitored screen for new message/change (window {ms}ms)")
+                if !observe_after && !has_watch && !wait_until_change {
+                    // Mid-batch mechanical settle sleep (e.g. menu open -> submenu hotkey):
+                    // sleep exact requested duration without burning 350ms on an unused UIA DOM scan!
+                    let sleep_ms = ms.min(2500);
+                    if let Some(ref hub) = cancel_hub {
+                        tokio::select! {
+                            biased;
+                            _ = hub.cancelled() => { aborted_by_user = true; }
+                            _ = tokio::time::sleep(Duration::from_millis(sleep_ms)) => {}
+                        }
+                    } else {
+                        tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
+                    }
+                    need_dom_refresh = false;
+                    settle_ms = 0;
+                    output = format!("Slept {sleep_ms}ms for UI settle");
                 } else {
-                    format!("Waited for visual settle (budget {ms}ms)")
-                };
-                refresh_budget = ms;
+                    need_dom_refresh = true;
+                    settle_ms = ms.min(60);
+                    output = if let Some(ref spec) = dom_watch_spec {
+                        format!("Watching parsed DOM for {} (timeout {ms}ms)", spec.describe())
+                    } else if wait_until_change {
+                        format!("Monitored screen for new message/change (window {ms}ms)")
+                    } else {
+                        format!("Waited for visual settle (budget {ms}ms)")
+                    };
+                    refresh_budget = ms;
+                }
             }
 
             "inspect" => {
@@ -1573,7 +1606,7 @@ impl ToolExecutor {
                 let (onset_ms, settle_cap_ms, poll_ms) = match tool {
                     "open_url" | "open_app" | "open_path" => (850, 480, 30),
                     "window_control" | "focus_window" => (220, 180, 24),
-                    "wait" if wait_until_change => (refresh_budget, 420, 110),
+                    "wait" if wait_until_change => (refresh_budget, 260, 60),
                     "wait" => (refresh_budget.clamp(250, 1200), refresh_budget, 40),
                     _ => (110, 240, 24),
                 };
@@ -2768,6 +2801,49 @@ fn node_state_signature(node: &UiNode) -> String {
         node.value.as_deref().unwrap_or("").trim(),
         node.state.as_deref().unwrap_or("").trim()
     )
+}
+
+pub(crate) fn has_semantic_dom_watch(args: &Value) -> bool {
+    parse_dom_watch_spec(args, None).is_some()
+}
+
+fn parse_explicit_cv_region(args: &Value) -> Option<(i32, i32, i32, i32)> {
+    let arr = args.get("region").and_then(|v| v.as_array())?;
+    if arr.len() < 4 {
+        return None;
+    }
+    let x = arr[0].as_i64()? as i32;
+    let y = arr[1].as_i64()? as i32;
+    let w = arr[2].as_i64()? as i32;
+    let h = arr[3].as_i64()? as i32;
+    (w >= 24 && h >= 24).then_some((x, y, w, h))
+}
+
+fn chess_board_cv_region(snap: &UiSnapshot) -> Option<(i32, i32, i32, i32)> {
+    let title = snap.window.title.to_ascii_lowercase();
+    let doc_url = snap
+        .nodes
+        .iter()
+        .find(|n| n.role == "doc")
+        .and_then(|n| n.value.as_deref())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !title.contains("chess.com")
+        && !title.contains("lichess")
+        && !doc_url.contains("chess.com")
+        && !doc_url.contains("lichess.org")
+    {
+        return None;
+    }
+    snap.nodes
+        .iter()
+        .find(|n| {
+            n.role == "img"
+                && n.rect.width() >= 260
+                && n.rect.height() >= 260
+                && (n.rect.width() - n.rect.height()).abs() <= 24
+        })
+        .map(|n| (n.rect.left, n.rect.top, n.rect.width(), n.rect.height()))
 }
 
 fn parse_dom_watch_spec(args: &Value, last_snap: Option<&UiSnapshot>) -> Option<DomWatchSpec> {

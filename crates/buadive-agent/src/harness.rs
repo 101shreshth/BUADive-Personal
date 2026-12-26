@@ -1440,18 +1440,26 @@ impl AgentHarness {
                                     // 450–1950ms on a CV + UIA snapshot that gets discarded!
                                     return false;
                                 }
-                                let curr_navigates = matches!(
-                                    batch_steps[i].tool.as_str(),
-                                    "open_url"
-                                        | "switch_tab"
-                                        | "open_app"
-                                        | "open_path"
-                                        | "window_control"
-                                        | "focus_window"
-                                        | "wait"
-                                        | "watch_dom"
-                                        | "inspect"
-                                );
+                                let curr_is_plain_sleep = batch_steps[i].tool == "wait"
+                                    && !crate::executor::has_semantic_dom_watch(&batch_steps[i].args)
+                                    && !batch_steps[i]
+                                        .args
+                                        .get("until_change")
+                                        .and_then(|v| v.as_bool())
+                                        .unwrap_or(false);
+                                let curr_navigates = !curr_is_plain_sleep
+                                    && matches!(
+                                        batch_steps[i].tool.as_str(),
+                                        "open_url"
+                                            | "switch_tab"
+                                            | "open_app"
+                                            | "open_path"
+                                            | "window_control"
+                                            | "focus_window"
+                                            | "wait"
+                                            | "watch_dom"
+                                            | "inspect"
+                                    );
                                 // Inside Paint/Excalidraw/Figma/Blender, toolbar buttons stay fixed
                                 // across clicks/draws — execute the entire drawing + fill batch in
                                 // ONE fluid sweep and observe/verify ONCE at the end!
@@ -1529,8 +1537,11 @@ impl AgentHarness {
                                 break;
                             }
                         }
-                        // If the DOM already changed mid-turn, convert redundant `wait` into instant `inspect`!
-                        if dom_changed_mid_turn && planned.tool == "wait" {
+                        // If the DOM already changed mid-turn, convert ONLY a standalone (`idx == 0`)
+                        // non-semantic `wait` into instant `inspect {}`. NEVER convert a chained
+                        // post-action `wait` (`idx > 0`, e.g. `type_text -> wait_for`) or any
+                        // semantic `wait_for`/`wait_gone`/`watch_*` trigger!
+                        if should_convert_mid_turn_wait(dom_changed_mid_turn, idx, &planned) {
                             planned.tool = "inspect".into();
                             planned.args = serde_json::json!({});
                             dom_changed_mid_turn = false;
@@ -2416,6 +2427,121 @@ fn chess_board_rect(snap: &UiSnapshot) -> Option<buadive_uia::Rect> {
         })
 }
 
+fn should_convert_mid_turn_wait(
+    dom_changed_mid_turn: bool,
+    step_idx: usize,
+    planned: &PlannedStep,
+) -> bool {
+    dom_changed_mid_turn
+        && step_idx == 0
+        && planned.tool == "wait"
+        && !crate::executor::has_semantic_dom_watch(&planned.args)
+}
+
+fn is_chess_move_number(s: &str) -> bool {
+    let t = s.trim();
+    let Some(num) = t.strip_suffix('.') else {
+        return false;
+    };
+    !num.is_empty() && num.len() <= 3 && num.chars().all(|c| c.is_ascii_digit())
+}
+
+fn is_chess_san_move(s: &str) -> bool {
+    let t = s.trim();
+    if t.len() < 2 || t.len() > 8 || t.contains(' ') {
+        return false;
+    }
+    if matches!(t, "O-O" | "O-O-O" | "O-O+" | "O-O#" | "O-O-O+" | "O-O-O#" | "0-0" | "0-0-0") {
+        return true;
+    }
+    let first = t.as_bytes()[0];
+    let starts_ok = matches!(first, b'K' | b'Q' | b'R' | b'B' | b'N' | b'a'..=b'h');
+    let has_rank = t.bytes().any(|b| matches!(b, b'1'..=b'8'));
+    let chars_ok = t.bytes().all(|b| {
+        matches!(
+            b,
+            b'K' | b'Q' | b'R' | b'B' | b'N' | b'a'..=b'h' | b'1'..=b'8' | b'x' | b'=' | b'+' | b'#' | b'!' | b'?'
+        )
+    });
+    starts_ok && has_rank && chars_ok
+}
+
+/// Extracts the visible algebraic move list and turn/game-over state from a live Chess.com /
+/// Lichess UIA snapshot so the model NEVER wastes a standalone 5s `wait` turn when it's already
+/// White's turn!
+fn chess_live_game_state(snap: &UiSnapshot) -> String {
+    let game_over = snap.nodes.iter().any(|n| {
+        let low = n.name.trim().to_ascii_lowercase();
+        low == "rematch"
+            || low == "new bot"
+            || low.contains("you beat ")
+            || low.contains("you won")
+            || low.contains("by checkmate")
+            || low.contains("stalemate")
+            || low.contains("draw by")
+            || low.ends_with('#')
+    });
+    if game_over {
+        return "LIVE GAME STATE: GAME OVER (Checkmate/Rematch detected) — return {\"done\":\"...\"} immediately!\n".into();
+    }
+
+    let mut pairs: Vec<(String, Vec<String>)> = Vec::new();
+    let mut cur_num: Option<String> = None;
+    let mut cur_moves: Vec<String> = Vec::new();
+    for node in &snap.nodes {
+        if !matches!(node.role.as_str(), "text" | "btn" | "link" | "item") {
+            continue;
+        }
+        let name = node.name.trim();
+        if is_chess_move_number(name) {
+            if let Some(num) = cur_num.take() {
+                pairs.push((num, std::mem::take(&mut cur_moves)));
+            }
+            cur_num = Some(name.to_string());
+        } else if cur_num.is_some() && cur_moves.len() < 2 && is_chess_san_move(name) {
+            cur_moves.push(name.to_string());
+        }
+    }
+    if let Some(num) = cur_num {
+        pairs.push((num, cur_moves));
+    }
+
+    if pairs.is_empty() {
+        return "LIVE GAME STATE: New game (no moves yet) | WHITE TO MOVE NOW — play your opening move IMMEDIATELY!\n".into();
+    }
+
+    let tail_str: String = pairs
+        .iter()
+        .rev()
+        .take(5)
+        .rev()
+        .map(|(num, mvs)| {
+            if mvs.is_empty() {
+                num.clone()
+            } else {
+                format!("{num} {}", mvs.join(" "))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    let last_count = pairs.last().map(|(_, m)| m.len()).unwrap_or(0);
+    let last_move = pairs
+        .last()
+        .and_then(|(_, m)| m.last())
+        .map(String::as_str)
+        .unwrap_or("");
+    if last_count == 2 || last_count == 0 {
+        format!(
+            "LIVE GAME STATE: Recent moves [{tail_str}] | WHITE TO MOVE NOW (opponent already replied '{last_move}') — play your next move IMMEDIATELY; NEVER emit a standalone wait turn!\n"
+        )
+    } else {
+        format!(
+            "LIVE GAME STATE: Recent moves [{tail_str}] | Last recorded move: White '{last_move}'. If the board image already shows Black's reply, play immediately; otherwise wait(until_change:true, ms:3000).\n"
+        )
+    }
+}
+
 /// Dynamically computes exact screen pixel centers for all 64 squares (`a1..h8`) on Chess.com /
 /// Lichess directly from the live square board UIA bounding box (zero hardcoded screen coords!).
 fn chess_board_hint(snap: &UiSnapshot) -> Option<String> {
@@ -2432,14 +2558,16 @@ fn chess_board_hint(snap: &UiSnapshot) -> Option<String> {
         fx.push(format!("{}={}", files[i], cx));
         ry.push(format!("{}={}", 8 - i, cy));
     }
+    let state_line = chess_live_game_state(snap);
     Some(format!(
-        "EXACT CHESS BOARD COORDS (8x8 [{},{}..{},{}], play a move with click(from_x,from_y) then click(to_x,to_y) then wait(until_change:true)):\n- Files (x, White at bottom): {}\n- Ranks (y, White at bottom): {}\n(If Black is at bottom, reverse files h..a and ranks 1..8.)\n",
+        "EXACT CHESS BOARD COORDS (8x8 [{},{}..{},{}], play a move with [click(from_x,from_y), click(to_x,to_y), wait(until_change:true, delay_ms:450, ms:3500)]):\n- Files (x, White at bottom): {}\n- Ranks (y, White at bottom): {}\n(If Black is at bottom, reverse files h..a and ranks 1..8.)\n{}",
         board_rect.left,
         board_rect.top,
         board_rect.right,
         board_rect.bottom,
         fx.join(" "),
-        ry.join(" ")
+        ry.join(" "),
+        state_line
     ))
 }
 
@@ -2985,5 +3113,57 @@ mod tests {
         let eh = excalidraw_canvas_hint(&ex).unwrap();
         assert!(eh.contains("Left slot="), "eh={eh}");
         assert!(eh.contains("Right slot="), "eh={eh}");
+    }
+
+    #[test]
+    fn mid_turn_dom_change_never_breaks_chained_or_semantic_waits() {
+        let semantic_wait = PlannedStep {
+            tool: "wait".into(),
+            args: serde_json::json!({"wait_for": "DESCEND ▼|SURFACE ▲", "ms": 7500}),
+        };
+        let cv_wait = PlannedStep {
+            tool: "wait".into(),
+            args: serde_json::json!({"until_change": true, "delay_ms": 450, "ms": 3500}),
+        };
+        // Standalone non-semantic wait at idx 0 converts when DOM already changed mid-turn
+        assert!(should_convert_mid_turn_wait(true, 0, &cv_wait));
+        assert!(!should_convert_mid_turn_wait(false, 0, &cv_wait));
+        // Chained wait at idx > 0 (e.g. click -> click -> wait, or type_text -> wait) NEVER converts!
+        assert!(!should_convert_mid_turn_wait(true, 1, &cv_wait));
+        assert!(!should_convert_mid_turn_wait(true, 2, &cv_wait));
+        // Semantic DOM predicate wait NEVER converts even at idx == 0!
+        assert!(!should_convert_mid_turn_wait(true, 0, &semantic_wait));
+        assert!(!should_convert_mid_turn_wait(true, 1, &semantic_wait));
+    }
+
+    #[test]
+    fn chess_live_game_state_detects_turn_and_checkmate() {
+        use buadive_uia::{Rect, UiNode};
+        let txt = |name: &str| UiNode {
+            id: "e1".into(),
+            role: "text".into(),
+            name: name.into(),
+            automation_id: String::new(),
+            value: None,
+            state: None,
+            rect: Rect::default(),
+            actions: vec![],
+            has_focus: false,
+            is_enabled: true,
+            runtime_id: vec![],
+        };
+        let mut snap = UiSnapshot::default();
+        assert!(chess_live_game_state(&snap).contains("WHITE TO MOVE NOW"));
+
+        snap.nodes.extend([txt("1."), txt("e4"), txt("c5"), txt("2."), txt("Bc4")]);
+        assert!(chess_live_game_state(&snap).contains("White 'Bc4'"));
+
+        snap.nodes.push(txt("Nc6"));
+        let st = chess_live_game_state(&snap);
+        assert!(st.contains("WHITE TO MOVE NOW"), "st={st}");
+        assert!(st.contains("Nc6"), "st={st}");
+
+        snap.nodes.push(txt("Rematch"));
+        assert!(chess_live_game_state(&snap).contains("GAME OVER"));
     }
 }

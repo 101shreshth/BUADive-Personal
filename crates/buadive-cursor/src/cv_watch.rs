@@ -18,6 +18,9 @@ pub const TOTAL_TILES: usize = TILE_COLS * TILE_ROWS; // 48 tiles (12x9 px each)
 pub struct LumaFrame {
     pub hwnd: isize,
     pub bounds: (i32, i32, i32, i32),
+    /// Optional explicit screen-space crop `(left, top, width, height)` so temporal CV watches
+    /// can monitor ONLY a specific board/panel/canvas and ignore background PiP videos or ads!
+    pub region: Option<(i32, i32, i32, i32)>,
     pub luma: Vec<u8>,
     pub edges: Vec<u8>,
 }
@@ -105,6 +108,7 @@ impl LumaFrame {
         Ok(Self {
             hwnd,
             bounds,
+            region: None,
             luma,
             edges,
         })
@@ -116,6 +120,7 @@ impl LumaFrame {
         Self {
             hwnd,
             bounds,
+            region: None,
             luma,
             edges,
         }
@@ -192,6 +197,32 @@ fn compute_edge_map(luma: &[u8]) -> Vec<u8> {
 /// Captures a 96x54 luma+edge CV frame of the active foreground window (or monitor fallback)
 /// in ~3-6 ms via hardware GDI `StretchBlt`.
 pub fn capture_cv_frame(prefer_hwnd: Option<isize>) -> Result<LumaFrame> {
+    capture_cv_region(prefer_hwnd, None)
+}
+
+/// Captures a 96x54 luma+edge CV frame of either an explicit screen region `(left, top, w, h)`
+/// or the active foreground window (when `region` is `None`). Region-scoped watching prevents
+/// unrelated animations elsewhere on screen (e.g. YouTube PiP videos, clocks, ads) from causing
+/// false wakeups during `wait(until_change:true)`.
+pub fn capture_cv_region(
+    prefer_hwnd: Option<isize>,
+    region: Option<(i32, i32, i32, i32)>,
+) -> Result<LumaFrame> {
+    if let Some((left, top, width, height)) = region.filter(|(_, _, w, h)| *w >= 24 && *h >= 24) {
+        let fg_raw = unsafe {
+            let fg = GetForegroundWindow();
+            if !fg.0.is_null() {
+                fg.0 as isize
+            } else {
+                prefer_hwnd.unwrap_or(0)
+            }
+        };
+        let bgra = capture_scaled_bgra(None, left, top, width, height, CV_W as i32, CV_H as i32)?;
+        let mut frame = LumaFrame::from_bgra(fg_raw, (left, top, width, height), &bgra)?;
+        frame.region = Some((left, top, width, height));
+        return Ok(frame);
+    }
+
     let (target_hwnd, hwnd_raw, left, top, width, height) = unsafe {
         let fg = GetForegroundWindow();
         let chosen = if !fg.0.is_null() {
@@ -286,7 +317,7 @@ pub fn wait_for_visual_transition_cancellable<F: Fn() -> bool>(
         }
         let elapsed = started.elapsed();
         let frame_t0 = Instant::now();
-        let Ok(cur) = capture_cv_frame(Some(baseline.hwnd)) else {
+        let Ok(cur) = capture_cv_region(Some(baseline.hwnd), baseline.region) else {
             break;
         };
         let frame_ms = frame_t0.elapsed().as_millis() as u64;
