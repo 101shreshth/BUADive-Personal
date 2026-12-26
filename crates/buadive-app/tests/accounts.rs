@@ -76,3 +76,22 @@ async fn isolated_login_worker() {
     assert_eq!(signed_in(&kind, &shim, a).await, Some(false));
     assert_eq!(signed_in(&kind, &shim, b).await, Some(true));
 }
+
+#[tokio::test]
+async fn antigravity_identity_updates_without_restarting() {
+    use buadive_providers::discovery::login_info;
+    let path = env::temp_dir().join(format!("buadive-login-{}.cmd", Uuid::new_v4()));
+    let kind = ProviderKind::Antigravity;
+    for email in [Some("first@example.test"), None, Some("second@example.test")] {
+        let response = match email {
+            Some(mail) => format!("@echo Signed in as {mail} (Google OAuth).\r\n@exit /b 0\r\n"),
+            None => "@echo Signed out\r\n@exit /b 1\r\n".to_owned(),
+        };
+        fs::write(&path, response).unwrap();
+        assert_eq!(
+            login_info(&kind, &path, None).await,
+            Some((email.is_some(), email.map(str::to_owned)))
+        );
+    }
+    fs::remove_file(path).unwrap();
+}
