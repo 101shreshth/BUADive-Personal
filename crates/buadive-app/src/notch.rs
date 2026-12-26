@@ -135,7 +135,6 @@ struct NotchWindowState {
     tracking_mouse: bool,
     dismissed_output_at: Option<Instant>,
     animation_origin: Instant,
-    glow_pad: i32,
     last_tick: Instant,
     velocity: f32,
     scale: f32,
@@ -185,7 +184,6 @@ pub fn spawn_dynamic_notch(shared: Arc<NotchShared>) -> Result<()> {
         tracking_mouse: false,
         dismissed_output_at: None,
         animation_origin: Instant::now(),
-        glow_pad: 0,
         last_tick: Instant::now(),
         velocity: 0.0,
         scale: 1.0,
@@ -416,26 +414,7 @@ unsafe extern "system" fn notch_wnd_proc(
             handle_notch_click(hwnd, x, y);
             LRESULT(0)
         }
-        WM_NCHITTEST => {
-            // The luminous margin extends beyond the controls. Let clicks there reach the desktop.
-            let mut pt = POINT {
-                x: (lparam.0 & 0xffff) as i16 as i32,
-                y: ((lparam.0 >> 16) & 0xffff) as i16 as i32,
-            };
-            if unsafe { ScreenToClient(hwnd, &mut pt) }.as_bool() {
-                if let Some(guard) = state_slot().try_lock() {
-                    if let Some(st) = guard.as_ref().filter(|s| s.glow_pad > 0) {
-                        let t = st.anim_progress;
-                        let w = (IDLE_W as f32 + (EXP_W - IDLE_W) as f32 * t) * st.scale;
-                        let h = (IDLE_H as f32 + (EXP_BASE_H - IDLE_H) as f32 * t + st.extra_h * t) * st.scale;
-                        if pt.x < st.glow_pad || pt.x >= st.glow_pad + w.round() as i32 || pt.y >= h.round() as i32 {
-                            return LRESULT(windows::Win32::UI::WindowsAndMessaging::HTTRANSPARENT as isize);
-                        }
-                    }
-                }
-            }
-            LRESULT(HTCLIENT as isize)
-        }
+        WM_NCHITTEST => LRESULT(HTCLIENT as isize),
         WM_SETCURSOR => {
             let hand = is_cursor_over_interactive(hwnd);
             if let Ok(cur) = unsafe { LoadCursorW(None, if hand { IDC_HAND } else { IDC_ARROW }) } {
@@ -519,7 +498,7 @@ fn hit_test_expanded(st: &NotchWindowState, client_x: i32, client_y: i32) -> (bo
     if st.anim_progress < 0.75 {
         return (false, None);
     }
-    let lx = (client_x - st.glow_pad) as f32 / st.scale.max(0.5);
+    let lx = client_x as f32 / st.scale.max(0.5);
     let ly = client_y as f32 / st.scale.max(0.5);
     let (sx0, sy0, sx1, sy1) = stop_icon_bounds(st.anim_progress);
     if lx >= sx0 && lx <= sx1 && ly >= sy0 && ly <= sy1 {
@@ -765,8 +744,8 @@ fn flash_strength(since_start: f32, since_last: f32) -> f32 {
 }
 
 fn render_and_present(hwnd: HWND) {
-    let mut guard = state_slot().lock();
-    let Some(st) = guard.as_mut() else { return };
+    let guard = state_slot().lock();
+    let Some(st) = guard.as_ref() else { return };
     let voice = st.shared.voice.ui_state();
     let live = st.shared.harness.status();
     let speech = resolve_speech_text(&voice, &live, st.stop_flash_until);
@@ -802,8 +781,6 @@ fn render_and_present(hwnd: HWND) {
         st.font_reg,
         st.font_bold,
     ) {
-        let width = IDLE_W as f32 + (EXP_W - IDLE_W) as f32 * st.anim_progress;
-        st.glow_pad = (frame.width() as i32 - (width * st.scale).round() as i32) / 2;
         let x = (unsafe { GetSystemMetrics(SM_CXSCREEN) } - frame.width() as i32) / 2;
         present_layered(hwnd, x, 0, &frame);
     }
@@ -856,13 +833,7 @@ fn paint_notch(
         None,
     );
 
-    // Compact Siri-accent audio waveform right beside the BUA logo
-    let bands: [[f32; 3]; 4] = [
-        [240., 161., 106.],
-        [255., 129., 169.],
-        [198., 145., 255.],
-        [142., 221., 224.],
-    ];
+    // Monochrome level meter.
     let bars = 16usize;
     let wave_x0 = (IDLE_W as f32 * 0.5 - 12.0) * (1.0 - t) + 40.0 * t;
     let wave_cy = (IDLE_H as f32 * 0.5) * (1.0 - t) + (ROW1_Y0 + ROW1_H * 0.5) * t;
@@ -874,13 +845,8 @@ fn paint_notch(
         let height = 2.2 + t * (2.2 + active_amp * 13.5) * ease;
         let bx = wave_x0 + i as f32 * (2.8 + t * 0.35);
         let by = wave_cy - height * 0.5;
-        let band = u * 3.0;
-        let k = (band.floor() as usize).min(2);
-        let mix = |c: usize| {
-            let v = bands[k][c] + (bands[k + 1][c] - bands[k][c]) * (band - k as f32);
-            (105.0 + (v - 105.0) * t) as u8
-        };
-        paint.set_color(Color::from_rgba8(mix(0), mix(1), mix(2), 245));
+        let level = (101. + t * (67. + 72. * active_amp.min(1.))) as u8;
+        paint.set_color(Color::from_rgba8(level, level, level, 245));
         let bar = rounded_rect(bx, by, 1.5, height, 0.75)?;
         frame.fill_path(&bar, &paint, FillRule::Winding, transform, None);
     }
@@ -937,41 +903,36 @@ fn paint_notch(
     }
 
     // A steady label and a motion signature remain visible even before the first model token.
-    let (phase, accent, active_row) = match rows.activity {
-        Activity::Thinking => ("Thinking", (192, 162, 255), 1),
-        Activity::Verifying => ("Verifying", (128, 202, 255), 1),
-        Activity::Reading => ("Reading", (128, 202, 255), 2),
-        Activity::Acting => ("Acting", (95, 234, 207), 2),
-        Activity::Watching => ("Watching", (255, 198, 122), 2),
-        Activity::Idle if rows.listening => ("Listening", (255, 160, 202), 0),
-        Activity::Idle => ("", (0, 0, 0), 0),
+    let (phase, active_row) = match rows.activity {
+        Activity::Thinking => ("Thinking", 1),
+        Activity::Verifying => ("Verifying", 1),
+        Activity::Reading => ("Reading", 2),
+        Activity::Acting => ("Acting", 2),
+        Activity::Watching => ("Watching", 2),
+        Activity::Idle if rows.listening => ("Listening", 0),
+        Activity::Idle => ("", 0),
     };
-    let badge_x = lw - 127.0;
+    let face = bold.or(regular);
+    let badge_w = 34. + buadive_cursor::typography::measure_text(phase, 11. * scale, face) / scale;
+    let badge_x = lw - 43. - badge_w;
     if !phase.is_empty() {
-        let (red, green, blue) = accent;
-        paint.set_color(Color::from_rgba8(red, green, blue, alpha / 7));
-        let badge = rounded_rect(badge_x, 10., 84., 20., 10.)?;
+        paint.set_color(Color::from_rgba8(239, 239, 241, alpha));
+        let badge = rounded_rect(badge_x, 9.5, badge_w, 21., 7.)?;
         frame.fill_path(&badge, &paint, FillRule::Winding, transform, None);
-        let angle = rows.seconds * std::f32::consts::TAU;
-        for i in 0..3 {
-            let k = i as f32;
-            let beat = (angle - k * 1.25).sin();
-            let (dx, dy, radius) = match rows.activity {
-                Activity::Thinking => (k * 4., 2.4 * beat, 1.45),
-                Activity::Acting => (k * 4. + 1.8 * beat, 0., 1.45 + 0.45 * beat),
-                Activity::Verifying | Activity::Reading => {
-                    let a = angle + k * std::f32::consts::TAU / 3.;
-                    (4. + a.cos() * 4., a.sin() * 4., 1.45)
-                }
-                _ => (k * 4., 0., 1.45 + 0.45 * beat),
-            };
-            let bead = PathBuilder::from_circle(badge_x + 10. + dx, 20. + dy, radius)?;
-            paint.set_color(Color::from_rgba8(red, green, blue, alpha));
-            frame.fill_path(&bead, &paint, FillRule::Winding, transform, None);
+        // One restrained progress glyph, with a different cadence for action and thought.
+        let turns = if rows.activity == Activity::Acting { 1.5 } else { 1. };
+        let angle = rows.seconds * turns * std::f32::consts::TAU;
+        for i in 0..10 {
+            let a = angle + i as f32 * std::f32::consts::TAU / 10.;
+            let x = badge_x + 12.5 + 4.2 * a.cos();
+            let y = 20. + 4.2 * a.sin();
+            let tick = PathBuilder::from_circle(x, y, 0.96)?;
+            paint.set_color(Color::from_rgba8(19, 19, 21, ((50 + 22 * i) as f32 * alpha_f) as u8));
+            frame.fill_path(&tick, &paint, FillRule::Winding, transform, None);
         }
-        if let Some(f) = bold.or(regular) {
-            draw_text(&mut frame, f, phase, 10.8 * scale, ((badge_x + 25.) * scale) as i32,
-                (23.7 * scale) as i32, scale_rgb(accent, alpha_f));
+        if let Some(f) = face {
+            draw_text(&mut frame, f, phase, 11. * scale, ((badge_x + 23.) * scale) as i32,
+                (24. * scale) as i32, scale_rgb((18, 18, 20), alpha_f));
         }
     }
 
@@ -1004,24 +965,10 @@ fn paint_notch(
         let (y0, y1) = g.row_y[r_idx];
         let cy = (y0 + y1) * 0.5;
         let active = r_idx == active_row;
-        let dot_rgb = if active { accent } else if r_idx == 3 && !content.is_empty() {
-            (110, 231, 183)
-        } else { (92, 92, 100) };
         if active {
-            let pulse = 0.5 + 0.5 * (rows.seconds * std::f32::consts::PI * 2.).sin();
-            let halo = PathBuilder::from_circle(18., cy, 4.0 + pulse * 2.0)?;
-            let (r, g, b) = accent;
-            paint.set_color(Color::from_rgba8(r, g, b, (alpha_f * (60. - 32. * pulse)) as u8));
-            frame.fill_path(&halo, &paint, FillRule::Winding, transform, None);
-            let ribbon = rounded_rect(9., y0 + 1., lw - 18., y1 - y0 - 2., 8.)?;
-            paint.set_color(Color::from_rgba8(r, g, b, (alpha_f * (16. + 6. * pulse)) as u8));
-            frame.fill_path(&ribbon, &paint, FillRule::Winding, transform, None);
-        }
-
-        // Soft micro status dot
-        if let Some(dot) = PathBuilder::from_circle(18.0, cy, 2.4) {
-            paint.set_color(Color::from_rgba8(dot_rgb.0, dot_rgb.1, dot_rgb.2, alpha));
-            frame.fill_path(&dot, &paint, FillRule::Winding, transform, None);
+            let rail = rounded_rect(9., cy - 5., 2., 10., 1.)?;
+            paint.set_color(Color::from_rgba8(222, 222, 226, alpha));
+            frame.fill_path(&rail, &paint, FillRule::Winding, transform, None);
         }
 
         // Subtle micro tag ("Think", "Tools", "Reply")
@@ -1032,15 +979,15 @@ fn paint_notch(
                 fb,
                 label,
                 tag_size,
-                (27.0 * scale) as i32,
+                (17.0 * scale) as i32,
                 ((cy + 3.6) * scale) as i32,
-                scale_rgb(if active { accent } else { (138, 138, 148) }, alpha_f),
+                scale_rgb(if active { (239, 239, 241) } else { (148, 148, 154) }, alpha_f),
             );
         }
 
         // Single-line compact content (head-truncated cleanly so replies & thoughts read left-to-right!)
         if let Some(f) = regular {
-            let content_x = 64.0;
+            let content_x = 59.0;
             let has_time = r_idx == 3 && !content.is_empty() && !rows.clock.is_empty();
             let inset = if has_time { 78. } else { 18. };
             if has_time {
@@ -1124,7 +1071,7 @@ fn paint_notch(
             let width: f32 = title.chars().map(|c| advance(f.metrics(c, size).advance_width, size)).sum();
             let mut layer = Pixmap::new(w as u32, (36. * scale).ceil() as u32)?;
             draw_text(&mut layer, f, &title, size, ((w - width) * 0.5) as i32,
-                (24. * scale) as i32, (232, 250, 248));
+                (24. * scale) as i32, (246, 246, 248));
             let y = ((top + bottom) * 0.5 - 18. + (1. - strength) * 4.) * scale;
             let blur = (1. - strength) * 4. * scale;
             // A small, separable blur on the title only, never on the live controls.
@@ -1146,37 +1093,7 @@ fn paint_notch(
             }, Transform::identity(), None);
         }
     }
-    let power = strength.max(if rows.running { 0.4 * alpha_f } else { 0. });
-    if power > 0. {
-        return glow_frame(frame, &body, scale, rows.seconds, power);
-    }
     Some(frame)
-}
-
-fn glow_frame(frame: Pixmap, body: &tiny_skia::Path, scale: f32, seconds: f32, power: f32) -> Option<Pixmap> {
-    use tiny_skia::{GradientStop, LinearGradient, Point, SpreadMode, Stroke};
-    let pad = (11. * scale).ceil() as u32;
-    let mut out = Pixmap::new(frame.width() + pad * 2, frame.height() + pad)?;
-    let w = frame.width() as f32;
-    let shift = (seconds * std::f32::consts::TAU / 3.).sin() * w * 0.18;
-    let mut rim = Paint::default();
-    rim.shader = LinearGradient::new(
-        Point::from_xy(shift, 0.), Point::from_xy(w + shift, 0.),
-        vec![
-            GradientStop::new(0., Color::from_rgba8(96, 224, 255, 255)),
-            GradientStop::new(0.28, Color::from_rgba8(131, 119, 255, 255)),
-            GradientStop::new(0.56, Color::from_rgba8(255, 123, 190, 255)),
-            GradientStop::new(0.79, Color::from_rgba8(255, 179, 112, 255)),
-            GradientStop::new(1., Color::from_rgba8(109, 244, 215, 255)),
-        ], SpreadMode::Reflect, Transform::identity())?;
-    for (radius, opacity) in [(10., 0.025), (7., 0.05), (5., 0.085), (3., 0.15), (1.3, 0.54)] {
-        let mut paint = rim.clone();
-        paint.shader.apply_opacity(opacity * power);
-        out.stroke_path(body, &paint, &Stroke { width: 2. * radius * scale, ..Default::default() },
-            Transform::from_translate(pad as f32, 0.), None);
-    }
-    out.draw_pixmap(pad as i32, 0, frame.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
-    Some(out)
 }
 
 #[test]

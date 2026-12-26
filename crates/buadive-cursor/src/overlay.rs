@@ -291,7 +291,7 @@ fn render_cursor_frame(
         let alpha = ((1.0 - ripple_t) * 0.85).clamp(0.0, 1.0);
         if let Some(circle) = PathBuilder::from_circle(tx, ty, radius) {
             let mut paint = Paint::default();
-            paint.set_color(Color::from_rgba(1.0, 0.76, 0.91, alpha).unwrap());
+            paint.set_color(Color::from_rgba(0.92, 0.92, 0.95, alpha).unwrap());
             paint.anti_alias = true;
             let stroke = Stroke {
                 width: 2.6 * (1.0 - ripple_t * 0.5),
@@ -301,16 +301,7 @@ fn render_cursor_frame(
         }
     }
 
-    // A soft chromatic halo behind a pearl-white pointer.
-    for (ox, oy, rgb) in [(2., 7., (170, 130, 255)), (14., 11., (255, 144, 184)), (6., 19., (112, 236, 210))] {
-        for r in (3..=18).step_by(3) {
-            if let Some(glow) = PathBuilder::from_circle(tx + ox, ty + oy, r as f32) {
-                let mut paint = Paint::default();
-                paint.set_color(Color::from_rgba8(rgb.0, rgb.1, rgb.2, 15));
-                pixmap.fill_path(&glow, &paint, FillRule::Winding, Transform::identity(), None);
-            }
-        }
-    }
+    // A fine contrasting edge keeps the pointer visible on light and dark surfaces.
     let mut pb = PathBuilder::new();
     pb.move_to(tx, ty + 2.);
     pb.quad_to(tx, ty - 1., tx + 2.5, ty + 0.8);
@@ -328,35 +319,29 @@ fn render_cursor_frame(
         paint.shader = tiny_skia::LinearGradient::new(
             tiny_skia::Point::from_xy(tx, ty), tiny_skia::Point::from_xy(tx + 4., ty + 27.),
             vec![tiny_skia::GradientStop::new(0., Color::WHITE),
-                 tiny_skia::GradientStop::new(0.49, Color::from_rgba8(255, 234, 244, 255)),
-                 tiny_skia::GradientStop::new(1., Color::from_rgba8(180, 164, 255, 255))],
+                 tiny_skia::GradientStop::new(0.49, Color::from_rgba8(249, 249, 250, 255)),
+                 tiny_skia::GradientStop::new(1., Color::from_rgba8(194, 196, 202, 255))],
             tiny_skia::SpreadMode::Pad, Transform::identity()).unwrap();
         pixmap.fill_path(&arrow, &paint, FillRule::Winding, Transform::identity(), None);
     }
 
-    // 4. Floating dark-glass micro action pill next to cursor
-    let trimmed = label.trim();
-    if !trimmed.is_empty() {
-        let pill_text: String = if trimmed.chars().count() > 28 {
-            format!("{}…", trimmed.chars().take(27).collect::<String>())
-        } else {
-            trimmed.to_string()
-        };
-        let font_size = 13.5f32;
+    if !label.trim().is_empty() {
+        let font_size = 13.5;
+        let pill_text = crate::typography::fit(label, font_size, font, 230.);
         let text_w = measure_text(&pill_text, font_size, font);
-        let pill_w = (text_w + 30.).clamp(56., 252.);
+        let pill_w = (text_w + 22.).ceil();
         let pill_x = if left { tx - pill_w - 14. } else { tx + 22. };
         let pill_y = if above { ty - 37. } else { ty + 16. };
         let pill_h = 26.0;
 
-        if let Some(pill_path) = rounded_rect(pill_x, pill_y, pill_w, pill_h, 13.0) {
+        if let Some(pill_path) = rounded_rect(pill_x, pill_y, pill_w, pill_h, 8.0) {
             let mut bg = Paint::default();
-            bg.set_color(Color::from_rgba8(10, 10, 11, 240));
+            bg.set_color(Color::from_rgba8(22, 22, 24, 255));
             bg.anti_alias = true;
             pixmap.fill_path(&pill_path, &bg, FillRule::Winding, Transform::identity(), None);
 
             let mut rim = Paint::default();
-            rim.set_color(Color::from_rgba8(93, 93, 99, 200));
+            rim.set_color(Color::from_rgba8(255, 255, 255, 58));
             rim.anti_alias = true;
             pixmap.stroke_path(
                 &pill_path,
@@ -370,21 +355,13 @@ fn render_cursor_frame(
             );
         }
 
-        // Pearl dot inside pill
-        if let Some(dot) = PathBuilder::from_circle(pill_x + 10.5, pill_y + pill_h * 0.5, 3.0) {
-            let mut p = Paint::default();
-            p.set_color(Color::from_rgba8(238, 207, 247, 255));
-            p.anti_alias = true;
-            pixmap.fill_path(&dot, &p, FillRule::Winding, Transform::identity(), None);
-        }
-
         if let Some(f) = font {
             draw_text_premul(
                 &mut pixmap,
                 f,
                 &pill_text,
                 font_size,
-                (pill_x + 18.0) as i32,
+                (pill_x + 11.0).round() as i32,
                 (pill_y + 17.5) as i32,
                 (248, 248, 248),
             );
