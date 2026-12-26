@@ -1198,10 +1198,21 @@ impl AgentHarness {
 
                 AgentDecision::Steps { thought, steps } => {
                     if reviewing_paint {
-                        let small_fix = steps.len() == 1 && steps[0].tool == "draw_strokes"
+                        let small_stroke_fix = steps.len() == 1
+                            && steps[0].tool == "draw_strokes"
                             && crate::executor::parse_draw_strokes_args(&steps[0].args)
-                                .is_ok_and(|lines| lines.len() <= 3 && lines.iter().map(Vec::len).sum::<usize>() <= 32);
-                        if !small_fix || verify_passes >= MAX_VISUAL_VERIFY_PASSES {
+                                .is_ok_and(|lines| {
+                                    lines.len() <= 5
+                                        && lines.iter().map(Vec::len).sum::<usize>() <= 48
+                                });
+                        let fill_color_fix = !steps.is_empty()
+                            && steps.len() <= 24
+                            && steps
+                                .iter()
+                                .all(|s| matches!(s.tool.as_str(), "click" | "done"));
+                        if (!small_stroke_fix && !fill_color_fix)
+                            || verify_passes >= MAX_VISUAL_VERIFY_PASSES
+                        {
                             final_summary = "Drawing made. Verification requested another redraw, so I stopped to preserve the canvas.".into();
                             self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::Error,
                                 "Prevented repeated drawing", &final_summary));
