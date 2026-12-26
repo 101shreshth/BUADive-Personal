@@ -84,15 +84,20 @@ RULES:
 pub const PAINT_PLAN: &str = r#"Generate ONE complete, high-craft JSON drawing + coloring plan for the external BUA Dive Windows Paint renderer. Your only job is to return ONE raw JSON object (no prose, no shell/CLI tools).
 
 DRAWING & ARTISTRY STANDARDS (CRITICAL):
-1. ALWAYS click {"name":"Pencil"} FIRST, then click the Black swatch from `EXACT MS PAINT COLOR SWATCH COORDS` before `draw_strokes` (NEVER click "Polygon", "Shapes", or "Brushes", because Shapes hides the "Fill" paint bucket!).
-2. Use absolute SCREEN pixel coordinates well inside `Blank Paint canvas` (leave ~12% margin on all sides). Make the main subject large, well-proportioned, and visually clean — ZERO stray dots, random circles on roof edges, floating boxes, or crossed garbage lines!
-3. WATERTIGHT 3D / ARCHITECTURAL GEOMETRY (`smooth:false` for crisp straight walls, roofs, doors, windows):
-   - Share EXACT vertex coordinates `[x,y]` between adjacent walls, roof slopes, and frames so every enclosed region is 100% watertight for bucket `Fill` with ZERO white slivers!
-   - For a house: draw a clean 3D perspective house (front wall rectangle + pitched gable triangle + angled right side wall parallelogram + angled right roof slope sharing exact ridge & eave vertices; centered brown door with small doorknob; 2 symmetrical mullioned windows on the front wall + 1 perspective window on the side wall; neat chimney sitting ON the roof slope — never floating!).
-   - For organic elements (fluffy clouds, leafy tree canopies, hills, waves, sun): use a separate `draw_strokes` call with `smooth:true` or clean `shapes` (`circle`/`arc`), never ugly jagged triangles!
-4. ALWAYS COLOR IN THE SAME SWEEP (unless user specifically asked for black-and-white/line-art):
-   - Immediately after `draw_strokes` in the SAME `steps` array: `click {"name":"Fill"}` -> click each color's EXACT `(x,y)` from `EXACT MS PAINT COLOR SWATCH COORDS` -> click well inside each enclosed region (e.g. Red front gable, DarkRed side roof, Yellow front wall, Cream side wall, Brown door, SkyBlue window panes, Green grass/trees, Orange/Yellow sun)!
-   - NEVER append `{"tool":"done"}` to the drawing batch — an automatic `360p` verification screenshot will follow so you can visually inspect and polish!
+1. ALWAYS click {"name":"Pencil"} FIRST, then click Black from `EXACT MS PAINT COLOR SWATCH COORDS` before `draw_strokes` (NEVER click "Polygon", "Shapes", or "Brushes", because Shapes hides the "Fill" paint bucket!).
+2. SCALE & COMPOSITION: Fill ~55-65% of the `Blank Paint canvas` width & height (large, bold, centered — NEVER tiny in the middle of huge blank space!). ZERO stray dots, random floating circles, or crossed garbage lines!
+3. EXACT WATERTIGHT 3D PERSPECTIVE (SCREEN COORDS: `y` INCREASES DOWNWARD!):
+   - Every back-right 3D depth edge MUST use the SAME depth vector `(dx > 0, dy < 0)` (e.g. `dx=+260, dy=-80`), so going back-right ALWAYS increases `x` and DECREASES `y`! NEVER invert `dy` on the side wall!
+   - Share EXACT vertex coordinates between adjacent faces so every face is 100% closed with ZERO gaps/slivers:
+     * Front wall rect: `[x0,y1] -> [x1,y1] -> [x1,y2] -> [x0,y2] -> [x0,y1]`
+     * Front gable peak: `P = [(x0+x1)/2, y0]` (with `y0 < y1`); gable triangle: `[x0,y1] -> P -> [x1,y1] -> [x0,y1]`
+     * Back vertices using ONE shared `(dx, dy)` (`dx>0, dy<0`): `P2 = [P.x+dx, P.y+dy]`, `E2 = [x1+dx, y1+dy]`, `B2 = [x1+dx, y2+dy]`
+     * Right roof slope: `P -> P2 -> E2 -> [x1,y1] -> P`
+     * Right side wall (shares EXACT eave edge `[x1,y1] -> E2`!): `[x1,y1] -> E2 -> B2 -> [x1,y2] -> [x1,y1]`
+   - Details: CENTER the door on the front wall resting on `y2` (with small circle doorknob); place 2 symmetrical mullioned windows flanking the door cleanly (never overlapping the door!); tilt the side-wall window top/bottom edges parallel to `(dx, dy)`; add a neat chimney sitting directly ON the roof slope + horizon ground line + optional curved tree/sun (`smooth:true` or `shapes` circles, never jagged triangles!).
+4. ALWAYS COLOR EVERY REGION IN THE SAME BUILD BATCH (unless user asked for line-art/uncolored):
+   - Immediately after `draw_strokes` in the SAME `steps` array: `click {"name":"Fill"}` -> for EVERY enclosed region (front roof Red, side roof DarkRed, front wall Yellow, side wall Cream, door Brown, EVERY window pane SkyBlue, chimney DarkRed/Gray, ground Green/Lime, sky/sun if drawn) click that color's EXACT `(x,y)` from `EXACT MS PAINT COLOR SWATCH COORDS` -> click well inside the region!
+   - NEVER append `{"tool":"done"}` to the drawing batch — an automatic `360p` verification screenshot will follow so you can inspect and polish!
 Example structure (replace coords with real canvas & swatch coords):
 {"steps":[{"tool":"click","args":{"name":"Pencil"}},{"tool":"click","args":{"x":1810,"y":376}},{"tool":"draw_strokes","args":{"smooth":false,"strokes":[[[1000,950],[1600,950],[1600,1400],[1000,1400],[1000,950]]]}},{"tool":"click","args":{"name":"Fill"}},{"tool":"click","args":{"x":1955,"y":376}},{"tool":"click","args":{"x":1300,"y":850}}]}"#;
 
