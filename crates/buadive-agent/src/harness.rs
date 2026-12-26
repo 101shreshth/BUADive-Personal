@@ -30,6 +30,7 @@ pub enum Activity {
 pub struct LiveStatus {
     pub activity: Activity,
     pub output_clock: String,
+    pub action_flash: Option<(Instant, Instant, String)>,
     pub running: bool,
     pub step: usize,
     pub goal: String,
@@ -54,13 +55,19 @@ impl LiveStatus {
         self.output_updated_at = Some(Instant::now());
     }
 
-    fn begin_tool(&mut self, tool: &str) {
+    fn begin_tool(&mut self, tool: &str, args: &serde_json::Value) {
         self.activity = match tool {
             "wait" | "watch_dom" => Activity::Watching,
             "inspect" | "screenshot" | "snippet" => Activity::Reading,
             _ => Activity::Acting,
         };
-        self.tool_text = format!("{}…", crate::executor::action_label(tool));
+        let label = crate::executor::action_caption(tool, args);
+        let now = Instant::now();
+        let start = self.action_flash.as_ref()
+            .filter(|(_, last, _)| last.elapsed().as_millis() < 1400)
+            .map_or(now, |(start, _, _)| *start);
+        self.action_flash = (self.activity == Activity::Acting).then(|| (start, now, label.clone()));
+        self.tool_text = format!("{label}…");
     }
 }
 
@@ -154,6 +161,7 @@ impl AgentHarness {
             status.activity = Activity::Reading;
             status.output_text.clear();
             status.output_clock.clear();
+            status.action_flash = None;
             status.output_updated_at = None;
         }
         // RAII guard guarantees `live_status.running` ALWAYS resets to `false` on ANY early return,
@@ -389,7 +397,7 @@ impl AgentHarness {
                     let has_trailing = has_more || launch.has_trailing_clause;
                     {
                         let mut st = self.live_status.write();
-                        st.begin_tool(tool);
+                        st.begin_tool(tool, &args);
                         st.tool_history.push(format!("local · {}", tool));
                         if st.tool_history.len() > 10 {
                             st.tool_history.remove(0);
@@ -846,7 +854,7 @@ impl AgentHarness {
                         {
                             let mut st = self.live_status.write();
                             st.publish_reply(&summary);
-                            st.begin_tool("watch_dom");
+                            st.begin_tool("watch_dom", &serde_json::Value::Null);
                         }
                         if let Ok(exec) = self
                             .executor
@@ -1155,7 +1163,7 @@ impl AgentHarness {
                         self.set_status_text(format!("Step {} · {}", step, planned.tool));
                         {
                             let mut st = self.live_status.write();
-                            st.begin_tool(&planned.tool);
+                            st.begin_tool(&planned.tool, &planned.args);
                         }
                         self.traces.push_event(
                             &run_id,
@@ -1317,6 +1325,7 @@ impl AgentHarness {
             let mut st = self.live_status.write();
             st.running = false;
             st.activity = Activity::Idle;
+            if !final_success { st.action_flash = None; }
             st.publish_reply(&final_summary);
             st.status_text = if final_success {
                 format!("Done ({}ms): {}", total_ms, final_summary)
@@ -1691,16 +1700,16 @@ mod tests {
     #[test]
     fn activity_and_reply_clock_are_independent() {
         let mut live = super::LiveStatus::default();
-        live.begin_tool("open_url");
+        live.begin_tool("open_url", &serde_json::Value::Null);
         assert_eq!(live.activity, super::Activity::Acting);
         live.publish_reply("Opened");
         let clock = live.output_clock.clone();
         assert!(chrono::NaiveTime::parse_from_str(&clock, "%H:%M:%S").is_ok());
-        live.begin_tool("watch_dom");
+        live.begin_tool("watch_dom", &serde_json::Value::Null);
         assert_eq!(live.activity, super::Activity::Watching);
         assert_eq!(live.output_clock, clock);
         assert_eq!(live.output_text, "Opened");
-        live.begin_tool("screenshot");
+        live.begin_tool("screenshot", &serde_json::Value::Null);
         assert_eq!(live.activity, super::Activity::Reading);
     }
 

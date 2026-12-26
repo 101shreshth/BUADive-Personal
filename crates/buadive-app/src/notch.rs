@@ -1,5 +1,5 @@
 use anyhow::{anyhow, Result};
-use buadive_agent::AgentHarness;
+use buadive_agent::{AgentHarness, harness::Activity};
 use buadive_core::{AppConfig, SteeringHub};
 use buadive_voice::VoiceEngine;
 use fontdue::{Font, FontSettings};
@@ -99,9 +99,8 @@ pub struct NotchShared {
     pub open_companion: Arc<AtomicBool>,
 }
 
-use buadive_agent::harness::Activity;
-
 struct NotchRows<'a> {
+    flash: Option<(&'a str, f32)>,
     activity: Activity,
     clock: &'a str,
     seconds: f32,
@@ -135,6 +134,7 @@ struct NotchWindowState {
     tracking_mouse: bool,
     dismissed_output_at: Option<Instant>,
     animation_origin: Instant,
+    glow_pad: i32,
     last_tick: Instant,
     velocity: f32,
     scale: f32,
@@ -184,6 +184,7 @@ pub fn spawn_dynamic_notch(shared: Arc<NotchShared>) -> Result<()> {
         tracking_mouse: false,
         dismissed_output_at: None,
         animation_origin: Instant::now(),
+        glow_pad: 0,
         last_tick: Instant::now(),
         velocity: 0.0,
         scale: 1.0,
@@ -504,13 +505,14 @@ fn hit_test_expanded(st: &NotchWindowState, client_x: i32, client_y: i32) -> (bo
     if st.anim_progress < 0.75 {
         return (false, None);
     }
-    let lx = client_x as f32 / st.scale.max(0.5);
+    let lx = (client_x - st.glow_pad) as f32 / st.scale.max(0.5);
     let ly = client_y as f32 / st.scale.max(0.5);
     let (sx0, sy0, sx1, sy1) = stop_icon_bounds(st.anim_progress);
     if lx >= sx0 && lx <= sx1 && ly >= sy0 && ly <= sy1 {
         return (true, None);
     }
     let g = compute_row_geometry(st.expanded_row, st.extra_h);
+    if lx < 0. || lx > EXP_W as f32 { return (false, None); }
     for r in 0..4 {
         let (y0, y1) = g.row_y[r];
         if ly >= y0 && ly <= y1 {
@@ -680,6 +682,7 @@ fn tick_notch_animation(hwnd: HWND) {
         let speech_str = resolve_speech_text(&voice, &live, st.stop_flash_until);
         let rows = NotchRows {
             speech: &speech_str,
+            flash: None,
             activity: live.activity,
             clock: &live.output_clock,
             seconds: st.animation_origin.elapsed().as_secs_f32() % 60.0,
@@ -742,14 +745,24 @@ fn resolve_speech_text(
     }
 }
 
+fn flash_strength(since_start: f32, since_last: f32) -> f32 {
+    let t = (since_start / 0.18).min((1.95 - since_last) / 0.33).clamp(0., 1.);
+    t * t * (3. - 2. * t)
+}
+
 fn render_and_present(hwnd: HWND) {
-    let guard = state_slot().lock();
-    let Some(st) = guard.as_ref() else { return };
+    let mut guard = state_slot().lock();
+    let Some(st) = guard.as_mut() else { return };
     let voice = st.shared.voice.ui_state();
     let live = st.shared.harness.status();
     let speech = resolve_speech_text(&voice, &live, st.stop_flash_until);
     let rows = NotchRows {
         speech: &speech,
+        flash: live.action_flash.as_ref().and_then(|(start, last, label)| {
+            let strength = flash_strength(start.elapsed().as_secs_f32(), last.elapsed().as_secs_f32());
+            (strength > 0. && !st.tracking_mouse && st.expanded_row.is_none()
+                && !st.shared.hub.is_cancelled()).then_some((label.as_str(), strength))
+        }),
         activity: live.activity,
         clock: &live.output_clock,
         seconds: st.animation_origin.elapsed().as_secs_f32() % 60.0,
@@ -774,6 +787,8 @@ fn render_and_present(hwnd: HWND) {
         st.font_reg.as_ref(),
         st.font_bold.as_ref(),
     ) {
+        let width = IDLE_W as f32 + (EXP_W - IDLE_W) as f32 * st.anim_progress;
+        st.glow_pad = (frame.width() as i32 - (width * st.scale).round() as i32) / 2;
         let x = (unsafe { GetSystemMetrics(SM_CXSCREEN) } - frame.width() as i32) / 2;
         present_layered(hwnd, x, 0, &frame);
     }
@@ -1080,7 +1095,81 @@ fn paint_notch(
         }
     }
 
+    // Keep the transcript, Stop and the timestamped reply available throughout the transition.
+    let strength = rows.flash.map_or(0., |(_, a)| a) * alpha_f;
+    if let Some((text, _)) = rows.flash {
+        if let Some(f) = bold.or(regular) {
+            let top = g.row_y[1].0;
+            let bottom = if rows.output.is_empty() { g.row_y[3].1 } else { g.row_y[2].1 };
+            let cover = rounded_rect(6., top, lw - 12., bottom - top, 10.)?;
+            paint.set_color(Color::from_rgba8(0, 0, 0, (strength * 255.) as u8));
+            frame.fill_path(&cover, &paint, FillRule::Winding, transform, None);
+            let size = 19. * scale;
+            let title = truncate_head(text, f, size, (lw - 50.) * scale);
+            let width: f32 = title.chars().map(|c| f.metrics(c, size).advance_width).sum();
+            let mut layer = Pixmap::new(w as u32, (36. * scale).ceil() as u32)?;
+            draw_text(&mut layer, f, &title, size, ((w - width) * 0.5) as i32,
+                (24. * scale) as i32, (232, 250, 248));
+            let y = ((top + bottom) * 0.5 - 18. + (1. - strength) * 4.) * scale;
+            let blur = (1. - strength) * 4. * scale;
+            // A small, separable blur on the title only, never on the live controls.
+            if blur >= 0.6 {
+                for horizontal in [true, false] {
+                    let src = layer.clone();
+                    layer.fill(Color::TRANSPARENT);
+                    for (k, weight) in [0.06, 0.24, 0.40, 0.24, 0.06].into_iter().enumerate() {
+                        let delta = ((k as f32 - 2.) * blur * 0.65).round() as i32;
+                        let (dx, dy) = if horizontal { (delta, 0) } else { (0, delta) };
+                        layer.draw_pixmap(dx, dy, src.as_ref(), &PixmapPaint {
+                            opacity: weight, blend_mode: tiny_skia::BlendMode::Plus, ..Default::default()
+                        }, Transform::identity(), None);
+                    }
+                }
+            }
+            frame.draw_pixmap(0, y.round() as i32, layer.as_ref(), &PixmapPaint {
+                opacity: strength, ..Default::default()
+            }, Transform::identity(), None);
+        }
+    }
+    let power = strength.max(if rows.running { 0.4 * alpha_f } else { 0. });
+    if power > 0. {
+        return glow_frame(frame, &body, scale, rows.seconds, power);
+    }
     Some(frame)
+}
+
+fn glow_frame(frame: Pixmap, body: &tiny_skia::Path, scale: f32, seconds: f32, power: f32) -> Option<Pixmap> {
+    use tiny_skia::{GradientStop, LinearGradient, Point, SpreadMode, Stroke};
+    let pad = (11. * scale).ceil() as u32;
+    let mut out = Pixmap::new(frame.width() + pad * 2, frame.height() + pad)?;
+    let w = frame.width() as f32;
+    let shift = (seconds * std::f32::consts::TAU / 3.).sin() * w * 0.18;
+    let mut rim = Paint::default();
+    rim.shader = LinearGradient::new(
+        Point::from_xy(shift, 0.), Point::from_xy(w + shift, 0.),
+        vec![
+            GradientStop::new(0., Color::from_rgba8(96, 224, 255, 255)),
+            GradientStop::new(0.28, Color::from_rgba8(131, 119, 255, 255)),
+            GradientStop::new(0.56, Color::from_rgba8(255, 123, 190, 255)),
+            GradientStop::new(0.79, Color::from_rgba8(255, 179, 112, 255)),
+            GradientStop::new(1., Color::from_rgba8(109, 244, 215, 255)),
+        ], SpreadMode::Reflect, Transform::identity())?;
+    for (radius, opacity) in [(10., 0.025), (7., 0.05), (5., 0.085), (3., 0.15), (1.3, 0.54)] {
+        let mut paint = rim.clone();
+        paint.shader.apply_opacity(opacity * power);
+        out.stroke_path(body, &paint, &Stroke { width: 2. * radius * scale, ..Default::default() },
+            Transform::from_translate(pad as f32, 0.), None);
+    }
+    out.draw_pixmap(pad as i32, 0, frame.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+    Some(out)
+}
+
+#[test]
+fn action_flash_holds_through_a_burst_and_fades_out() {
+    assert_eq!(flash_strength(0., 0.), 0.);
+    assert_eq!(flash_strength(0.5, 0.5), 1.);
+    assert_eq!(flash_strength(4., 0.01), 1.);
+    assert_eq!(flash_strength(4., 2.), 0.);
 }
 
 fn scale_rgb(rgb: (u8, u8, u8), a: f32) -> (u8, u8, u8) {
@@ -1401,6 +1490,7 @@ pub fn preview(path: &str) -> Result<()> {
         "click \"Gmail\" (34ms)".to_string(),
     ];
     let rows = NotchRows {
+        flash: None,
         activity: Activity::Idle,
         clock: "14:08:37",
         seconds: 0.35,
@@ -1432,6 +1522,7 @@ pub fn preview(path: &str) -> Result<()> {
     for (activity, name) in [(Activity::Thinking, "thinking"), (Activity::Acting, "acting"),
         (Activity::Verifying, "verifying"), (Activity::Watching, "watching")] {
         let sample = NotchRows {
+            flash: (activity == Activity::Acting).then_some(("Opening Gmail", 1.)),
             activity, running: true, output: "", clock: "", thinking: "",
             tools: if activity == Activity::Watching { "Watching for changes…" } else { "Opening Gmail…" },
             ..rows

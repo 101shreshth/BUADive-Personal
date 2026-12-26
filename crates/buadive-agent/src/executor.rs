@@ -72,6 +72,21 @@ pub(crate) fn action_label(tool: &str) -> &'static str {
     }
 }
 
+pub(crate) fn action_caption(tool: &str, args: &Value) -> String {
+    let arg = |key: &str| args.get(key).and_then(Value::as_str).unwrap_or("").trim();
+    let (verb, target) = match tool {
+        "open_url" => ("Opening", arg("url").split_once("://").map_or(arg("url"), |(_, s)| s)
+            .split(['/', '?', '#']).next().unwrap_or("").rsplit('@').next().unwrap_or("").trim_start_matches("www.")),
+        "open_app" => ("Opening", arg("app")),
+        "scroll" => ("Scrolling", arg("direction")),
+        "hotkey" => ("Pressing", arg("keys")),
+        "click" | "select" | "toggle" => (action_label(tool), arg("name")),
+        "clipboard_write" | "clipboard_copy_files" if args["paste"] == true => return "Pasting".into(),
+        _ => return action_label(tool).into(),
+    };
+    if target.is_empty() { action_label(tool).into() } else { format!("{verb} {}", short_label(target, 30)) }
+}
+
 impl ToolExecutor {
     pub fn new(uia: UiaEngine, cursor: Option<CursorAnimator>, apps: AppCatalog) -> Self {
         Self {
