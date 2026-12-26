@@ -480,6 +480,19 @@ fn capture_window_snapshot(
         });
     }
 
+    // 0-UIA OpenGL/Vulkan/DirectX 3D viewport apps (Blender, Unity, Godot, Unreal) have no useful
+    // UIA subtree and can block `FindAllBuildCache` for 4500ms+ while rendering — return instantly (~2ms)!
+    if is_zero_uia_gpu_process(&win_info.process_name) {
+        return Ok(UiSnapshot {
+            window: win_info,
+            open_windows,
+            browser_tabs: Vec::new(),
+            nodes: Vec::new(),
+            captured_ms: start.elapsed().as_millis() as u64,
+            is_sparse: true,
+        });
+    }
+
     // Wake Chromium / Electron / WebView2 renderer accessibility ONCE per HWND (saves round-trips!)
     let hwnd_key = hwnd.0 as isize;
     if woken_hwnds.insert(hwnd_key) {
@@ -516,6 +529,7 @@ fn capture_window_snapshot(
         let mut idx = 1usize;
         let mut item_count = 0usize;
         let mut repeated_btn_names: HashMap<String, usize> = HashMap::new();
+        let mut repeated_text_names: HashMap<String, usize> = HashMap::new();
         let max_list_items = (max_nodes / 5).max(12);
         let reserve_for_compose = (max_nodes / 5).clamp(12, 18);
         let reserve_for_controls = (max_nodes / 4).min(24);
@@ -575,8 +589,14 @@ fn capture_window_snapshot(
                     item_count += 1;
                 }
 
-                // Skip redundant static `text` node that duplicates the exact name of an immediately preceding btn/link
-                if node.role == "text" && !node.name.is_empty() {
+                // Cap repetitive identical static `text` nodes (e.g. Chess.com's 45 stacked SVG
+                // "1.00" nodes at the same coordinate) so they never starve the UIA node budget!
+                if node.role == "text" && !node.name.is_empty() && !node.has_focus {
+                    let count = repeated_text_names.entry(node.name.clone()).or_insert(0);
+                    *count += 1;
+                    if *count > 2 {
+                        continue;
+                    }
                     if let Some(prev) = nodes.last() {
                         if prev.is_interactive() && prev.name == node.name {
                             continue;
@@ -747,7 +767,13 @@ fn extract_node(elem: &IUIAutomationElement, idx: usize, win_rect: &Rect) -> Opt
         if role == "text" && name.is_empty() && value.is_none() {
             return None;
         }
-        if role == "img" && name.is_empty() && actions.is_empty() {
+        // Keep large unnamed canvas/board `img` containers (e.g. Chess.com 8x8 board `arrows` SVG)
+        // so dynamic grid/canvas calculators can read their exact screen bounding box!
+        if role == "img"
+            && name.is_empty()
+            && actions.is_empty()
+            && (rect.width() < 260 || rect.height() < 260)
+        {
             return None;
         }
         if name.is_empty() && automation_id.is_empty() && value.is_none() && actions.is_empty() {
@@ -1174,6 +1200,15 @@ fn process_name_from_pid(pid: u32) -> String {
             .unwrap_or("")
             .to_string()
     }
+}
+
+/// Returns true for OpenGL/Vulkan/DirectX 3D viewport apps that do not expose a UIA tree
+/// and would otherwise block `FindAllBuildCache` for seconds during rendering.
+pub fn is_zero_uia_gpu_process(process_name: &str) -> bool {
+    let p = process_name.trim().to_ascii_lowercase();
+    ["blender.exe", "unity.exe", "godot", "unrealeditor"]
+        .iter()
+        .any(|k| p.contains(k))
 }
 
 /// Returns true for desktop web browsers whose open tabs can be enumerated and switched via UIA.
