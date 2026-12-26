@@ -788,7 +788,7 @@ impl AgentHarness {
                             }
                             continue 'planning;
                         }
-                        result = game.play(mv, &self.executor.uia) => result,
+                        result = game.play(mv, &self.executor.uia, self.executor.cursor.as_ref().filter(|_| cfg.animate_cursor)) => result,
                     };
                     let elapsed = begin.elapsed().as_millis() as u64;
                     match result {

@@ -177,6 +177,7 @@ impl Game {
         &mut self,
         mv: Option<Move>,
         uia: &buadive_uia::UiaEngine,
+        cursor: Option<&buadive_cursor::CursorAnimator>,
     ) -> Result<(UiSnapshot, Option<bool>)> {
         let mut expected = self.board.clone();
         let mut required = self.moves.len();
@@ -192,6 +193,12 @@ impl Game {
                 }
                 let x = self.rect.left + (2 * file + 1) * self.rect.width() / 16;
                 let y = self.rect.top + (2 * rank + 1) * self.rect.height() / 16;
+                if let Some(c) = cursor {
+                    ensure!(
+                        c.glide_to(x, y, 55, self.label(mv), true),
+                        "Cancelled by user."
+                    );
+                }
                 buadive_cursor::input::window_tap(self.hwnd, x, y)?;
                 tokio::time::sleep(Duration::from_millis(12)).await;
             }
@@ -310,7 +317,7 @@ mod tests {
         unsafe {
             windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut before)?;
         }
-        let result = game.play(mv, &uia).await;
+        let result = game.play(mv, &uia, None).await;
         unsafe {
             windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut after)?;
         }
@@ -321,6 +328,7 @@ mod tests {
             after
         );
         let (_, end) = result?;
+        assert_eq!(before, after, "Mouse position changed during the test");
         println!(
             "Observed {:?} in {:?}; outcome {:?}",
             game.moves,
