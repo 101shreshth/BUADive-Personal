@@ -1227,6 +1227,25 @@ impl AgentHarness {
                         );
                         continue;
                     }
+                    // Reject premature "checkmate/won" claims on Chess.com/Lichess when the live
+                    // DOM still shows an active game (no Rematch / Checkmate / Game Over popup)!
+                    if !is_clarification_or_incomplete(&summary)
+                        && last_snap
+                            .as_ref()
+                            .is_some_and(|s| should_reject_premature_chess_done(s, &input.text))
+                    {
+                        self.traces.push_event(
+                            &run_id,
+                            TraceEvent::new(
+                                step,
+                                TraceEventKind::StatusUpdate,
+                                "Rejected premature chess done",
+                                &summary,
+                            ),
+                        );
+                        recovery_note = "[GAME NOT OVER]: The Chess game is STILL ACTIVE (no Rematch / Checkmate / Game Over popup in DOM yet)! Do NOT claim checkmate early — inspect the live board image & move list and play your next move IMMEDIATELY!".into();
+                        continue;
+                    }
                     // If a new user voice/text steer arrived during this turn, don't finish early!
                     if let Some(st_ev) = interrupted_by_steer.take() {
                         recovery_note = format!(
@@ -1553,6 +1572,13 @@ impl AgentHarness {
                         if planned.tool == "done" {
                             if continuous_mode && !self.hub.is_cancelled() {
                                 recovery_note = "Continuous mode is active until the user says stop — do NOT call done; call wait({\"ms\":15000,\"until_change\":true}) to watch for the next reply!".into();
+                                break;
+                            }
+                            if last_snap
+                                .as_ref()
+                                .is_some_and(|s| should_reject_premature_chess_done(s, &input.text))
+                            {
+                                recovery_note = "[GAME NOT OVER]: The Chess game is STILL ACTIVE (no Rematch / Checkmate / Game Over popup in DOM yet)! Inspect the live board and play your next move IMMEDIATELY!".into();
                                 break;
                             }
                             if needs_visual_verify
@@ -2466,11 +2492,8 @@ fn is_chess_san_move(s: &str) -> bool {
     starts_ok && has_rank && chars_ok
 }
 
-/// Extracts the visible algebraic move list and turn/game-over state from a live Chess.com /
-/// Lichess UIA snapshot so the model NEVER wastes a standalone 5s `wait` turn when it's already
-/// White's turn!
-fn chess_live_game_state(snap: &UiSnapshot) -> String {
-    let game_over = snap.nodes.iter().any(|n| {
+fn is_chess_game_over(snap: &UiSnapshot) -> bool {
+    snap.nodes.iter().any(|n| {
         let low = n.name.trim().to_ascii_lowercase();
         low == "rematch"
             || low == "new bot"
@@ -2480,8 +2503,22 @@ fn chess_live_game_state(snap: &UiSnapshot) -> String {
             || low.contains("stalemate")
             || low.contains("draw by")
             || low.ends_with('#')
-    });
-    if game_over {
+    })
+}
+
+fn should_reject_premature_chess_done(snap: &UiSnapshot, goal: &str) -> bool {
+    if !is_chess_snap(snap) || is_chess_game_over(snap) {
+        return false;
+    }
+    let g = goal.to_ascii_lowercase();
+    g.contains("checkmate") || g.contains("mate") || g.contains("beat ") || g.contains("win")
+}
+
+/// Extracts the visible algebraic move list and turn/game-over state from a live Chess.com /
+/// Lichess UIA snapshot so the model NEVER wastes a standalone 5s `wait` turn when it's already
+/// White's turn!
+fn chess_live_game_state(snap: &UiSnapshot) -> String {
+    if is_chess_game_over(snap) {
         return "LIVE GAME STATE: GAME OVER (Checkmate/Rematch detected) — return {\"done\":\"...\"} immediately!\n".into();
     }
 
@@ -2588,7 +2625,7 @@ fn blender_workspace_hint(snap: &UiSnapshot) -> Option<String> {
     let te_x = r.left + (w * 52) / 100;
     let te_y = r.top + (h * 45) / 100;
     Some(format!(
-        "BLENDER WORKSPACE COORDS (window [{},{}..{},{}]): 3D Viewport=({vp_x},{vp_y}), Scripting Text Editor=({te_x},{te_y}).\nFASTEST WAY TO BUILD ANY COLORED 3D SCENE IN 1 TURN: [hotkey('escape'), hotkey('ctrl+pageup'), hotkey('alt+n', x:{te_x}, y:{te_y}), clipboard_write(text:'import bpy, math\\n...', paste:true, x:{te_x}, y:{te_y}), hotkey('alt+p', x:{te_x}, y:{te_y}), hotkey('ctrl+pagedown'), hotkey('z', x:{vp_x}, y:{vp_y}), hotkey('2', x:{vp_x}, y:{vp_y}), hotkey('home', x:{vp_x}, y:{vp_y})]. Place front details (door/windows/face) on -Y and end bpy script with bpy.ops.object.select_all(action='DESELECT')!\n",
+        "BLENDER WORKSPACE COORDS (window [{},{}..{},{}]): 3D Viewport=({vp_x},{vp_y}), Scripting Text Editor=({te_x},{te_y}).\nFASTEST WAY TO BUILD ANY COLORED 3D SCENE IN 1 TURN: [hotkey('escape'), hotkey('ctrl+pageup'), hotkey('alt+n', x:{te_x}, y:{te_y}), clipboard_write(text:'import bpy, math\\n...', paste:true, x:{te_x}, y:{te_y}), hotkey('alt+p', x:{te_x}, y:{te_y}), hotkey('ctrl+pagedown'), hotkey('z', x:{vp_x}, y:{vp_y}), hotkey('2', x:{vp_x}, y:{vp_y}), hotkey('numpad1', x:{vp_x}, y:{vp_y}), hotkey('home', x:{vp_x}, y:{vp_y}), drag(button:'middle', dx:-150, dy:85)]. Keep ground compact (~7x7) so the hero model fills the frame, put front details (door/windows/face) on -Y, and end bpy script with bpy.ops.object.select_all(action='DESELECT')!\n",
         r.left, r.top, r.right, r.bottom
     ))
 }
@@ -3165,5 +3202,39 @@ mod tests {
 
         snap.nodes.push(txt("Rematch"));
         assert!(chess_live_game_state(&snap).contains("GAME OVER"));
+    }
+
+    #[test]
+    fn rejects_premature_chess_done_until_game_over_visible() {
+        use buadive_uia::{Rect, UiNode, WindowInfo};
+        let mut snap = UiSnapshot::default();
+        snap.window = WindowInfo {
+            title: "Main: Play Chess Online - Chess.com".into(),
+            process_name: "Dia.exe".into(),
+            ..Default::default()
+        };
+        assert!(should_reject_premature_chess_done(
+            &snap,
+            "Checkmate the bot as fast as you can"
+        ));
+        assert!(!should_reject_premature_chess_done(&snap, "Open Chess.com"));
+
+        snap.nodes.push(UiNode {
+            id: "e50".into(),
+            role: "btn".into(),
+            name: "Rematch".into(),
+            automation_id: String::new(),
+            value: None,
+            state: None,
+            rect: Rect::default(),
+            actions: vec![],
+            has_focus: false,
+            is_enabled: true,
+            runtime_id: vec![],
+        });
+        assert!(!should_reject_premature_chess_done(
+            &snap,
+            "Checkmate the bot as fast as you can"
+        ));
     }
 }
