@@ -1574,7 +1574,10 @@ impl AgentHarness {
                     // Execute the ENTIRE planned step sequence through to completion without any
                     // arbitrary step cap (like a coding agent completing the full edit, then verifying once).
                     let pre_batch_snap = last_snap.clone();
-                    let batch_steps = steps;
+                    let batch_steps = if pre_batch_snap.as_ref().and_then(excalidraw_canvas_hint).is_some()
+                        && !steps.iter().any(|s| matches!(s.tool.as_str(),"switch_tab"|"open_url"|"focus_window"|"open_app")) {
+                        crate::shapes::native(steps, &input.text)
+                    } else {steps};
                     let batch_len = batch_steps.len();
                     // Don't transform outlines independently of subsequent bucket fills.
                     if batch_steps.iter().skip_while(|s| s.tool != "draw_strokes").skip(1)
@@ -2815,7 +2818,7 @@ fn excalidraw_canvas_hint(snap: &UiSnapshot) -> Option<String> {
     let right_x = r.left + (w * 74) / 100;
     let label_y = r.top + (h * 72) / 100;
     Some(format!(
-        "EXCALIDRAW CANVAS LAYOUT (doc [{},{}..{},{}]): Paste lands at Center=({cx},{cy}). For side-by-side comparison: Left slot=({left_x},{cy}), Center VS=({cx},{cy}), Right slot=({right_x},{cy}), Below-Left label=({left_x},{label_y}), Below-Right label=({right_x},{label_y}). Press hotkey('escape') after dragging an image so the floating left properties panel closes cleanly!\n",
+        "EXCALIDRAW: Prefer editable shapes. Use R rectangles, O ellipses and L straight lines with one drag per element. Align shared edges. Use P only for organic curves or explicit pen requests. Escape to deselect. Inspect the result before claiming completion. CANVAS LAYOUT (doc [{},{}..{},{}]): Paste lands at Center=({cx},{cy}). For side-by-side comparison: Left slot=({left_x},{cy}), Center VS=({cx},{cy}), Right slot=({right_x},{cy}), Below-Left label=({left_x},{label_y}), Below-Right label=({right_x},{label_y}). Press hotkey('escape') after dragging an image so the floating left properties panel closes cleanly!\n",
         r.left, r.top, r.right, r.bottom
     ))
 }

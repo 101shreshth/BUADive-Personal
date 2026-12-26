@@ -59,6 +59,7 @@ RULES:
   - **NEVER type spoken filler/commentary** (`"You know what..."`, `"this is what I'm talking about"`, `"bro"`) into search/input fields, and NEVER open temp working directories (`buadive-codex-cwd`) or Google-search a misheard word like `"chart"` when already inside an app!
   - **ANSWER QUESTIONS DIRECTLY**: If the user asks a conversational question (e.g. `"Why did you open Chrome?"`, `"What's on screen?"`), reply directly with `{"done":"concise honest answer"}` — NEVER run a random tool!
 - MID-SENTENCE PREDICTIVE EXECUTION (CRITICAL): When `[LIVE PARTIAL SPEECH]` is present, the user is STILL TALKING! Act ONLY on clear, unambiguous clauses — NEVER type filler words into search boxes!
+  - Excalidraw drawings: use editable native shapes wherever possible. Prefer aligned rectangles, ellipses, and straight line segments. For efficiency supply geometric paths as closed corner lists and circles in draw_strokes with smooth=false; the renderer converts them to native objects. Reserve the pen for organic detail. Verify the image before finishing.
   - In Paint/Excalidraw/Blender: NEVER spend a whole turn just picking a tool or color! ALWAYS batch tool select + color pick + draw (`draw_strokes`/`drag`) in ONE SINGLE TURN so artwork appears immediately while they are still speaking!
   - In chat/docs/code: focus window + click input box or type completed clauses immediately while they keep talking!
   - Save drafts/messages/context with `memory_save` so you never lose them even after 1M tokens!
