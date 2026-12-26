@@ -311,6 +311,7 @@ pub struct AppConfig {
     pub provider: ProviderKind,
     pub model: String,
     pub reasoning_effort: ReasoningEffort,
+    /// Zero uses the no-progress guard. Positive custom values remain hard turn limits.
     pub max_steps: usize,
     pub animate_cursor: bool,
     pub cursor_glide_ms: u64,
@@ -328,7 +329,7 @@ impl Default for AppConfig {
             provider: ProviderKind::Antigravity,
             model: "gemini-helium".to_string(),
             reasoning_effort: ReasoningEffort::Low,
-            max_steps: 24,
+            max_steps: 0,
             animate_cursor: true,
             cursor_glide_ms: 180,
             dom_event_steering: true,
@@ -354,6 +355,8 @@ impl AppConfig {
         if let Ok(raw) = std::fs::read_to_string(&path) {
             if let Ok(mut cfg) = serde_json::from_str::<Self>(&raw) {
                 cfg.normalize_model_variant();
+                // Retire the original 24-round default for existing installations.
+                if cfg.max_steps == 24 { cfg.max_steps = 0; }
                 // Upgrade legacy 512ms VAD silence (which chopped natural sentences mid-clause)
                 if cfg.voice.vad_silence_ms <= 512 {
                     cfg.voice.vad_silence_ms = 780;

@@ -343,6 +343,7 @@ impl AgentHarness {
             .map(|p| p.pending_tasks.clone()).unwrap_or_default();
         let mut transition: Option<Change> = None;
         let mut round = 0usize;
+        let mut progress = Progress::default();
         'planning: loop {
             if self.hub.is_cancelled() {
                 final_success = false;
@@ -406,6 +407,7 @@ impl AgentHarness {
                 verification_frame = false;
                 parse_failures = 0;
                 reminded_renderer = false;
+                progress = Progress::default();
                 last_tool_sig.clear();
                 repeat_count = 0;
                 handoff_packet = None;
@@ -468,7 +470,7 @@ impl AgentHarness {
             }
             round += 1;
             let continuous_mode = is_continuous_until_stop_goal(&input.text);
-            if !continuous_mode && round > cfg.max_steps {
+            if !continuous_mode && cfg.max_steps > 0 && round > cfg.max_steps {
                 break;
             }
             steps_taken += 1;
@@ -623,6 +625,12 @@ impl AgentHarness {
                 last_snap = self.executor.uia.snapshot_foreground(90).await.ok();
             }
 
+            if !continuous_mode && progress.stalled(&input.text) {
+                final_summary = "Stopped after three turns without progress. Check the active window or give a more specific instruction.".into();
+                self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::Error,
+                    "No progress", &final_summary));
+                break;
+            }
             // Skydive-style hybrid vision-DOM:
             // - After a visual creation/drawing batch (`needs_visual_verify`), auto-capture a crisp
             //   360p verification frame so the model inspects its own artwork for seams/gaps/defects
@@ -1515,6 +1523,9 @@ impl AgentHarness {
                                     )
                                     .with_duration(exec.duration_ms),
                                 );
+                                let changed = exec.new_snapshot.as_ref().zip(last_snap.as_ref())
+                                    .is_some_and(|(new, old)| new.diff_from(old).is_some());
+                                progress.observe(&planned, changed);
                                 batch_reports.push(format!("- {}: {}", exec.tool, exec.output));
                                 recent_actions.push(format!("{}: {}", exec.summary, exec.output.chars().take(120).collect::<String>()));
                                 if recent_actions.len() > 10 {
@@ -1981,6 +1992,56 @@ fn needs_canvas_vision(snap: &UiSnapshot, goal: &str, round: usize) -> bool {
         }
     }
     false
+}
+
+/// Bound idle planning, including alternation between the same few actions.
+/// A productive task can keep working across provider context rollovers.
+#[derive(Default)]
+struct Progress {
+    goal: String,
+    idle: usize,
+    recent: std::collections::VecDeque<u64>,
+}
+
+impl Progress {
+    fn stalled(&mut self, goal: &str) -> bool {
+        if self.goal != goal {
+            self.goal = goal.into();
+            self.idle = 0;
+            self.recent.clear();
+        }
+        self.idle += 1;
+        self.idle > 3
+    }
+
+    fn observe(&mut self, action: &PlannedStep, changed: bool) {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut h = DefaultHasher::new();
+        action.tool.hash(&mut h);
+        action.args.hash(&mut h);
+        let key = h.finish();
+        let passive = matches!(action.tool.as_str(), "wait" | "watch_dom" | "inspect" | "screenshot" | "snippet");
+        if changed || (!passive && !self.recent.contains(&key)) {
+            self.idle = 0;
+        }
+        if self.recent.len() == 64 { self.recent.pop_front(); }
+        self.recent.push_back(key);
+    }
+}
+
+#[test]
+fn productive_tasks_continue_beyond_24_but_idle_plans_stop() {
+    let mut progress = Progress::default();
+    for i in 0..40 {
+        assert!(!progress.stalled("organize"));
+        progress.observe(&PlannedStep { tool:"click".into(), args:serde_json::json!({"id":i}) }, false);
+    }
+    for _ in 0..3 {
+        assert!(!progress.stalled("organize"));
+        progress.observe(&PlannedStep { tool:"inspect".into(), args:serde_json::json!({}) }, false);
+    }
+    assert!(progress.stalled("organize"));
+    assert!(!progress.stalled("new request"));
 }
 
 fn provider_limit(raw: &str, provider: &str) -> Option<String> {
