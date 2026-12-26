@@ -758,7 +758,7 @@ pub fn mouse_draw_strokes_tracked(
     smooth: bool,
     cursor: Option<&crate::CursorAnimator>,
 ) -> Result<usize> {
-    draw_paced(window, strokes, smooth, cursor, false)
+    draw_paced(window, strokes, smooth, cursor, false, || false)
 }
 
 pub fn draw_paced(
@@ -767,6 +767,7 @@ pub fn draw_paced(
     smooth: bool,
     cursor: Option<&crate::CursorAnimator>,
     browser: bool,
+    cancelled: impl Fn() -> bool,
 ) -> Result<usize> {
     if strokes.is_empty() {
         return Err(anyhow!("draw_strokes requires at least one stroke"));
@@ -778,6 +779,7 @@ pub fn draw_paced(
     let mut drawn = 0usize;
 
     for raw in strokes {
+        if cancelled() {return Err(anyhow!("Drawing cancelled"));}
         if raw.len() < 2 {
             continue;
         }
@@ -811,6 +813,7 @@ pub fn draw_paced(
         // corners and endpoints instead of delivering a whole path in one frame.
         let sent = if browser {
             packet.chunks(1).try_for_each(|sample| {
+                if cancelled() {return Err(anyhow!("Drawing cancelled"));}
                 send_inputs(sample)?;
                 std::thread::sleep(Duration::from_millis(12));
                 Ok::<(),anyhow::Error>(())
