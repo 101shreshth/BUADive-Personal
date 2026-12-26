@@ -113,9 +113,11 @@ pub fn launch_with_catalog(goal: &str, apps: Option<&AppCatalog>) -> Option<(&'s
         " in browser",
         " on the browser",
         " in the browser",
+        " in this",
+        " here",
     ]
     .iter()
-    .find_map(|sfx| name.strip_suffix(sfx).map(|s| (s.trim(), true)))
+    .find_map(|sfx| name.strip_suffix(sfx).map(|s| (s.trim(), sfx.contains("browser"))))
     .unwrap_or((name, false));
     match name {
         "youtube" | "you tube" => Some(("open_url", json!({"url":"https://www.youtube.com/"}))),
@@ -155,10 +157,13 @@ pub fn launch_with_catalog(goal: &str, apps: Option<&AppCatalog>) -> Option<(&'s
         "google drive" | "drive" => Some(("open_url", json!({"url":"https://drive.google.com/"}))),
         "google calendar" | "calendar" => Some(("open_url", json!({"url":"https://calendar.google.com/"}))),
         "google maps" | "maps" => Some(("open_url", json!({"url":"https://maps.google.com/"}))),
-        "chess" | "chess.com" | "chess dot com" => Some(("open_url", json!({"url":"https://www.chess.com/"}))),
-        "krillion" | "krillian" | "krilion" | "krillion game" => {
-            Some(("open_url", json!({"url":"https://krillion.io/"})))
+        "browser" | "my browser" | "the browser" | "web browser" => {
+            Some(("window_control", json!({"action":"focus","title":"browser"})))
         }
+        "dia" | "dia browser" => Some(("open_app", json!({"app":"Dia"}))),
+        "chess" | "chess.com" | "chess dot com" => Some(("open_url", json!({"url":"https://www.chess.com/"}))),
+        "krillion" | "krillian" | "krilion" | "krilian" | "grillian" | "guralian" | "crillion"
+        | "krillion game" => Some(("open_url", json!({"url":"https://krillion.io/"}))),
         "downloads" | "my downloads" | "downloads folder" | "file explorer downloads" => {
             Some(("open_path", json!({"path":"Downloads"})))
         }
@@ -684,5 +689,13 @@ mod tests {
 
         let g = early_launch(&final_ev("Search rust async on google"), None).unwrap();
         assert_eq!(g.args["url"], "https://www.google.com/search?q=rust+async");
+
+        let br = early_launch(&final_ev("Ok, can you open my browser?"), None).unwrap();
+        assert_eq!(br.tool, "window_control");
+        assert_eq!(br.args["title"], "browser");
+
+        let kr = early_launch(&final_ev("Can you open grillian in this."), None).unwrap();
+        assert_eq!(kr.tool, "open_url");
+        assert_eq!(kr.args["url"], "https://krillion.io/");
     }
 }

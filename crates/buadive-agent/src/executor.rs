@@ -286,31 +286,45 @@ impl ToolExecutor {
                     .unwrap_or("")
                     .trim()
                     .to_ascii_lowercase();
+                let is_generic_browser = matches!(
+                    title_q.as_str(),
+                    "browser" | "my browser" | "the browser" | "web browser"
+                );
                 let wins = self.uia.list_windows().await?;
-                let target = if title_q.is_empty() {
+                let target_opt = if title_q.is_empty() {
                     wins.into_iter().find(|w| w.is_foreground)
+                } else if is_generic_browser {
+                    wins.into_iter().find(|w| is_web_browser_process(&w.process_name))
                 } else {
                     wins.into_iter().find(|w| {
                         w.title.to_ascii_lowercase().contains(&title_q)
                             || w.process_name.to_ascii_lowercase().contains(&title_q)
                     })
-                }
-                .ok_or_else(|| anyhow!("no open window matching '{}'", title_q))?;
-
-                let action = match action_str.to_ascii_lowercase().as_str() {
-                    "minimize" => WindowAction::Minimize,
-                    "maximize" => WindowAction::Maximize,
-                    "restore" => WindowAction::Restore,
-                    "close" => WindowAction::Close,
-                    _ => WindowAction::Focus,
                 };
-                cue((!target.is_minimized && !target.rect.is_empty()).then(|| target.rect.center()),
-                    action_label(tool), false)?;
-                manage_window_hwnd(target.hwnd, action)?;
-                summary = format!("{} \"{}\"", action_str, short_label(&target.title, 20));
-                output = format!("Window action '{}' applied to \"{}\"", action_str, target.title);
-                need_dom_refresh = true;
-                settle_ms = 24;
+
+                if target_opt.is_none() && is_generic_browser && action_str.eq_ignore_ascii_case("focus") {
+                    summary = "Opening default browser".into();
+                    output = AppCatalog::open_url("https://www.google.com/")?;
+                    need_dom_refresh = true;
+                    settle_ms = 120;
+                } else {
+                    let target = target_opt
+                        .ok_or_else(|| anyhow!("no open window matching '{}'", title_q))?;
+                    let action = match action_str.to_ascii_lowercase().as_str() {
+                        "minimize" => WindowAction::Minimize,
+                        "maximize" => WindowAction::Maximize,
+                        "restore" => WindowAction::Restore,
+                        "close" => WindowAction::Close,
+                        _ => WindowAction::Focus,
+                    };
+                    cue((!target.is_minimized && !target.rect.is_empty()).then(|| target.rect.center()),
+                        action_label(tool), false)?;
+                    manage_window_hwnd(target.hwnd, action)?;
+                    summary = format!("{} \"{}\"", action_str, short_label(&target.title, 20));
+                    output = format!("Window action '{}' applied to \"{}\"", action_str, target.title);
+                    need_dom_refresh = true;
+                    settle_ms = 24;
+                }
             }
 
             "click" => {
@@ -1393,6 +1407,13 @@ fn first_video(snap: &UiSnapshot) -> Option<&str> {
 
 fn channel_loading(snap: &UiSnapshot) -> bool {
     is_channel(snap) && first_video(snap).is_none()
+}
+
+fn is_web_browser_process(process_name: &str) -> bool {
+    let p = process_name.to_ascii_lowercase();
+    ["dia", "chrome", "msedge", "arc", "brave", "firefox", "opera", "vivaldi", "zen"]
+        .iter()
+        .any(|k| p.contains(k))
 }
 
 fn is_chromium_or_browser(process_name: &str) -> bool {
