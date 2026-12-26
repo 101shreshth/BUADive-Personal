@@ -191,8 +191,27 @@ impl ToolExecutor {
                 if url.is_empty() {
                     return Err(anyhow!("open_url requires non-empty 'url'"));
                 }
+                let prev_title = last_snap.map(|s| s.window.title.clone()).unwrap_or_default();
                 summary = format!("Opening {}", short_label(url, 26));
                 output = AppCatalog::open_url(url)?;
+                if observe_after {
+                    // Wait briefly until the browser switches to the new tab so the next turn
+                    // receives the target page's DOM instead of the previous tab!
+                    let deadline = Instant::now() + Duration::from_millis(1200);
+                    while Instant::now() < deadline {
+                        if cancel_hub.as_ref().is_some_and(|h| h.is_cancelled()) {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(160)).await;
+                        if let Ok(wins) = self.uia.list_windows().await {
+                            if let Some(fg) = wins.iter().find(|w| w.is_foreground) {
+                                if !prev_title.is_empty() && fg.title != prev_title {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
                 need_dom_refresh = true;
                 settle_ms = 85;
             }
@@ -203,8 +222,50 @@ impl ToolExecutor {
                 if app.is_empty() {
                     return Err(anyhow!("open_app requires 'app'"));
                 }
-                summary = format!("Opening {}", short_label(app, 22));
-                output = self.apps.launch_app(app, extra_args)?;
+                let app_low = app.to_ascii_lowercase();
+                let reuse_existing = extra_args.is_none() && is_reuse_window_app(&app_low);
+                let existing_win = if reuse_existing {
+                    self.uia.list_windows().await.ok().and_then(|wins| {
+                        wins.into_iter().find(|w| {
+                            !w.title.is_empty()
+                                && (w.title.to_ascii_lowercase().contains(&app_low)
+                                    || w.process_name.to_ascii_lowercase().contains(&app_low))
+                        })
+                    })
+                } else {
+                    None
+                };
+                if let Some(existing) = existing_win {
+                    let _ = manage_window_hwnd(existing.hwnd, WindowAction::Focus);
+                    summary = format!("Focused {}", short_label(&existing.title, 22));
+                    output = format!(
+                        "Focused already-open '{}' ({})",
+                        existing.title, existing.process_name
+                    );
+                } else {
+                    summary = format!("Opening {}", short_label(app, 22));
+                    output = self.apps.launch_app(app, extra_args)?;
+                    if observe_after && is_slow_launch_app(&app_low) {
+                        let deadline = Instant::now() + Duration::from_millis(4500);
+                        while Instant::now() < deadline {
+                            if cancel_hub.as_ref().is_some_and(|h| h.is_cancelled()) {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(220)).await;
+                            if let Ok(wins) = self.uia.list_windows().await {
+                                if let Some(launched) = wins.into_iter().find(|w| {
+                                    !w.title.is_empty()
+                                        && (w.title.to_ascii_lowercase().contains(&app_low)
+                                            || w.process_name.to_ascii_lowercase().contains(&app_low))
+                                }) {
+                                    let _ = manage_window_hwnd(launched.hwnd, WindowAction::Focus);
+                                    tokio::time::sleep(Duration::from_millis(450)).await;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
                 need_dom_refresh = true;
                 settle_ms = 85;
             }
@@ -1407,6 +1468,21 @@ fn first_video(snap: &UiSnapshot) -> Option<&str> {
 
 fn channel_loading(snap: &UiSnapshot) -> bool {
     is_channel(snap) && first_video(snap).is_none()
+}
+
+fn is_reuse_window_app(app_low: &str) -> bool {
+    [
+        "blender", "spotify", "discord", "slack", "obsidian", "notion", "figma", "dia", "chrome",
+        "edge", "msedge", "firefox", "brave", "arc", "teams", "steam", "obs",
+    ]
+    .iter()
+    .any(|k| app_low == *k)
+}
+
+fn is_slow_launch_app(app_low: &str) -> bool {
+    ["blender", "capcut", "gimp", "krita", "photoshop", "obs", "unity", "unreal"]
+        .iter()
+        .any(|k| app_low.contains(k))
 }
 
 fn is_web_browser_process(process_name: &str) -> bool {
