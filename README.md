@@ -6,6 +6,8 @@
 
 **A super-fast computer-use agent for Windows, built in Rust.**
 
+**Completely free to use with your existing subscriptions.** BUA Dive adds no subscription fee or per-task charge.
+
 Speak while it works. Change your mind mid-task. See every move.
 
 [Get started](#install-on-windows-x64) · [How it works](#how-it-works) · [Build from source](#developer-quick-start) · [Benchmarks](#benchmarks)
@@ -17,6 +19,12 @@ Speak while it works. Change your mind mid-task. See every move.
 Say **“Open YouTube and find a Rust tutorial.”** By the time you reach “and”, BUA Dive can already be opening YouTube. The next update carries the whole sentence so the agent can search in the tab it just opened. Say “actually, make it about ownership” to steer the same run.
 
 Press **Alt+Shift+Space** to talk, or type in the companion app. **Esc** or the square on the notch stops the run.
+
+## Bring your own subscription
+
+Already signed in to a supported CLI? Choose it under **Settings → Providers** and use the model access you already have. BUA Dive connects to **ChatGPT via Codex, Claude Code, Antigravity, Cursor, OpenCode, Grok, Kiro and Pi**. You can switch providers without buying a separate BUA Dive plan.
+
+Your provider’s model access, quotas and charges still apply. If you choose an OpenAI, Anthropic or Gemini API key instead, your provider bills that usage separately. Speech recognition and local desktop shortcuts run on your PC.
 
 ## How it works
 
@@ -42,11 +50,13 @@ The [voice steerer](crates/buadive-voice/src/steerer.rs) listens for partial tra
 
 **Gemini Helium Low** is the default tuning target. You can also select **GPT-6 Luna** with Low effort when available through your provider. The design keeps the model’s job small. It chooses a target and a sequence of tools. Rust handles coordinate resolution, input pacing, wait conditions and change detection.
 
-The [provider layer](crates/buadive-providers/src) keeps Antigravity ACP and Codex app-server sessions warm, so each step can reuse a connection. Bring a supported CLI subscription or use an API key. Model availability, pricing and response times depend on your provider.
+The [provider layer](crates/buadive-providers/src) keeps ACP connections warm for Antigravity, Cursor and Kiro. Other integrations use their native commands, including `codex exec`, `claude -p` and `opencode run`.
 
 ### Watch it work
 
-The notch distinguishes **Thinking**, **Acting**, **Reading**, **Watching** and **Verifying**. A short action title fades in with a moving glow. Replies carry the local time they arrived. The click-through cursor follows drags and strokes and labels shortcuts, scrolling and launches. Rendering runs on a separate thread, so input never waits for a glide to finish.
+The notch distinguishes **Thinking**, **Acting**, **Reading**, **Watching** and **Verifying**. A short action title fades in beneath a solid status badge. Replies carry the local time they arrived. The click-through cursor follows drags and strokes and labels shortcuts, scrolling and launches. Rendering runs on a separate thread, so input never waits for a glide to finish.
+
+Try **“Show me where Report.pdf is”** or **“Where is ‘payment due’ written?”** A single matching visible control or line of text gets a click-through outline and label. If the match is unclear, the agent can inspect the screen or ask you to narrow it down.
 
 Open the companion timeline to inspect the utterance, steering updates, UI snapshots, tool calls, results and timings. Copy a step or export the run as Markdown or JSON.
 
@@ -74,7 +84,7 @@ Speech recognition runs locally. Model-based commands send the transcript, relev
 | `buadive-core` | Shared types, persistent `%APPDATA%\BUADive-Computer\config.json`, `SteeringHub`, structured `TraceStore` + Markdown/JSON export |
 | `buadive-uia` | Native Windows UI Automation (UIA) DOM extractor, Chromium/Electron accessibility wake-up, bounded modal-safe pattern executor, and live event watcher |
 | `buadive-cursor` | Win32 cursor overlay, native input, screen annotation, clipboard, app discovery, screenshots and visual change detection |
-| `buadive-providers` | Persistent warm ACP (`agy acp`), Codex app-server, Claude stream-json, full BYOS CLI discovery, BYOK HTTP clients, and balanced-brace JSON decision parser |
+| `buadive-providers` | Persistent warm ACP (`agy acp`), `codex exec`, Claude stream-json, full BYOS CLI discovery, BYOK HTTP clients, and balanced-brace JSON decision parser |
 | `buadive-voice` | Native ABI-verified FFI for `transcribe.dll` (Nemotron 3.5 streaming GGUF), WASAPI `cpal` capture, VAD, and 3-word incremental steerer |
 | `buadive-agent` | OpenBUA-inspired DOM-first computer-use agent loop, mid-flight steering merger, recovery guardrails, and out-of-process Win32 sandbox test target |
 | `buadive-app` | Dynamic Notch overlay, system tray, global hotkey (`Alt+Shift+Space`), full Companion Observability App, and CLI benchmark runner |
