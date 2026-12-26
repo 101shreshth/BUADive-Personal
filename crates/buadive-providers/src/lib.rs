@@ -1,5 +1,6 @@
 pub mod acp;
 pub mod cli_runners;
+pub mod codex_app;
 pub mod decision;
 pub mod discovery;
 pub mod engine;
