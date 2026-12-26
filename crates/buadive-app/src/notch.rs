@@ -27,17 +27,19 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-    GetSystemMetrics, KillTimer, LoadCursorW, LoadIconW, PostQuitMessage, RegisterClassW,
-    SetCursor, SetTimer, SetWindowPos, ShowWindow, TranslateMessage, UpdateLayeredWindow,
-    CS_HREDRAW, CS_VREDRAW, HTCLIENT, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDI_APPLICATION,
-    MA_NOACTIVATE, MSG, SM_CXSCREEN, SWP_NOACTIVATE, SWP_NOSIZE, SW_SHOWNOACTIVATE, ULW_ALPHA,
-    WM_APP, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
-    WM_MOUSEMOVE, WM_NCHITTEST, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    GetSystemMetrics, IsWindowVisible, KillTimer, LoadCursorW, LoadIconW, PostQuitMessage,
+    RegisterClassW, SetCursor, SetTimer, SetWindowPos, ShowWindow, TranslateMessage,
+    UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW, HTCLIENT, HWND_TOPMOST, IDC_ARROW, IDC_HAND,
+    IDI_APPLICATION, MA_NOACTIVATE, MSG, SM_CXSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_SHOWWINDOW, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_APP, WM_DESTROY, WM_DISPLAYCHANGE,
+    WM_HOTKEY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST,
+    WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 const HOTKEY_TOGGLE_ID: i32 = 0xBD01;
 const TIMER_ANIM_ID: usize = 1;
+const TIMER_KEEPALIVE_ID: usize = 2;
 const TRAY_ICON_ID: u32 = 0xBD02;
 const WM_TRAY_ICON: u32 = WM_APP + 17;
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
@@ -138,6 +140,7 @@ struct NotchWindowState {
     last_tick: Instant,
     velocity: f32,
     scale: f32,
+    last_screen_w: i32,
     wave: [f32; 16],
     timer_running: bool,
     stop_flash_until: Option<Instant>,
@@ -187,6 +190,7 @@ pub fn spawn_dynamic_notch(shared: Arc<NotchShared>) -> Result<()> {
         last_tick: Instant::now(),
         velocity: 0.0,
         scale: 1.0,
+        last_screen_w: 0,
         wave: [0.0; 16],
         timer_running: false,
         stop_flash_until: None,
@@ -257,6 +261,12 @@ fn run_notch_window(shared: Arc<NotchShared>) -> Result<()> {
     if let Some(st) = state_slot().lock().as_mut() {
         let scale = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd) } as f32 / 96.0;
         st.scale = scale.clamp(1.0, 2.5).min((screen_w - 32) as f32 / EXP_W as f32);
+        st.last_screen_w = screen_w;
+    }
+    // Always-on low-frequency keepalive (1.5s, ~0% CPU) keeps the notch pinned HWND_TOPMOST
+    // and recovers instantly after Win+D, Snipping Tool, UWP overlays, or fullscreen exits!
+    unsafe {
+        let _ = SetTimer(hwnd, TIMER_KEEPALIVE_ID, 1500, None);
     }
     wake();
     render_and_present(hwnd);
@@ -267,6 +277,7 @@ fn run_notch_window(shared: Arc<NotchShared>) -> Result<()> {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        let _ = KillTimer(hwnd, TIMER_KEEPALIVE_ID);
         remove_tray_icon(hwnd);
         let _ = UnregisterHotKey(hwnd, ACTIVE_KEY.swap(0, Ordering::AcqRel));
         let _ = DestroyWindow(hwnd);
@@ -431,9 +442,15 @@ unsafe extern "system" fn notch_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_DISPLAYCHANGE => {
+            keep_notch_always_on_top(hwnd, true);
+            LRESULT(0)
+        }
         WM_TIMER => {
             if wparam.0 == TIMER_ANIM_ID {
                 tick_notch_animation(hwnd);
+            } else if wparam.0 == TIMER_KEEPALIVE_ID {
+                keep_notch_always_on_top(hwnd, false);
             }
             LRESULT(0)
         }
@@ -442,6 +459,40 @@ unsafe extern "system" fn notch_wnd_proc(
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+fn keep_notch_always_on_top(hwnd: HWND, force_redraw: bool) {
+    let screen_w = unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(800);
+    let mut needs_redraw = force_redraw;
+    if let Some(st) = state_slot().lock().as_mut() {
+        let dpi_scale = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd) } as f32 / 96.0;
+        let clamped = dpi_scale
+            .clamp(1.0, 2.5)
+            .min((screen_w - 32) as f32 / EXP_W as f32);
+        if st.last_screen_w != screen_w || (st.scale - clamped).abs() > 0.01 {
+            st.last_screen_w = screen_w;
+            st.scale = clamped;
+            needs_redraw = true;
+        }
+    }
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            needs_redraw = true;
+        }
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+    }
+    if needs_redraw {
+        render_and_present(hwnd);
     }
 }
 
@@ -1286,6 +1337,15 @@ fn present_layered(hwnd: HWND, screen_x: i32, screen_y: i32, pixmap: &Pixmap) {
             COLORREF(0),
             Some(&blend),
             ULW_ALPHA,
+        );
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
         let _ = SelectObject(mem_dc, old);
         let _ = DeleteObject(hbmp);
