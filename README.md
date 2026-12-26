@@ -1,11 +1,59 @@
+<div align="center">
+
+<img src="assets/cursor.png" width="60" alt="">
+
 # BUA Dive
 
-A native Windows desktop assistant. Speak or type a task, then refine it as it runs.
+**A super-fast computer-use agent for Windows, built in Rust.**
+
+Speak while it works. Change your mind mid-task. See every move.
+
+[Get started](#install-on-windows-x64) · [How it works](#how-it-works) · [Build from source](#developer-quick-start) · [Benchmarks](#benchmarks)
+
+<img src="assets/notch-action.png" width="510" alt="BUA Dive’s glowing notch showing the current action, Drawing the house">
+
+</div>
+
+Say **“Open YouTube and find a Rust tutorial.”** By the time you reach “and”, BUA Dive can already be opening YouTube. The next update carries the whole sentence so the agent can search in the tab it just opened. Say “actually, make it about ownership” to steer the same run.
+
+Press **Alt+Shift+Space** to talk, or type in the companion app. **Esc** or the square on the notch stops the run.
+
+## How it works
+
+BUA Dive saves time by deciding which work Windows can do locally and which decisions need a model. A simple scroll can skip both the initial screen scan and the provider. A drawing can take a whole sequence of actions before the agent checks its work.
+
+| What you ask for | What runs under the hood |
+| --- | --- |
+| “Open Downloads” | The [local command router](crates/buadive-agent/src/local.rs) recognizes a clear destination and opens it directly. No model turn. |
+| “Select the Save button” | [Windows UI Automation](crates/buadive-uia/src/types.rs) gives the model a compact, DOM-like list of controls with short IDs, positions, state and supported actions. Rust can invoke the control directly. |
+| “Wait until Uploading disappears” | [Semantic waits](crates/buadive-agent/src/executor.rs) check a specific element, value or phrase locally. The model can move on as soon as the condition is observed, without spending turns asking if the screen changed. |
+| “Draw a house with a red roof” | The [agent loop](crates/buadive-agent/src/harness.rs) batches drawing commands, skips redundant checks between strokes, then sends a 360p verification frame so the model can spot and repair mistakes. |
+
+### Three words at a time
+
+The [voice steerer](crates/buadive-voice/src/steerer.rs) listens for partial transcripts from local speech recognition. Roughly every three words, it sends the **sentence so far** into the active run. It holds incomplete lead-ins like “Can you open” for a destination. Silence flushes the last few words. A clear local command can interrupt a pending first model turn.
+
+### Two ways to see change
+
+- **Follow the controls.** [Windows focus and foreground events](crates/buadive-uia/src/watcher.rs) trigger debounced snapshots. The harness can pass a small diff to the model when the UI changes. For a specific condition, a tool can ask for `wait_for: "Save|Retry"`, `wait_gone: "Uploading"` or `watch_id: "e28"` with a baseline value.
+- **Follow the pixels.** A [Rust computer-vision loop](crates/buadive-cursor/src/cv_watch.rs) samples **96 × 54** pixels, calculates brightness and Sobel edges, then compares **48 tiles**. It estimates when motion starts and settles. The comparison runs locally without a model call. For spatial tasks such as painting or navigating a 3D viewport, the planner can also receive a 240p overview and request more detail.
+
+### Built for low-effort models
+
+**Gemini Helium Low** is the default tuning target. You can also select **GPT-6 Luna** with Low effort when available through your provider. The design keeps the model’s job small. It chooses a target and a sequence of tools. Rust handles coordinate resolution, input pacing, wait conditions and change detection.
+
+The [provider layer](crates/buadive-providers/src) keeps Antigravity ACP and Codex app-server sessions warm, so each step can reuse a connection. Bring a supported CLI subscription or use an API key. Model availability, pricing and response times depend on your provider.
+
+### Watch it work
+
+The notch distinguishes **Thinking**, **Acting**, **Reading**, **Watching** and **Verifying**. A short action title fades in with a moving glow. Replies carry the local time they arrived. The click-through cursor follows drags and strokes and labels shortcuts, scrolling and launches. Rendering runs on a separate thread, so input never waits for a glide to finish.
+
+Open the companion timeline to inspect the utterance, steering updates, UI snapshots, tool calls, results and timings. Copy a step or export the run as Markdown or JSON.
 
 ## Install on Windows x64
 
-1. Download [BUA-Dive-Setup.exe](https://github.com/AliSharjeell/BUADive-Computer/releases/latest/download/BUA-Dive-Setup.exe) from the latest release. This link requires a published release with that asset. Close any earlier instance first.
-2. Open the installer. It copies the app to `%LOCALAPPDATA%\Programs\BUA Dive`, adds **BUA Dive** to Start and opens the welcome screen. No Rust, Node, Python or GitHub login is required for the app.
+1. Download **BUA-Dive-Setup.exe** from [Releases](https://github.com/AliSharjeell/BUADive/releases) when available, or [build from source](#developer-quick-start). Close any earlier instance first.
+2. Open the installer. It copies the app to `%LOCALAPPDATA%\Programs\BUA Dive`, adds **BUA Dive** to Start and opens the welcome screen. The installed app runs without a Rust toolchain.
 3. Choose **Install voice** for local Nemotron transcription, or continue with text. The optional download is about 597 MB. It verifies pinned SHA-256 digests for the model, Silero, transcribe.cpp and ONNX Runtime before installing them in `%LOCALAPPDATA%\BUADive-Computer\voice-0.6`. Existing working speech configurations are preserved.
 4. Choose one provider and sign in using its own interface. Onboarding offers Codex and Antigravity. **Settings → Providers** also offers Claude Code, OpenCode and setup guides for other tools. The install buttons use Windows Package Manager and accept its package and source agreements. Windows may ask to approve runtime dependencies. If WinGet is missing, install Microsoft App Installer when prompted, then retry. For direct API access, enter your key in **Controls** and select a matching model. Keys are saved in the local configuration file.
 
@@ -15,8 +63,7 @@ Speech recognition runs locally. Model-based commands send the transcript, relev
 
 - Press **Alt+Shift+Space** to toggle listening. Change it in **Settings → Controls** and click **Save**. Try `Ctrl+Shift+K`. If Windows rejects the shortcut, the current binding stays active. Right-click the tray icon to show the app.
 - Listening continues across pauses. One mic session shares a timeline until Stop, a session change or a provider switch. Muting leaves the task running. Use **Stop** on the notch or **Esc** to cancel the task.
-- Each three-word speech update carries the sentence so far. For “Open YouTube and go to his channel”, BUA Dive can dispatch the first clause immediately. Remaining words arrive at the next boundary or at silence. Recognition timing depends on the audio, and model calls can still take seconds. Clear launch requests such as “Open YouTube” use a local shortcut.
-- The agent pointer is a click-through visual overlay. The executor uses UI Automation or window-targeted click, drag and wheel messages. Some apps ignore those messages. BUA Dive never injects physical mouse input. Keyboard shortcuts and fallback typing still use desktop focus.
+- The agent cursor is a visual overlay. UI Automation can activate controls directly. Native clicks, scrolling, drawing and dragging can temporarily move the Windows pointer. Keyboard shortcuts and fallback typing use desktop focus. Avoid competing input during a gesture.
 - Open **Settings → Updates** to check manually. BUA Dive checks public GitHub releases at launch and every six hours. It stages newer stable installers with a matching GitHub SHA-256 digest. Installed builds apply them on normal exit or when you choose **Install and restart**. Portable builds only install on explicit restart. Updates do not change your settings or voice files.
 - To remove the app, exit it and delete the per-user installation folder and Start menu shortcut. Your settings in `%APPDATA%\BUADive-Computer` and optional local speech files are separate.
 
@@ -26,7 +73,7 @@ Speech recognition runs locally. Model-based commands send the transcript, relev
 | --- | --- |
 | `buadive-core` | Shared types, persistent `%APPDATA%\BUADive-Computer\config.json`, `SteeringHub`, structured `TraceStore` + Markdown/JSON export |
 | `buadive-uia` | Native Windows UI Automation (UIA) DOM extractor, Chromium/Electron accessibility wake-up, bounded modal-safe pattern executor, and live event watcher |
-| `buadive-cursor` | Skydive-style animated Win32 layered cursor overlay, human-override stop, targeted window messages and keyboard input, installed-app/file catalog, and 480p/720p screenshots |
+| `buadive-cursor` | Win32 cursor overlay, native input, screen annotation, clipboard, app discovery, screenshots and visual change detection |
 | `buadive-providers` | Persistent warm ACP (`agy acp`), Codex app-server, Claude stream-json, full BYOS CLI discovery, BYOK HTTP clients, and balanced-brace JSON decision parser |
 | `buadive-voice` | Native ABI-verified FFI for `transcribe.dll` (Nemotron 3.5 streaming GGUF), WASAPI `cpal` capture, VAD, and 3-word incremental steerer |
 | `buadive-agent` | OpenBUA-inspired DOM-first computer-use agent loop, mid-flight steering merger, recovery guardrails, and out-of-process Win32 sandbox test target |
@@ -36,20 +83,23 @@ Speech recognition runs locally. Model-based commands send the transcript, relev
 
 ```powershell
 # Build with the MSVC Rust toolchain and Windows SDK
-cargo build --release --workspace
+cargo build --locked --release --workspace
 
-# Launch MacBook Pro Dynamic Notch + System Tray + Companion Observability App
+# Launch BUA Dive with the notch, tray and companion app
 .\target\release\buadive.exe
 
 # Run local tests without sending a desktop snapshot to a model
 cargo test --locked --workspace
 .\target\release\buadive.exe test-suite --mode native
 
+# Smoke-test the overlay on an interactive desktop without injecting input
+cargo test --locked -p buadive-cursor --test overlay -- --ignored
+
 # Run a live Windows task from CLI with full Markdown trace
-.\target\release\buadive.exe run "Open Calculator and compute 57 * 8" --model gemini-helium-low
+.\target\release\buadive.exe run "Open Calculator and compute 57 * 8" --model gemini-helium --effort low
 
 # Simulate live 3-word mid-flight voice steering
-.\target\release\buadive.exe run "open youtube and" --steer-after "go to mrbeast" --steer-delay-ms 1200 --model gemini-helium-low
+.\target\release\buadive.exe run "open youtube and" --steer-after "find a Rust tutorial" --steer-delay-ms 1200 --model gemini-helium --effort low
 
 # Inspect foreground UIA DOM & token count
 .\target\release\buadive.exe uia-dump
@@ -62,17 +112,28 @@ cargo test --locked --workspace
 
 # Render headless PNG screenshots of the Rune Companion UI (`timeline`, `models`, `tests`)
 .\target\release\buadive.exe snap --out timeline.png --tab timeline
+.\target\release\buadive.exe snap --out notch.png --tab notch
 ```
 
 ## Packaging and releases
 
 Run `.\scripts\package.ps1` from the repository root to create `target\release\BUA-Dive-Setup.exe`. Keep that filename when distributing it. Running `buadive.exe` directly starts the portable version.
 
-For a stable release, update the workspace version and lockfile, push to main, then run [Publish BUA Dive for Windows](https://github.com/AliSharjeell/BUADive-Computer/actions/workflows/windows-release.yml) from main. This manual workflow tests the workspace, builds the installer and creates a GitHub release tagged with the executable version. Pushing commits alone does not publish anything. The public updater needs a stable release with that exact asset name and GitHub's SHA-256 digest. A private repository or an empty release list shows “No public release yet”.
+For a stable release, update the workspace version and lockfile, push to main, then run [Publish BUA Dive for Windows](https://github.com/AliSharjeell/BUADive/actions/workflows/windows-release.yml) from main. This manual workflow tests the workspace, builds the installer and creates a GitHub release tagged with the executable version. Pushing commits alone does not publish anything. The public updater needs a stable release with that exact asset name and GitHub's SHA-256 digest. A private repository or an empty release list shows “No public release yet”.
 
-## Historical benchmarks before 0.2.0 (`Antigravity · Gemini Helium (Low)`)
+## Benchmarks
 
-These Windows 11 runs used the earlier implementation. They are not current latency targets.
+A few individual Windows runs from development, measured by the agent trace. All three took **zero model turns**. Launch times end when Windows accepts the command, so browser rendering and network time can come afterward.
+
+| Request | Local action | Recorded run |
+| --- | --- | ---: |
+| “Can you scroll down?” | Wheel input | **12 ms** |
+| “Open my file explorer and go to downloads” | Folder launch | **60 ms** |
+| “But can you open LinkedIn” | URL launch | **507 ms** |
+
+### Earlier component and model runs
+
+The following Windows 11 measurements predate 0.2.0 and used Antigravity with Gemini Helium Low for model tasks. End-to-end times include provider latency. The component timings show where the local work fits into each run. Reproduce a task with the CLI above and compare the trace on your machine.
 
 | Benchmark | Turns | Duration | Notes |
 | --- | --- | --- | --- |
