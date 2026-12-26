@@ -103,6 +103,49 @@ pub fn extract_decision(raw: &str) -> Result<AgentDecision> {
         }
     }
 
+    // 4. Forward balanced-brace scan (recovers valid JSON when a model emits stray trailing `]}` or `}`!)
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'{' {
+            let mut fdepth = 0i32;
+            let mut fstr = false;
+            let mut fesc = false;
+            for j in i..bytes.len() {
+                let b = bytes[j];
+                if fesc {
+                    fesc = false;
+                    continue;
+                }
+                if fstr {
+                    if b == b'\\' {
+                        fesc = true;
+                    } else if b == b'"' {
+                        fstr = false;
+                    }
+                    continue;
+                }
+                match b {
+                    b'"' => fstr = true,
+                    b'{' => fdepth += 1,
+                    b'}' => {
+                        fdepth -= 1;
+                        if fdepth == 0 {
+                            let slice = &trimmed[i..=j];
+                            if let Ok(val) = serde_json::from_str::<Value>(slice) {
+                                if let Some(dec) = parse_decision_value(&val) {
+                                    return Ok(dec);
+                                }
+                            }
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        i += 1;
+    }
+
     Err(anyhow!(
         "could not parse JSON decision from model output: {}",
         &trimmed.chars().take(240).collect::<String>()
@@ -239,6 +282,16 @@ mod tests {
         match d3 {
             AgentDecision::Done { summary, .. } => assert_eq!(summary, "Computed 42"),
             _ => panic!("expected done"),
+        }
+
+        // Recovers full batch even when a model appends stray trailing `]}`!
+        let d4 = extract_decision(
+            r#"{"steps":[{"tool":"click","args":{"name":"Pencil"}},{"tool":"click","args":{"x":1955,"y":376}}]}]}"#,
+        )
+        .unwrap();
+        match d4 {
+            AgentDecision::Steps { steps, .. } => assert_eq!(steps.len(), 2),
+            _ => panic!("expected steps"),
         }
     }
 }
