@@ -1568,6 +1568,7 @@ impl AgentHarness {
                                     return false;
                                 }
                                 let next_needs_dom = next.args.get("id").is_some()
+                                    || next.args.get("one_of").is_some()
                                     || next.args.get("name").is_some()
                                     || matches!(next.tool.as_str(), "screenshot" | "snippet");
                                 next_needs_dom || curr_navigates
@@ -1731,6 +1732,21 @@ impl AgentHarness {
                                         }
                                     }
                                 }
+                            }
+                        }
+
+                        // A watch may resolve to different buttons on the final round.
+                        // Bind only after the watch, never to an ID from before submission.
+                        if planned.tool == "click" {
+                            if let Some(names) = planned.args.get("one_of").and_then(|v| v.as_str()) {
+                                let target = last_snap.as_ref().filter(|snap| {
+                                    pre_batch_snap.as_ref().is_some_and(|pre| pre.window.hwnd == snap.window.hwnd)
+                                }).and_then(|snap| crate::executor::enabled_button(snap, names));
+                                let Some(node) = target else {
+                                    batch_reports.push(format!("No unique enabled button for {names}. Inspect the current UI."));
+                                    break;
+                                };
+                                planned.args = serde_json::json!({"id":node.id, "name":node.name});
                             }
                         }
 
