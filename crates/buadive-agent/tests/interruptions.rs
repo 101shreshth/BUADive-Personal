@@ -35,6 +35,8 @@ enum Scenario {
     Nested,
     Discard,
     Stop,
+    Quota,
+    Malformed,
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -70,7 +72,13 @@ async fn resume_discard_and_stop_during_interruptions() {
     })
     .await
     .unwrap();
-    for scenario in [Scenario::Nested, Scenario::Discard, Scenario::Stop] {
+    for scenario in [
+        Scenario::Nested,
+        Scenario::Discard,
+        Scenario::Stop,
+        Scenario::Quota,
+        Scenario::Malformed,
+    ] {
         exercise_interrupt(hwnd, scenario).await;
     }
 }
@@ -97,7 +105,8 @@ async fn exercise_interrupt(hwnd: isize, scenario: Scenario) {
         let requests = match scenario {
             Scenario::Nested => 5,
             Scenario::Discard => 3,
-            Scenario::Stop => 2,
+            Scenario::Stop | Scenario::Malformed => 2,
+            Scenario::Quota => 1,
         };
         for n in 0..requests {
             let mut stream = BufReader::new(listener.accept().await.unwrap().0);
@@ -117,6 +126,10 @@ async fn exercise_interrupt(hwnd: isize, scenario: Scenario) {
             let body: Value = serde_json::from_slice(&body).unwrap();
             let prompt = body["messages"][1]["content"][0]["text"].as_str().unwrap();
             let decision = match n {
+                _ if scenario == Scenario::Quota => json!(
+                    "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h13m56s."
+                ),
+                _ if scenario == Scenario::Malformed => json!("not a JSON response"),
                 0 => json!({"steps":[{"tool":"list_apps","args":{"query":"calculator"}},
                     {"tool":"wait","args":{"wait_for":"IMPOSSIBLE_TEST_MARKER","ms":30000}}]}),
                 1 => {
@@ -125,6 +138,7 @@ async fn exercise_interrupt(hwnd: isize, scenario: Scenario) {
                         Scenario::Nested => hub.send(event(3, "Check the third item")),
                         Scenario::Discard => hub.send(event(3, "Scratch that")),
                         Scenario::Stop => hub.request_cancel(),
+                        _ => unreachable!(),
                     };
                     tokio::time::sleep(Duration::from_millis(100)).await;
                     continue;
@@ -149,8 +163,11 @@ async fn exercise_interrupt(hwnd: isize, scenario: Scenario) {
                     json!({"done":"First item checked"})
                 }
             };
-            let json =
-                json!({"choices":[{"message":{"content":decision.to_string()}}]}).to_string();
+            let content = decision
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| decision.to_string());
+            let json = json!({"choices":[{"message":{"content":content}}]}).to_string();
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{}",
                 json.len(),
@@ -161,7 +178,7 @@ async fn exercise_interrupt(hwnd: isize, scenario: Scenario) {
                 .write_all(response.as_bytes())
                 .await
                 .unwrap();
-            if n == 0 {
+            if n == 0 && !matches!(scenario, Scenario::Quota | Scenario::Malformed) {
                 while let Ok((_, e)) = trace.recv().await {
                     if e.title == "Tool: wait" {
                         hub.send(event(2, "Check the second item"));
@@ -183,6 +200,20 @@ async fn exercise_interrupt(hwnd: isize, scenario: Scenario) {
         .unwrap();
     let result = result.unwrap();
     let run = harness.traces.latest_run().unwrap();
+    if matches!(scenario, Scenario::Quota | Scenario::Malformed) {
+        assert!(!result.success);
+        assert_eq!(
+            result.steps_taken,
+            if scenario == Scenario::Quota { 1 } else { 2 }
+        );
+        if scenario == Scenario::Quota {
+            assert!(result.summary.contains("Resets in 1h13m56s"));
+            assert!(!run.events.iter().any(|e| e.title == "Parse Recovery"));
+        } else {
+            assert!(result.summary.contains("two unreadable plans"));
+        }
+        return;
+    }
     if scenario == Scenario::Stop {
         assert!(!result.success);
         assert!(result.summary.contains("Cancelled"));
