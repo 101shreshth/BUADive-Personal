@@ -290,6 +290,20 @@ fn is_filler_word(clean: &str) -> bool {
             | "then"
             | "its"
             | "im"
+            | "cool"
+            | "nice"
+            | "great"
+            | "alright"
+            | "all"
+            | "right"
+            | "yeah"
+            | "yes"
+            | "yep"
+            | "yup"
+            | "bro"
+            | "man"
+            | "yo"
+            | "wait"
     )
 }
 
@@ -307,6 +321,10 @@ mod tests {
         assert_eq!(s.on_partial("No one or ", false), SteerDecision::None);
         // Bare objectless verb waits 1 word for target ("Can you open" -> waits for "Paint")!
         assert_eq!(s.on_partial("Can you open ", false), SteerDecision::None);
+        assert_eq!(s.on_partial("But can you open ", false), SteerDecision::None);
+        assert_eq!(s.on_partial("Cool so can ", false), SteerDecision::None);
+        assert_eq!(s.on_partial("Oh, can you ", false), SteerDecision::None);
+        assert_eq!(s.on_partial("Okay, cool, cool. ", false), SteerDecision::None);
         // Subword "Do" is held until the next word starts ("Docs and")!
         assert_eq!(s.on_partial("Open Google Do", false), SteerDecision::None);
         let d = s.on_partial("Uh, can you open YouTube and", false);

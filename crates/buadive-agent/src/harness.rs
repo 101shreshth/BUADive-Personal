@@ -592,9 +592,15 @@ impl AgentHarness {
                                     && turn_started_words <= 5
                                     && ev.is_final
                                     && input.word_count >= turn_started_words + 4;
-                                if correction || obsolete_tiny_partial || (!ev.extends(&input) && !same_session) {
-                                    // Explicit reversal/correction (or tiny <6w partial superseded by full final
-                                    // utterance before LLM responded): cancel obsolete turn immediately!
+                                // If the updated utterance now matches an instant <20ms local fast-path
+                                // (e.g. "But can you open LinkedIn" / "Cool so can you go to chess.com")
+                                // before Turn 1 has executed anything, preempt the slow LLM call immediately!
+                                let preempt_for_local = last_action_report.is_empty()
+                                    && pinned_hwnd.is_none()
+                                    && crate::local::early_launch(&input, Some(&self.executor.apps)).is_some();
+                                if correction || obsolete_tiny_partial || preempt_for_local || (!ev.extends(&input) && !same_session) {
+                                    // Explicit reversal/correction, local fast-path preemption, or tiny <6w
+                                    // partial superseded by full utterance: cancel obsolete turn immediately!
                                     let _ = tokio::time::timeout(
                                         std::time::Duration::from_millis(800),
                                         self.providers.cancel_inflight(&cfg.provider),

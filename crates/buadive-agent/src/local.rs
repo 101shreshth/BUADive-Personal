@@ -30,12 +30,36 @@ fn command(goal: &str) -> String {
             "um ",
             "erm, ",
             "erm ",
+            "oh, ",
+            "oh ",
             "hey, ",
             "hey ",
+            "yo, ",
+            "yo ",
+            "bro, ",
+            "bro ",
             "okay, ",
             "okay ",
             "ok, ",
             "ok ",
+            "alright, ",
+            "alright ",
+            "cool, ",
+            "cool ",
+            "nice, ",
+            "nice ",
+            "yeah, ",
+            "yeah ",
+            "yes, ",
+            "yes ",
+            "so, ",
+            "so ",
+            "but, ",
+            "but ",
+            "and, ",
+            "and ",
+            "now, ",
+            "now ",
             "again you ",
             "can you ",
             "could you ",
@@ -556,8 +580,11 @@ mod tests {
         assert_eq!(dl.args["path"], "Downloads");
         assert!(!dl.has_trailing_clause);
 
-        let chess = early_launch(&final_ev("Open chess.com"), None).unwrap();
+        let chess = early_launch(&final_ev("Cool so can you go to chess.com"), None).unwrap();
         assert_eq!(chess.args["url"], "https://www.chess.com/");
+
+        let li = early_launch(&final_ev("But can you open LinkedIn"), None).unwrap();
+        assert_eq!(li.args["url"], "https://www.linkedin.com/");
 
         let g = early_launch(&final_ev("Search rust async on google"), None).unwrap();
         assert_eq!(g.args["url"], "https://www.google.com/search?q=rust+async");
