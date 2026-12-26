@@ -2695,6 +2695,7 @@ fn parse_annotation_args(args: &Value, last_snap: Option<&UiSnapshot>) -> Result
 
 #[derive(Debug, Clone)]
 struct DomWatchSpec {
+    wait_for_button: Option<String>,
     wait_for: Option<String>,
     wait_gone: Option<String>,
     watch_id: Option<String>,
@@ -2705,6 +2706,9 @@ struct DomWatchSpec {
 
 impl DomWatchSpec {
     fn describe(&self) -> String {
+        if let Some(ref s) = self.wait_for_button {
+            return format!("enabled button '{s}'");
+        }
         if let Some(ref s) = self.wait_for {
             return format!("appear '{s}'");
         }
@@ -2873,6 +2877,7 @@ fn parse_dom_watch_spec(args: &Value, last_snap: Option<&UiSnapshot>) -> Option<
             None
         })
     };
+    let wait_for_button = get_str_or_pipe(&["wait_for_button"]);
     let wait_for = get_str_or_pipe(&["wait_for", "until_appears", "appear"]);
     let wait_gone = get_str_or_pipe(&["wait_gone", "until_gone", "disappear"]);
     let watch_id = get_str(&["watch_id", "id"]);
@@ -2880,7 +2885,7 @@ fn parse_dom_watch_spec(args: &Value, last_snap: Option<&UiSnapshot>) -> Option<
     let watch_text = get_str(&["watch_text", "last_message"]);
     let mut current_value = get_str(&["current_value", "current", "from_value"]);
 
-    if wait_for.is_none()
+    if wait_for_button.is_none() && wait_for.is_none()
         && wait_gone.is_none()
         && watch_id.is_none()
         && watch_name.is_none()
@@ -2898,6 +2903,7 @@ fn parse_dom_watch_spec(args: &Value, last_snap: Option<&UiSnapshot>) -> Option<
     }
 
     Some(DomWatchSpec {
+        wait_for_button,
         wait_for,
         wait_gone,
         watch_id,
@@ -2907,6 +2913,16 @@ fn parse_dom_watch_spec(args: &Value, last_snap: Option<&UiSnapshot>) -> Option<
     })
 }
 
+/// Match only a unique enabled action, even if the same words appear in surrounding text.
+pub(crate) fn enabled_button<'a>(snap: &'a UiSnapshot, alternatives: &str) -> Option<&'a UiNode> {
+    let mut candidates = snap.nodes.iter().filter(|node| {
+        node.role == "btn" && node.is_enabled && !node.name.trim().is_empty()
+            && alternatives.split('|').any(|n| n.trim().eq_ignore_ascii_case(node.name.trim()))
+    });
+    let first = candidates.next()?;
+    candidates.next().is_none().then_some(first)
+}
+
 /// Evaluates a semantic parsed-DOM watch condition against a live `UiSnapshot`.
 /// Returns `Some(reason)` the exact instant the condition triggers, or `None` to keep polling.
 fn eval_dom_watch_predicate(
@@ -2914,6 +2930,9 @@ fn eval_dom_watch_predicate(
     snap: &UiSnapshot,
     baseline: Option<&UiSnapshot>,
 ) -> Option<String> {
+    if let Some(ref names) = spec.wait_for_button {
+        return enabled_button(snap, names).map(|n| format!("Enabled {} ({})", n.name, n.id));
+    }
     if let Some(ref needle) = spec.wait_for {
         for part in needle.split('|').map(str::trim).filter(|s| !s.is_empty()) {
             if text_matches_needle(&snap.window.title, part) {
@@ -3191,6 +3210,18 @@ mod tests {
             is_enabled: true,
             runtime_id: vec![],
         };
+
+        let mut round = UiSnapshot::default();
+        let alternatives = serde_json::json!({"wait_for_button":["DESCEND ▼","SURFACE ▲"]});
+        let spec = parse_dom_watch_spec(&alternatives, None).unwrap();
+        round.nodes.push(mk_node("e1", "text", "SURFACE ▲", None));
+        round.nodes.push(mk_node("e2", "btn", "DESCEND ▼", None));
+        round.nodes[1].is_enabled = false;
+        assert!(eval_dom_watch_predicate(&spec, &round, None).is_none());
+        round.nodes.push(mk_node("e3", "btn", "SURFACE ▲", None));
+        assert!(eval_dom_watch_predicate(&spec, &round, None).unwrap().contains("e3"));
+        round.nodes[1].is_enabled = true;
+        assert!(eval_dom_watch_predicate(&spec, &round, None).is_none());
 
         // 1. wait_for: triggers exact moment "DESCEND" button appears
         let mut s1 = UiSnapshot::default();
