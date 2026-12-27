@@ -102,10 +102,13 @@ enum Commands {
         #[arg(long)]
         effort: Option<String>,
     },
-    /// Run deterministic Dive Arena replay benchmark suite and check Dive 2 acceptance gates
+    /// Run deterministic Dive Arena replay benchmark suite and optional local Win32 sandbox fixture check
     Arena {
         #[arg(long, default_value_t = 15)]
         trials: usize,
+        /// Also run the real out-of-process Win32 accessible sandbox fixture suite
+        #[arg(long)]
+        live: bool,
     },
     /// Probe internet reachability & latency to distinguish weak Wi-Fi from slow AI providers
     NetCheck,
@@ -227,10 +230,32 @@ fn main() -> Result<()> {
             model,
             effort,
         } => rt.block_on(run_test_suite(mode, provider, model, effort)),
-        Commands::Arena { trials } => {
+        Commands::Arena { trials, live } => {
             let report = run_dive_arena(trials);
             println!("{}", report.to_markdown());
             anyhow::ensure!(report.all_gates_passed, "One or more Dive Arena gates failed");
+            if live {
+                println!("\n## Dive Arena Live Win32 Sandbox Fixtures\n");
+                let uia = UiaEngine::start()?;
+                let apps = AppCatalog::new_indexed();
+                let exec = ToolExecutor::new(uia, None, apps);
+                let cfg = AppConfig::load();
+                let results = rt.block_on(run_sandbox_deterministic_tests(&exec, &cfg));
+                let mut all_ok = true;
+                for r in &results {
+                    println!(
+                        "- **[{}]** {} ({}ms) — {}",
+                        if r.passed { "PASS" } else { "FAIL" },
+                        r.name,
+                        r.duration_ms,
+                        r.details
+                    );
+                    if !r.passed {
+                        all_ok = false;
+                    }
+                }
+                anyhow::ensure!(all_ok, "One or more live Win32 sandbox fixture tests failed");
+            }
             Ok(())
         }
         Commands::NetCheck => rt.block_on(async {
