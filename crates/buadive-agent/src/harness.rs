@@ -3561,6 +3561,7 @@ fn ready_reply(raw: &str) -> bool {
         matches!(extract_decision(raw), Ok(AgentDecision::Done { summary, .. }) if summary.trim().eq_ignore_ascii_case("READY"))
 }
 
+#[cfg(test)]
 fn model_error(raw: &str, model: &str) -> String {
     if let Some(quota) = provider_limit(raw, model) { return quota; }
     let low = raw.to_ascii_lowercase();

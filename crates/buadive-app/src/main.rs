@@ -8,11 +8,12 @@ mod notch;
 
 use anyhow::Result;
 use buadive_agent::{
-    run_sandbox_deterministic_tests, run_sandbox_window_process, run_test_case, AgentHarness,
-    TestMode, ToolExecutor,
+    run_dive_arena, run_sandbox_deterministic_tests, run_sandbox_window_process, run_test_case,
+    AgentHarness, TestMode, ToolExecutor,
 };
 use buadive_core::{
-    AppConfig, ProviderKind, ReasoningEffort, SteerEvent, SteeringHub, TraceStore,
+    AppConfig, NetworkMonitor, ProviderKind, ReasoningEffort, SteerEvent, SteerSignal, SteeringHub,
+    TraceStore,
 };
 use buadive_cursor::{AppCatalog, CursorAnimator};
 use buadive_providers::{probe_all_providers, ProviderEngine};
@@ -88,6 +89,13 @@ enum Commands {
         #[arg(long)]
         model: Option<String>,
     },
+    /// Run deterministic Dive Arena replay benchmark suite and check Dive 2 acceptance gates
+    Arena {
+        #[arg(long, default_value_t = 15)]
+        trials: usize,
+    },
+    /// Probe internet reachability & latency to distinguish weak Wi-Fi from slow AI providers
+    NetCheck,
     /// Internal: run the out-of-process Win32 accessible sandbox target window
     SandboxWindow {
         #[arg(long)]
@@ -167,6 +175,24 @@ fn main() -> Result<()> {
             Ok(())
         }
         Commands::TestSuite { mode, model } => rt.block_on(run_test_suite(mode, model)),
+        Commands::Arena { trials } => {
+            let report = run_dive_arena(trials);
+            println!("{}", report.to_markdown());
+            anyhow::ensure!(report.all_gates_passed, "One or more Dive Arena gates failed");
+            Ok(())
+        }
+        Commands::NetCheck => rt.block_on(async {
+            let mon = NetworkMonitor::new();
+            let snap = mon.probe(true).await;
+            println!("Network status: {:?}", snap.status);
+            if let Some(badge) = snap.notch_badge() {
+                println!("Notch badge:    {}", badge);
+            }
+            if let Some(prompt) = snap.user_prompt() {
+                println!("User prompt:    {}", prompt);
+            }
+            Ok(())
+        }),
         Commands::SandboxWindow { state_file } => run_sandbox_window_process(Path::new(&state_file)),
         Commands::Snap { out, tab } => {
             if tab == "notch" { return notch::preview(&out); }
@@ -198,13 +224,22 @@ fn run_gui(rt: tokio::runtime::Runtime) -> Result<()> {
         rt.handle().clone(),
     )
     .ok();
-    let executor = ToolExecutor::new(uia, cursor, apps);
+    let mut executor = ToolExecutor::new(uia, cursor, apps.clone());
+    if let Some(ref w) = watcher {
+        executor = executor.with_uia_signal(w.change_signal());
+    }
     let mut harness = AgentHarness::new(providers.clone(), executor, traces, hub.clone());
     if let Some(ref w) = watcher {
         harness = harness.with_dom_watch_flag(w.active_flag());
     }
 
     let voice = VoiceEngine::start(cfg.read().voice.clone(), hub.clone());
+    let installed_names: Vec<String> = apps
+        .search(None, 200)
+        .into_iter()
+        .map(|a| a.name)
+        .collect();
+    voice.corrector().set_installed_apps(installed_names);
 
     // Pre-warm active ACP provider + standby configured session in background for 0ms first-turn setup!
     let warm_cfg = cfg.read().clone();
@@ -241,6 +276,16 @@ fn run_gui(rt: tokio::runtime::Runtime) -> Result<()> {
         let mut active_session: Option<buadive_agent::AgentRunOutcome> = None;
         loop {
             let ev = match events.recv().await {
+                Ok(ev) if ev.signal == SteerSignal::PrepareSession => {
+                    if !runner.status().running {
+                        let prep_runner = runner.clone();
+                        let prep_cfg = settings.read().clone();
+                        tokio::spawn(async move {
+                            prep_runner.prepare_for_activation(&prep_cfg).await;
+                        });
+                    }
+                    continue;
+                }
                 Ok(ev) if ev.is_user_intent() => ev,
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 _ => continue,
@@ -329,9 +374,7 @@ async fn run_cli_task(
         None
     };
     let providers = ProviderEngine::new();
-    let executor = ToolExecutor::new(uia.clone(), cursor, apps);
-    let harness = AgentHarness::new(providers.clone(), executor, traces.clone(), hub.clone());
-
+    let mut executor = ToolExecutor::new(uia.clone(), cursor, apps);
     let watcher = UiaEventWatcher::start(
         uia,
         hub.clone(),
@@ -340,8 +383,10 @@ async fn run_cli_task(
     )
     .ok();
     if let Some(ref w) = watcher {
+        executor = executor.with_uia_signal(w.change_signal());
         w.set_task_active(true);
     }
+    let harness = AgentHarness::new(providers.clone(), executor, traces.clone(), hub.clone());
 
     let mut events = hub.subscribe();
     let initial_event = if let Some(extra_steer) = steer_after {

@@ -760,6 +760,8 @@ impl CompanionState {
 
     fn stop_active(&mut self) {
         if let Some(ref deps) = self.deps {
+            let _ = buadive_cursor::emergency_release_all_inputs();
+            deps.harness.lens.clear();
             deps.hub.request_cancel();
             self.toast = Some("Stopped active task (mic still listening)".into());
         }
@@ -781,6 +783,11 @@ impl CompanionState {
         api.gemini_base_url = self.gemini_url_edit.text.trim().to_string();
 
         if let Some(ref deps) = self.deps {
+            let account = self.cfg_snapshot.account_id(&self.cfg_snapshot.provider);
+            deps.harness
+                .providers
+                .for_account(account)
+                .invalidate_readiness(&self.cfg_snapshot.provider);
             *deps.config.write() = self.cfg_snapshot.clone();
         }
         if save_to_disk {
@@ -1484,6 +1491,38 @@ fn build_top_composer(s: &CompanionState, k: &Kit) -> El {
         else if !s.voice_ui.partial_transcript.is_empty() { Some(&s.voice_ui.partial_transcript) }
         else { s.toast.as_ref() };
     let mut panel = col().w_full().px(24.).pb(22.).pt(10.).gap(10.);
+    if let Some(ref net_msg) = s.live_status.network_prompt {
+        let badge = s
+            .live_status
+            .network_badge
+            .as_deref()
+            .unwrap_or("Network notice");
+        panel = panel.child(
+            row()
+                .w_full()
+                .px(12.)
+                .py(8.)
+                .gap(8.)
+                .items_center()
+                .fill(Color::srgb(0x241B08))
+                .radius(10.)
+                .border(1., Color::srgb(0x6B4A0E))
+                .child(
+                    text(badge.to_string())
+                        .font(inter_style(11.5, 650.))
+                        .color(Color::srgb(0xFBBF24)),
+                )
+                .child(
+                    text(net_msg.clone())
+                        .grow(1.)
+                        .shrink()
+                        .min_w(0.)
+                        .font(inter_style(12., 450.))
+                        .color(Color::srgb(0xFDE68A))
+                        .truncate(),
+                ),
+        );
+    }
     if s.live_status.running && !s.live_status.thinking_text.is_empty() {
         panel = panel.child(text(format!("Thinking  ·  {}", s.live_status.thinking_text))
             .font(inter_style(13., 500.)).color(text_primary()).truncate());
@@ -1561,12 +1600,17 @@ fn build_timeline_pane(s: &CompanionState, k: &Kit) -> El {
         }
         let (accent, tag) = match ev.kind {
             TraceEventKind::ContextHandoff => (text_primary(), "HANDOFF"),
+            TraceEventKind::ReadinessCheck => (text_muted(), "READY"),
+            TraceEventKind::LocalDecision => (text_primary(), "LOCAL"),
             TraceEventKind::WordSteer | TraceEventKind::UserUtterance => (text_primary(), "3-WORD STEER"),
             TraceEventKind::DomChangeSteer => (text_primary(), "DOM EVENT"),
             TraceEventKind::DomSnapshot => (text_muted(), "UIA DOM"),
             TraceEventKind::ModelThought => (text_primary(), "THOUGHT"),
+            TraceEventKind::StreamAction => (text_primary(), "STREAM"),
             TraceEventKind::ToolCall => (text_primary(), "TOOL CALL"),
             TraceEventKind::ToolResult => (text_primary(), "RESULT"),
+            TraceEventKind::Verification => (text_primary(), "VERIFY"),
+            TraceEventKind::LensSelection => (text_primary(), "LENS"),
             TraceEventKind::Error => (text_primary(), "ERROR"),
             TraceEventKind::RunCompleted => (text_primary(), "COMPLETED"),
             TraceEventKind::RunCancelled => (text_primary(), "CANCELLED"),
