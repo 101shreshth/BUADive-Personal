@@ -119,8 +119,12 @@ enum Commands {
         #[arg(long)]
         state_file: String,
     },
-    /// Run built-in stdio MCP server (`desktop_observe`, `desktop_act`, `desktop_lens`, `desktop_status`, `desktop_stop`)
-    Mcp,
+    /// Run built-in MCP server (stdio by default, or `--http 127.0.0.1:8787` Streamable HTTP)
+    Mcp {
+        /// Optional Streamable HTTP bind address (e.g. `127.0.0.1:8787`); omits for stdio
+        #[arg(long, num_args = 0..=1, default_missing_value = "127.0.0.1:8787")]
+        http: Option<String>,
+    },
     /// Register BUA Dive MCP server in Claude Code, Codex, Antigravity, Cursor, or OpenCode
     Connect {
         /// Target client: claude, codex, antigravity, cursor, opencode, or all
@@ -278,7 +282,10 @@ fn main() -> Result<()> {
         }),
         Commands::UiaHelper => rt.block_on(buadive_uia::run_uia_helper_stdio()),
         Commands::SandboxWindow { state_file } => run_sandbox_window_process(Path::new(&state_file)),
-        Commands::Mcp => rt.block_on(mcp::run_stdio_server()),
+        Commands::Mcp { http } => match http {
+            Some(addr) => rt.block_on(mcp::run_http_server(&addr)),
+            None => rt.block_on(mcp::run_stdio_server()),
+        },
         Commands::Connect { client, dry_run } => connect::run_connect(&client, dry_run),
         Commands::ReleaseKeygen { out } => {
             let pub_hex = updates::generate_signing_keypair(Path::new(&out))?;

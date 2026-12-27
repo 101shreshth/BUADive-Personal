@@ -1,17 +1,22 @@
-//! Dive 3 Phase 5 built-in stdio MCP server (`buadive mcp`, inspired by Freefall).
+//! Dive 3 built-in MCP server (`buadive mcp` stdio AND `buadive mcp --http 127.0.0.1:8787`
+//! Streamable HTTP transport — implements GitHub Issue #5!).
 //!
 //! Exposes BUA Dive's pure-Rust Windows UIA observation, execution, Dive Lens, status,
 //! and emergency-stop controls to Claude Code, Codex, Antigravity, Cursor, OpenCode,
-//! and T3 Code over standard JSON-RPC 2.0 `stdio` — enforcing `excluded_apps`,
-//! `stale_target` re-verification, and `ExecutionGate` on every call!
+//! and T3 Code over standard JSON-RPC 2.0 `stdio` or localhost Streamable HTTP —
+//! enforcing `excluded_apps`, `stale_target` re-verification, `confirm_dialog_enabled`,
+//! and emergency cancellation on every call!
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use buadive_agent::ToolExecutor;
 use buadive_core::{AppConfig, SteeringHub};
 use buadive_cursor::{emergency_release_all_inputs, AppCatalog, DiveLensStore};
 use buadive_uia::UiaEngine;
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
+use std::sync::Arc;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
 
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 
@@ -210,6 +215,29 @@ async fn dispatch_tool_call(
                     );
                 }
             }
+            if cfg.confirm_dialog_enabled
+                && buadive_providers::is_consequential_step(tool, &tool_args)
+            {
+                let req = crate::confirm::ConfirmRequest {
+                    action: format!("MCP · {tool}"),
+                    target: snap
+                        .as_ref()
+                        .map(|s| s.window.title.clone())
+                        .unwrap_or_else(|| "Active window".into()),
+                    detail: tool_args.to_string(),
+                };
+                let outcome = tokio::task::spawn_blocking(move || {
+                    crate::confirm::request_human_confirmation(&req)
+                })
+                .await
+                .unwrap_or(crate::confirm::ConfirmOutcome::Denied);
+                if outcome == crate::confirm::ConfirmOutcome::Denied {
+                    return tool_text_result(
+                        format!("Blocked: consequential MCP action '{tool}' denied by user."),
+                        true,
+                    );
+                }
+            }
             match executor
                 .execute(tool, &tool_args, snap.as_ref(), cfg)
                 .await
@@ -267,6 +295,139 @@ pub async fn run_stdio_server() -> Result<()> {
     Ok(())
 }
 
+/// Parses a single HTTP/1.1 request buffer into `(method, path, body_bytes)`.
+pub fn parse_http_request(raw: &[u8]) -> Option<(String, String, Vec<u8>)> {
+    let split = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let head = std::str::from_utf8(&raw[..split]).ok()?;
+    let mut lines = head.lines();
+    let req_line = lines.next()?;
+    let mut parts = req_line.split_whitespace();
+    let method = parts.next()?.to_string();
+    let path = parts.next()?.to_string();
+    let mut content_len = 0usize;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                content_len = v.trim().parse().unwrap_or(0);
+            }
+        }
+    }
+    let body_start = split + 4;
+    let body = if content_len > 0 && raw.len() >= body_start {
+        raw[body_start..raw.len().min(body_start + content_len)].to_vec()
+    } else if raw.len() > body_start {
+        raw[body_start..].to_vec()
+    } else {
+        Vec::new()
+    };
+    Some((method, path, body))
+}
+
+/// Runs the Streamable HTTP MCP transport (`POST /mcp`, `GET /health`) bound to `bind_addr`
+/// (defaults to loopback `127.0.0.1:8787` for local safety).
+pub async fn run_http_server(bind_addr: &str) -> Result<()> {
+    let cfg = Arc::new(AppConfig::load());
+    let hub = Arc::new(SteeringHub::new());
+    let lens = Arc::new(DiveLensStore::new());
+    let uia = UiaEngine::start()?;
+    let apps = AppCatalog::new_indexed();
+    let executor = Arc::new(ToolExecutor::new(uia, None, apps));
+
+    let listener = TcpListener::bind(bind_addr)
+        .await
+        .with_context(|| format!("Failed to bind MCP Streamable HTTP server on {bind_addr}"))?;
+    tracing::info!("BUA Dive MCP Streamable HTTP listening on http://{bind_addr}/mcp");
+    eprintln!("BUA Dive MCP Streamable HTTP listening on http://{bind_addr}/mcp");
+
+    loop {
+        let (mut stream, _) = listener.accept().await?;
+        let executor = Arc::clone(&executor);
+        let hub = Arc::clone(&hub);
+        let lens = Arc::clone(&lens);
+        let cfg = Arc::clone(&cfg);
+        tokio::spawn(async move {
+            let mut buf = Vec::with_capacity(4096);
+            let mut tmp = [0u8; 4096];
+            let mut expected_total: Option<usize> = None;
+            loop {
+                let n = match tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    stream.read(&mut tmp),
+                )
+                .await
+                {
+                    Ok(Ok(0)) | Err(_) | Ok(Err(_)) => break,
+                    Ok(Ok(n)) => n,
+                };
+                buf.extend_from_slice(&tmp[..n]);
+                if expected_total.is_none() {
+                    if let Some(split) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&buf[..split]);
+                        let cl = head
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.trim()
+                                    .eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        expected_total = Some(split + 4 + cl);
+                    }
+                }
+                if let Some(tot) = expected_total {
+                    if buf.len() >= tot {
+                        break;
+                    }
+                }
+                if buf.len() > 2 * 1024 * 1024 {
+                    break;
+                }
+            }
+
+            let (status, body) = match parse_http_request(&buf) {
+                Some((method, path, _)) if method == "GET" && (path == "/health" || path == "/") => (
+                    "200 OK",
+                    json!({"ok": true, "server": "buadive", "version": env!("CARGO_PKG_VERSION"), "endpoint": "/mcp"}).to_string(),
+                ),
+                Some((method, path, raw_body)) if method == "POST" && (path == "/mcp" || path == "/") => {
+                    match serde_json::from_slice::<Value>(&raw_body) {
+                        Ok(msg) => {
+                            let reply = match handle_protocol_message(&msg) {
+                                Ok(Some(v)) => Some(v),
+                                Ok(None) => None,
+                                Err((id, name, args)) => {
+                                    let res = dispatch_tool_call(&executor, &hub, &lens, &cfg, &name, &args).await;
+                                    Some(jsonrpc_ok(id, res))
+                                }
+                            };
+                            match reply {
+                                Some(v) => ("200 OK", serde_json::to_string(&v).unwrap_or_default()),
+                                None => ("202 Accepted", String::new()),
+                            }
+                        }
+                        Err(e) => (
+                            "400 Bad Request",
+                            serde_json::to_string(&jsonrpc_err(Value::Null, -32700, format!("Parse error: {e}")))
+                                .unwrap_or_default(),
+                        ),
+                    }
+                }
+                _ => ("404 Not Found", r#"{"error":"Use POST /mcp or GET /health"}"#.into()),
+            };
+
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -306,5 +467,12 @@ mod tests {
         let (id, name, _args) = handle_protocol_message(&call).unwrap_err();
         assert_eq!(id, 3);
         assert_eq!(name, "desktop_stop");
+
+        let raw_http = b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:8787\r\nContent-Length: 42\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"ping\"}  ";
+        let (method, path, body) = parse_http_request(raw_http).unwrap();
+        assert_eq!(method, "POST");
+        assert_eq!(path, "/mcp");
+        let parsed: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(parsed["method"], "ping");
     }
 }

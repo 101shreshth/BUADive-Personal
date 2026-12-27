@@ -55,7 +55,7 @@ pub enum ConfirmOutcome {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HitBtn {
+pub enum HitBtn {
     None,
     Allow,
     Deny,
@@ -63,6 +63,7 @@ enum HitBtn {
 }
 
 impl ConfirmRequest {
+    #[allow(dead_code)]
     pub fn format_body(&self) -> String {
         let mut s = format!(
             "Action: {}\nTarget: {}",
