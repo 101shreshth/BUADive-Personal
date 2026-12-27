@@ -273,6 +273,27 @@ fn run_gui(rt: tokio::runtime::Runtime) -> Result<()> {
         }
     });
 
+    // Quiet background network health probe (every 30s when enabled) so weak/offline internet
+    // surfaces proactively in Dynamic Notch and Companion App and clears automatically on recovery.
+    let net_harness = harness.clone();
+    let net_cfg = Arc::clone(&cfg);
+    rt.spawn(async move {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let mut last_badge: Option<String> = None;
+        loop {
+            let snapshot_cfg = net_cfg.read().clone();
+            if snapshot_cfg.network_health_monitoring {
+                let snap = net_harness.refresh_network_status(&snapshot_cfg, false).await;
+                let badge = snap.notch_badge();
+                if badge != last_badge {
+                    last_badge = badge;
+                    notch::wake();
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        }
+    });
+
     // One receiver owns both dispatch and steering. Always stay in ONE single continuous session
     // across mute/unmute, Stop/Cancel, >90s idle gaps, or model switches so context is NEVER lost
     // and Recent never splits one session into multiple chats (unless user clicks "New").

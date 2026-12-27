@@ -131,6 +131,9 @@ pub struct CompanionState {
     hotkey_error: Option<String>,
     byok_testing: bool,
     byok_test_status: Option<(bool, String)>,
+    network_checking: bool,
+    network_summary: Option<String>,
+    active_lens_label: Option<String>,
     moonshine_installed: bool,
 
     live_word_steer: bool,
@@ -187,6 +190,9 @@ impl CompanionState {
             hotkey_error: None,
             byok_testing: false,
             byok_test_status: None,
+            network_checking: false,
+            network_summary: None,
+            active_lens_label: None,
             moonshine_installed: moonshine_medium_installed(),
             live_word_steer: true,
             text_session: buadive_voice::next_session(),
@@ -312,6 +318,9 @@ impl CompanionState {
             hotkey_error: None,
             byok_testing: false,
             byok_test_status: None,
+            network_checking: false,
+            network_summary: Some("Online · 24 ms".into()),
+            active_lens_label: None,
             moonshine_installed: true,
             live_word_steer: true,
             text_session: buadive_voice::next_session(),
@@ -480,6 +489,14 @@ impl CompanionState {
         self.live_status = deps.harness.status();
         self.voice_ui = deps.voice.ui_state();
         self.runs = deps.harness.traces.runs();
+        self.active_lens_label = deps.harness.lens.current().map(|sel| {
+            let win = if sel.window_title.is_empty() {
+                "selected region".to_string()
+            } else {
+                truncate(&sel.window_title, 28)
+            };
+            format!("Dive Lens ({:?}) · {}", sel.mode, win)
+        });
         if self.selected_run_id.is_none() || self.live_status.running || self.runs.last().map(|r| &r.run_id) != prior.as_ref() {
             if let Some(last) = self.runs.last() {
                 self.selected_run_id = Some(last.run_id.clone());
@@ -765,6 +782,47 @@ impl CompanionState {
             deps.hub.request_cancel();
             self.toast = Some("Stopped active task (mic still listening)".into());
         }
+    }
+
+    fn clear_lens(&mut self) {
+        if let Some(ref deps) = self.deps {
+            deps.harness.lens.clear();
+        }
+        self.active_lens_label = None;
+        self.toast = Some("Cleared Dive Lens selection".into());
+    }
+
+    fn check_network_now(&mut self) {
+        let (Some(deps), Some(handle)) = (self.deps.clone(), self.app_handle.clone()) else {
+            return;
+        };
+        if self.network_checking {
+            return;
+        }
+        self.network_checking = true;
+        let cfg = self.cfg_snapshot.clone();
+        let rt = deps.runtime.clone();
+        rt.spawn(async move {
+            let snap = deps.harness.refresh_network_status(&cfg, true).await;
+            crate::notch::wake();
+            let summary = match &snap.status {
+                buadive_core::NetworkStatus::Healthy { rtt_ms } => format!("Online · {} ms", rtt_ms),
+                buadive_core::NetworkStatus::Degraded { rtt_ms, loss_pct, .. } => {
+                    format!("Slow network · {} ms ({}% loss)", rtt_ms, loss_pct)
+                }
+                buadive_core::NetworkStatus::Offline { .. } => {
+                    "Offline · no internet reachability".into()
+                }
+                buadive_core::NetworkStatus::Unknown => "Not checked".into(),
+            };
+            let toast = snap.user_prompt().unwrap_or_else(|| format!("Internet healthy ({})", summary));
+            handle.update(move |s, _| {
+                s.network_checking = false;
+                s.network_summary = Some(summary);
+                s.toast = Some(toast);
+                s.sync_from_live();
+            });
+        });
     }
 
     fn commit_config(&mut self, save_to_disk: bool) {
@@ -1520,6 +1578,37 @@ fn build_top_composer(s: &CompanionState, k: &Kit) -> El {
                         .font(inter_style(12., 450.))
                         .color(Color::srgb(0xFDE68A))
                         .truncate(),
+                ),
+        );
+    }
+    if let Some(ref lens_label) = s.active_lens_label {
+        panel = panel.child(
+            row()
+                .w_full()
+                .px(12.)
+                .py(7.)
+                .gap(8.)
+                .items_center()
+                .justify_between()
+                .fill(Color::srgb(0x111C2D))
+                .radius(10.)
+                .border(1., Color::srgb(0x2563EB))
+                .child(
+                    text(lens_label.clone())
+                        .grow(1.)
+                        .shrink()
+                        .min_w(0.)
+                        .font(inter_style(11.8, 550.))
+                        .color(Color::srgb(0x93C5FD))
+                        .truncate(),
+                )
+                .child(
+                    Button::new("Clear")
+                        .variant(ButtonVariant::GhostMuted)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut CompanionState| s.clear_lens())
+                        .build(k)
+                        .key("btn-clear-lens"),
                 ),
         );
     }
@@ -2282,6 +2371,36 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                 },
                 k,
             ))
+            .child(
+                row()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap(12.0)
+                    .child(
+                        text(
+                            s.network_summary
+                                .clone()
+                                .or_else(|| s.live_status.network_badge.clone())
+                                .unwrap_or_else(|| "Internet health · ready to check".into()),
+                        )
+                        .font(inter_style(11.5, 450.0).lh(15.0))
+                        .color(if s.live_status.network_badge.is_some() {
+                            Color::srgb(0xFBBF24)
+                        } else {
+                            text_muted()
+                        }),
+                    )
+                    .child(
+                        Button::new(if s.network_checking { "Checking…" } else { "Check network" })
+                            .disabled(s.network_checking)
+                            .variant(ButtonVariant::Neutral)
+                            .control_size(ControlSize::Small)
+                            .on_press(|s: &mut CompanionState| s.check_network_now())
+                            .build(k)
+                            .key("btn-check-network"),
+                    ),
+            )
             .child(toggle_row(
                 "Context speech correction",
                 "Normalize app & channel names from screen context without changing dictated text.",
