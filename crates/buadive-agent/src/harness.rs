@@ -1124,7 +1124,11 @@ impl AgentHarness {
                             .then(|| crate::local::click_visible_button(&input.text, last_snap.as_ref()?))
                             .flatten()
                     });
-                if !model_ready && (direct.is_some() || crate::bot::requested(&input.text)) {
+                if !model_ready
+                    && (direct.is_some()
+                        || crate::bot::requested(&input.text)
+                        || crate::tictactoe::requested(&input.text))
+                {
                     // Scoped ReadinessCache with single-flight coalescing (DIVE2.md §1):
                     // Reuses verified session readiness in 0ms; when unknown, holds desktop actions
                     // until the live probe succeeds and diagnoses network vs provider accurately!
@@ -1445,6 +1449,66 @@ impl AgentHarness {
 
             if last_snap.is_none() && pinned_hwnd.is_none() {
                 last_snap = self.executor.uia.snapshot_foreground(90).await.ok();
+            }
+
+            // Near-instant local Google Tic-Tac-Toe player (0 LLM calls per move, ~2s full game!)
+            if input.is_final
+                && pinned_hwnd.is_none()
+                && crate::tictactoe::requested(&input.text)
+                && last_snap
+                    .as_ref()
+                    .is_some_and(crate::tictactoe::is_tictactoe_window)
+            {
+                let target_hwnd = last_snap.as_ref().map(|s| s.window.hwnd).unwrap_or(0);
+                let cursor_ref = self
+                    .executor
+                    .cursor
+                    .as_ref()
+                    .filter(|_| cfg.animate_cursor);
+                let traces_ref = &self.traces;
+                let run_id_ref = &run_id;
+                let live_ref = &self.live_status;
+                if let Some(res) = crate::tictactoe::play_fast_google_game(
+                    target_hwnd,
+                    &self.hub,
+                    cursor_ref,
+                    |ply, cell_name, (cx, cy)| {
+                        let args = serde_json::json!({"square": cell_name, "x": cx, "y": cy, "ply": ply});
+                        live_ref.write().begin_tool("tictactoe_move", &args);
+                        traces_ref.push_event(
+                            run_id_ref,
+                            TraceEvent::new(
+                                step,
+                                TraceEventKind::ToolCall,
+                                format!("Local · Tic-Tac-Toe {cell_name}"),
+                                "",
+                            )
+                            .with_tool("click", args),
+                        );
+                    },
+                )
+                .await
+                {
+                    exec_total_ms += res.elapsed_ms;
+                    local_actions_count += res.moves_played.len();
+                    final_success = res.won;
+                    final_summary = res.summary;
+                    self.traces.push_event(
+                        &run_id,
+                        TraceEvent::new(
+                            step,
+                            TraceEventKind::RunCompleted,
+                            if final_success { "Done" } else { "Stopped" },
+                            &final_summary,
+                        )
+                        .with_duration(res.elapsed_ms),
+                    );
+                    if final_success && !pending.is_empty() {
+                        transition = Some(Change::Finished);
+                        continue;
+                    }
+                    break;
+                }
             }
 
             // Route verified computer games before screenshot capture or provider startup.
