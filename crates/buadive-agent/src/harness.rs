@@ -579,6 +579,7 @@ impl AgentHarness {
         );
         let mut bot_game: Option<crate::bot::Game> = None;
         let mut progress = Progress::default();
+        let mut escalation = crate::model_profile::EscalationTracker::new(2);
         let app_notes = buadive_core::AppNotesStore::load();
         'planning: loop {
             if cfg.model.trim().is_empty() {
@@ -1771,18 +1772,46 @@ impl AgentHarness {
                         && !["open ", "launch ", "switch ", "draw ", "paste ", "file ", "search "]
                             .iter().any(|v|goal.contains(v))
                 });
+            let (turn_model_ref, is_escalated_turn) =
+                escalation.select_turn_model(&cfg.model, &cfg.stuck_escalation_model);
+            let turn_model = turn_model_ref.to_string();
+            if is_escalated_turn {
+                self.traces.push_event(
+                    &run_id,
+                    TraceEvent::new(
+                        step,
+                        TraceEventKind::StatusUpdate,
+                        format!("Escalated 1 turn → {turn_model}"),
+                        format!(
+                            "Stuck streak detected; running one recovery turn on {} before returning to {}.",
+                            turn_model, cfg.model
+                        ),
+                    ),
+                );
+            }
+            let model_profile = crate::model_profile::ModelPromptProfile::for_model(
+                &cfg.provider,
+                &turn_model,
+                turn_effort,
+            );
             let req = TurnRequest {
-                system_prompt: if native_form { crate::prompt::CONTROLS }
-                    else if reviewing_paint { crate::prompt::PAINT_REVIEW }
-                    else if paint_plan { crate::prompt::PAINT_PLAN } else { SYSTEM_PROMPT }.to_string(),
+                system_prompt: if native_form {
+                    crate::prompt::CONTROLS.to_string()
+                } else if reviewing_paint {
+                    crate::prompt::PAINT_REVIEW.to_string()
+                } else if paint_plan {
+                    crate::prompt::PAINT_PLAN.to_string()
+                } else {
+                    model_profile.build_system_prompt(SYSTEM_PROMPT)
+                },
                 prompt: turn_prompt,
                 images: std::mem::take(&mut pending_images),
-                model: cfg.model.clone(),
+                model: turn_model,
                 effort: turn_effort,
-                new_session: needs_session,
+                new_session: needs_session || is_escalated_turn,
             };
 
-            needs_session = false;
+            needs_session = is_escalated_turn;
             used_provider = true;
             provider_turns_in_session += 1;
             model_calls_count += 1;
@@ -2172,6 +2201,7 @@ impl AgentHarness {
                         break;
                     }
                     parse_failures += 1;
+                    escalation.record_stuck(&cfg.stuck_escalation_model);
                     if parse_failures >= 2 {
                         final_summary = format!("{} returned two unreadable plans. Try again or switch models.", cfg.provider.display_name());
                         self.traces.push_event(&run_id, TraceEvent::new(
@@ -2814,6 +2844,7 @@ impl AgentHarness {
                         if sig == last_tool_sig && !is_passive_watch {
                             repeat_count += 1;
                             if repeat_count >= 2 {
+                                escalation.record_stuck(&cfg.stuck_escalation_model);
                                 recovery_note = format!(
                                     "Repeated '{}' with no progress. Try a different element, hotkey, coordinate click, or screenshot(resolution=\"480p\").",
                                     planned.tool
@@ -3032,6 +3063,9 @@ impl AgentHarness {
                                 let changed = exec.new_snapshot.as_ref().zip(last_snap.as_ref())
                                     .is_some_and(|(new, old)| new.diff_from(old).is_some());
                                 progress.observe(&planned, changed);
+                                if changed {
+                                    escalation.record_progress();
+                                }
                                 batch_reports.push(format!("- {}: {}", exec.tool, exec.output));
                                 recent_actions.push(format!("{}: {}", exec.summary, exec.output.chars().take(120).collect::<String>()));
                                 total_actions_count += 1;
@@ -3133,6 +3167,7 @@ impl AgentHarness {
                                 }
                             }
                             Err(err) => {
+                                escalation.record_stuck(&cfg.stuck_escalation_model);
                                 self.live_status.write().action_flash = None;
                                 let emsg = format!("Error in {}: {err:#}", planned.tool);
                                 self.traces.push_event(
