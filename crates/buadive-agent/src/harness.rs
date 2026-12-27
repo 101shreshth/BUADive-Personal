@@ -322,18 +322,29 @@ impl AgentHarness {
         self.traces.push_event(&run_id, event);
 
         // Capture initial foreground (or pinned sandbox) UIA DOM (reusing fresh SessionPreparer cache!)
+        // Race against `hub.cancelled()` so pressing Stop during a heavy browser UIA scan aborts in <1ms!
         let mut last_snap: Option<UiSnapshot> = match pinned_hwnd {
             None if crate::local::early_launch(&input, Some(&self.executor.apps)).is_some() => {
                 self.preparer.fresh_snapshot(Duration::from_millis(350))
             }
             Some(hwnd) => {
                 let _ = self.executor.focus_hwnd(hwnd);
-                tokio::time::sleep(std::time::Duration::from_millis(80)).await;
-                self.executor.uia.snapshot_window(hwnd, 90).await.ok()
+                tokio::select! {
+                    biased;
+                    _ = self.hub.cancelled() => None,
+                    snap = async {
+                        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                        self.executor.uia.snapshot_window(hwnd, 90).await.ok()
+                    } => snap,
+                }
             }
             None => match self.preparer.fresh_snapshot(Duration::from_millis(350)) {
                 Some(cached) => Some(cached),
-                None => self.executor.uia.snapshot_foreground(90).await.ok(),
+                None => tokio::select! {
+                    biased;
+                    _ = self.hub.cancelled() => None,
+                    snap = self.executor.uia.snapshot_foreground(90) => snap.ok(),
+                },
             },
         };
 
@@ -689,9 +700,17 @@ impl AgentHarness {
                     st.status_text = format!("{} · {} paused", input.text, pending.len());
                 }
                 last_snap = match pinned_hwnd {
-                    Some(hwnd) => self.executor.uia.snapshot_window(hwnd, 90).await.ok(),
+                    Some(hwnd) => tokio::select! {
+                        biased;
+                        _ = self.hub.cancelled() => None,
+                        snap = self.executor.uia.snapshot_window(hwnd, 90) => snap.ok(),
+                    },
                     None if last_action_report.is_empty() && crate::local::early_launch(&input, Some(&self.executor.apps)).is_some() => None,
-                    None => self.executor.uia.snapshot_foreground(90).await.ok(),
+                    None => tokio::select! {
+                        biased;
+                        _ = self.hub.cancelled() => None,
+                        snap = self.executor.uia.snapshot_foreground(90) => snap.ok(),
+                    },
                 };
                 if self.hub.is_cancelled() { continue; }
             }
