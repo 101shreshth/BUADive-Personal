@@ -2082,7 +2082,7 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
 
     // Quick-pick models for active provider (always populated from live catalog or fallback)
     let mut model_chips = row().w_full().flex_wrap().gap(6.0);
-    for m in provider_models.iter().take(14) {
+    for m in provider_models.iter().take(36) {
             let selected = s.cfg_snapshot.model == m.id;
             let mid = m.id.clone();
             let sup_effs = m.supported_efforts.clone();
