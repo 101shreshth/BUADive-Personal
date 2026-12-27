@@ -161,6 +161,8 @@ pub fn fallback_models(kind: &ProviderKind) -> Vec<ModelInfo> {
                 .collect();
             for (id, name) in [
                 ("opencode/deepseek-v4.1-flash-free", "DeepSeek V4.1 Flash Free"),
+                ("opencode-go/deepseek-v4.1-flash", "DeepSeek V4.1 Flash (Go)"),
+                ("opencode-go/deepseek-v4.1-flash-fast", "DeepSeek V4.1 Flash Fast (Go)"),
                 ("opencode/big-pickle", "Big Pickle"),
             ] {
                 if !models.iter().any(|m| m.id == id) {
@@ -168,7 +170,7 @@ pub fn fallback_models(kind: &ProviderKind) -> Vec<ModelInfo> {
                         id: id.into(),
                         name: name.into(),
                         description: "".into(),
-                        supported_efforts: effort_none(),
+                        supported_efforts: vec!["low".into(), "high".into()],
                     });
                 }
             }
@@ -581,8 +583,39 @@ pub fn parse_acp_session_models(sess: &Value) -> Vec<ModelInfo> {
         list.sort_by_key(|e| ORDER.iter().position(|o| *o == e.as_str()).unwrap_or(99));
     };
 
-    // 2. Prefer clean base models from `configOptions[category == "model"]` when exposed by ACP (e.g. agy 1.6+)
+    // 2. Prefer clean base models from `configOptions[category == "model"]` when exposed by ACP (e.g. agy 1.6+, OpenCode 2.6+)
     if let Some(opts) = sess.get("configOptions").and_then(|v| v.as_array()) {
+        // Also pick up global `thought_level` / `effort` options when exposed (e.g. OpenCode 2.6.7).
+        let mut global_efforts: Vec<String> = opts
+            .iter()
+            .find(|o| {
+                o.get("category").and_then(|c| c.as_str()) == Some("thought_level")
+                    || o.get("id").and_then(|c| c.as_str()) == Some("effort")
+            })
+            .and_then(|o| o.get("options").and_then(|v| v.as_array()))
+            .map(|arr| {
+                let mut out = Vec::new();
+                for opt in arr {
+                    if let Some(val) = opt.get("value").and_then(|v| v.as_str()) {
+                        let mapped = match val.to_ascii_lowercase().as_str() {
+                            "low" => Some("low"),
+                            "medium" => Some("medium"),
+                            "high" => Some("high"),
+                            "xhigh" | "max" => Some("xhigh"),
+                            _ => None,
+                        };
+                        if let Some(m) = mapped {
+                            if !out.iter().any(|e| e == m) {
+                                out.push(m.to_string());
+                            }
+                        }
+                    }
+                }
+                out
+            })
+            .unwrap_or_default();
+        order_efforts(&mut global_efforts);
+
         if let Some(model_opt) = opts.iter().find(|o| {
             o.get("category").and_then(|c| c.as_str()) == Some("model")
                 || o.get("id").and_then(|c| c.as_str()) == Some("model")
@@ -594,6 +627,9 @@ pub fn parse_acp_session_models(sess: &Value) -> Vec<ModelInfo> {
                         let name = opt.get("name").and_then(|v| v.as_str()).unwrap_or(id);
                         let desc = opt.get("description").and_then(|v| v.as_str()).unwrap_or("");
                         let mut effs = efforts_by_base.remove(id).unwrap_or_default();
+                        if effs.is_empty() && !global_efforts.is_empty() && !id.contains("orchestrator") {
+                            effs = global_efforts.clone();
+                        }
                         order_efforts(&mut effs);
                         grouped.push(ModelInfo {
                             id: id.to_string(),
