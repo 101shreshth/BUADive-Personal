@@ -41,3 +41,58 @@ Keep Moonshine Medium Streaming and Silero VAD local, Windows UI Automation (UIA
 | QwenDive | Point-and-speak selection, bounded gestures, context-aware speech correction | Opt-in speaker recognition |
 | AmphionLive | Separate listening, interruption and execution. Recover the opening words of a correction | Spoken responses and optional duplex speech backend |
 | Skydive-Neo | Prepare screen context during speech, separate mutable state, gate consequential actions | Native audio-visual inference on suitable hardware |
+
+## Execution model
+
+```mermaid
+flowchart TD
+    Voice[Moonshine and Silero] --> State[Session state]
+    Lens[Text or visual selection] --> State
+    Screen[UIA and changed regions] --> State
+    State --> Route{Enough evidence?}
+    Route -->|Yes| Local[Known action or existing plan]
+    Route -->|No| Planner[Selected provider]
+    Planner -->|Complete action| Gate
+    Local --> Gate{Ready, current and authorized?}
+    Gate -->|Yes| Executor[Single desktop executor]
+    Gate -->|No| Hold[Hold, refresh or clarify]
+    Executor --> Verify[Local check or visual review]
+    Verify --> State
+    Stop[Stop or Esc] -->|Cancel and release| Executor
+```
+
+### 1. Prepare once per active session
+
+On activation, start capture, identify the foreground window, collect a small UIA snapshot, restore session state and check provider readiness concurrently. Skip work already fresh. Cancel preparation when the session ends. Keep idle costs low by avoiding continuous full-screen capture.
+
+Bind readiness to the provider, account identity, endpoint, model, effort and live connection generation. Use a short expiry and coalesce concurrent checks. An installed CLI or a model name in a list alone cannot establish readiness. Reuse a valid acknowledgement from the same session or the first valid plan. Invalidate on logout, account change, rejected model, quota failure, disconnect or settings change.
+
+**If readiness is unknown, hold desktop actions.** If validation fails, discard queued work and show a specific recovery action in Settings. Require a fresh instruction before resuming after a failed check. Stop, microphone controls and Settings always remain available. Do not silently switch accounts, models or providers.
+
+### 2. Decide how much work is necessary
+
+Use a deterministic Rust controller first. Give it the stable instruction, prior task, active window, focused control and a short list of visible candidates. It can execute an eligible known command, continue an existing plan, gather more evidence, consult the selected provider or ask the user.
+
+- Filter out disabled, hidden, stale and wrong-window elements. Rank remaining candidates by role, label, focus, region and task.
+- Always include **none of these**. A missing message composer should trigger a targeted UIA query, not a click in browser search.
+- For ambiguous controls, inspect their parent or a crop. If ambiguity remains, ask a specific question. Confidence never grants permission.
+- Use the same selected model with a short action prompt for simple navigation and a richer prompt for recovery or complex reasoning. Keep both views synchronized through committed results.
+
+### 3. Execute complete commands as they arrive
+
+Today the [harness](crates/buadive-agent/src/harness.rs) extracts a public plan from streamed text. Extend the [provider interface](crates/buadive-providers/src/lib.rs) to advertise whether it supports incremental, ordered tool calls. Prefer complete native tool events. For compatible text streams, use one strict JSON object per line.
+
+```jsonl
+{"seq":1,"op":"open_url","url":"https://www.youtube.com/"}
+{"seq":2,"op":"wait_for","role":"combo","name":"Search","timeout_ms":3000}
+```
+
+The host assigns the run, plan revision and cancellation generation. It validates each complete record against the tool schema, enforces size and time limits, and buffers incomplete records. Reject unexpected operations, conflicting sequence numbers and trailing prose. Providers without reliable streaming keep the full-response parser.
+
+One executor owns desktop input. Deduplicate by run, plan revision and sequence. Recheck window identity, target and cancellation immediately before dispatch. A navigation invalidates old element handles. Wait for the expected destination before resolving the next target. Never replay a streamed action when the final response echoes it. On a lost acknowledgement, inspect the effect before retrying. Never automatically retry a send, purchase or deletion.
+
+### 4. Keep Stop independent
+
+Give Stop and emergency release a direct path to the executor. Prioritize corrections over pending actions, and actions over screenshots or memory compaction. Bound queues and replace outdated observations with the latest relevant one. Never drop a cancellation or a committed result.
+
+Stop increments the cancellation generation, clears outstanding work, cancels provider requests where supported and releases held inputs. Late responses from old generations cannot act. Already completed effects remain in the timeline. Toggling the microphone off only ends capture, as it does today.
