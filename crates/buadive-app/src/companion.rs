@@ -2545,6 +2545,28 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                 k,
             ))
             .child(toggle_row(
+                "Numbered screenshot badges (Set-of-Mark)",
+                "Stamp #1-#48 badges onto model fallback screenshots so fast models click accurately.",
+                s.cfg_snapshot.set_of_mark_enabled,
+                "sw-som",
+                |s: &mut CompanionState| {
+                    s.cfg_snapshot.set_of_mark_enabled = !s.cfg_snapshot.set_of_mark_enabled;
+                    s.commit_config(true);
+                },
+                k,
+            ))
+            .child(toggle_row(
+                "Native Confirm dialog",
+                "Show an un-bypassable Windows confirmation prompt before consequential actions.",
+                s.cfg_snapshot.confirm_dialog_enabled,
+                "sw-confirm-dlg",
+                |s: &mut CompanionState| {
+                    s.cfg_snapshot.confirm_dialog_enabled = !s.cfg_snapshot.confirm_dialog_enabled;
+                    s.commit_config(true);
+                },
+                k,
+            ))
+            .child(toggle_row(
                 "Track network health",
                 "Detect weak or offline internet and distinguish it from slow AI providers.",
                 s.cfg_snapshot.network_health_monitoring,
