@@ -234,13 +234,12 @@ fn goertzel_power(frame: &[f32], target_hz: f32, sample_rate: f32) -> f32 {
     let n = frame.len() as f32;
     let omega = 2.0 * PI * target_hz / sample_rate;
     let coeff = 2.0 * omega.cos();
-    let mut s0 = 0.0f32;
     let mut s1 = 0.0f32;
     let mut s2 = 0.0f32;
     for (i, &sample) in frame.iter().enumerate() {
         // Hann window reduces spectral leakage across vocal formants
         let w = 0.5 * (1.0 - (2.0 * PI * i as f32 / (n - 1.0)).cos());
-        s0 = sample * w + coeff * s1 - s2;
+        let s0 = sample * w + coeff * s1 - s2;
         s2 = s1;
         s1 = s0;
     }

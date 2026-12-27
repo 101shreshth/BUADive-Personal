@@ -1,12 +1,15 @@
+use crate::corrector::ContextSpeechCorrector;
 use crate::ffi::TranscribeEngine;
 use crate::resampler::Resampler16k;
+use crate::ring::AudioRingBuffer;
 use crate::silero::VadEngine;
-use crate::steerer::{IncrementalWordSteerer, SteerDecision};
+use crate::speaker::{SpeakerProfile, SpeakerVerifier};
+use crate::speech_out::SpeechFeedbackGuard;
+use crate::steerer::{classify_speech_signal, IncrementalWordSteerer, SteerDecision};
 use anyhow::{anyhow, Result};
-use buadive_core::{SteerEvent, SteeringHub, VoiceConfig};
+use buadive_core::{SteerEvent, SteerSignal, SteeringHub, VoiceConfig};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use parking_lot::RwLock;
-use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
@@ -82,6 +85,8 @@ pub struct VoiceEngine {
     tx: mpsc::Sender<VoiceCmd>,
     ui_state: Arc<RwLock<VoiceUiState>>,
     listening_flag: Arc<AtomicBool>,
+    corrector: ContextSpeechCorrector,
+    speech_guard: SpeechFeedbackGuard,
 }
 
 impl VoiceEngine {
@@ -92,13 +97,17 @@ impl VoiceEngine {
             ..Default::default()
         }));
         let listening_flag = Arc::new(AtomicBool::new(false));
+        let corrector = ContextSpeechCorrector::new();
+        let speech_guard = SpeechFeedbackGuard::new(cfg.feedback_mode);
 
         let ui_bg = Arc::clone(&ui_state);
         let flag_bg = Arc::clone(&listening_flag);
+        let corr_bg = corrector.clone();
+        let guard_bg = speech_guard.clone();
         std::thread::Builder::new()
             .name("buadive-voice-worker".into())
             .spawn(move || {
-                run_voice_worker(cfg, hub, rx, ui_bg, flag_bg);
+                run_voice_worker(cfg, hub, rx, ui_bg, flag_bg, corr_bg, guard_bg);
             })
             .ok();
 
@@ -106,7 +115,17 @@ impl VoiceEngine {
             tx,
             ui_state,
             listening_flag,
+            corrector,
+            speech_guard,
         }
+    }
+
+    pub fn corrector(&self) -> &ContextSpeechCorrector {
+        &self.corrector
+    }
+
+    pub fn speech_guard(&self) -> &SpeechFeedbackGuard {
+        &self.speech_guard
     }
 
     pub fn reload(&self, config: VoiceConfig) {
@@ -158,18 +177,36 @@ fn run_voice_worker(
     cmd_rx: mpsc::Receiver<VoiceCmd>,
     ui: Arc<RwLock<VoiceUiState>>,
     listening_flag: Arc<AtomicBool>,
+    corrector: ContextSpeechCorrector,
+    speech_guard: SpeechFeedbackGuard,
 ) {
     let mut cfg = cfg;
     loop {
-        let Some(next) = run_with_config(&cfg, &hub, &cmd_rx, &ui, &listening_flag) else { break; };
+        let Some(next) =
+            run_with_config(&cfg, &hub, &cmd_rx, &ui, &listening_flag, &corrector, &speech_guard)
+        else {
+            break;
+        };
         cfg = next;
     }
 }
 
 fn run_with_config(
-    cfg: &VoiceConfig, hub: &SteeringHub, cmd_rx: &mpsc::Receiver<VoiceCmd>,
-    ui: &Arc<RwLock<VoiceUiState>>, listening_flag: &Arc<AtomicBool>
+    cfg: &VoiceConfig,
+    hub: &SteeringHub,
+    cmd_rx: &mpsc::Receiver<VoiceCmd>,
+    ui: &Arc<RwLock<VoiceUiState>>,
+    listening_flag: &Arc<AtomicBool>,
+    corrector: &ContextSpeechCorrector,
+    speech_guard: &SpeechFeedbackGuard,
 ) -> Option<VoiceConfig> {
+    speech_guard.set_mode(cfg.feedback_mode);
+    let profile = SpeakerProfile::load(&SpeakerProfile::default_path());
+    let speaker_verifier = SpeakerVerifier::new(
+        cfg.speaker_filter_enabled,
+        cfg.speaker_threshold,
+        profile,
+    );
     let mut engine: Option<TranscribeEngine> = None;
     if cfg.enabled {
         match TranscribeEngine::load(
@@ -239,6 +276,10 @@ fn run_with_config(
                 &listening_flag,
                 &cmd_rx,
                 &mut selected_device,
+                cfg.contextual_correction,
+                corrector,
+                &speaker_verifier,
+                speech_guard,
             );
 
             stt.reset();
@@ -386,6 +427,7 @@ fn build_resampled_input_stream(
 }
 
 /// Runs ONE continuous always-listening mic session across unlimited utterances until muted, device-switched, or shutdown.
+#[allow(clippy::too_many_arguments)]
 fn run_continuous_listening(
     stt: &mut TranscribeEngine,
     steerer: &mut IncrementalWordSteerer,
@@ -395,6 +437,10 @@ fn run_continuous_listening(
     listening_flag: &Arc<AtomicBool>,
     cmd_rx: &mpsc::Receiver<VoiceCmd>,
     selected_device: &mut Option<String>,
+    contextual_correction: bool,
+    corrector: &ContextSpeechCorrector,
+    speaker_verifier: &SpeakerVerifier,
+    speech_guard: &SpeechFeedbackGuard,
 ) -> Result<ListenExit> {
     let device = select_input_device(selected_device.as_deref())?;
     let dev_name = device.name().unwrap_or_else(|_| "Default Mic".into());
@@ -416,10 +462,13 @@ fn run_continuous_listening(
     stream.play()?;
 
     let mut acc: Vec<f32> = Vec::with_capacity(4096);
-    // Keep 12 frames (~384 ms) of pre-speech audio so the very first syllable is NEVER clipped!
-    let mut pre_speech: VecDeque<Vec<f32>> = VecDeque::with_capacity(14);
+    // Ephemeral timestamped ring buffer (~1.5s) replays only unconsumed frames across barge-in boundaries
+    let mut ring = AudioRingBuffer::new(48);
+    let mut utterance_pcm: Vec<f32> = Vec::with_capacity(16_000);
+    let session_clock = Instant::now();
     let session = crate::steerer::next_session();
     let mut utterance = session;
+    let mut utterance_onset_ms: Option<u64> = None;
     let mut sent_partial = String::new();
     let mut speech_epoch = hub.cancel_epoch();
     let mut stream_active = false;
@@ -464,6 +513,8 @@ fn run_continuous_listening(
         while acc.len() >= 512 {
             let frame: Vec<f32> = acc.drain(..512).collect();
             let (voiced, rms, _prob, ended) = vad.process(&frame);
+            let now_ms = session_clock.elapsed().as_millis() as u64;
+            let frame_seq = ring.push(now_ms, rms, voiced, frame.clone());
 
             {
                 let mut st = ui.write();
@@ -474,9 +525,13 @@ fn run_continuous_listening(
 
             if !stream_active {
                 if voiced {
+                    // Cancel any active spoken feedback immediately on user barge-in!
+                    speech_guard.cancel_on_barge_in();
                     stt.begin_stream()?;
                     stream_active = true;
                     utterance = crate::steerer::next_session();
+                    utterance_onset_ms = Some(now_ms);
+                    utterance_pcm.clear();
                     sent_partial.clear();
                     speech_epoch = hub.cancel_epoch();
                     steerer.reset();
@@ -484,18 +539,20 @@ fn run_continuous_listening(
                     speech_frames = 0;
                     quiet_frames = 0;
 
-                    if !pre_speech.is_empty() {
-                        let mut lead = Vec::with_capacity(pre_speech.len() * 512);
-                        while let Some(f) = pre_speech.pop_front() {
-                            lead.extend_from_slice(&f);
+                    // Replay ONLY unconsumed ring frames (up to 14 frames / ~448ms) so opening
+                    // interruption syllables ("no, Ahmed") are never clipped or double-fed!
+                    let lead = ring.take_unconsumed_pcm(14);
+                    if !lead.is_empty() {
+                        if utterance_pcm.len() < 48_000 {
+                            utterance_pcm.extend_from_slice(&lead);
                         }
                         let _ = stt.feed_voiced(&lead, true);
+                        // Current frame was included in `lead`, skip feeding it twice!
+                        speech_frames += 1;
+                        quiet_frames = 0;
+                        continue;
                     }
                 } else {
-                    if pre_speech.len() >= 12 {
-                        pre_speech.pop_front();
-                    }
-                    pre_speech.push_back(frame);
                     continue;
                 }
             }
@@ -506,6 +563,10 @@ fn run_continuous_listening(
             } else {
                 quiet_frames += 1;
             }
+            ring.mark_consumed(frame_seq);
+            if voiced && utterance_pcm.len() < 48_000 {
+                utterance_pcm.extend_from_slice(&frame);
+            }
 
             // Feed clean un-distorted 16kHz PCM directly to local STT (Moonshine's CMVN frontend
             // and Nemotron's log-mel frontend handle low-RMS mics cleanly without pumping AGC).
@@ -515,28 +576,83 @@ fn run_continuous_listening(
                     last_partial = trimmed.to_string();
                     ui.write().partial_transcript = last_partial.clone();
 
-                    // Instant voice abort command while an agent task is running
+                    // Instant voice abort command while an agent task is running (bypasses speaker & echo filters)
                     if is_cancel_command(&last_partial) {
                         tracing::info!("Voice cancel keyword detected: {:?}", last_partial);
                         hub.request_cancel();
+                    } else if speech_guard.is_likely_self_echo(&last_partial, false) {
+                        // Ignore our own spoken playback echo
                     } else if speech_epoch != hub.cancel_epoch() {
                         // Discard the rest of an utterance interrupted by Stop.
                     } else {
-                        while let SteerDecision::EmitPartial {
-                            full,
-                            delta,
-                            word_count,
-                            ..
-                        } = steerer.on_partial(&last_partial, false)
-                        {
-                            tracing::info!(
-                                "Voice 3-word steer ({} words): full={:?} delta={:?}",
-                                word_count,
-                                full,
-                                delta
-                            );
-                            sent_partial = full.clone();
-                            hub.send(SteerEvent::voice_partial(full, delta, word_count).in_session(session).in_utterance(utterance));
+                        let corrected_out = if contextual_correction {
+                            corrector.correct(&last_partial)
+                        } else {
+                            crate::corrector::CorrectionOutcome {
+                                raw_transcript: last_partial.clone(),
+                                corrected: last_partial.clone(),
+                                applied_replacements: Vec::new(),
+                            }
+                        };
+                        loop {
+                            let (decision, signal) =
+                                steerer.on_partial_adaptive(&corrected_out.corrected, false);
+                            match decision {
+                                SteerDecision::Stop { .. } => {
+                                    hub.request_cancel();
+                                    break;
+                                }
+                                SteerDecision::Hold { raw } => {
+                                    hub.set_paused(true);
+                                    let mut ev = SteerEvent::voice_partial(raw.clone(), raw, 1)
+                                        .in_session(session)
+                                        .in_utterance(utterance)
+                                        .with_revision(steerer.revision())
+                                        .with_signal(SteerSignal::Hold)
+                                        .with_raw_transcript(corrected_out.raw_transcript.clone());
+                                    if let Some(onset) = utterance_onset_ms {
+                                        ev = ev.with_speech_onset_ms(onset);
+                                    }
+                                    hub.send(ev);
+                                    break;
+                                }
+                                SteerDecision::PrepareSession { raw } => {
+                                    let mut ev = SteerEvent::prepare_session(raw)
+                                        .in_session(session)
+                                        .in_utterance(utterance);
+                                    if let Some(onset) = utterance_onset_ms {
+                                        ev = ev.with_speech_onset_ms(onset);
+                                    }
+                                    hub.send(ev);
+                                    break;
+                                }
+                                SteerDecision::EmitPartial {
+                                    full,
+                                    delta,
+                                    word_count,
+                                    ..
+                                } => {
+                                    tracing::info!(
+                                        "Voice steer ({} words, {:?}): full={:?} delta={:?}",
+                                        word_count,
+                                        signal,
+                                        full,
+                                        delta
+                                    );
+                                    sent_partial = full.clone();
+                                    let mut ev = SteerEvent::voice_partial(full, delta, word_count)
+                                        .in_session(session)
+                                        .in_utterance(utterance)
+                                        .with_revision(steerer.revision())
+                                        .with_signal(signal)
+                                        .with_raw_transcript(corrected_out.raw_transcript.clone());
+                                    if let Some(onset) = utterance_onset_ms {
+                                        ev = ev.with_speech_onset_ms(onset);
+                                    }
+                                    hub.send(ev);
+                                }
+                                SteerDecision::None | SteerDecision::Finalize { .. } => break,
+                            }
                         }
                     }
                 }
@@ -548,28 +664,60 @@ fn run_continuous_listening(
             let max_len = speech_frames >= 900;
             if vad_done || max_len {
                 let final_text = stt.finalize().unwrap_or_else(|_| last_partial.clone());
-                let chosen = if final_text.trim().is_empty() {
+                let chosen_raw = if final_text.trim().is_empty() {
                     last_partial.trim().to_string()
                 } else {
                     final_text.trim().to_string()
                 };
 
-                if !chosen.is_empty() && !is_filler_noise(&chosen) {
-                    tracing::info!("Voice utterance finalized: {:?}", chosen);
+                if !chosen_raw.is_empty() && !is_filler_noise(&chosen_raw) {
+                    let is_stop = is_cancel_command(&chosen_raw);
+                    let spk = speaker_verifier.verify(&utterance_pcm, is_stop);
+                    let echo = speech_guard.is_likely_self_echo(&chosen_raw, is_stop);
+                    let corr = if contextual_correction {
+                        corrector.correct(&chosen_raw)
+                    } else {
+                        crate::corrector::CorrectionOutcome {
+                            raw_transcript: chosen_raw.clone(),
+                            corrected: chosen_raw.clone(),
+                            applied_replacements: Vec::new(),
+                        }
+                    };
+                    let chosen = corr.corrected;
+                    tracing::info!(
+                        "Voice utterance finalized: {:?} (speaker={:?}, echo={})",
+                        chosen,
+                        spk,
+                        echo
+                    );
                     {
                         let mut st = ui.write();
                         st.last_heard = chosen.clone();
                         st.partial_transcript.clear();
                     }
-                    if is_cancel_command(&chosen) {
+                    if is_stop {
                         hub.request_cancel();
-                    } else if speech_epoch != hub.cancel_epoch() || same_transcript(&chosen, &sent_partial) {
+                    } else if echo || !spk.should_accept_for_capture() {
+                        tracing::debug!("Ignored utterance (echo={} speaker={:?})", echo, spk);
+                    } else if speech_epoch != hub.cancel_epoch()
+                        || same_transcript(&chosen, &sent_partial)
+                    {
                         // Stop must also suppress a late confirmation after cancellation.
                     } else if let SteerDecision::Finalize {
                         full, word_count, ..
                     } = steerer.on_final(&chosen)
                     {
-                        hub.send(SteerEvent::voice_final(full, word_count).in_session(session).in_utterance(utterance));
+                        let sig = classify_speech_signal(&full);
+                        let mut ev = SteerEvent::voice_final(full, word_count)
+                            .in_session(session)
+                            .in_utterance(utterance)
+                            .with_revision(steerer.revision() + 1)
+                            .with_signal(sig)
+                            .with_raw_transcript(corr.raw_transcript);
+                        if let Some(onset) = utterance_onset_ms {
+                            ev = ev.with_speech_onset_ms(onset);
+                        }
+                        hub.send(ev);
                     }
                 } else {
                     ui.write().partial_transcript.clear();
@@ -579,7 +727,8 @@ fn run_continuous_listening(
                 stt.reset();
                 steerer.reset();
                 vad.reset_utterance();
-                pre_speech.clear();
+                utterance_pcm.clear();
+                utterance_onset_ms = None;
                 last_partial.clear();
                 stream_active = false;
                 speech_frames = 0;
