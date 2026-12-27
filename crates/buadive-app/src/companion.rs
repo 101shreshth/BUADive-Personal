@@ -2368,7 +2368,7 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                                     .color(text_primary()),
                             )
                             .child(
-                                text("Compact animated pill (Speaking, Thinking, Acting, CLI startup) or Detailed 4-row HUD. Right-click the notch to flip anytime.")
+                                text("Compact monotone pill with expandable/hideable output drawer, or Full Detailed HUD. Click the notch to switch anytime.")
                                     .font(inter_style(11.5, 400.0).lh(15.0))
                                     .color(text_dim())
                                     .wrap(),
