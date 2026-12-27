@@ -3,6 +3,7 @@ mod bot;
 mod search;
 mod agenda;
 mod local;
+pub mod controller;
 pub mod executor;
 pub mod harness;
 pub mod prompt;

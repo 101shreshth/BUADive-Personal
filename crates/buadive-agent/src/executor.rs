@@ -974,6 +974,12 @@ impl ToolExecutor {
                     hold_ms: req.hold_ms,
                     step_ms: req.step_ms,
                     steps: req.steps,
+                    duration_ms: args.get("duration_ms").and_then(|v| v.as_u64()),
+                    easing: args
+                        .get("easing")
+                        .and_then(|v| v.as_str())
+                        .map(buadive_cursor::EaseCurve::from_str_loose)
+                        .unwrap_or_default(),
                     relative: req.relative,
                 };
                 cue(Some((req.fx, req.fy)), &format!("{} drag", req.button.label()), false)?;
