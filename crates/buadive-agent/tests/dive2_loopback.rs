@@ -538,3 +538,48 @@ async fn mid_way_stop_redirect_and_tool_interruption_complete_in_milliseconds() 
     assert!(tool_int_ms < 250, "mid-tool interrupt took {} ms (expected <250ms)", tool_int_ms);
     srv3.abort();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn offline_first_turn_retries_and_recovers_without_desktop_actions() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let monitor = buadive_core::NetworkMonitor::with_endpoints(vec![]);
+    let providers = ProviderEngine::new().with_network_monitor(monitor);
+    let hub = SteeringHub::new();
+    let traces = TraceStore::new();
+    let harness = AgentHarness::new(
+        providers,
+        ToolExecutor::new(shared_uia(), None, AppCatalog::new_indexed()),
+        traces.clone(),
+        hub,
+    );
+    let mut cfg = AppConfig::default();
+    cfg.provider = ProviderKind::OpenAiByok;
+    cfg.model = "recovery-test".into();
+    cfg.byok.openai_base_url = format!("http://{addr}");
+    cfg.byok.openai_api_key = "test-key".into();
+    cfg.network_health_monitoring = true;
+    let server = tokio::spawn(async move {
+        for attempt in 0..2 {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(sock);
+            read_http_request(&mut reader).await;
+            let mut sock = reader.into_inner();
+            if attempt == 0 {
+                sock.write_all(b"HTTP/1.1 503 Unavailable\r\nConnection: close\r\n\r\nnetwork is unreachable").await.unwrap();
+            } else {
+                let chunk = sse_chunk(r#"{"done":"Connection recovered."}"#);
+                let reply = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{chunk}data: [DONE]\n\n");
+                sock.write_all(reply.as_bytes()).await.unwrap();
+            }
+        }
+    });
+    let out = tokio::time::timeout(Duration::from_secs(15),
+        harness.run_task("Explain what a keyboard is", cfg, None)).await.unwrap().unwrap();
+    assert!(out.success, "{}", out.summary);
+    server.await.unwrap();
+    let run = traces.get_run(&out.run_id).unwrap();
+    assert_eq!(run.events.iter().filter(|e| e.title == "Offline retry").count(), 1);
+    assert!(!run.events.iter().any(|e| e.kind == TraceEventKind::ToolCall));
+    assert!(harness.status().offline_retry.is_none());
+}
