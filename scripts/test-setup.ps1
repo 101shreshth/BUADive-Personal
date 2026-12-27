@@ -3,6 +3,8 @@ param([Parameter(Mandatory)][string]$Setup)
 $ErrorActionPreference = 'Stop'
 $source = (Resolve-Path -LiteralPath $Setup).Path
 $root = Join-Path ([IO.Path]::GetTempPath()) ("dive-setup-" + [Guid]::NewGuid())
+$oldPath = $env:PATH
+$oldHome = $env:USERPROFILE
 $oldLocal = $env:LOCALAPPDATA
 $oldRoaming = $env:APPDATA
 try {
@@ -10,6 +12,9 @@ try {
     $env:APPDATA = Join-Path $root 'Roaming'
     [void][IO.Directory]::CreateDirectory($env:LOCALAPPDATA)
     [void][IO.Directory]::CreateDirectory($env:APPDATA)
+    # Do not start subscription CLIs or their background tool servers in this fixture.
+    $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+    $env:USERPROFILE = $root
     $target = Join-Path $env:LOCALAPPDATA 'Programs\BUA Dive\buadive.exe'
     $shortcut = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\BUA Dive.lnk'
     $expected = (Get-FileHash -LiteralPath $source).Hash
@@ -41,6 +46,8 @@ try {
         }
     }
 } finally {
+    $env:PATH = $oldPath
+    $env:USERPROFILE = $oldHome
     $env:LOCALAPPDATA = $oldLocal
     $env:APPDATA = $oldRoaming
     if (Test-Path -LiteralPath $root) {
