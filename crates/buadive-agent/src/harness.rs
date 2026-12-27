@@ -885,6 +885,107 @@ impl AgentHarness {
             }
 
             if last_action_report.is_empty() && pinned_hwnd.is_none() {
+                // DIVE3 §3.3: Zero-LLM `"Show numbers"` / `"Hide numbers"` / `"Click number 7"`
+                // voice fast-path (<20 ms). Malformed/out-of-range numbers cancel cleanly.
+                if input.is_final {
+                    if let Some(num_cmd) = crate::numbers::parse_number_command(
+                        &input.text,
+                        self.executor.numbers.is_active(),
+                    ) {
+                        match num_cmd {
+                            crate::numbers::NumberVoiceCommand::Invalid => {
+                                let _ = self
+                                    .executor
+                                    .execute_observed(
+                                        "hide_numbers",
+                                        &serde_json::json!({}),
+                                        last_snap.as_ref(),
+                                        &cfg,
+                                        false,
+                                        Some(self.hub.clone()),
+                                    )
+                                    .await;
+                                final_success = false;
+                                final_summary =
+                                    "Cancelled number selection (number out of range 1..48)."
+                                        .into();
+                                self.traces.push_event(
+                                    &run_id,
+                                    TraceEvent::new(
+                                        step,
+                                        TraceEventKind::LocalDecision,
+                                        "Cancelled invalid number command",
+                                        &final_summary,
+                                    ),
+                                );
+                                break;
+                            }
+                            other => {
+                                let (tool, args) = match other {
+                                    crate::numbers::NumberVoiceCommand::Show => {
+                                        ("show_numbers", serde_json::json!({}))
+                                    }
+                                    crate::numbers::NumberVoiceCommand::Hide => {
+                                        ("hide_numbers", serde_json::json!({}))
+                                    }
+                                    crate::numbers::NumberVoiceCommand::Click(n) => {
+                                        ("click_number", serde_json::json!({"number": n}))
+                                    }
+                                    crate::numbers::NumberVoiceCommand::Invalid => unreachable!(),
+                                };
+                                local_actions_count += 1;
+                                self.live_status.write().begin_tool(tool, &args);
+                                match self
+                                    .executor
+                                    .execute_observed(
+                                        tool,
+                                        &args,
+                                        last_snap.as_ref(),
+                                        &cfg,
+                                        tool == "click_number",
+                                        Some(self.hub.clone()),
+                                    )
+                                    .await
+                                {
+                                    Ok(exec) => {
+                                        exec_total_ms += exec.duration_ms;
+                                        if let Some(s) = exec.new_snapshot {
+                                            self.record_snapshot_visit(&s);
+                                            last_snap = Some(s);
+                                        }
+                                        final_success = true;
+                                        final_summary = exec.summary.clone();
+                                        self.traces.push_event(
+                                            &run_id,
+                                            TraceEvent::new(
+                                                step,
+                                                TraceEventKind::LocalDecision,
+                                                format!("Local number · {tool}"),
+                                                &exec.output,
+                                            )
+                                            .with_duration(exec.duration_ms),
+                                        );
+                                    }
+                                    Err(err) => {
+                                        final_success = false;
+                                        final_summary = err.to_string();
+                                        self.traces.push_event(
+                                            &run_id,
+                                            TraceEvent::new(
+                                                step,
+                                                TraceEventKind::Error,
+                                                format!("Local number failed · {tool}"),
+                                                &final_summary,
+                                            ),
+                                        );
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+
                 // GS1-inspired deterministic controller: handles status queries ("What's left?"),
                 // filler prep, missing-composer targeted UIA escalation, consequential auth checks,
                 // and fast local actions before touching the cloud planner!
