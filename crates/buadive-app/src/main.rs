@@ -130,20 +130,20 @@ fn main() -> Result<()> {
     }
 
     let cli = Cli::parse();
-    if matches!(&cli.command, None | Some(Commands::Gui)) {
-        // Explorer creates a private console for console-subsystem executables.
-        // Keep CLI output and any terminal the user actually launched from.
-        use windows::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
-        unsafe {
-            if GetConsoleProcessList(&mut [0; 2]) == 1 { let _ = FreeConsole(); }
-        }
-    }
     if cli.command.is_none() {
         let path = std::env::current_exe()?;
         if package::is_setup(&path) {
             let result = package::setup(&path, true);
             if let Err(e) = &result { package::report_error(e); }
             return result;
+        }
+    }
+    if matches!(&cli.command, None | Some(Commands::Gui)) {
+        // Explorer creates a private console for console-subsystem executables.
+        // Keep CLI output and any terminal the user actually launched from.
+        use windows::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
+        unsafe {
+            if GetConsoleProcessList(&mut [0; 2]) == 1 { let _ = FreeConsole(); }
         }
     }
     let rt = tokio::runtime::Builder::new_multi_thread()

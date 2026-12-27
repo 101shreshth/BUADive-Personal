@@ -26,16 +26,16 @@ pub fn installed_path() -> Result<PathBuf> {
 
 fn copy_app(source: &Path, target: &Path, shortcut: &Path) -> Result<()> {
     let folder = target.parent().context("Missing installation folder")?;
-    fs::create_dir_all(folder)?;
-    fs::create_dir_all(shortcut.parent().context("Missing Start menu")?)?;
+    fs::create_dir_all(folder).context("Could not create the installation directory")?;
+    fs::create_dir_all(shortcut.parent().context("Missing Start menu")?).context("Could not create the Start menu directory")?;
     let temp = target.with_extension(format!("{}.tmp", std::process::id()));
-    fs::copy(source, &temp)?;
+    fs::copy(source, &temp).context("Could not copy the application into the installation directory")?;
     if let Err(err) = fs::rename(&temp, target) {
         let _ = fs::remove_file(&temp);
         return Err(err).context("Close BUA Dive and try setup again");
     }
     unsafe {
-        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().context("Could not initialize Windows shortcuts")?;
         let result = (|| -> Result<()> {
             let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
             link.SetPath(&HSTRING::from(target))?;
@@ -45,7 +45,7 @@ fn copy_app(source: &Path, target: &Path, shortcut: &Path) -> Result<()> {
             Ok(())
         })();
         CoUninitialize();
-        result
+        result.context("Could not save the Start menu shortcut")
     }
 }
 
