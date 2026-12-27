@@ -2021,6 +2021,15 @@ fn compact_notch_prioritizes_cli_startup_speaking_and_active_phases() {
     let (p, lbl, _) = resolve_compact_phase(&base);
     assert!(p == CompactPhase::Listening && lbl == "Listening");
 
+    assert_eq!(resolve_compact_phase(&NotchRows { listening: false, ..base }).1, "Muted");
+    let retry = NotchRows {
+        running: true,
+        activity: Activity::Thinking,
+        network_badge: Some("Offline - retrying 1/3"),
+        ..base
+    };
+    assert_eq!(resolve_compact_phase(&retry).1, "Offline - retrying 1/3");
+
     let speaking = NotchRows {
         speaking: true,
         speech: "open youtube",
@@ -2401,7 +2410,7 @@ pub fn preview(path: &str) -> Result<()> {
 
     // Render sleek monotone Compact Notch previews (including expandable/hideable output drawer!)
     let stem = path.trim_end_matches(".png");
-    let compact_samples: [(&str, NotchRows<'_>, f32); 7] = [
+    let compact_samples = [
         (
             "compact-speaking",
             NotchRows {
