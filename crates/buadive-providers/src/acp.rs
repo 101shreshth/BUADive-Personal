@@ -133,9 +133,17 @@ impl WarmAcpClient {
                             let emsg = err
                                 .get("message")
                                 .and_then(|m| m.as_str())
-                                .unwrap_or("ACP error")
-                                .to_string();
-                            let _ = tx.send(Err(anyhow!("{}", emsg)));
+                                .unwrap_or("ACP error");
+                            let err_name = err
+                                .pointer("/data/errorName")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            let full = if err_name.is_empty() {
+                                emsg.to_string()
+                            } else {
+                                format!("{emsg} [{err_name}]")
+                            };
+                            let _ = tx.send(Err(anyhow!("{}", full)));
                         } else {
                             let _ = tx.send(Ok(msg.get("result").cloned().unwrap_or(Value::Null)));
                         }
@@ -652,7 +660,22 @@ impl WarmAcpClient {
                     }
                     continue;
                 }
-                Err(err) => return Err(err),
+                Err(err) => {
+                    if matches!(self.kind, ProviderKind::OpenCode) {
+                        let low = format!("{err:#}").to_ascii_lowercase();
+                        if low.contains("provider.free-limit") || low.contains("free usage limit") {
+                            let chosen = if req.model.trim().is_empty() {
+                                "opencode/big-pickle"
+                            } else {
+                                req.model.trim()
+                            };
+                            return Err(anyhow!(
+                                "OpenCode free-tier model '{chosen}' hit its temporary free limit. Select one of your connected OpenCode models (e.g. opencode-go/* or your configured provider) in Settings → Model."
+                            ));
+                        }
+                    }
+                    return Err(err);
+                }
             }
         }
     }
@@ -682,44 +705,83 @@ impl WarmAcpClient {
         let current_model_in_sess = sess_info
             .pointer("/models/currentModelId")
             .and_then(|v| v.as_str())
+            .or_else(|| {
+                sess_info
+                    .get("configOptions")
+                    .and_then(|v| v.as_array())
+                    .and_then(|arr| {
+                        arr.iter().find_map(|opt| {
+                            let cat = opt.get("category").and_then(|c| c.as_str()).unwrap_or("");
+                            let id = opt.get("id").and_then(|c| c.as_str()).unwrap_or("");
+                            if cat == "model" || id == "model" {
+                                opt.get("currentValue").and_then(|c| c.as_str())
+                            } else {
+                                None
+                            }
+                        })
+                    })
+            })
             .unwrap_or("");
 
         if !model.is_empty() && model != "default" && current_model_in_sess != combined_id {
-            // Try combined variant modelId first (e.g. "gemini-helium-low" / "gemini-4-neon-medium")
-            let direct = self
-                .request(
-                    "session/set_model",
-                    json!({ "sessionId": session_id, "modelId": combined_id }),
-                    Duration::from_secs(8),
-                )
-                .await;
-
-            // Fall back to base modelId or config option `model` (e.g. Orchestrator or newer ACP schemas)
-            if direct.is_err() {
-                let base_direct = if combined_id != base_family {
+            if matches!(self.kind, ProviderKind::OpenCode) {
+                // OpenCode ACP selects models strictly via `session/set_config_option("model", ...)`
+                // (never `session/set_model`). Preserve exact model IDs (e.g. `opencode-go/gpt-6-luna`).
+                let exact = self
+                    .request(
+                        "session/set_config_option",
+                        json!({ "sessionId": session_id, "configId": "model", "value": model }),
+                        Duration::from_secs(6),
+                    )
+                    .await;
+                if exact.is_err() && base_family != model {
                     self.request(
-                        "session/set_model",
-                        json!({ "sessionId": session_id, "modelId": base_family }),
+                        "session/set_config_option",
+                        json!({ "sessionId": session_id, "configId": "model", "value": base_family }),
                         Duration::from_secs(6),
                     )
                     .await
+                    .map_err(|e| anyhow!("Model {model} unavailable in OpenCode. Choose a working model in Settings. {e}"))?;
                 } else {
-                    Err(anyhow!("skip"))
-                };
-                if base_direct.is_err() {
-                    self
-                        .request(
+                    exact.map_err(|e| anyhow!("Model {model} unavailable in OpenCode. Choose a working model in Settings. {e}"))?;
+                }
+            } else {
+                // Try combined variant modelId first (e.g. "gemini-helium-low" / "gemini-4-neon-medium")
+                let direct = self
+                    .request(
+                        "session/set_model",
+                        json!({ "sessionId": session_id, "modelId": combined_id }),
+                        Duration::from_secs(8),
+                    )
+                    .await;
+
+                // Fall back to base modelId or config option `model` (e.g. Orchestrator or newer ACP schemas)
+                if direct.is_err() {
+                    let base_direct = if combined_id != base_family {
+                        self.request(
+                            "session/set_model",
+                            json!({ "sessionId": session_id, "modelId": base_family }),
+                            Duration::from_secs(6),
+                        )
+                        .await
+                    } else {
+                        Err(anyhow!("skip"))
+                    };
+                    if base_direct.is_err() {
+                        self.request(
                             "session/set_config_option",
                             json!({ "sessionId": session_id, "configId": "model", "value": base_family }),
                             Duration::from_secs(6),
                         )
-                        .await.map_err(|e| anyhow!("Model {model} unavailable. Choose a working model in Settings. {e}"))?;
+                        .await
+                        .map_err(|e| anyhow!("Model {model} unavailable. Choose a working model in Settings. {e}"))?;
+                    }
                 }
             }
         }
 
-        // Apply thought_level / reasoning effort ONLY if not already set to the target value
-        let (effort_id, current_effort_val) = sess_info
+        // Apply thought_level / reasoning effort ONLY if the server advertises it (OpenCode v2.6 does not)
+        let effort_opt = sess_info
             .get("configOptions")
             .and_then(|v| v.as_array())
             .and_then(|arr| {
@@ -737,10 +799,18 @@ impl WarmAcpClient {
                         None
                     }
                 })
-            })
-            .unwrap_or_else(|| ("thought_level".to_string(), String::new()));
+            });
+        let (effort_id, current_effort_val, should_set_effort) = match effort_opt {
+            Some((id, cur)) => (id, cur, true),
+            None => (
+                "thought_level".to_string(),
+                String::new(),
+                !matches!(self.kind, ProviderKind::OpenCode),
+            ),
+        };
 
-        if !base_family.contains("orchestrator")
+        if should_set_effort
+            && !base_family.contains("orchestrator")
             && !current_effort_val.eq_ignore_ascii_case(inferred_effort.as_str())
         {
             let _ = self
@@ -757,7 +827,11 @@ impl WarmAcpClient {
         }
 
         if update_active_state {
-            *self.current_model.lock().await = base_family.to_string();
+            *self.current_model.lock().await = if matches!(self.kind, ProviderKind::OpenCode) {
+                model.to_string()
+            } else {
+                base_family.to_string()
+            };
             *self.current_effort.lock().await = inferred_effort;
         }
         Ok(())

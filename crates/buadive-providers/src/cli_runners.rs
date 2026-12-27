@@ -247,10 +247,19 @@ pub async fn run_cli_turn_with_opts(
                 }
             } else if matches!(kind, ProviderKind::OpenCode) {
                 if let Ok(evt) = serde_json::from_str::<Value>(line.trim()) {
-                    if evt.get("type").and_then(|v| v.as_str()) == Some("text") {
+                    let etype = evt.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                    if etype == "text" {
                         if let Some(txt) = evt.pointer("/part/text").and_then(|v| v.as_str()) {
                             raw_text.push_str(txt);
                         }
+                    } else if etype == "error" {
+                        let emsg = evt
+                            .pointer("/error/data/message")
+                            .or_else(|| evt.pointer("/error/message"))
+                            .or_else(|| evt.get("message"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("OpenCode CLI error");
+                        return Err(anyhow!("{emsg}"));
                     }
                 }
             } else {
