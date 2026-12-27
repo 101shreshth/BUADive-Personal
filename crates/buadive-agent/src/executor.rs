@@ -2,7 +2,8 @@ use anyhow::{anyhow, Result};
 use buadive_core::{AppConfig, MemoryStore, SteeringHub};
 use buadive_cursor::{
     apply_set_of_mark, candidates_to_number_annotations, capture_cv_region, capture_screenshot,
-    capture_snippet, capture_snippet_sized, clear_screen_annotations, clipboard_read,
+    capture_screenshot_with_som, capture_snippet, capture_snippet_sized, clear_screen_annotations,
+    clipboard_read,
     clipboard_write_files, clipboard_write_image_file, clipboard_write_text,
     emergency_release_all_inputs, ensure_foreground_pointer_allowed, focus_window_by_hwnd,
     foreground_window_rect, format_som_legend, generate_arc_points, generate_ellipse_points,
@@ -1749,7 +1750,19 @@ impl ToolExecutor {
                     ScreenshotScope::Window
                 };
 
-                let (mut shot, extra_note) = if copy_to_clipboard || save_path.is_some() {
+                let want_som = args
+                    .get("som")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(cfg.set_of_mark_enabled && !copy_to_clipboard && save_path.is_none());
+                let som_cands = if want_som {
+                    last_snap
+                        .map(crate::numbers::build_som_candidates)
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+
+                let (mut shot, extra_note, applied_som) = if copy_to_clipboard || save_path.is_some() {
                     let snip = capture_snippet(resolution, scope, copy_to_clipboard, save_path)?;
                     let mut notes = Vec::new();
                     if snip.copied_to_clipboard {
@@ -1758,7 +1771,14 @@ impl ToolExecutor {
                     if let Some(p) = snip.saved_path {
                         notes.push(format!("Saved PNG to {p}."));
                     }
-                    (snip.screenshot, notes.join(" "))
+                    let mut s = snip.screenshot;
+                    let applied = if !som_cands.is_empty() {
+                        apply_set_of_mark(&mut s, &som_cands, resolution.jpeg_quality())
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    (s, notes.join(" "), applied)
                 } else {
                     let boxes: Vec<(i32, i32, i32, i32)> = if annotate {
                         last_snap
@@ -1773,36 +1793,15 @@ impl ToolExecutor {
                     } else {
                         Vec::new()
                     };
-                    (capture_screenshot(resolution, scope, &boxes)?, String::new())
+                    let (s, applied) =
+                        capture_screenshot_with_som(resolution, scope, &boxes, &som_cands)?;
+                    (s, String::new(), applied)
                 };
-                // DIVE3 §3.3: Stamp model-side Set-of-Mark `#1..#48` badges onto fallback screenshots
-                // (never cluttering the user's screen) so cheap models pick `#7` cleanly.
-                let want_som = args
-                    .get("som")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(cfg.set_of_mark_enabled && !copy_to_clipboard && save_path.is_none());
-                let som_note = if want_som {
+                let som_note = if !applied_som.is_empty() {
                     if let Some(snap) = last_snap {
-                        let cands = crate::numbers::build_som_candidates(snap);
-                        if !cands.is_empty() {
-                            if let Ok(applied) =
-                                apply_set_of_mark(&mut shot, &cands, resolution.jpeg_quality())
-                            {
-                                if !applied.is_empty() {
-                                    self.numbers.set(snap.window.hwnd, applied.clone());
-                                    format!(" {}", format_som_legend(&applied))
-                                } else {
-                                    String::new()
-                                }
-                            } else {
-                                String::new()
-                            }
-                        } else {
-                            String::new()
-                        }
-                    } else {
-                        String::new()
+                        self.numbers.set(snap.window.hwnd, applied_som.clone());
                     }
+                    format!(" {}", format_som_legend(&applied_som))
                 } else {
                     String::new()
                 };

@@ -34,10 +34,11 @@ pub use lens::{
 };
 pub use overlay::{CursorAnimator, CursorState};
 pub use screenshot::{
-    capture_screenshot, capture_snippet, capture_snippet_sized, ScreenResolution, ScreenshotResult,
-    ScreenshotScope, SnippetResult,
+    capture_raw_bgra_frame, capture_screenshot, capture_screenshot_with_som, capture_snippet,
+    capture_snippet_sized, RawBgraFrame, ScreenResolution, ScreenshotResult, ScreenshotScope,
+    SnippetResult,
 };
 pub use som::{
     apply_set_of_mark, candidates_to_number_annotations, format_som_legend, stamp_set_of_mark_jpeg,
-    SomCandidate, MAX_SOM_BADGES,
+    stamp_set_of_mark_on_pixmap, SomCandidate, MAX_SOM_BADGES,
 };
