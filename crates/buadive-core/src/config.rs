@@ -121,7 +121,7 @@ impl ProviderKind {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ReasoningEffort {
     Low,
@@ -160,12 +160,19 @@ impl ReasoningEffort {
     }
 }
 
+fn default_lens_hotkey() -> String {
+    "Alt+Shift+L".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HotkeyConfig {
     /// Default: "Alt+Shift+Space" (non-conflicting with Handy's Alt+Space & Ctrl+Shift+Space)
     pub toggle_notch: String,
     /// Emergency stop key (always Escape during active execution)
     pub emergency_stop: String,
+    /// Hold-to-select Dive Lens visual selection hotkey (default: "Alt+Shift+L")
+    #[serde(default = "default_lens_hotkey")]
+    pub dive_lens: String,
 }
 
 impl Default for HotkeyConfig {
@@ -173,12 +180,60 @@ impl Default for HotkeyConfig {
         Self {
             toggle_notch: "Alt+Shift+Space".to_string(),
             emergency_stop: "Escape".to_string(),
+            dive_lens: default_lens_hotkey(),
         }
     }
 }
 
 fn default_false() -> bool {
     false
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_speaker_threshold() -> f32 {
+    0.72
+}
+
+fn default_readiness_ttl_secs() -> u64 {
+    120
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VoiceFeedbackMode {
+    #[default]
+    Silent,
+    Brief,
+    Conversational,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NotchMode {
+    /// Sleek single-row monotone Dynamic Island pill with expandable/hideable output drawer.
+    #[default]
+    Compact,
+    /// Full original multi-row notch showing live speech, plan, tools, and reply.
+    Detailed,
+}
+
+impl NotchMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            NotchMode::Compact => "Compact",
+            NotchMode::Detailed => "Detailed",
+        }
+    }
+
+    pub fn toggled(self) -> Self {
+        match self {
+            NotchMode::Compact => NotchMode::Detailed,
+            NotchMode::Detailed => NotchMode::Compact,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -198,6 +253,18 @@ pub struct VoiceConfig {
     pub vad_silence_ms: u64,
     pub n_threads: i32,
     pub use_vulkan: bool,
+    /// Context-aware phonetic normalization for app names & visible controls (never rewrites quoted/dictated text)
+    #[serde(default = "default_true")]
+    pub contextual_correction: bool,
+    /// Opt-in on-device speaker filtering (off by default; Stop always bypasses speaker checks)
+    #[serde(default = "default_false")]
+    pub speaker_filter_enabled: bool,
+    /// Cosine similarity threshold for enrolled speaker verification (0.50..0.95)
+    #[serde(default = "default_speaker_threshold")]
+    pub speaker_threshold: f32,
+    /// Optional spoken feedback mode (defaults to Silent)
+    #[serde(default)]
+    pub feedback_mode: VoiceFeedbackMode,
 }
 
 impl Default for VoiceConfig {
@@ -241,7 +308,61 @@ impl Default for VoiceConfig {
             vad_silence_ms: 780,
             n_threads: 4,
             use_vulkan: false,
+            contextual_correction: true,
+            speaker_filter_enabled: false,
+            speaker_threshold: default_speaker_threshold(),
+            feedback_mode: VoiceFeedbackMode::Silent,
         }
+    }
+}
+
+/// Speech models offered in Settings. The configured `stt_model_path` decides which one is active.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SpeechModel {
+    #[default]
+    Moonshine,
+    GigaAm,
+}
+
+impl SpeechModel {
+    pub const ALL: [Self; 2] = [Self::Moonshine, Self::GigaAm];
+
+    pub fn from_path(path: &str) -> Self {
+        let name = path.rsplit(['\\', '/']).next().unwrap_or(path).to_ascii_lowercase();
+        if name.contains("gigaam") { Self::GigaAm } else { Self::Moonshine }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Moonshine => "Moonshine Medium",
+            Self::GigaAm => "GigaAM v4",
+        }
+    }
+
+    pub fn languages(self) -> &'static str {
+        match self {
+            Self::Moonshine => "English",
+            Self::GigaAm => "Russian + English",
+        }
+    }
+
+    pub fn file_name(self) -> &'static str {
+        match self {
+            Self::Moonshine => "moonshine-streaming-medium-Q8_0.gguf",
+            Self::GigaAm => "gigaam-v4-e2e-rnnt-Q8_0.gguf",
+        }
+    }
+
+    pub fn installed_path(self) -> Option<String> {
+        if self == Self::Moonshine {
+            return find_moonshine_medium();
+        }
+        let base = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("BUADive-Computer");
+        ["models", "voice-0.6"]
+            .iter()
+            .map(|dir| base.join(dir).join(self.file_name()))
+            .find(|p| p.is_file())
+            .map(|p| p.to_string_lossy().into_owned())
     }
 }
 
@@ -334,6 +455,24 @@ pub struct AppConfig {
     pub dom_event_steering: bool,
     pub dom_debounce_ms: u64,
     pub human_override_enabled: bool,
+    /// Execute validated streamed actions incrementally as tokens arrive (can be toggled off per-user)
+    #[serde(default = "default_true")]
+    pub streaming_execution: bool,
+    /// Strict pointer-independent mode: never move the physical OS cursor; explain when foreground pointer is required
+    #[serde(default = "default_false")]
+    pub pointer_independent_mode: bool,
+    /// Log local decision controller choices alongside the planner without double-dispatching
+    #[serde(default = "default_false")]
+    pub controller_observation_mode: bool,
+    /// Short TTL for scoped provider readiness cache (seconds)
+    #[serde(default = "default_readiness_ttl_secs")]
+    pub readiness_ttl_secs: u64,
+    /// Monitor network reachability & latency to distinguish weak internet from slow providers
+    #[serde(default = "default_true")]
+    pub network_health_monitoring: bool,
+    /// Dynamic Notch presentation style (`compact` animated pill or `detailed` 4-row HUD)
+    #[serde(default)]
+    pub notch_mode: NotchMode,
     pub hotkeys: HotkeyConfig,
     pub voice: VoiceConfig,
     pub byok: ByokConfig,
@@ -353,6 +492,12 @@ impl Default for AppConfig {
             dom_event_steering: true,
             dom_debounce_ms: 85,
             human_override_enabled: false,
+            streaming_execution: true,
+            pointer_independent_mode: false,
+            controller_observation_mode: false,
+            readiness_ttl_secs: default_readiness_ttl_secs(),
+            network_health_monitoring: true,
+            notch_mode: NotchMode::Compact,
             hotkeys: HotkeyConfig::default(),
             voice: VoiceConfig::default(),
             byok: ByokConfig::default(),
@@ -558,11 +703,29 @@ mod tests {
         assert_eq!(cfg.model, "gemini-helium");
         assert_eq!(cfg.reasoning_effort, ReasoningEffort::Low);
         assert_eq!(cfg.hotkeys.toggle_notch, "Alt+Shift+Space");
+        assert_eq!(cfg.hotkeys.dive_lens, "Alt+Shift+L");
         assert_eq!(cfg.voice.steer_word_stride, 3);
+        assert!(cfg.voice.contextual_correction);
+        assert!(!cfg.voice.speaker_filter_enabled);
+        assert_eq!(cfg.voice.feedback_mode, VoiceFeedbackMode::Silent);
+        assert!(cfg.streaming_execution);
+        assert!(!cfg.pointer_independent_mode);
+        assert!(cfg.network_health_monitoring);
+        assert_eq!(cfg.notch_mode, NotchMode::Compact);
+        assert_eq!(cfg.notch_mode.toggled(), NotchMode::Detailed);
+        assert_eq!(cfg.readiness_ttl_secs, 120);
         cfg.model = "gemini-4-neon-high".into();
         cfg.normalize_model_variant();
         assert_eq!(cfg.model, "gemini-4-neon");
         assert_eq!(cfg.reasoning_effort, ReasoningEffort::High);
+    }
+
+    #[test]
+    fn speech_model_follows_the_configured_file() {
+        for model in SpeechModel::ALL {
+            assert_eq!(SpeechModel::from_path(&format!(r"C:\gigaam\models\{}", model.file_name())), model);
+        }
+        assert_eq!(SpeechModel::from_path("nemotron-3.5-asr-streaming-0.6b-Q8_0.gguf"), SpeechModel::Moonshine);
     }
 
     #[test]

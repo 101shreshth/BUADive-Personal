@@ -2,15 +2,55 @@ use crate::engine::UiaEngine;
 use crate::types::UiSnapshot;
 use anyhow::Result;
 use buadive_core::{SteerEvent, SteeringHub};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, OnceLock};
 use std::time::{Duration, Instant};
+use tokio::sync::watch;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, PeekMessageW, TranslateMessage, EVENT_OBJECT_FOCUS,
     EVENT_SYSTEM_FOREGROUND, MSG, PM_REMOVE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
 };
+
+/// Cloneable subscribe-before-dispatch UIA screen-revision signal (DIVE2.md §Desktop).
+/// Callers subscribe before dispatching an action, inspect once after dispatch, and wake on
+/// the exact revision bump when Windows reports a relevant foreground/focus/DOM transition.
+#[derive(Clone)]
+pub struct UiaChangeSignal {
+    revision: Arc<AtomicU64>,
+    tx: watch::Sender<u64>,
+}
+
+impl Default for UiaChangeSignal {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl UiaChangeSignal {
+    pub fn new() -> Self {
+        let (tx, _rx) = watch::channel(0u64);
+        Self {
+            revision: Arc::new(AtomicU64::new(0)),
+            tx,
+        }
+    }
+
+    pub fn current(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
+    }
+
+    pub fn subscribe(&self) -> watch::Receiver<u64> {
+        self.tx.subscribe()
+    }
+
+    pub fn notify_change(&self) -> u64 {
+        let next = self.revision.fetch_add(1, Ordering::AcqRel) + 1;
+        let _ = self.tx.send(next);
+        next
+    }
+}
 
 #[derive(Debug, Clone)]
 enum RawWinSignal {
@@ -61,6 +101,7 @@ unsafe extern "system" fn win_event_proc(
 pub struct UiaEventWatcher {
     active_task: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
+    signal: UiaChangeSignal,
 }
 
 impl UiaEventWatcher {
@@ -72,6 +113,7 @@ impl UiaEventWatcher {
     ) -> Result<Self> {
         let active_task = Arc::new(AtomicBool::new(false));
         let shutdown = Arc::new(AtomicBool::new(false));
+        let signal = UiaChangeSignal::new();
 
         let (sig_tx, sig_rx) = mpsc::channel::<RawWinSignal>();
         *hook_tx_slot().lock() = Some(sig_tx);
@@ -138,6 +180,7 @@ impl UiaEventWatcher {
         // Thread 2: Smart debouncer + structural UIA diff emitter (runs ONLY during active tasks)
         let active_deb = Arc::clone(&active_task);
         let shutdown_deb = Arc::clone(&shutdown);
+        let signal_deb = signal.clone();
         std::thread::Builder::new()
             .name("buadive-uia-debouncer".into())
             .spawn(move || {
@@ -150,6 +193,9 @@ impl UiaEventWatcher {
                         Err(mpsc::RecvTimeoutError::Timeout) => continue,
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     };
+
+                    // Notify subscribe-before-dispatch waiters immediately on real WinEvent!
+                    signal_deb.notify_change();
 
                     if !active_deb.load(Ordering::Relaxed) {
                         while sig_rx.try_recv().is_ok() {}
@@ -179,6 +225,7 @@ impl UiaEventWatcher {
                         let diff = last_snap.as_ref().and_then(|prev| curr.diff_from(prev));
                         last_snap = Some(curr);
                         if let Some(d) = diff {
+                            signal_deb.notify_change();
                             hub.send(SteerEvent::dom_change(d));
                         }
                     }
@@ -188,6 +235,7 @@ impl UiaEventWatcher {
         Ok(Self {
             active_task,
             shutdown,
+            signal,
         })
     }
 
@@ -199,6 +247,10 @@ impl UiaEventWatcher {
     pub fn active_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.active_task)
     }
+
+    pub fn change_signal(&self) -> UiaChangeSignal {
+        self.signal.clone()
+    }
 }
 
 impl Drop for UiaEventWatcher {
@@ -206,5 +258,21 @@ impl Drop for UiaEventWatcher {
         self.active_task.store(false, Ordering::SeqCst);
         self.shutdown.store(true, Ordering::SeqCst);
         HOOK_ACTIVE.store(false, Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn subscribe_before_dispatch_wakes_immediately_on_change() {
+        let signal = UiaChangeSignal::new();
+        let mut rx = signal.subscribe();
+        assert_eq!(signal.current(), 0);
+        let bumped = signal.notify_change();
+        assert_eq!(bumped, 1);
+        rx.changed().await.unwrap();
+        assert_eq!(*rx.borrow(), 1);
     }
 }

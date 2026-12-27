@@ -332,15 +332,29 @@ impl WarmAcpClient {
     }
 
     pub async fn cancel_active_turn(&self) {
-        if let Some(session_id) = self.active_session_id.lock().await.clone() {
-            let _ = tokio::time::timeout(
-                Duration::from_millis(350),
-                self.notify("session/cancel", json!({ "sessionId": session_id })),
-            )
-            .await;
-            // Briefly wait for the server's cancel response so an immediate follow-up prompt
-            // doesn't race with the cancelling session.
-            let _ = self.wait_for_inflight_drain(Duration::from_millis(450)).await;
+        // Detach active session immediately (<1ms) and fire `session/cancel` asynchronously so
+        // mid-way Stop or voice redirect never stalls 800-1300ms waiting on the cancelled turn.
+        // Trailing chunks for the detached sessionId are dropped by `session_streams`, and the
+        // next turn seamlessly pops the pre-warmed `standby_session` in 0ms!
+        let prev_sid = self.active_session_id.lock().await.take();
+        self.inflight_prompt_id.store(0, Ordering::SeqCst);
+        self.prompt_done_notify.notify_waiters();
+        if let Some(session_id) = prev_sid {
+            self.session_streams.lock().await.remove(&session_id);
+            let payload = json!({
+                "jsonrpc": "2.0",
+                "method": "session/cancel",
+                "params": { "sessionId": session_id }
+            });
+            let stdin = Arc::clone(&self.stdin);
+            tokio::spawn(async move {
+                let _ = tokio::time::timeout(Duration::from_millis(250), async move {
+                    let mut guard = stdin.lock().await;
+                    let _ = guard.write_all(format!("{}\n", payload).as_bytes()).await;
+                    let _ = guard.flush().await;
+                })
+                .await;
+            });
         }
     }
 

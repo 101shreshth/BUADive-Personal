@@ -374,7 +374,9 @@ impl WarmClaudeClient {
 
     pub async fn cancel_active_turn(&self) {
         if let Some(proc) = self.active.lock().await.take() {
-            proc.shutdown().await;
+            tokio::spawn(async move {
+                proc.shutdown().await;
+            });
         }
     }
 

@@ -25,6 +25,23 @@ impl Rect {
     pub fn center(&self) -> (i32, i32) {
         ((self.left + self.right) / 2, (self.top + self.bottom) / 2)
     }
+
+    pub fn area(&self) -> i64 {
+        (self.width() as i64) * (self.height() as i64)
+    }
+
+    pub fn contains_point(&self, x: i32, y: i32) -> bool {
+        !self.is_empty() && x >= self.left && x <= self.right && y >= self.top && y <= self.bottom
+    }
+
+    pub fn intersects(&self, other: &Rect) -> bool {
+        !self.is_empty()
+            && !other.is_empty()
+            && self.left <= other.right
+            && self.right >= other.left
+            && self.top <= other.bottom
+            && self.bottom >= other.top
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -150,7 +167,23 @@ impl UiSnapshot {
                 .iter()
                 .filter(|w| !crate::engine::is_self_window(w))
                 .take(8)
-                .map(|w| format!("\"{}\"", truncate_str(&w.title, 34)))
+                .map(|w| {
+                    let proc_short = w
+                        .process_name
+                        .strip_suffix(".exe")
+                        .or_else(|| w.process_name.strip_suffix(".EXE"))
+                        .unwrap_or(&w.process_name);
+                    if !proc_short.is_empty()
+                        && !w
+                            .title
+                            .to_ascii_lowercase()
+                            .contains(&proc_short.to_ascii_lowercase())
+                    {
+                        format!("\"{} ({})\"", truncate_str(&w.title, 30), proc_short)
+                    } else {
+                        format!("\"{}\"", truncate_str(&w.title, 34))
+                    }
+                })
                 .collect();
             if !titles.is_empty() {
                 out.push_str(&format!("OPEN: [{}]\n", titles.join(", ")));
@@ -483,5 +516,14 @@ mod tests {
         assert!(crate::score_browser_tab_match("(39) lofi music", &["lofi music".into()]) >= 70);
         assert!(crate::is_browser_process("Dia.exe"));
         assert!(!crate::is_browser_process("msedgewebview2.exe"));
+
+        let r1 = Rect { left: 100, top: 100, right: 200, bottom: 160 };
+        let r2 = Rect { left: 150, top: 120, right: 260, bottom: 200 };
+        let r3 = Rect { left: 300, top: 300, right: 350, bottom: 350 };
+        assert_eq!(r1.area(), 6000);
+        assert!(r1.contains_point(150, 130));
+        assert!(!r1.contains_point(99, 130));
+        assert!(r1.intersects(&r2));
+        assert!(!r1.intersects(&r3));
     }
 }

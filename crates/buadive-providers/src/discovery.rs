@@ -210,6 +210,32 @@ fn usable_candidate(command: &str, path: &Path) -> bool {
     !script.contains(target) || path.parent().is_some_and(|dir| windows_image(&dir.join(target)))
 }
 
+/// WinGet package that provides a CLI command.
+pub fn winget_package(command: &str) -> Option<&'static str> {
+    Some(match command {
+        "codex" => "OpenAI.Codex",
+        "agy" => "Google.AntigravityCLI",
+        "claude" => "Anthropic.ClaudeCode",
+        "opencode" => "Anomaly.OpenCode",
+        _ => return None,
+    })
+}
+
+/// Without symlink rights WinGet creates no alias in `Links`. It adds the package
+/// folder to PATH instead, which a running app does not see, and the executable
+/// keeps its original name (Codex ships as `codex-x86_64-pc-windows-msvc.exe`).
+fn resolve_winget_package(command: &str, packages: &Path) -> Option<PathBuf> {
+    let prefix = format!("{}_", winget_package(command)?);
+    let names = [
+        format!("{command}.exe"),
+        format!("{command}-{}-pc-windows-msvc.exe", std::env::consts::ARCH),
+    ];
+    std::fs::read_dir(packages).ok()?.flatten()
+        .filter(|dir| dir.file_name().to_string_lossy().starts_with(&prefix))
+        .flat_map(|dir| names.iter().map(move |name| dir.path().join(name)))
+        .find(|path| usable_candidate(command, path))
+}
+
 pub fn resolve_executable(command: &str) -> Option<PathBuf> {
     if command == "http" {
         return None;
@@ -250,7 +276,14 @@ pub fn resolve_executable(command: &str) -> Option<PathBuf> {
             }
         }
     }
-    None
+
+    // 3. WinGet portable packages installed without an alias
+    [
+        PathBuf::from(&local_app).join(r"Microsoft\WinGet\Packages"),
+        PathBuf::from(std::env::var_os("ProgramFiles").unwrap_or_default()).join(r"WinGet\Packages"),
+    ]
+    .iter()
+    .find_map(|packages| resolve_winget_package(command, packages))
 }
 
 pub async fn signed_in(kind: &ProviderKind, path: &Path, id: Option<uuid::Uuid>) -> Option<bool> {
@@ -648,6 +681,26 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn finds_winget_packages_installed_without_an_alias() {
+        let root = std::env::temp_dir().join(format!("buadive-winget-{}", std::process::id()));
+        let add = |package: &str, name: &str| {
+            let dir = root.join(format!("{package}_Microsoft.Winget.Source_8wekyb3d8bbwe"));
+            std::fs::create_dir_all(&dir).unwrap();
+            let exe = dir.join(name);
+            std::fs::write(&exe, "").unwrap();
+            exe
+        };
+        add("OpenAI.CodexOther", "codex.exe");
+        assert_eq!(resolve_winget_package("codex", &root), None);
+        let codex = add("OpenAI.Codex", &format!("codex-{}-pc-windows-msvc.exe", std::env::consts::ARCH));
+        let agy = add("Google.AntigravityCLI", "agy.exe");
+        assert_eq!(resolve_winget_package("codex", &root), Some(codex));
+        assert_eq!(resolve_winget_package("agy", &root), Some(agy));
+        assert_eq!(resolve_winget_package("claude", &root), None);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn groups_antigravity_variants_into_clean_base_models_with_exact_efforts() {

@@ -4,8 +4,8 @@ use buadive_agent::{
     TestMode,
 };
 use buadive_core::{
-    moonshine_medium_installed, AppConfig, ProviderKind, ReasoningEffort, RunTrace, SteerEvent,
-    SteeringHub, TraceEventKind,
+    AppConfig, NotchMode, ProviderKind, ReasoningEffort, RunTrace, SpeechModel,
+    SteerEvent, SteeringHub, TraceEventKind,
 };
 use buadive_providers::{
     discovery::fallback_models, probe_all_providers, test_byok_connection, ModelInfo, ProviderStatus,
@@ -131,7 +131,13 @@ pub struct CompanionState {
     hotkey_error: Option<String>,
     byok_testing: bool,
     byok_test_status: Option<(bool, String)>,
-    moonshine_installed: bool,
+    network_checking: bool,
+    network_summary: Option<String>,
+    cli_startup: Option<String>,
+    active_lens_label: Option<String>,
+    /// Speech model picked in Settings. It becomes active once its file is installed.
+    speech_model: SpeechModel,
+    speech_installed: bool,
 
     live_word_steer: bool,
     text_steerer: IncrementalWordSteerer,
@@ -187,7 +193,12 @@ impl CompanionState {
             hotkey_error: None,
             byok_testing: false,
             byok_test_status: None,
-            moonshine_installed: moonshine_medium_installed(),
+            network_checking: false,
+            network_summary: None,
+            cli_startup: deps.harness.providers.startup_status_for(&cfg.provider),
+            active_lens_label: None,
+            speech_model: SpeechModel::from_path(&cfg.voice.stt_model_path),
+            speech_installed: SpeechModel::from_path(&cfg.voice.stt_model_path).installed_path().is_some(),
             live_word_steer: true,
             text_session: buadive_voice::next_session(),
             text_steerer: IncrementalWordSteerer::new(stride),
@@ -312,7 +323,12 @@ impl CompanionState {
             hotkey_error: None,
             byok_testing: false,
             byok_test_status: None,
-            moonshine_installed: true,
+            network_checking: false,
+            network_summary: Some("Online · 24 ms".into()),
+            cli_startup: None,
+            active_lens_label: None,
+            speech_model: SpeechModel::Moonshine,
+            speech_installed: true,
             live_word_steer: true,
             text_session: buadive_voice::next_session(),
             text_steerer: IncrementalWordSteerer::new(3),
@@ -480,6 +496,18 @@ impl CompanionState {
         self.live_status = deps.harness.status();
         self.voice_ui = deps.voice.ui_state();
         self.runs = deps.harness.traces.runs();
+        self.cli_startup = deps
+            .harness
+            .providers
+            .startup_status_for(&self.cfg_snapshot.provider);
+        self.active_lens_label = deps.harness.lens.current().map(|sel| {
+            let win = if sel.window_title.is_empty() {
+                "selected region".to_string()
+            } else {
+                truncate(&sel.window_title, 28)
+            };
+            format!("Dive Lens ({:?}) · {}", sel.mode, win)
+        });
         if self.selected_run_id.is_none() || self.live_status.running || self.runs.last().map(|r| &r.run_id) != prior.as_ref() {
             if let Some(last) = self.runs.last() {
                 self.selected_run_id = Some(last.run_id.clone());
@@ -604,6 +632,32 @@ impl CompanionState {
         }
     }
 
+    /// Switch the recognition language. A model that is not on disk yet only offers its download.
+    fn choose_speech_model(&mut self, model: SpeechModel) {
+        if self.installing.is_some() || model == self.speech_model { return; }
+        self.speech_model = model;
+        self.setup_error = None;
+        let path = model.installed_path();
+        self.speech_installed = path.is_some();
+        if let Some(path) = path {
+            self.cfg_snapshot.voice.stt_model_path = path;
+            self.activate_speech_model("active");
+        }
+    }
+
+    fn activate_speech_model(&mut self, status: &str) {
+        let label = self.speech_model.label();
+        self.cfg_snapshot.voice.enabled = true;
+        self.speech_installed = true;
+        self.commit_config(true);
+        if let Some(d) = &self.deps {
+            d.voice.reload(self.cfg_snapshot.voice.clone());
+            self.voice_ui.last_error = None;
+            self.voice_ui.backend_label = format!("Loading {label}…");
+        }
+        self.toast = Some(format!("{label} {status}"));
+    }
+
     fn install_voice(&mut self) {
         let (Some(deps), Some(handle)) = (self.deps.clone(), self.app_handle.clone()) else { return };
         if self.installing.is_some() { return; }
@@ -611,9 +665,10 @@ impl CompanionState {
             && std::path::Path::new(&self.cfg_snapshot.voice.vad_model_path).is_file();
         self.installing = Some(0);
         self.setup_error = None;
+        let model = self.speech_model;
         deps.runtime.spawn(async move {
             let result = if runtime_ready {
-                let p = crate::install::download_moonshine_only(|percent| {
+                let p = crate::install::download_model(model, |percent| {
                     handle.update(move |s, _| { s.installing = Some(percent); });
                 }).await;
                 p.map(|model_path| (None, Some(model_path)))
@@ -621,7 +676,7 @@ impl CompanionState {
                 async {
                     crate::dependencies::speech_runtime().await?;
                     let dir = crate::install::folder()?;
-                    crate::install::download(&dir, |percent| {
+                    crate::install::download(&dir, model, |percent| {
                         handle.update(move |s, _| { s.installing = Some(percent); });
                     }).await?;
                     Ok::<_, anyhow::Error>((Some(dir), None))
@@ -631,27 +686,12 @@ impl CompanionState {
                 s.installing = None;
                 match result {
                     Ok((Some(dir), _)) => {
-                        crate::install::configure(&mut s.cfg_snapshot.voice, &dir);
-                        s.moonshine_installed = true;
-                        s.commit_config(true);
-                        if let Some(d) = &s.deps {
-                            d.voice.reload(s.cfg_snapshot.voice.clone());
-                            s.voice_ui.last_error = None;
-                            s.voice_ui.backend_label = "Loading Moonshine Medium…".into();
-                        }
-                        s.toast = Some("Moonshine Medium Streaming installed and active".into());
+                        crate::install::configure(&mut s.cfg_snapshot.voice, &dir, model);
+                        s.activate_speech_model("installed and active");
                     }
                     Ok((None, Some(model_path))) => {
-                        s.cfg_snapshot.voice.enabled = true;
                         s.cfg_snapshot.voice.stt_model_path = model_path.to_string_lossy().into_owned();
-                        s.moonshine_installed = true;
-                        s.commit_config(true);
-                        if let Some(d) = &s.deps {
-                            d.voice.reload(s.cfg_snapshot.voice.clone());
-                            s.voice_ui.last_error = None;
-                            s.voice_ui.backend_label = "Loading Moonshine Medium…".into();
-                        }
-                        s.toast = Some("Moonshine Medium Streaming installed and active".into());
+                        s.activate_speech_model("installed and active");
                     }
                     Ok((None, None)) => {}
                     Err(e) => s.setup_error = Some(format!("{e:#}")),
@@ -760,9 +800,52 @@ impl CompanionState {
 
     fn stop_active(&mut self) {
         if let Some(ref deps) = self.deps {
+            let _ = buadive_cursor::emergency_release_all_inputs();
+            deps.harness.lens.clear();
             deps.hub.request_cancel();
             self.toast = Some("Stopped active task (mic still listening)".into());
         }
+    }
+
+    fn clear_lens(&mut self) {
+        if let Some(ref deps) = self.deps {
+            deps.harness.lens.clear();
+        }
+        self.active_lens_label = None;
+        self.toast = Some("Cleared Dive Lens selection".into());
+    }
+
+    fn check_network_now(&mut self) {
+        let (Some(deps), Some(handle)) = (self.deps.clone(), self.app_handle.clone()) else {
+            return;
+        };
+        if self.network_checking {
+            return;
+        }
+        self.network_checking = true;
+        let cfg = self.cfg_snapshot.clone();
+        let rt = deps.runtime.clone();
+        rt.spawn(async move {
+            let snap = deps.harness.refresh_network_status(&cfg, true).await;
+            crate::notch::wake();
+            let summary = match &snap.status {
+                buadive_core::NetworkStatus::Healthy { rtt_ms } => format!("Online · {} ms", rtt_ms),
+                buadive_core::NetworkStatus::Degraded { rtt_ms, loss_pct, .. } => {
+                    format!("Slow network · {} ms ({}% loss)", rtt_ms, loss_pct)
+                }
+                buadive_core::NetworkStatus::Offline { .. } => {
+                    "Offline · no internet reachability".into()
+                }
+                buadive_core::NetworkStatus::Unknown => "Not checked".into(),
+            };
+            let toast = snap.user_prompt().unwrap_or_else(|| format!("Internet healthy ({})", summary));
+            handle.update(move |s, _| {
+                s.network_checking = false;
+                s.network_summary = Some(summary);
+                s.toast = Some(toast);
+                s.sync_from_live();
+            });
+        });
     }
 
     fn commit_config(&mut self, save_to_disk: bool) {
@@ -781,7 +864,13 @@ impl CompanionState {
         api.gemini_base_url = self.gemini_url_edit.text.trim().to_string();
 
         if let Some(ref deps) = self.deps {
+            let account = self.cfg_snapshot.account_id(&self.cfg_snapshot.provider);
+            deps.harness
+                .providers
+                .for_account(account)
+                .invalidate_readiness(&self.cfg_snapshot.provider);
             *deps.config.write() = self.cfg_snapshot.clone();
+            crate::notch::wake();
         }
         if save_to_disk {
             match self.cfg_snapshot.save() {
@@ -988,6 +1077,18 @@ fn build_custom_titlebar(s: &CompanionState) -> El {
                     .font(inter_style(10.5, 500.0).lh(13.0))
                     .color(text_primary()),
             )
+    } else if let Some(ref cli_boot) = s.cli_startup {
+        row()
+            .px(8.0)
+            .py(2.0)
+            .radius(5.0)
+            .fill(bg_elevated())
+            .border(1.0, border_strong())
+            .child(
+                text(format!("First-time startup · {cli_boot}"))
+                    .font(inter_style(10.5, 550.0).lh(13.0))
+                    .color(text_primary()),
+            )
     } else {
         el()
     };
@@ -1031,10 +1132,11 @@ fn build_custom_titlebar(s: &CompanionState) -> El {
         )
 }
 
-fn moonshine_prompt_banner(s: &CompanionState, k: &Kit) -> Option<El> {
-    if s.moonshine_installed && s.installing.is_none() {
+fn speech_model_banner(s: &CompanionState, k: &Kit) -> Option<El> {
+    if s.speech_installed && s.installing.is_none() {
         return None;
     }
+    let model = s.speech_model.label();
     let content = if let Some(p) = s.installing {
         row()
             .w_full()
@@ -1042,7 +1144,7 @@ fn moonshine_prompt_banner(s: &CompanionState, k: &Kit) -> Option<El> {
             .justify_between()
             .gap(12.0)
             .child(
-                text(format!("Installing Moonshine Medium STT · {p}%"))
+                text(format!("Installing {model} STT · {p}%"))
                     .font(inter_style(12.0, 500.0).lh(15.0))
                     .color(text_primary()),
             )
@@ -1067,7 +1169,7 @@ fn moonshine_prompt_banner(s: &CompanionState, k: &Kit) -> Option<El> {
                     .min_w(0.0)
                     .gap(2.0)
                     .child(
-                        text("Moonshine Medium voice model not installed")
+                        text(format!("{model} voice model not installed"))
                             .font(inter_style(12.5, 600.0).lh(16.0))
                             .color(text_primary()),
                     )
@@ -1075,7 +1177,8 @@ fn moonshine_prompt_banner(s: &CompanionState, k: &Kit) -> Option<El> {
                         text(
                             s.setup_error
                                 .clone()
-                                .unwrap_or_else(|| "Higher accuracy & 2× lighter local streaming STT (282 MB).".into()),
+                                .unwrap_or_else(|| format!("{} speech recognition on this PC ({} MB).",
+                                    s.speech_model.languages(), crate::install::download_mb(s.speech_model, true))),
                         )
                         .font(inter_style(11.5, 400.0).lh(15.0))
                         .color(text_muted())
@@ -1083,12 +1186,12 @@ fn moonshine_prompt_banner(s: &CompanionState, k: &Kit) -> Option<El> {
                     ),
             )
             .child(
-                Button::new("Install Moonshine Medium")
+                Button::new(&format!("Install {model}"))
                     .variant(ButtonVariant::Contrast)
                     .control_size(ControlSize::Small)
                     .on_press(|s: &mut CompanionState| s.install_voice())
                     .build(k)
-                    .key("banner-install-moonshine"),
+                    .key("banner-install-speech"),
             )
     };
 
@@ -1117,7 +1220,7 @@ pub fn view(s: &CompanionState, _cx: &mut Cx<CompanionState>) -> El {
         welcome(s, page, &k)
     } else {
         let mut main_col = col().grow(1.0).shrink().min_w(0.0).h_full().fill(bg_void());
-        if let Some(banner) = moonshine_prompt_banner(s, &k) {
+        if let Some(banner) = speech_model_banner(s, &k) {
             main_col = main_col.child(banner);
         }
         main_col = main_col.child(match s.tab {
@@ -1484,6 +1587,96 @@ fn build_top_composer(s: &CompanionState, k: &Kit) -> El {
         else if !s.voice_ui.partial_transcript.is_empty() { Some(&s.voice_ui.partial_transcript) }
         else { s.toast.as_ref() };
     let mut panel = col().w_full().px(24.).pb(22.).pt(10.).gap(10.);
+    if let Some(ref cli_boot) = s.cli_startup {
+        panel = panel.child(
+            row()
+                .w_full()
+                .px(12.)
+                .py(8.)
+                .gap(8.)
+                .items_center()
+                .fill(bg_elevated())
+                .radius(10.)
+                .border(1., border_strong())
+                .child(
+                    text("CLI STARTUP")
+                        .font(inter_style(10.5, 650.))
+                        .color(text_primary()),
+                )
+                .child(
+                    text(format!("{cli_boot} First-time CLI boot takes a few seconds — subsequent turns stay warm."))
+                        .grow(1.)
+                        .shrink()
+                        .min_w(0.)
+                        .font(inter_style(12., 450.))
+                        .color(text_muted())
+                        .truncate(),
+                ),
+        );
+    }
+    if let Some(ref net_msg) = s.live_status.network_prompt {
+        let badge = s
+            .live_status
+            .network_badge
+            .as_deref()
+            .unwrap_or("Network notice");
+        panel = panel.child(
+            row()
+                .w_full()
+                .px(12.)
+                .py(8.)
+                .gap(8.)
+                .items_center()
+                .fill(Color::srgb(0x241B08))
+                .radius(10.)
+                .border(1., Color::srgb(0x6B4A0E))
+                .child(
+                    text(badge.to_string())
+                        .font(inter_style(11.5, 650.))
+                        .color(Color::srgb(0xFBBF24)),
+                )
+                .child(
+                    text(net_msg.clone())
+                        .grow(1.)
+                        .shrink()
+                        .min_w(0.)
+                        .font(inter_style(12., 450.))
+                        .color(Color::srgb(0xFDE68A))
+                        .truncate(),
+                ),
+        );
+    }
+    if let Some(ref lens_label) = s.active_lens_label {
+        panel = panel.child(
+            row()
+                .w_full()
+                .px(12.)
+                .py(7.)
+                .gap(8.)
+                .items_center()
+                .justify_between()
+                .fill(Color::srgb(0x111C2D))
+                .radius(10.)
+                .border(1., Color::srgb(0x2563EB))
+                .child(
+                    text(lens_label.clone())
+                        .grow(1.)
+                        .shrink()
+                        .min_w(0.)
+                        .font(inter_style(11.8, 550.))
+                        .color(Color::srgb(0x93C5FD))
+                        .truncate(),
+                )
+                .child(
+                    Button::new("Clear")
+                        .variant(ButtonVariant::GhostMuted)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut CompanionState| s.clear_lens())
+                        .build(k)
+                        .key("btn-clear-lens"),
+                ),
+        );
+    }
     if s.live_status.running && !s.live_status.thinking_text.is_empty() {
         panel = panel.child(text(format!("Thinking  ·  {}", s.live_status.thinking_text))
             .font(inter_style(13., 500.)).color(text_primary()).truncate());
@@ -1561,12 +1754,17 @@ fn build_timeline_pane(s: &CompanionState, k: &Kit) -> El {
         }
         let (accent, tag) = match ev.kind {
             TraceEventKind::ContextHandoff => (text_primary(), "HANDOFF"),
+            TraceEventKind::ReadinessCheck => (text_muted(), "READY"),
+            TraceEventKind::LocalDecision => (text_primary(), "LOCAL"),
             TraceEventKind::WordSteer | TraceEventKind::UserUtterance => (text_primary(), "3-WORD STEER"),
             TraceEventKind::DomChangeSteer => (text_primary(), "DOM EVENT"),
             TraceEventKind::DomSnapshot => (text_muted(), "UIA DOM"),
             TraceEventKind::ModelThought => (text_primary(), "THOUGHT"),
+            TraceEventKind::StreamAction => (text_primary(), "STREAM"),
             TraceEventKind::ToolCall => (text_primary(), "TOOL CALL"),
             TraceEventKind::ToolResult => (text_primary(), "RESULT"),
+            TraceEventKind::Verification => (text_primary(), "VERIFY"),
+            TraceEventKind::LensSelection => (text_primary(), "LENS"),
             TraceEventKind::Error => (text_primary(), "ERROR"),
             TraceEventKind::RunCompleted => (text_primary(), "COMPLETED"),
             TraceEventKind::RunCancelled => (text_primary(), "CANCELLED"),
@@ -1711,12 +1909,13 @@ fn provider_button(s: &CompanionState, p: &ProviderStatus, k: &Kit, prefix: &str
 
 fn voice_setup(s: &CompanionState, k: &Kit) -> El {
     let mut panel = col().w_full().gap(12.).items_center();
+    let model = s.speech_model.label();
     if let Some(p) = s.installing {
-        return panel.child(field_label(&format!("Installing Moonshine Medium  ·  {p}%")))
+        return panel.child(field_label(&format!("Installing {model}  ·  {p}%")))
             .child(row().w(280.).h(5.).radius(2.5).fill(bg_hover())
                 .child(el().w(2.8 * p as f32).h(5.).radius(2.5).fill(text_primary())));
     }
-    if s.voice_ui.ready && s.moonshine_installed {
+    if s.voice_ui.ready && s.speech_installed {
         return panel.child(field_label(&format!("{} is ready on this computer.", s.voice_ui.backend_label)));
     }
     if s.voice_ui.last_error.is_none() && (s.voice_ui.backend_label.starts_with("Initializing")
@@ -1729,16 +1928,14 @@ fn voice_setup(s: &CompanionState, k: &Kit) -> El {
     let runtime_ready = std::path::Path::new(&s.cfg_snapshot.voice.transcribe_dll_path).is_file()
         && std::path::Path::new(&s.cfg_snapshot.voice.vad_model_path).is_file();
     let label = if s.setup_error.is_some() {
-        "Retry Moonshine download"
-    } else if runtime_ready {
-        "Install Moonshine Medium  ·  282 MB"
+        format!("Retry {model} download")
     } else {
-        "Install Moonshine Medium  ·  333 MB"
+        format!("Install {model}  ·  {} MB", crate::install::download_mb(s.speech_model, runtime_ready))
     };
-    panel.child(Button::new(label)
+    panel.child(Button::new(&label)
         .variant(ButtonVariant::Contrast).control_size(ControlSize::Large)
         .on_press(|s: &mut CompanionState| s.install_voice()).build(k).key("install-voice"))
-        .child(field_label("Moonshine Medium Streaming (Q8_0), Silero VAD and Windows speech libraries"))
+        .child(field_label(&format!("{model} (Q8_0), Silero VAD and Windows speech libraries")))
 }
 
 fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
@@ -2144,6 +2341,41 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                     ),
             )
             .child(mic_chips)
+            .child(
+                row()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap(12.0)
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0)
+                            .gap(2.0)
+                            .child(
+                                text("Speech language")
+                                    .font(inter_style(13.0, 500.0).lh(16.0))
+                                    .color(text_primary()),
+                            )
+                            .child(
+                                text("English uses Moonshine Medium. Russian + English uses GigaAM v4. Both run on this PC.")
+                                    .font(inter_style(11.5, 400.0).lh(15.0))
+                                    .color(text_dim())
+                                    .wrap(),
+                            ),
+                    )
+                    .child(
+                        SegmentedControl::new(
+                            &SpeechModel::ALL.map(SpeechModel::languages),
+                            SpeechModel::ALL.iter().position(|m| *m == s.speech_model),
+                        )
+                        .key("seg-speech-model")
+                        .fit()
+                        .on_pick(|s: &mut CompanionState, idx: usize, _| s.choose_speech_model(SpeechModel::ALL[idx]))
+                        .build(k),
+                    ),
+            )
             .child(toggle_row(
                 "Listen on startup",
                 "The shortcut toggles listening. Stop cancels the task.",
@@ -2165,11 +2397,55 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
     );
 
     // Clean Controls card (NO BYOK keys here — BYOK lives in OpenAI / Anthropic / Gemini under Model!)
+    let notch_mode_idx = match s.cfg_snapshot.notch_mode {
+        NotchMode::Compact => 0,
+        NotchMode::Detailed => 1,
+    };
     let toggles_card = section_card(
         "Controls",
         col()
             .w_full()
             .gap(10.0)
+            .child(
+                row()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap(12.0)
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0)
+                            .gap(2.0)
+                            .child(
+                                text("Notch style")
+                                    .font(inter_style(13.0, 500.0).lh(16.0))
+                                    .color(text_primary()),
+                            )
+                            .child(
+                                text("Compact monotone pill with expandable/hideable output drawer, or Full Detailed HUD. Click the notch to switch anytime.")
+                                    .font(inter_style(11.5, 400.0).lh(15.0))
+                                    .color(text_dim())
+                                    .wrap(),
+                            ),
+                    )
+                    .child(
+                        SegmentedControl::new(&["Compact", "Detailed"], Some(notch_mode_idx))
+                            .key("seg-notch-mode")
+                            .fit()
+                            .on_pick(|s: &mut CompanionState, idx: usize, _| {
+                                s.cfg_snapshot.notch_mode = if idx == 0 {
+                                    NotchMode::Compact
+                                } else {
+                                    NotchMode::Detailed
+                                };
+                                s.commit_config(true);
+                                crate::notch::wake();
+                            })
+                            .build(k),
+                    ),
+            )
             .child(toggle_row("Live typing", "Start after three words while typing", s.live_word_steer,
                 "sw-3word", |s| s.live_word_steer = !s.live_word_steer, k))
             .child(toggle_row(
@@ -2201,6 +2477,81 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                 "sw-override",
                 |s: &mut CompanionState| {
                     s.cfg_snapshot.human_override_enabled = !s.cfg_snapshot.human_override_enabled;
+                    s.commit_config(true);
+                },
+                k,
+            ))
+            .child(toggle_row(
+                "Stream actions incrementally",
+                "Dispatch validated actions as tokens arrive instead of waiting for full replies.",
+                s.cfg_snapshot.streaming_execution,
+                "sw-stream-exec",
+                |s: &mut CompanionState| {
+                    s.cfg_snapshot.streaming_execution = !s.cfg_snapshot.streaming_execution;
+                    s.commit_config(true);
+                },
+                k,
+            ))
+            .child(toggle_row(
+                "Pointer-independent mode",
+                "Never move the real Windows cursor; explain if a gesture needs foreground pointer.",
+                s.cfg_snapshot.pointer_independent_mode,
+                "sw-ptr-indep",
+                |s: &mut CompanionState| {
+                    s.cfg_snapshot.pointer_independent_mode = !s.cfg_snapshot.pointer_independent_mode;
+                    s.commit_config(true);
+                },
+                k,
+            ))
+            .child(toggle_row(
+                "Track network health",
+                "Detect weak or offline internet and distinguish it from slow AI providers.",
+                s.cfg_snapshot.network_health_monitoring,
+                "sw-net-health",
+                |s: &mut CompanionState| {
+                    s.cfg_snapshot.network_health_monitoring = !s.cfg_snapshot.network_health_monitoring;
+                    s.commit_config(true);
+                },
+                k,
+            ))
+            .child(
+                row()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap(12.0)
+                    .child(
+                        text(
+                            s.network_summary
+                                .clone()
+                                .or_else(|| s.live_status.network_badge.clone())
+                                .unwrap_or_else(|| "Internet health · ready to check".into()),
+                        )
+                        .font(inter_style(11.5, 450.0).lh(15.0))
+                        .color(if s.live_status.network_badge.is_some() {
+                            Color::srgb(0xFBBF24)
+                        } else {
+                            text_muted()
+                        }),
+                    )
+                    .child(
+                        Button::new(if s.network_checking { "Checking…" } else { "Check network" })
+                            .disabled(s.network_checking)
+                            .variant(ButtonVariant::Neutral)
+                            .control_size(ControlSize::Small)
+                            .on_press(|s: &mut CompanionState| s.check_network_now())
+                            .build(k)
+                            .key("btn-check-network"),
+                    ),
+            )
+            .child(toggle_row(
+                "Context speech correction",
+                "Normalize app & channel names from screen context without changing dictated text.",
+                s.cfg_snapshot.voice.contextual_correction,
+                "sw-ctx-corr",
+                |s: &mut CompanionState| {
+                    s.cfg_snapshot.voice.contextual_correction =
+                        !s.cfg_snapshot.voice.contextual_correction;
                     s.commit_config(true);
                 },
                 k,

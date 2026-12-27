@@ -5,18 +5,135 @@ use std::sync::Arc;
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerificationState {
+    #[default]
+    Executed,
+    Checking,
+    Verified,
+    Blocked,
+    Uncertain,
+}
+
+impl VerificationState {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Executed => "executed",
+            Self::Checking => "checking",
+            Self::Verified => "verified",
+            Self::Blocked => "blocked",
+            Self::Uncertain => "uncertain",
+        }
+    }
+}
+
+/// Structured milestone latencies and execution counters tracked on every run and Arena replay.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunMetrics {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speech_onset_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_intent_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_transcript_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub readiness_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_output_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_valid_command_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_dispatch_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_effect_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancel_ack_ms: Option<u64>,
+    #[serde(default)]
+    pub model_calls: usize,
+    #[serde(default)]
+    pub local_actions: usize,
+    #[serde(default)]
+    pub streamed_actions: usize,
+    #[serde(default)]
+    pub screenshot_bytes: u64,
+    #[serde(default)]
+    pub stale_rejected: usize,
+    #[serde(default)]
+    pub duplicate_rejected: usize,
+    #[serde(default)]
+    pub started_before_speech_end: bool,
+    #[serde(default)]
+    pub verification_state: VerificationState,
+}
+
+impl RunMetrics {
+    pub fn has_any_timing(&self) -> bool {
+        self.readiness_ms.is_some()
+            || self.first_dispatch_ms.is_some()
+            || self.first_effect_ms.is_some()
+            || self.execution_ms.is_some()
+            || self.verification_ms.is_some()
+            || self.cancel_ack_ms.is_some()
+            || self.model_calls > 0
+            || self.local_actions > 0
+            || self.streamed_actions > 0
+    }
+}
+
+/// Summary percentiles computed across repeated Dive Arena benchmark trials.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LatencyStats {
+    pub count: usize,
+    pub min_ms: u64,
+    pub p50_ms: u64,
+    pub p95_ms: u64,
+    pub max_ms: u64,
+}
+
+impl LatencyStats {
+    pub fn from_samples(samples: &[u64]) -> Option<Self> {
+        if samples.is_empty() {
+            return None;
+        }
+        let mut sorted = samples.to_vec();
+        sorted.sort_unstable();
+        let n = sorted.len();
+        let at_pct = |num: usize, den: usize| -> u64 {
+            let idx = ((n * num).div_ceil(den)).saturating_sub(1).min(n - 1);
+            sorted[idx]
+        };
+        Some(Self {
+            count: n,
+            min_ms: sorted[0],
+            p50_ms: at_pct(50, 100),
+            p95_ms: at_pct(95, 100),
+            max_ms: sorted[n - 1],
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TraceEventKind {
     RunStarted,
     ContextHandoff,
+    ReadinessCheck,
+    LocalDecision,
     UserUtterance,
     WordSteer,
     DomChangeSteer,
     DomSnapshot,
     ModelThought,
+    StreamAction,
     ToolCall,
     ToolResult,
+    Verification,
+    LensSelection,
     StatusUpdate,
     Error,
     RunCompleted,
@@ -104,6 +221,8 @@ pub struct RunTrace {
     pub total_ms: Option<u64>,
     pub success: Option<bool>,
     pub summary: Option<String>,
+    #[serde(default)]
+    pub metrics: RunMetrics,
     pub events: Vec<TraceEvent>,
 }
 
@@ -125,6 +244,7 @@ impl RunTrace {
             total_ms: None,
             success: None,
             summary: None,
+            metrics: RunMetrics::default(),
             events: Vec::new(),
         }
     }
@@ -147,6 +267,25 @@ impl RunTrace {
         }
         if let Some(summary) = &self.summary {
             out.push_str(&format!("- **Summary**: {}\n", summary));
+        }
+        if self.metrics.has_any_timing() {
+            let m = &self.metrics;
+            let mut parts = Vec::new();
+            if let Some(v) = m.readiness_ms { parts.push(format!("readiness={}ms", v)); }
+            if let Some(v) = m.first_output_ms { parts.push(format!("first_output={}ms", v)); }
+            if let Some(v) = m.first_valid_command_ms { parts.push(format!("first_cmd={}ms", v)); }
+            if let Some(v) = m.first_dispatch_ms { parts.push(format!("first_dispatch={}ms", v)); }
+            if let Some(v) = m.first_effect_ms { parts.push(format!("first_effect={}ms", v)); }
+            if let Some(v) = m.execution_ms { parts.push(format!("exec={}ms", v)); }
+            if let Some(v) = m.verification_ms { parts.push(format!("verify={}ms", v)); }
+            if let Some(v) = m.cancel_ack_ms { parts.push(format!("cancel_ack={}ms", v)); }
+            parts.push(format!("calls={}", m.model_calls));
+            if m.local_actions > 0 { parts.push(format!("local={}", m.local_actions)); }
+            if m.streamed_actions > 0 { parts.push(format!("streamed={}", m.streamed_actions)); }
+            if m.screenshot_bytes > 0 { parts.push(format!("screenshots={}B", m.screenshot_bytes)); }
+            if m.started_before_speech_end { parts.push("pre_speech_end=true".into()); }
+            parts.push(format!("state={}", m.verification_state.label()));
+            out.push_str(&format!("- **Metrics**: `{}`\n", parts.join(" | ")));
         }
         out.push_str("\n---\n\n");
         for ev in &self.events {
@@ -263,6 +402,13 @@ impl TraceStore {
         }
     }
 
+    pub fn update_metrics(&self, run_id: &str, update: impl FnOnce(&mut RunMetrics)) {
+        let mut guard = self.inner.write();
+        if let Some(run) = guard.iter_mut().rev().find(|r| r.run_id == run_id) {
+            update(&mut run.metrics);
+        }
+    }
+
     pub fn finish_run(&self, run_id: &str, success: bool, summary: impl Into<String>) {
         let exported = {
             let mut guard = self.inner.write();
@@ -351,5 +497,35 @@ mod tests {
         assert!(md.contains("42 ms"));
         let json = run.to_json_pretty();
         assert!(json.contains("gemini-helium-low"));
+    }
+
+    #[test]
+    fn metrics_and_percentile_stats_export_cleanly() {
+        let store = TraceStore::new();
+        let run_id = store.start_run(RunTrace::new("Open YouTube", "antigravity", "gemini-helium", "low"));
+        store.update_metrics(&run_id, |m| {
+            m.readiness_ms = Some(12);
+            m.first_dispatch_ms = Some(64);
+            m.execution_ms = Some(70);
+            m.verification_ms = Some(28);
+            m.local_actions = 1;
+            m.started_before_speech_end = true;
+            m.verification_state = VerificationState::Verified;
+        });
+        let run = store.get_run(&run_id).unwrap();
+        let md = run.to_markdown();
+        assert!(md.contains("readiness=12ms"));
+        assert!(md.contains("first_dispatch=64ms"));
+        assert!(md.contains("verify=28ms"));
+        assert!(md.contains("pre_speech_end=true"));
+        assert!(md.contains("state=verified"));
+
+        let stats = LatencyStats::from_samples(&[90, 10, 40, 20, 50, 30, 80, 60, 70, 100]).unwrap();
+        assert_eq!(stats.count, 10);
+        assert_eq!(stats.min_ms, 10);
+        assert_eq!(stats.p50_ms, 50);
+        assert_eq!(stats.p95_ms, 100);
+        assert_eq!(stats.max_ms, 100);
+        assert!(LatencyStats::from_samples(&[]).is_none());
     }
 }

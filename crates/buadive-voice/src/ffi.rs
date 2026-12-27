@@ -162,7 +162,20 @@ type FnStreamReset = unsafe extern "C" fn(*mut c_void);
 enum SttModelFamily {
     MoonshineStreaming,
     ParakeetNemotron,
+    GigaAm,
     Generic,
+}
+
+impl SttModelFamily {
+    /// Samples to collect before the first partial of a window.
+    fn first_decode_len(self) -> usize {
+        match self {
+            // On the first ~400 ms GigaAM guesses words such as "Okay." for Russian speech.
+            // From 600 ms on it returns the start of the real word, and a full "Стоп".
+            Self::GigaAm => 9_600,
+            _ => 0,
+        }
+    }
 }
 
 fn detect_model_family_and_label(model_path: &Path) -> (SttModelFamily, String) {
@@ -182,6 +195,9 @@ fn detect_model_family_and_label(model_path: &Path) -> (SttModelFamily, String) 
             "Moonshine Streaming"
         };
         (SttModelFamily::MoonshineStreaming, label.to_string())
+    } else if lower.contains("gigaam") {
+        let label = if lower.contains("v4") { "GigaAM v4" } else { "GigaAM" };
+        (SttModelFamily::GigaAm, label.to_string())
     } else if lower.contains("nemotron") {
         (
             SttModelFamily::ParakeetNemotron,
@@ -197,7 +213,9 @@ fn detect_model_family_and_label(model_path: &Path) -> (SttModelFamily, String) 
     }
 }
 
-/// Bounded sliding-window incremental decoder for Moonshine Streaming GGUF.
+/// Bounded sliding-window incremental decoder for Moonshine Streaming and GigaAM GGUF.
+///
+/// GigaAM has no streaming mode at all, so repeated `transcribe_run()` is the only way to get partials.
 ///
 /// `transcribe.cpp 0.6.0`'s `stream_feed()` re-runs the full Moonshine encoder on every
 /// `feed()` call (~0.5x real-time on CPU), whereas `transcribe_run()` runs at ~7–8x real-time!
@@ -426,7 +444,7 @@ impl TranscribeEngine {
     }
 
     fn uses_windowed_run(&self) -> bool {
-        self.model_family == SttModelFamily::MoonshineStreaming
+        matches!(self.model_family, SttModelFamily::MoonshineStreaming | SttModelFamily::GigaAm)
             && self.fn_run.is_some()
             && self.fn_full_text.is_some()
     }
@@ -444,7 +462,8 @@ impl TranscribeEngine {
         unsafe {
             let mut run_params = std::mem::zeroed::<TranscribeRunParams>();
             (self.fn_run_params_init)(&mut run_params);
-            if self.model_family != SttModelFamily::MoonshineStreaming {
+            // GigaAM detects Russian and English itself.
+            if !matches!(self.model_family, SttModelFamily::MoonshineStreaming | SttModelFamily::GigaAm) {
                 run_params.language = self._lang_cstr.as_ptr();
             }
             let rc = fn_run(
@@ -506,7 +525,7 @@ impl TranscribeEngine {
                         stream_params.family = &pk_ext.ext as *const TranscribeExt;
                     }
                 }
-                SttModelFamily::Generic => {}
+                SttModelFamily::GigaAm | SttModelFamily::Generic => {}
             }
 
             let rc = (self.fn_stream_begin)(self.session, &run_params, &stream_params);
@@ -619,7 +638,7 @@ impl TranscribeEngine {
                 16_000 // 1000ms @ 16kHz
             };
             let since_last = cur_len.saturating_sub(self.moonshine_window.last_decoded_len);
-            if voiced_len >= 5_120 && since_last >= cadence {
+            if voiced_len >= 5_120 && cur_len >= self.model_family.first_decode_len() && since_last >= cadence {
                 let pcm = self.moonshine_window.window_pcm.clone();
                 let decoded = self.run_oneshot(&pcm)?;
                 self.moonshine_window.active_text = decoded;
@@ -762,6 +781,16 @@ unsafe fn status_to_str(fn_status: FnStatusString, rc: c_int) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_family_comes_from_the_file_name() {
+        for (file, family, label) in [
+            ("gigaam-v4-e2e-rnnt-Q8_0.gguf", SttModelFamily::GigaAm, "GigaAM v4"),
+            ("moonshine-streaming-medium-Q8_0.gguf", SttModelFamily::MoonshineStreaming, "Moonshine Medium Streaming"),
+        ] {
+            assert_eq!(detect_model_family_and_label(Path::new(file)), (family, label.to_string()));
+        }
+    }
 
     #[test]
     fn ffi_struct_sizes_match_transcribe_cpp_abi() {

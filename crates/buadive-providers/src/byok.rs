@@ -336,12 +336,14 @@ impl WarmByokClient {
         }
 
         let url = format!(
-            "{}/v1beta/models/{}:streamGenerateContent?alt=sse&key={}",
-            base, req.model, key
+            "{}/v1beta/models/{}:streamGenerateContent?alt=sse",
+            base, req.model
         );
         let resp = self
             .http
             .post(url)
+            // reqwest errors include the URL, so the key must not be part of it.
+            .header("x-goog-api-key", key)
             .json(&body)
             .send()
             .await?
@@ -742,6 +744,78 @@ mod tests {
         let reqs = srv.await.unwrap();
         assert!(reqs[0].contains("streamGenerateContent?alt=sse"));
         assert!(reqs[0].contains("\"thinkingBudget\":0"));
+    }
+
+    /// "Test API" in Settings shows errors as they are, so they must never contain the key.
+    #[tokio::test]
+    async fn gemini_errors_do_not_contain_the_api_key() {
+        const KEY: &str = "AIza-secret-key";
+        let request = TurnRequest {
+            system_prompt: String::new(),
+            prompt: "Go".into(),
+            images: vec![],
+            model: "gemini-2.5-flash".into(),
+            effort: ReasoningEffort::Low,
+            new_session: true,
+        };
+        let config = |base: String| ByokConfig {
+            gemini_api_key: KEY.into(),
+            gemini_base_url: base,
+            ..Default::default()
+        };
+
+        // The provider rejects the request.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut bytes = vec![0u8; 4096];
+            let n = sock.read(&mut bytes).await.unwrap();
+            sock.write_all(b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            let _ = sock.shutdown().await;
+            // Closing with unread request bytes could reset the connection.
+            let _ = sock.read_to_end(&mut Vec::new()).await;
+            String::from_utf8_lossy(&bytes[..n]).to_string()
+        });
+        let err = WarmByokClient::new()
+            .send_turn(&ProviderKind::GeminiByok, &config(base.clone()), &request, None)
+            .await
+            .unwrap_err();
+        let sent = server.await.unwrap();
+        let shown = format!("{err:#}");
+        assert!(shown.contains("429"), "{shown}");
+        assert!(!shown.contains(KEY), "{shown}");
+        assert!(sent.contains(&format!("x-goog-api-key: {KEY}")), "{sent}");
+        assert!(!sent.lines().next().unwrap().contains(KEY), "{sent}");
+
+        // The server is gone, so the connection itself fails.
+        let err = WarmByokClient::new()
+            .send_turn(&ProviderKind::GeminiByok, &config(base.clone()), &request, None)
+            .await
+            .unwrap_err();
+        assert!(!format!("{err:#} {err:?}").contains(KEY), "{err:#}");
+        let err = crate::test_byok_connection(&ProviderKind::GeminiByok, &config(base), "")
+            .await
+            .unwrap_err();
+        assert!(!format!("{err:#} {err:?}").contains(KEY), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn gemini_connection_test_sends_the_key_as_a_header() {
+        let body = r#"{"models":[{"name":"models/gemini-2.5-flash"}]}"#.to_string();
+        let (base, srv) = spawn_mock_http(vec![("application/json", body)]).await;
+        let cfg = ByokConfig {
+            gemini_api_key: "AIza-test".into(),
+            gemini_base_url: base,
+            ..Default::default()
+        };
+        let status = crate::test_byok_connection(&ProviderKind::GeminiByok, &cfg, "").await.unwrap();
+        assert!(status.contains("1 models visible"), "{status}");
+        let reqs = srv.await.unwrap();
+        assert!(reqs[0].starts_with("GET /v1beta/models HTTP/1.1"), "{}", reqs[0]);
+        assert!(reqs[0].contains("x-goog-api-key: AIza-test"), "{}", reqs[0]);
     }
 
     /// Network chunks can end anywhere, including inside a multi-byte UTF-8 character.

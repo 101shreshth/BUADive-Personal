@@ -59,6 +59,27 @@ enum UiaCommand {
         element_id: String,
         reply: oneshot::Sender<Result<Vec<String>>>,
     },
+    QueryFocused {
+        reply: oneshot::Sender<Result<Option<UiNode>>>,
+    },
+    QueryControls {
+        hwnd: isize,
+        roles: Vec<String>,
+        name_hint: Option<String>,
+        limit: usize,
+        reply: oneshot::Sender<Result<Vec<UiNode>>>,
+    },
+    QueryRegion {
+        hwnd: isize,
+        region: Rect,
+        limit: usize,
+        reply: oneshot::Sender<Result<Vec<UiNode>>>,
+    },
+    ExpandSubtree {
+        element_id: String,
+        limit: usize,
+        reply: oneshot::Sender<Result<Vec<UiNode>>>,
+    },
     SnapshotForeground {
         observe_only: bool,
         max_nodes: usize,
@@ -183,6 +204,68 @@ impl UiaEngine {
                                 }
                             })();
                             let _ = reply.send(result);
+                        }
+                        UiaCommand::QueryFocused { reply } => {
+                            let res = query_focused_element(&automation, &cache_req, &mut element_cache);
+                            let _ = reply.send(res);
+                        }
+                        UiaCommand::QueryControls {
+                            hwnd,
+                            roles,
+                            name_hint,
+                            limit,
+                            reply,
+                        } => {
+                            let h = if hwnd == 0 {
+                                unsafe { GetForegroundWindow() }
+                            } else {
+                                HWND(hwnd as *mut core::ffi::c_void)
+                            };
+                            let res = query_controls_targeted(
+                                &automation,
+                                &cache_req,
+                                h,
+                                &roles,
+                                name_hint.as_deref(),
+                                limit,
+                                &mut element_cache,
+                            );
+                            let _ = reply.send(res);
+                        }
+                        UiaCommand::QueryRegion {
+                            hwnd,
+                            region,
+                            limit,
+                            reply,
+                        } => {
+                            let h = if hwnd == 0 {
+                                unsafe { GetForegroundWindow() }
+                            } else {
+                                HWND(hwnd as *mut core::ffi::c_void)
+                            };
+                            let res = query_region_elements(
+                                &automation,
+                                &cache_req,
+                                h,
+                                region,
+                                limit,
+                                &mut element_cache,
+                            );
+                            let _ = reply.send(res);
+                        }
+                        UiaCommand::ExpandSubtree {
+                            element_id,
+                            limit,
+                            reply,
+                        } => {
+                            let res = expand_element_subtree(
+                                &automation,
+                                &cache_req,
+                                &element_id,
+                                limit,
+                                &mut element_cache,
+                            );
+                            let _ = reply.send(res);
                         }
                         UiaCommand::SnapshotForeground { observe_only, max_nodes, reply } => {
                             let hwnd = unsafe { GetForegroundWindow() };
@@ -318,6 +401,71 @@ impl UiaEngine {
         self.tx.send(UiaCommand::ReadTextRows { element_id, reply })
             .map_err(|_| anyhow!("UIA worker disconnected"))?;
         Self::await_reply(rx, "read_text_rows", Duration::from_millis(2500)).await
+    }
+
+    /// Instant O(1) query for the currently keyboard-focused control across Windows.
+    pub async fn query_focused(&self) -> Result<Option<UiNode>> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(UiaCommand::QueryFocused { reply })
+            .map_err(|_| anyhow!("UIA worker disconnected"))?;
+        Self::await_reply(rx, "query_focused", Duration::from_millis(1200)).await
+    }
+
+    /// Targeted native C++ UIA role query (e.g. `["edit", "combo", "btn"]` + optional name hint).
+    /// Finds message composers, dialogs, and primary buttons even when a huge list sidebar
+    /// exceeds the default snapshot budget.
+    pub async fn query_controls(
+        &self,
+        hwnd: isize,
+        roles: Vec<String>,
+        name_hint: Option<String>,
+        limit: usize,
+    ) -> Result<Vec<UiNode>> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(UiaCommand::QueryControls {
+                hwnd,
+                roles,
+                name_hint,
+                limit,
+                reply,
+            })
+            .map_err(|_| anyhow!("UIA worker disconnected"))?;
+        Self::await_reply(rx, "query_controls", Duration::from_millis(2500)).await
+    }
+
+    /// Spatial UIA query returning visible controls intersecting `region`, sorted smallest-area
+    /// first so Dive Lens resolves the exact button/control under a user's circle or point.
+    pub async fn query_region(
+        &self,
+        hwnd: isize,
+        region: Rect,
+        limit: usize,
+    ) -> Result<Vec<UiNode>> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(UiaCommand::QueryRegion {
+                hwnd,
+                region,
+                limit,
+                reply,
+            })
+            .map_err(|_| anyhow!("UIA worker disconnected"))?;
+        Self::await_reply(rx, "query_region", Duration::from_millis(2500)).await
+    }
+
+    /// Expands direct/descendant controls under an ambiguous element before falling back to a screenshot.
+    pub async fn expand_subtree(&self, element_id: &str, limit: usize) -> Result<Vec<UiNode>> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(UiaCommand::ExpandSubtree {
+                element_id: element_id.to_string(),
+                limit,
+                reply,
+            })
+            .map_err(|_| anyhow!("UIA worker disconnected"))?;
+        Self::await_reply(rx, "expand_subtree", Duration::from_millis(2000)).await
     }
 
     pub async fn snapshot_foreground(&self, max_nodes: usize) -> Result<UiSnapshot> {
@@ -558,9 +706,13 @@ fn capture_window_snapshot(
     let mut nodes: Vec<UiNode> = Vec::new();
     element_cache.clear();
 
+    let mut idx = 1usize;
+    let mut hit_scan_cap = false;
+
     if let Ok(arr) = all_elements {
-        let len = unsafe { arr.Length().unwrap_or(0) }.min(2400);
-        let mut idx = 1usize;
+        let raw_len = unsafe { arr.Length().unwrap_or(0) };
+        hit_scan_cap = raw_len >= 2400;
+        let len = raw_len.min(2400);
         let mut item_count = 0usize;
         let mut repeated_btn_names: HashMap<String, usize> = HashMap::new();
         let mut repeated_text_names: HashMap<(String, (i32, i32)), usize> = HashMap::new();
@@ -591,6 +743,35 @@ fn capture_window_snapshot(
                 }
                 if nodes.len() >= general_cap && !is_high_priority {
                     continue;
+                }
+
+                // Drop completely unnamed non-focused chrome buttons (e.g. YouTube `btn ""`) unless
+                // they carry an automation_id or value!
+                if node.role == "btn"
+                    && !node.has_focus
+                    && node.name.is_empty()
+                    && node.automation_id.is_empty()
+                    && node.value.is_none()
+                {
+                    continue;
+                }
+
+                // Deduplicate co-located duplicate web links/buttons/tabs at the exact same pixel
+                // (e.g. YouTube renders every sidebar link twice at the identical `(x, y)`!).
+                if matches!(node.role.as_str(), "link" | "btn" | "tab" | "menu")
+                    && !node.has_focus
+                    && !node.name.is_empty()
+                {
+                    let (cx, cy) = rect.center();
+                    let is_colocated_dup = nodes.iter().rev().take(8).any(|prev| {
+                        prev.role == node.role
+                            && prev.name == node.name
+                            && (prev.rect.center().0 - cx).abs() <= 8
+                            && (prev.rect.center().1 - cy).abs() <= 8
+                    });
+                    if is_colocated_dup {
+                        continue;
+                    }
                 }
 
                 // Cap repetitive identical chrome buttons ("Snooze thread" x 7, "Settle thread" x 7,
@@ -640,6 +821,47 @@ fn capture_window_snapshot(
                 element_cache.insert(node.id.clone(), (elem, rect));
                 nodes.push(node);
                 idx += 1;
+            }
+        }
+    }
+
+    // DIVE2 §Desktop: Guarantee focused control AND composer/editor inputs are NEVER starved out
+    // by a giant chat sidebar or list hitting the 2400-element scan cap (e.g. WhatsApp Web!).
+    if !nodes.iter().any(|n| n.has_focus) {
+        if let Ok(focused) = unsafe { automation.GetFocusedElementBuildCache(cache_req) } {
+            if let Some((fnode, frect)) = extract_node(&focused, idx, &win_info.rect) {
+                let already = nodes
+                    .iter()
+                    .any(|n| n.role == fnode.role && n.rect == fnode.rect && n.name == fnode.name);
+                if !already {
+                    element_cache.insert(fnode.id.clone(), (focused, frect));
+                    nodes.push(fnode);
+                    idx += 1;
+                }
+            }
+        }
+    }
+    let missing_composer =
+        !nodes.iter().any(|n| matches!(n.role.as_str(), "edit" | "combo"));
+    if hit_scan_cap || (missing_composer && is_browser_process(&win_info.process_name)) {
+        if let Ok(cond) = build_roles_condition(automation, &["edit", "combo"]) {
+            if let Ok(editors) = unsafe { root.FindAllBuildCache(TreeScope_Subtree, &cond, cache_req) } {
+                let elen = unsafe { editors.Length().unwrap_or(0) }.min(32);
+                for i in 0..elen {
+                    let Ok(elem) = (unsafe { editors.GetElement(i) }) else {
+                        continue;
+                    };
+                    if let Some((node, rect)) = extract_node(&elem, idx, &win_info.rect) {
+                        let dup = nodes.iter().any(|n| {
+                            n.role == node.role && n.rect == node.rect && n.name == node.name
+                        });
+                        if !dup {
+                            element_cache.insert(node.id.clone(), (elem, rect));
+                            nodes.push(node);
+                            idx += 1;
+                        }
+                    }
+                }
             }
         }
     }
@@ -1549,8 +1771,241 @@ pub fn is_self_window(info: &WindowInfo) -> bool {
     let title_low = info.title.trim().to_ascii_lowercase();
     matches!(
         title_low.as_str(),
-        "bua dive" | "buadive" | "buadive cursor" | "buadive dynamic notch" | "buadive annotations"
+        "bua dive"
+            | "buadive"
+            | "buadive cursor"
+            | "buadive dynamic notch"
+            | "buadive annotations"
+            | "buadive screen annotations"
+            | "buadive dive lens"
     )
+}
+
+fn role_to_control_type_id(role: &str) -> Option<i32> {
+    match role.trim().to_ascii_lowercase().as_str() {
+        "btn" | "button" => Some(UIA_ButtonControlTypeId.0),
+        "edit" | "input" | "composer" => Some(UIA_EditControlTypeId.0),
+        "combo" | "combobox" => Some(UIA_ComboBoxControlTypeId.0),
+        "link" | "hyperlink" => Some(UIA_HyperlinkControlTypeId.0),
+        "chk" | "checkbox" => Some(UIA_CheckBoxControlTypeId.0),
+        "rad" | "radio" => Some(UIA_RadioButtonControlTypeId.0),
+        "tab" | "tabitem" => Some(UIA_TabItemControlTypeId.0),
+        "menu" | "menuitem" => Some(UIA_MenuItemControlTypeId.0),
+        "item" | "listitem" => Some(UIA_ListItemControlTypeId.0),
+        "doc" | "document" => Some(UIA_DocumentControlTypeId.0),
+        "text" => Some(UIA_TextControlTypeId.0),
+        "slider" => Some(UIA_SliderControlTypeId.0),
+        _ => None,
+    }
+}
+
+fn build_roles_condition(
+    automation: &IUIAutomation,
+    roles: &[&str],
+) -> Result<windows::Win32::UI::Accessibility::IUIAutomationCondition> {
+    let ids: Vec<i32> = roles
+        .iter()
+        .filter_map(|r| role_to_control_type_id(r))
+        .collect();
+    if ids.is_empty() {
+        return Ok(unsafe { automation.CreateTrueCondition()? });
+    }
+    unsafe {
+        let mut cond = automation.CreatePropertyCondition(
+            UIA_ControlTypePropertyId,
+            &windows::core::VARIANT::from(ids[0]),
+        )?;
+        for &ct in &ids[1..] {
+            let next = automation.CreatePropertyCondition(
+                UIA_ControlTypePropertyId,
+                &windows::core::VARIANT::from(ct),
+            )?;
+            cond = automation.CreateOrCondition(&cond, &next)?;
+        }
+        Ok(cond)
+    }
+}
+
+fn query_focused_element(
+    automation: &IUIAutomation,
+    cache_req: &IUIAutomationCacheRequest,
+    element_cache: &mut HashMap<String, (IUIAutomationElement, Rect)>,
+) -> Result<Option<UiNode>> {
+    let Ok(elem) = (unsafe { automation.GetFocusedElementBuildCache(cache_req) }) else {
+        return Ok(None);
+    };
+    let fg = unsafe { GetForegroundWindow() };
+    let win_rect = window_info_from_hwnd(fg, true).rect;
+    let Some((mut node, rect)) = extract_node(&elem, 0, &win_rect) else {
+        return Ok(None);
+    };
+    node.id = "qf0".to_string();
+    element_cache.insert(node.id.clone(), (elem, rect));
+    Ok(Some(node))
+}
+
+fn query_controls_targeted(
+    automation: &IUIAutomation,
+    cache_req: &IUIAutomationCacheRequest,
+    hwnd: HWND,
+    roles: &[String],
+    name_hint: Option<&str>,
+    limit: usize,
+    element_cache: &mut HashMap<String, (IUIAutomationElement, Rect)>,
+) -> Result<Vec<UiNode>> {
+    if hwnd.0.is_null() {
+        return Ok(Vec::new());
+    }
+    let win_info = window_info_from_hwnd(hwnd, true);
+    if is_zero_uia_gpu_process(&win_info.process_name) {
+        return Ok(Vec::new());
+    }
+    let root = unsafe {
+        automation
+            .ElementFromHandleBuildCache(hwnd, cache_req)
+            .or_else(|_| automation.ElementFromHandle(hwnd))
+            .context("ElementFromHandle failed for targeted query")?
+    };
+    let role_refs: Vec<&str> = roles.iter().map(String::as_str).collect();
+    let role_cond = build_roles_condition(automation, &role_refs)?;
+    let visible_cond = unsafe {
+        automation
+            .CreatePropertyCondition(
+                UIA_IsOffscreenPropertyId,
+                &windows::core::VARIANT::from(false),
+            )
+            .ok()
+    };
+    let cond = match visible_cond {
+        Some(vc) => unsafe { automation.CreateAndCondition(&role_cond, &vc)? },
+        None => role_cond,
+    };
+    let arr = unsafe { root.FindAllBuildCache(TreeScope_Subtree, &cond, cache_req)? };
+    let len = unsafe { arr.Length().unwrap_or(0) }.min(400);
+    let hint_low = name_hint
+        .map(|h| h.trim().to_ascii_lowercase())
+        .filter(|h| !h.is_empty());
+
+    let mut out = Vec::new();
+    let mut seq = 1usize;
+    for i in 0..len {
+        let Ok(elem) = (unsafe { arr.GetElement(i) }) else {
+            continue;
+        };
+        let Some((mut node, rect)) = extract_node(&elem, seq, &win_info.rect) else {
+            continue;
+        };
+        if let Some(ref hint) = hint_low {
+            let matches_hint = node.name.to_ascii_lowercase().contains(hint)
+                || node.automation_id.to_ascii_lowercase().contains(hint)
+                || node
+                    .value
+                    .as_deref()
+                    .is_some_and(|v| v.to_ascii_lowercase().contains(hint));
+            if !matches_hint && !node.has_focus {
+                continue;
+            }
+        }
+        node.id = format!("q{seq}");
+        element_cache.insert(node.id.clone(), (elem, rect));
+        out.push(node);
+        seq += 1;
+        if out.len() >= limit.max(1) {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+fn query_region_elements(
+    automation: &IUIAutomation,
+    cache_req: &IUIAutomationCacheRequest,
+    hwnd: HWND,
+    region: Rect,
+    limit: usize,
+    element_cache: &mut HashMap<String, (IUIAutomationElement, Rect)>,
+) -> Result<Vec<UiNode>> {
+    if hwnd.0.is_null() || region.is_empty() {
+        return Ok(Vec::new());
+    }
+    let win_info = window_info_from_hwnd(hwnd, true);
+    if is_zero_uia_gpu_process(&win_info.process_name) {
+        return Ok(Vec::new());
+    }
+    let root = unsafe {
+        automation
+            .ElementFromHandleBuildCache(hwnd, cache_req)
+            .or_else(|_| automation.ElementFromHandle(hwnd))
+            .context("ElementFromHandle failed for region query")?
+    };
+    let cond = unsafe {
+        automation
+            .CreatePropertyCondition(
+                UIA_IsOffscreenPropertyId,
+                &windows::core::VARIANT::from(false),
+            )
+            .or_else(|_| automation.CreateTrueCondition())?
+    };
+    let arr = unsafe { root.FindAllBuildCache(TreeScope_Subtree, &cond, cache_req)? };
+    let len = unsafe { arr.Length().unwrap_or(0) }.min(2400);
+
+    let mut matched: Vec<(i64, UiNode, IUIAutomationElement, Rect)> = Vec::new();
+    for i in 0..len {
+        let Ok(elem) = (unsafe { arr.GetElement(i) }) else {
+            continue;
+        };
+        let Some((node, rect)) = extract_node(&elem, (i + 1) as usize, &win_info.rect) else {
+            continue;
+        };
+        if !rect.intersects(&region) {
+            continue;
+        }
+        matched.push((rect.area(), node, elem, rect));
+    }
+
+    // Smallest area first so the innermost specific control under a Dive Lens circle/point wins!
+    matched.sort_by_key(|(area, node, _, _)| (!node.is_interactive(), *area));
+    let mut out = Vec::new();
+    for (idx, (_, mut node, elem, rect)) in matched.into_iter().take(limit.max(1)).enumerate() {
+        node.id = format!("l{}", idx + 1);
+        element_cache.insert(node.id.clone(), (elem, rect));
+        out.push(node);
+    }
+    Ok(out)
+}
+
+fn expand_element_subtree(
+    automation: &IUIAutomation,
+    cache_req: &IUIAutomationCacheRequest,
+    element_id: &str,
+    limit: usize,
+    element_cache: &mut HashMap<String, (IUIAutomationElement, Rect)>,
+) -> Result<Vec<UiNode>> {
+    let (root, win_rect) = element_cache
+        .get(element_id)
+        .cloned()
+        .ok_or_else(|| anyhow!("element '{}' not in latest UIA snapshot", element_id))?;
+    let cond = unsafe { automation.CreateTrueCondition()? };
+    let arr = unsafe { root.FindAllBuildCache(TreeScope_Subtree, &cond, cache_req)? };
+    let len = unsafe { arr.Length().unwrap_or(0) }.min(128);
+    let mut out = Vec::new();
+    let mut seq = 1usize;
+    for i in 0..len {
+        let Ok(elem) = (unsafe { arr.GetElement(i) }) else {
+            continue;
+        };
+        let Some((mut node, rect)) = extract_node(&elem, seq, &win_rect) else {
+            continue;
+        };
+        node.id = format!("s{seq}");
+        element_cache.insert(node.id.clone(), (elem, rect));
+        out.push(node);
+        seq += 1;
+        if out.len() >= limit.max(1) {
+            break;
+        }
+    }
+    Ok(out)
 }
 
 pub fn enumerate_visible_windows() -> Vec<WindowInfo> {

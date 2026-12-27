@@ -1,3 +1,4 @@
+use buadive_core::SteerSignal;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub fn next_session() -> u64 {
@@ -18,12 +19,26 @@ pub struct IncrementalWordSteerer {
     stride: usize,
     last_steered_words: Vec<String>,
     has_started: bool,
+    revision: u64,
+    prepared_emitted: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SteerDecision {
     None,
-    /// Fired every `stride` (~3) new words while speaking/typing
+    /// Filler speech detected ("Uh, can you...") -> prepare readiness & screen concurrently with 0 LLM turns.
+    PrepareSession {
+        raw: String,
+    },
+    /// User said "Wait" / "Hold on" / "Actually..." -> pause pending actions while resolving intent.
+    Hold {
+        raw: String,
+    },
+    /// Immediate local cancellation ("Stop" / "Cancel" / "Abort").
+    Stop {
+        raw: String,
+    },
+    /// Fired every `stride` (~3) new words while speaking/typing, or earlier on stable 2-word commands.
     EmitPartial {
         full: String,
         delta: String,
@@ -45,16 +60,87 @@ impl IncrementalWordSteerer {
             stride: stride.max(1),
             last_steered_words: Vec::new(),
             has_started: false,
+            revision: 0,
+            prepared_emitted: false,
         }
     }
 
     pub fn reset(&mut self) {
         self.last_steered_words.clear();
         self.has_started = false;
+        self.revision = 0;
+        self.prepared_emitted = false;
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     pub fn has_started(&self) -> bool {
         self.has_started
+    }
+
+    /// Adaptive Dive 2 steering policy (DIVE2.md §Voice):
+    /// - "Stop" -> immediate Stop without waiting for word count
+    /// - "Wait" / "Actually..." -> Hold pending action
+    /// - "Uh, can you..." -> PrepareSession once per utterance (0 planning turns!)
+    /// - Complete 2-word local commands ("Open Calculator ", "Scroll down.") -> dispatch early!
+    /// - Ordinary speech -> stride (~3 words) with clean revision numbering.
+    pub fn on_partial_adaptive(&mut self, raw_text: &str, require_word_boundary: bool) -> (SteerDecision, SteerSignal) {
+        let trimmed = raw_text.trim();
+        if trimmed.is_empty() {
+            return (SteerDecision::None, SteerSignal::Speech);
+        }
+        let signal = classify_speech_signal(trimmed);
+        match signal {
+            SteerSignal::Stop => {
+                self.revision += 1;
+                return (SteerDecision::Stop { raw: trimmed.to_string() }, SteerSignal::Stop);
+            }
+            SteerSignal::Hold => {
+                self.revision += 1;
+                return (SteerDecision::Hold { raw: trimmed.to_string() }, SteerSignal::Hold);
+            }
+            SteerSignal::PrepareSession => {
+                if !self.prepared_emitted && !self.has_started {
+                    self.prepared_emitted = true;
+                    return (
+                        SteerDecision::PrepareSession { raw: trimmed.to_string() },
+                        SteerSignal::PrepareSession,
+                    );
+                }
+                return (SteerDecision::None, SteerSignal::PrepareSession);
+            }
+            SteerSignal::DirectLocal if !self.has_started => {
+                let has_boundary = raw_text.ends_with(char::is_whitespace)
+                    || raw_text.ends_with(['.', '!', '?', ',']);
+                if has_boundary {
+                    let words: Vec<String> = trimmed.split_whitespace().map(|s| s.to_string()).collect();
+                    if words.len() >= 2 && words.len() < self.stride {
+                        self.last_steered_words = words.clone();
+                        self.has_started = true;
+                        self.revision += 1;
+                        let full = words.join(" ");
+                        return (
+                            SteerDecision::EmitPartial {
+                                full: full.clone(),
+                                delta: full,
+                                word_count: words.len(),
+                                is_initial: true,
+                            },
+                            SteerSignal::DirectLocal,
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        let decision = self.on_partial(raw_text, require_word_boundary);
+        if matches!(decision, SteerDecision::EmitPartial { .. }) {
+            self.revision += 1;
+        }
+        (decision, signal)
     }
 
     /// Feed a live streaming partial transcript or live text-box buffer (with `trailing_space` true when
@@ -64,10 +150,25 @@ impl IncrementalWordSteerer {
         if trimmed.is_empty() {
             return SteerDecision::None;
         }
-        // "Don't do the ..." can refer to a paused task. Route control phrases once,
-        // after the target is known, so a partial cannot discard multiple goals.
+        // "Don't do the ..." or "Okay okay scratch this ..." can refer to a paused task.
+        // Strip leading conversational filler before checking control phrases so a partial
+        // never spawns a zombie discard fragment onto the task stack.
         let lower = trimmed.to_ascii_lowercase().replace('’', "'");
-        let command = lower.strip_prefix("please ").unwrap_or(&lower);
+        let lower = buadive_core::russian::interpret(&lower).unwrap_or(lower);
+        let mut command = lower.as_str();
+        loop {
+            let before = command;
+            for filler in [
+                "please ", "okay ", "ok ", "alright ", "uh ", "um ", "so ", "no ", "bro ",
+            ] {
+                if let Some(rest) = command.strip_prefix(filler) {
+                    command = rest.trim_start_matches([' ', ',']);
+                }
+            }
+            if command == before {
+                break;
+            }
+        }
         if ["scratch ", "cancel ", "forget ", "drop ", "skip ", "don't ", "do not ",
             "never mind", "nevermind", "stop "].iter().any(|p| command.starts_with(p)) {
             return SteerDecision::None;
@@ -175,6 +276,9 @@ fn has_actionable_starter(words: &[String]) -> bool {
     if meaningful.is_empty() {
         return false;
     }
+    if meaningful.len() == 1 && buadive_core::russian::is_bare_verb(&meaningful[0]) {
+        return false;
+    }
     if meaningful.len() == 1
         && matches!(
             meaningful[0].as_str(),
@@ -183,6 +287,10 @@ fn has_actionable_starter(words: &[String]) -> bool {
                 | "start"
                 | "close"
                 | "draw"
+                | "build"
+                | "built"
+                | "create"
+                | "add"
                 | "click"
                 | "press"
                 | "type"
@@ -205,6 +313,15 @@ fn has_actionable_starter(words: &[String]) -> bool {
                 | "cant"
                 | "dont"
                 | "first"
+                | "sure"
+                | "going"
+                | "good"
+                | "enough"
+                | "easier"
+                | "bro"
+                | "app"
+                | "then"
+                | "which"
         )
     {
         return false;
@@ -215,6 +332,101 @@ fn has_actionable_starter(words: &[String]) -> bool {
 pub fn has_actionable_text(raw: &str) -> bool {
     let words: Vec<String> = raw.split_whitespace().map(|s| s.to_string()).collect();
     has_actionable_content(&words)
+}
+
+/// Classifies an utterance or partial transcript into its Dive 2 steering signal.
+pub fn classify_speech_signal(raw: &str) -> SteerSignal {
+    let clean = raw
+        .trim()
+        .trim_end_matches(['.', '!', '?', ','])
+        .to_ascii_lowercase()
+        .replace('’', "'");
+    let clean = buadive_core::russian::interpret(&clean).unwrap_or(clean);
+    let text = clean.strip_prefix("please ").unwrap_or(&clean).trim();
+
+    if matches!(
+        text,
+        "stop" | "cancel" | "abort" | "stop now" | "stop everything" | "cancel all"
+    ) {
+        return SteerSignal::Stop;
+    }
+
+    if matches!(text, "wait" | "hold on" | "wait a second" | "hold up" | "actually")
+        || [
+            "wait,",
+            "wait ",
+            "hold on",
+            "actually,",
+            "actually ",
+            "no, wait",
+            "no wait",
+        ]
+        .iter()
+        .any(|p| text.starts_with(p))
+    {
+        return SteerSignal::Hold;
+    }
+
+    if ["while that loads", "while it loads", "while that's loading", "while that is loading", "in the meantime"]
+        .iter()
+        .any(|p| text.starts_with(p) || text.contains(&format!(" {p}")))
+    {
+        return SteerSignal::ParallelPrep;
+    }
+
+    if ["and then ", "after that ", "after that, ", "then after that "]
+        .iter()
+        .any(|p| text.starts_with(p) || text.contains(&format!(" {p}")))
+    {
+        return SteerSignal::AppendDependency;
+    }
+
+    let words: Vec<String> = text.split_whitespace().map(|s| s.to_string()).collect();
+    if !has_actionable_starter(&words) {
+        return SteerSignal::PrepareSession;
+    }
+
+    if is_complete_two_word_local(text) && !buadive_core::russian::may_continue(raw) {
+        return SteerSignal::DirectLocal;
+    }
+
+    SteerSignal::Speech
+}
+
+fn is_complete_two_word_local(text: &str) -> bool {
+    let mut parts = text.split_whitespace();
+    let (Some(v), Some(target), None) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    if matches!(v, "open" | "launch" | "start") {
+        return matches!(
+            target,
+            "calculator"
+                | "calc"
+                | "notepad"
+                | "youtube"
+                | "gmail"
+                | "whatsapp"
+                | "github"
+                | "spotify"
+                | "discord"
+                | "paint"
+                | "blender"
+                | "excalidraw"
+                | "figma"
+                | "settings"
+                | "terminal"
+                | "explorer"
+                | "downloads"
+                | "desktop"
+                | "documents"
+                | "dia"
+        );
+    }
+    if v == "scroll" && matches!(target, "up" | "down" | "left" | "right") {
+        return true;
+    }
+    matches!((v, target), ("pause", "it") | ("pause", "video") | ("play", "it"))
 }
 
 pub(crate) fn has_actionable_content(words: &[String]) -> bool {
@@ -229,7 +441,7 @@ pub(crate) fn has_actionable_content(words: &[String]) -> bool {
 }
 
 fn is_filler_word(clean: &str) -> bool {
-    matches!(
+    buadive_core::russian::is_filler(clean) || matches!(
         clean,
         "uh" | "um"
             | "erm"
@@ -445,11 +657,82 @@ mod tests {
     }
 
     #[test]
+    fn russian_speech_follows_the_same_policy() {
+        for (text, signal) in [
+            ("Стоп.", SteerSignal::Stop),
+            ("Подожди, не то", SteerSignal::Hold),
+            ("А потом открой WhatsApp", SteerSignal::AppendDependency),
+            ("Пока грузится, открой Spotify", SteerSignal::ParallelPrep),
+            ("Ну, можешь", SteerSignal::PrepareSession),
+            ("Можешь открыть... открой", SteerSignal::Speech),
+            ("Открой", SteerSignal::PrepareSession),
+            ("Открой калькулятор.", SteerSignal::DirectLocal),
+            ("Прокрути вниз.", SteerSignal::DirectLocal),
+            ("Открой настройки.", SteerSignal::Speech),
+            ("Нарисуй дом", SteerSignal::Speech),
+        ] {
+            assert_eq!(classify_speech_signal(text), signal, "{text}");
+        }
+        let mut s = IncrementalWordSteerer::new(3);
+        assert_eq!(s.on_partial("Забудь предыдущую задачу, ", false), SteerDecision::None);
+        assert_eq!(s.on_partial("Не надо закрывать окно ", false), SteerDecision::None);
+        // The model still gets the original words.
+        assert!(matches!(s.on_partial("Нарисуй дом с красной ", false),
+            SteerDecision::EmitPartial { full, .. } if full == "Нарисуй дом с"));
+    }
+
+    #[test]
     fn typing_mode_waits_for_word_boundary() {
         let mut s = IncrementalWordSteerer::new(3);
         // "open youtube an" has only 2 complete words until space is pressed
         assert_eq!(s.on_partial("open youtube an", true), SteerDecision::None);
         let d = s.on_partial("open youtube and ", true);
         assert!(matches!(d, SteerDecision::EmitPartial { word_count: 3, .. }));
+    }
+
+    #[test]
+    fn adaptive_policy_handles_stop_hold_filler_prep_two_word_launch_and_dependencies() {
+        let mut s = IncrementalWordSteerer::new(3);
+        // Filler triggers PrepareSession once without spending a planning turn
+        let (d0, sig0) = s.on_partial_adaptive("Uh, can you ", false);
+        assert_eq!(sig0, SteerSignal::PrepareSession);
+        assert!(matches!(d0, SteerDecision::PrepareSession { .. }));
+        // Second filler update coalesces cleanly
+        let (d0b, _) = s.on_partial_adaptive("Uh, can you please ", false);
+        assert_eq!(d0b, SteerDecision::None);
+
+        // Complete 2-word local command dispatches BEFORE 3 words once boundary arrives!
+        let mut s2 = IncrementalWordSteerer::new(3);
+        let (d1, sig1) = s2.on_partial_adaptive("Open Calculator.", false);
+        assert_eq!(sig1, SteerSignal::DirectLocal);
+        assert!(matches!(
+            d1,
+            SteerDecision::EmitPartial {
+                word_count: 2,
+                is_initial: true,
+                ..
+            }
+        ));
+
+        // Stop & Hold bypass word stride immediately
+        assert_eq!(classify_speech_signal("Stop"), SteerSignal::Stop);
+        assert_eq!(classify_speech_signal("Wait, pause it"), SteerSignal::Hold);
+        assert_eq!(classify_speech_signal("Actually use Chrome"), SteerSignal::Hold);
+        assert_eq!(
+            classify_speech_signal("And then open WhatsApp"),
+            SteerSignal::AppendDependency
+        );
+        assert_eq!(
+            classify_speech_signal("While that loads open Spotify"),
+            SteerSignal::ParallelPrep
+        );
+
+        // Conversational filler before scratch/discard or incomplete clause starters must NOT fire premature partials!
+        let mut s3 = IncrementalWordSteerer::new(3);
+        assert_eq!(s3.on_partial("Okay okay scratch this ", false), SteerDecision::None);
+        assert_eq!(s3.on_partial("Make sure the ", false), SteerDecision::None);
+        assert_eq!(s3.on_partial("Okay now built ", false), SteerDecision::None);
+        let d_real = s3.on_partial("Okay now built two boxes ", false);
+        assert!(matches!(d_real, SteerDecision::EmitPartial { .. }));
     }
 }

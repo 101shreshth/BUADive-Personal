@@ -124,7 +124,11 @@ async fn exercise_interrupt(hwnd: isize, scenario: Scenario) {
             let mut body = vec![0; length];
             stream.read_exact(&mut body).await.unwrap();
             let body: Value = serde_json::from_slice(&body).unwrap();
-            let prompt = body["messages"][1]["content"][0]["text"].as_str().unwrap();
+            let last_msg = body["messages"].as_array().and_then(|m| m.last()).unwrap();
+            let prompt = last_msg["content"]
+                .as_str()
+                .or_else(|| last_msg["content"][0]["text"].as_str())
+                .unwrap();
             let decision = match n {
                 _ if scenario == Scenario::Quota => json!(
                     "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h13m56s."

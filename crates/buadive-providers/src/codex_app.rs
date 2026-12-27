@@ -433,21 +433,32 @@ impl WarmCodexClient {
     }
 
     pub async fn cancel_active_turn(&self) {
-        let target = {
-            let guard = self.active_turn.lock().await;
-            guard
-                .as_ref()
-                .and_then(|a| a.turn_id.as_ref().map(|tid| (a.thread_id.clone(), tid.clone())))
-        };
-        if let Some((thread_id, turn_id)) = target {
-            let _ = self
-                .request(
-                    "turn/interrupt",
-                    json!({ "threadId": thread_id, "turnId": turn_id }),
-                    Duration::from_millis(450),
-                )
-                .await;
-            let _ = self.wait_for_inflight_drain(Duration::from_millis(450)).await;
+        // Detach immediately (<1ms) so mid-way Stop or voice redirect NEVER blocks waiting
+        // 450-900ms for the old turn to drain. Any late deltas/completions for the detached
+        // thread are safely ignored by the stdout reader, and the very next turn pops our
+        // pre-warmed `standby_thread` with 0ms setup overhead!
+        let detached = self.active_turn.lock().await.take();
+        *self.active_thread_id.lock().await = None;
+        self.turn_done_notify.notify_waiters();
+
+        if let Some(active) = detached {
+            if let Some(turn_id) = active.turn_id {
+                let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+                let payload = json!({
+                    "id": id,
+                    "method": "turn/interrupt",
+                    "params": { "threadId": active.thread_id, "turnId": turn_id }
+                });
+                let stdin = Arc::clone(&self.stdin);
+                tokio::spawn(async move {
+                    let _ = tokio::time::timeout(Duration::from_millis(250), async move {
+                        let mut guard = stdin.lock().await;
+                        let _ = guard.write_all(format!("{}\n", payload).as_bytes()).await;
+                        let _ = guard.flush().await;
+                    })
+                    .await;
+                });
+            }
         }
     }
 

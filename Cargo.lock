@@ -216,7 +216,7 @@ dependencies = [
 
 [[package]]
 name = "buadive-agent"
-version = "0.2.0"
+version = "2.0.1"
 dependencies = [
  "anyhow",
  "buadive-core",
@@ -237,7 +237,7 @@ dependencies = [
 
 [[package]]
 name = "buadive-app"
-version = "0.2.0"
+version = "2.0.1"
 dependencies = [
  "anyhow",
  "arboard",
@@ -251,6 +251,7 @@ dependencies = [
  "clap",
  "fontdue",
  "image",
+ "keyframe",
  "parking_lot",
  "reqwest",
  "rune",
@@ -271,7 +272,7 @@ dependencies = [
 
 [[package]]
 name = "buadive-core"
-version = "0.2.0"
+version = "2.0.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -286,7 +287,7 @@ dependencies = [
 
 [[package]]
 name = "buadive-cursor"
-version = "0.2.0"
+version = "2.0.1"
 dependencies = [
  "anyhow",
  "arboard",
@@ -305,7 +306,7 @@ dependencies = [
 
 [[package]]
 name = "buadive-providers"
-version = "0.2.0"
+version = "2.0.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -322,7 +323,7 @@ dependencies = [
 
 [[package]]
 name = "buadive-uia"
-version = "0.2.0"
+version = "2.0.1"
 dependencies = [
  "anyhow",
  "buadive-core",
@@ -338,7 +339,7 @@ dependencies = [
 
 [[package]]
 name = "buadive-voice"
-version = "0.2.0"
+version = "2.0.1"
 dependencies = [
  "anyhow",
  "buadive-core",
@@ -347,6 +348,7 @@ dependencies = [
  "ort",
  "parking_lot",
  "serde",
+ "serde_json",
  "tokio",
  "tracing",
 ]
@@ -1258,6 +1260,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "keyframe"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "60708bf7981518d09095d6f5673ce5cf6a64f1e0d9708b554f670e6d9d2bd9a9"
+dependencies = [
+ "mint",
+ "num-traits",
+]
+
+[[package]]
 name = "lazy_static"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1389,6 +1401,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "mint"
+version = "0.5.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e53debba6bda7a793e5f99b8dacf19e626084f525f7829104ba9898f367d85ff"
+
+[[package]]
 name = "mio"
 version = "1.2.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1508,6 +1526,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "071dfc062690e90b734c0b2273ce72ad0ffa95f0c74596bc250dcfd960262841"
 dependencies = [
  "autocfg",
+ "libm",
 ]
 
 [[package]]

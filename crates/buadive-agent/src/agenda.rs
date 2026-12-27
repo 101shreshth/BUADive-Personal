@@ -35,6 +35,9 @@ fn clean(s: &str) -> String {
 /// A VAD boundary after a determiner isn't a new task, even if the
 /// recognizer emitted a final transcript for the first half.
 pub(crate) fn unfinished_request(s: &str) -> bool {
+    if buadive_core::russian::is_unfinished(s) {
+        return true;
+    }
     let text = clean(s);
     ["draw a", "draw an", "draw the", "paint a", "sketch a", "open the",
      "find the", "search for", "show me where", "make a", "create a", "like a"]
@@ -46,7 +49,33 @@ pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
         return None;
     }
     let raw = clean(&ev.text);
-    let text = raw.strip_prefix("please ").unwrap_or(&raw);
+    let english = buadive_core::russian::interpret(&raw);
+    let mut text = english.as_deref().unwrap_or(&raw);
+    loop {
+        let before = text;
+        for lead in [
+            "please ",
+            "okay ",
+            "ok ",
+            "alright ",
+            "uh ",
+            "um ",
+            "so ",
+            "well ",
+            "no ",
+            "bro ",
+            "actually ",
+            "actually, ",
+            "wait, ",
+        ] {
+            if let Some(rest) = text.strip_prefix(lead) {
+                text = rest.trim_start_matches([' ', ',']);
+            }
+        }
+        if text == before {
+            break;
+        }
+    }
     let text = text.strip_suffix(" please").unwrap_or(text);
     if matches!(
         text,
@@ -97,6 +126,7 @@ pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
         "cancel this",
         "cancel that",
         "forget that",
+        "forget this",
         "don't do that",
         "do not do that",
         "don't do it",
@@ -105,37 +135,89 @@ pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
         "cancel the current task",
         "never mind",
         "nevermind",
+        "this is good enough",
+        "that's good enough",
+        "thats good enough",
     ] {
         if let Some(tail) = text.strip_prefix(phrase) {
             if !tail.is_empty() && !tail.starts_with([' ', ',', '.']) {
                 continue;
             }
             let rest = tail.trim_start_matches([' ', ',', '.']);
-            if matches!(
-                rest,
-                "" | "task" | "one" | "anymore" | "any more" | "again" | "now"
-            ) {
+            let rest = rest.strip_prefix("and ").or_else(|| rest.strip_prefix("и ")).unwrap_or(rest).trim();
+            let rest_clean = rest
+                .trim_start_matches("scratches ")
+                .trim_start_matches("scratch ")
+                .trim();
+            let is_filler_tail = rest_clean.is_empty()
+                || rest_clean.split_whitespace().all(|w| {
+                    matches!(
+                        w.trim_matches(|c: char| !c.is_alphanumeric()),
+                        "task"
+                            | "one"
+                            | "anymore"
+                            | "any"
+                            | "more"
+                            | "again"
+                            | "now"
+                            | "and"
+                            | "uh"
+                            | "um"
+                            | "can"
+                            | "could"
+                            | "would"
+                            | "you"
+                            | "please"
+                            | "okay"
+                            | "ok"
+                            | "so"
+                            | "well"
+                            | "bro"
+                    )
+                });
+            if is_filler_tail {
                 return Some(Change::Discard);
             }
-            let rest = rest.strip_prefix("and ").unwrap_or(rest);
-            if !rest.is_empty() && rest != "and" {
-                let mut next = ev.clone();
-                // Keep the user's original casing for paths and text to type.
-                if let Some(index) = ev.text.to_ascii_lowercase().rfind(rest) {
-                    next.text = ev.text[index..].trim().to_owned();
-                } else {
-                    next.text = rest.to_owned();
-                }
-                next.word_count = next.text.split_whitespace().count();
-                return Some(Change::Replace(next));
+            let mut next = ev.clone();
+            // Keep the user's original casing for paths and text to type.
+            if let Some(index) = ev.text.to_ascii_lowercase().rfind(rest_clean) {
+                next.text = ev.text[index..].trim().to_owned();
+            } else {
+                next.text = rest_clean.to_owned();
             }
-            return Some(Change::Discard);
+            next.word_count = next.text.split_whitespace().count();
+            return Some(Change::Replace(next));
+        }
+    }
+    // Mid-sentence self-reversal during streaming speech, e.g.
+    // "Open Notepad and actually scratch that, open Calculator and compute 25 * 4"
+    for marker in [
+        " scratch that",
+        " never mind",
+        " nevermind",
+        " forget that",
+        " cancel that",
+    ] {
+        if let Some(pos) = text.rfind(marker) {
+            let tail = text[pos + marker.len()..].trim_start_matches([' ', ',', '.']);
+            let tail = tail.strip_prefix("and ").unwrap_or(tail).trim();
+            if tail.is_empty() {
+                return Some(Change::Discard);
+            }
+            let mut next = ev.clone();
+            if let Some(index) = ev.text.to_ascii_lowercase().rfind(tail) {
+                next.text = ev.text[index..].trim().to_owned();
+            } else {
+                next.text = tail.to_owned();
+            }
+            next.word_count = next.text.split_whitespace().count();
+            return Some(Change::Replace(next));
         }
     }
     if !active.is_final && active.session == ev.session && active.utterance == ev.utterance {
         return None;
     }
-    if text == clean(&active.text) {
+    if text == clean(&active.text) || raw == clean(&active.text) {
         return None;
     }
     if text.ends_with(" instead")
@@ -254,6 +336,23 @@ mod tests {
     }
 
     #[test]
+    fn russian_follow_ups_reach_the_right_task() {
+        let first = voice(1, "Нарисуй дом");
+        for text in ["И добавь трубу", "Сделай его красным", "Да", "Продолжай", "Нарисуй дом."] {
+            assert!(route(&first, &voice(2, text)).is_none(), "{text}");
+        }
+        for text in ["Открой калькулятор", "Также открой Blender", "Не надо закрывать окно"] {
+            assert!(matches!(route(&first, &voice(2, text)), Some(Change::Interrupt(_))), "{text}");
+        }
+        assert!(matches!(route(&first, &voice(2, "Забудь об этом")), Some(Change::Discard)));
+        assert!(matches!(route(&first, &voice(2, "Отмени предыдущую задачу")), Some(Change::DropPrevious)));
+        assert!(matches!(route(&first, &voice(2, "Останови всё")), Some(Change::Stop)));
+        let Some(Change::Replace(ev)) = route(&first, &voice(2, "Забудь это, открой Paint")) else { panic!() };
+        assert_eq!(ev.text, "открой Paint");
+        assert!(route(&voice(1, "Нарисуй"), &voice(2, "дом у озера")).is_none());
+    }
+
+    #[test]
     fn voice_pause_before_the_subject_does_not_push_a_task() {
         assert!(route(&voice(1,"Can you draw a"), &voice(2,"car like a")).is_none());
         assert!(route(&voice(2,"Can you draw a car like a"), &voice(3,"Lamborghini")).is_none());
@@ -300,5 +399,22 @@ mod tests {
             panic!()
         };
         assert_eq!(ev.text, "open Paint");
+
+        // Filler-prefixed discards with dangling filler tails MUST discard cleanly (never stack zombies!)
+        assert!(matches!(
+            route(&first, &voice(2, "Okay okay scratch this uh can you")),
+            Some(Change::Discard)
+        ));
+        assert!(matches!(
+            route(&first, &voice(2, "Okay this is good enough")),
+            Some(Change::Discard)
+        ));
+        let Some(Change::Replace(ev2)) = route(
+            &first,
+            &voice(2, "Okay this is good enough can you open my LinkedIn"),
+        ) else {
+            panic!("expected Replace after good-enough transition")
+        };
+        assert_eq!(ev2.text, "can you open my LinkedIn");
     }
 }

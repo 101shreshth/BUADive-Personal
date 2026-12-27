@@ -2,7 +2,7 @@ use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PlannedStep {
     pub tool: String,
     #[serde(default)]
@@ -32,6 +32,13 @@ pub fn extract_decision(raw: &str) -> Result<AgentDecision> {
     let unfenced = strip_outer_fence(trimmed);
     if let Ok(val) = serde_json::from_str::<Value>(unfenced) {
         if let Some(dec) = parse_decision_value(&val) {
+            return Ok(dec);
+        }
+    }
+
+    // 1b. Strict Dive 2 JSONL multi-record stream (one JSON object per line with `op`/`tool`/`done`/`thought`)
+    if unfenced.contains('\n') {
+        if let Some(dec) = parse_jsonl_decision(unfenced) {
             return Ok(dec);
         }
     }
@@ -227,8 +234,12 @@ fn parse_decision_value(val: &Value) -> Option<AgentDecision> {
         }
     }
 
-    // Single tool call: {"tool": "...", "args": {...}}
-    if let Some(tool) = obj.get("tool").and_then(|v| v.as_str()) {
+    // Single tool call: {"tool": "...", "args": {...}} or Dive 2 {"seq": 1, "op": "...", "args": {...}}
+    if let Some(tool) = obj
+        .get("tool")
+        .or_else(|| obj.get("op"))
+        .and_then(|v| v.as_str())
+    {
         let tool = tool.trim();
         if tool == "done" || tool == "finish" {
             let summary = obj
@@ -268,6 +279,67 @@ fn parse_decision_value(val: &Value) -> Option<AgentDecision> {
     }
 
     None
+}
+
+fn parse_jsonl_decision(raw: &str) -> Option<AgentDecision> {
+    let mut thought: Option<String> = None;
+    let mut steps: Vec<PlannedStep> = Vec::new();
+    let mut saw_any_json_line = false;
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+            return None;
+        };
+        let Some(obj) = val.as_object() else {
+            return None;
+        };
+        saw_any_json_line = true;
+        if let Some(th) = obj
+            .get("thought")
+            .or_else(|| obj.get("plan"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            thought = Some(th.to_string());
+        }
+        if let Some(op) = obj
+            .get("op")
+            .or_else(|| obj.get("tool"))
+            .and_then(|v| v.as_str())
+        {
+            let tool = op.trim().to_string();
+            let args = obj
+                .get("args")
+                .cloned()
+                .unwrap_or_else(|| Value::Object(Default::default()));
+            steps.push(PlannedStep { tool, args });
+        } else if let Some(done) = obj.get("done").and_then(|v| v.as_str()) {
+            steps.push(PlannedStep {
+                tool: "done".into(),
+                args: serde_json::json!({ "summary": done.trim() }),
+            });
+        }
+    }
+
+    if !saw_any_json_line || steps.is_empty() {
+        return None;
+    }
+    if steps.len() == 1 && steps[0].tool == "done" {
+        let summary = steps[0]
+            .args
+            .get("summary")
+            .or_else(|| steps[0].args.get("text"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("Done")
+            .to_string();
+        return Some(AgentDecision::Done { thought, summary });
+    }
+    Some(AgentDecision::Steps { thought, steps })
 }
 
 #[cfg(test)]
@@ -310,6 +382,21 @@ mod tests {
         .unwrap();
         match d4 {
             AgentDecision::Steps { steps, .. } => assert_eq!(steps.len(), 2),
+            _ => panic!("expected steps"),
+        }
+
+        // Parses strict Dive 2 multi-line JSONL records cleanly in sequence order
+        let d5 = extract_decision(
+            "{\"thought\":\"Listing apps\"}\n{\"seq\":1,\"op\":\"list_apps\",\"args\":{\"query\":\"calc\"}}\n{\"seq\":2,\"op\":\"done\",\"args\":{\"summary\":\"Listed\"}}\n",
+        )
+        .unwrap();
+        match d5 {
+            AgentDecision::Steps { thought, steps } => {
+                assert_eq!(thought.as_deref(), Some("Listing apps"));
+                assert_eq!(steps.len(), 2);
+                assert_eq!(steps[0].tool, "list_apps");
+                assert_eq!(steps[1].tool, "done");
+            }
             _ => panic!("expected steps"),
         }
     }

@@ -3,11 +3,14 @@ use crate::byok::WarmByokClient;
 use crate::claude_stream::WarmClaudeClient;
 use crate::cli_runners::{run_cli_turn_with_opts, CliTurnOptions};
 use crate::codex_app::WarmCodexClient;
-use crate::types::{TurnDelta, TurnRequest, TurnResponse};
+use crate::readiness::{ReadinessCache, ReadinessKey};
+use crate::types::{ProviderCapabilities, TurnDelta, TurnRequest, TurnResponse};
 use anyhow::Result;
-use buadive_core::{ByokConfig, ProviderKind, ReasoningEffort};
+use buadive_core::{ByokConfig, NetworkMonitor, ProviderKind, ReasoningEffort};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, Mutex, Notify};
 
 /// Unified multi-subscription BYOS + BYOK provider engine with persistent warm sessions across
@@ -22,6 +25,14 @@ pub struct ProviderEngine {
     warm_byok: Arc<WarmByokClient>,
     grok_sessions: Arc<Mutex<HashMap<Option<uuid::Uuid>, String>>>,
     cli_cancel: Arc<Notify>,
+    readiness: ReadinessCache,
+    conn_generations: Arc<parking_lot::Mutex<HashMap<(ProviderKind, Option<uuid::Uuid>), u64>>>,
+    network: NetworkMonitor,
+    /// Active first-time CLI cold-start entries keyed by unique guard ID so concurrent / out-of-order
+    /// warm-ups or provider switches can NEVER leave a stale `"Starting …"` banner stuck!
+    active_startups: Arc<parking_lot::Mutex<Vec<(u64, ProviderKind, String)>>>,
+    next_startup_id: Arc<AtomicU64>,
+    startup_notify: Arc<parking_lot::RwLock<Option<Arc<dyn Fn() + Send + Sync>>>>,
 }
 
 impl Default for ProviderEngine {
@@ -34,6 +45,27 @@ impl Default for ProviderEngine {
             warm_byok: Arc::new(WarmByokClient::new()),
             grok_sessions: Arc::new(Mutex::new(HashMap::new())),
             cli_cancel: Arc::new(Notify::new()),
+            readiness: ReadinessCache::new(),
+            conn_generations: Arc::new(parking_lot::Mutex::new(HashMap::new())),
+            network: NetworkMonitor::new(),
+            active_startups: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            next_startup_id: Arc::new(AtomicU64::new(1)),
+            startup_notify: Arc::new(parking_lot::RwLock::new(None)),
+        }
+    }
+}
+
+struct StartupStatusGuard {
+    id: u64,
+    active: Arc<parking_lot::Mutex<Vec<(u64, ProviderKind, String)>>>,
+    notify: Arc<parking_lot::RwLock<Option<Arc<dyn Fn() + Send + Sync>>>>,
+}
+
+impl Drop for StartupStatusGuard {
+    fn drop(&mut self) {
+        self.active.lock().retain(|(eid, _, _)| *eid != self.id);
+        if let Some(cb) = self.notify.read().clone() {
+            cb();
         }
     }
 }
@@ -48,10 +80,230 @@ impl ProviderEngine {
             warm_byok: self.warm_byok.clone(),
             grok_sessions: self.grok_sessions.clone(),
             cli_cancel: self.cli_cancel.clone(),
+            readiness: self.readiness.clone(),
+            conn_generations: self.conn_generations.clone(),
+            network: self.network.clone(),
+            active_startups: self.active_startups.clone(),
+            next_startup_id: self.next_startup_id.clone(),
+            startup_notify: self.startup_notify.clone(),
         }
     }
 
+    /// Registers a lightweight wakeup callback invoked whenever first-time CLI cold-start status changes.
+    pub fn set_startup_notify<F>(&self, f: F)
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        *self.startup_notify.write() = Some(Arc::new(f));
+    }
+
+    /// Returns the most recent active CLI cold-start label, or `None` once all boots finish.
+    pub fn startup_status(&self) -> Option<String> {
+        self.active_startups
+            .lock()
+            .last()
+            .map(|(_, _, lbl)| lbl.clone())
+    }
+
+    /// Returns the active CLI cold-start label ONLY if `kind` is currently cold-booting.
+    pub fn startup_status_for(&self, kind: &ProviderKind) -> Option<String> {
+        self.active_startups
+            .lock()
+            .iter()
+            .rev()
+            .find(|(_, k, _)| k == kind)
+            .map(|(_, _, lbl)| lbl.clone())
+    }
+
+    /// Human-friendly label shown when a local subscription CLI is booting for the first time.
+    pub fn cli_startup_label(kind: &ProviderKind) -> Option<&'static str> {
+        match kind {
+            ProviderKind::Antigravity => Some("Starting agy acp…"),
+            ProviderKind::Codex => Some("Starting Codex CLI…"),
+            ProviderKind::Claude => Some("Starting Claude CLI…"),
+            ProviderKind::Cursor => Some("Starting Cursor CLI…"),
+            ProviderKind::OpenCode => Some("Starting OpenCode CLI…"),
+            ProviderKind::Kiro => Some("Starting Kiro CLI…"),
+            ProviderKind::Grok => Some("Starting Grok CLI…"),
+            ProviderKind::Pi => Some("Starting Pi CLI…"),
+            ProviderKind::OpenAiByok | ProviderKind::AnthropicByok | ProviderKind::GeminiByok => None,
+        }
+    }
+
+    /// Returns `true` if the provider already has a warm, alive persistent CLI process (or is BYOK).
+    pub async fn is_cli_warm(&self, kind: &ProviderKind) -> bool {
+        if kind.is_byok() {
+            return true;
+        }
+        if matches!(kind, ProviderKind::Codex) {
+            let guard = self.warm_codex.lock().await;
+            return match guard.get(&self.account) {
+                Some(c) => c.is_alive().await,
+                None => false,
+            };
+        }
+        if matches!(kind, ProviderKind::Claude) {
+            return self.warm_claude.lock().await.contains_key(&self.account);
+        }
+        if is_acp_provider(kind) {
+            let guard = self.warm_acp.lock().await;
+            return match guard.get(&(kind.clone(), self.account)) {
+                Some(c) => c.is_alive().await,
+                None => false,
+            };
+        }
+        false
+    }
+
+    fn begin_startup_status(
+        &self,
+        kind: ProviderKind,
+        label: impl Into<String>,
+    ) -> StartupStatusGuard {
+        let id = self.next_startup_id.fetch_add(1, Ordering::Relaxed);
+        self.active_startups.lock().push((id, kind, label.into()));
+        if let Some(cb) = self.startup_notify.read().clone() {
+            cb();
+        }
+        StartupStatusGuard {
+            id,
+            active: Arc::clone(&self.active_startups),
+            notify: Arc::clone(&self.startup_notify),
+        }
+    }
+
+    pub fn capabilities(kind: &ProviderKind) -> ProviderCapabilities {
+        ProviderCapabilities::for_kind(kind)
+    }
+
+    /// Supply a network monitor with custom probe endpoints for isolated deployments and tests.
+    pub fn with_network_monitor(mut self, monitor: NetworkMonitor) -> Self {
+        self.network = monitor;
+        self
+    }
+
+    pub fn network_monitor(&self) -> &NetworkMonitor {
+        &self.network
+    }
+
+    pub fn connection_generation(&self, kind: &ProviderKind) -> u64 {
+        *self
+            .conn_generations
+            .lock()
+            .get(&(kind.clone(), self.account))
+            .unwrap_or(&0)
+    }
+
+    fn bump_connection_generation(&self, kind: &ProviderKind) -> u64 {
+        let mut guard = self.conn_generations.lock();
+        let entry = guard.entry((kind.clone(), self.account)).or_insert(0);
+        *entry = entry.saturating_add(1);
+        *entry
+    }
+
+    pub fn readiness_key(
+        &self,
+        kind: &ProviderKind,
+        byok: &ByokConfig,
+        model: &str,
+        effort: ReasoningEffort,
+    ) -> ReadinessKey {
+        ReadinessKey::build(
+            kind.clone(),
+            self.account,
+            byok,
+            model,
+            effort,
+            self.connection_generation(kind),
+        )
+    }
+
+    pub fn is_ready_cached(
+        &self,
+        kind: &ProviderKind,
+        byok: &ByokConfig,
+        model: &str,
+        effort: ReasoningEffort,
+        ttl: Duration,
+    ) -> bool {
+        let key = self.readiness_key(kind, byok, model, effort);
+        self.readiness.fresh_ready(&key, ttl).is_some()
+    }
+
+    pub fn mark_ready(
+        &self,
+        kind: &ProviderKind,
+        byok: &ByokConfig,
+        model: &str,
+        effort: ReasoningEffort,
+        latency_ms: u64,
+    ) {
+        let key = self.readiness_key(kind, byok, model, effort);
+        self.readiness.mark_ready(key, latency_ms);
+    }
+
+    pub fn invalidate_readiness(&self, kind: &ProviderKind) {
+        self.readiness.invalidate_account(kind, self.account);
+    }
+
+    /// Coalesced scoped readiness verification: reuses a fresh acknowledgement from the same
+    /// session/model/endpoint/generation, coalesces concurrent checks, and holds desktop actions
+    /// when readiness is unknown or fails.
+    pub async fn ensure_ready<F>(
+        &self,
+        kind: &ProviderKind,
+        byok: &ByokConfig,
+        model: &str,
+        effort: ReasoningEffort,
+        ttl: Duration,
+        validate_reply: F,
+    ) -> Result<(u64, bool), String>
+    where
+        F: Fn(&str) -> bool + Send + Sync,
+    {
+        if model.trim().is_empty() {
+            return Err("No model selected. Choose a model in Settings.".into());
+        }
+        let key = self.readiness_key(kind, byok, model, effort);
+        let engine = self.clone();
+        let kind_owned = kind.clone();
+        let byok_owned = byok.clone();
+        let model_owned = model.to_string();
+        self.readiness
+            .check_coalesced(key, ttl, || async move {
+                let started = Instant::now();
+                let probe = TurnRequest {
+                    model: model_owned.clone(),
+                    effort,
+                    new_session: true,
+                    system_prompt: "No tools. Respond only to this connection check.".into(),
+                    prompt: r#"Connection check only. No actions. Return exactly {"done":"READY"}."#
+                        .into(),
+                    images: vec![],
+                };
+                match tokio::time::timeout(
+                    Duration::from_secs(18),
+                    engine.send_turn(&kind_owned, &byok_owned, &probe, None),
+                )
+                .await
+                {
+                    Ok(Ok(resp)) if validate_reply(&resp.raw_text) => {
+                        Ok(started.elapsed().as_millis() as u64)
+                    }
+                    Ok(Ok(resp)) => Err(resp.raw_text),
+                    Ok(Err(e)) => Err(format!("{e:#}")),
+                    Err(_) => {
+                        engine.cancel_inflight(&kind_owned).await;
+                        Err("Model check timed out.".into())
+                    }
+                }
+            })
+            .await
+    }
+
     pub async fn disconnect(&self, kind: &ProviderKind) {
+        self.bump_connection_generation(kind);
+        self.invalidate_readiness(kind);
         if kind.is_byok() {
             self.warm_byok.reset_session(kind).await;
             return;
@@ -91,6 +343,12 @@ impl ProviderEngine {
         effort: ReasoningEffort,
         system_prompt: &str,
     ) -> Result<()> {
+        let cold = !self.is_cli_warm(&kind).await;
+        let _boot = if cold {
+            Self::cli_startup_label(&kind).map(|lbl| self.begin_startup_status(kind.clone(), lbl))
+        } else {
+            None
+        };
         if matches!(kind, ProviderKind::Codex) {
             let client = self.get_or_connect_codex().await?;
             client.prewarm_session(model, effort, system_prompt).await?;
@@ -381,6 +639,10 @@ impl ProviderEngine {
             }
         }
 
+        let _boot = self.begin_startup_status(
+            ProviderKind::Codex,
+            Self::cli_startup_label(&ProviderKind::Codex).unwrap_or("Starting Codex CLI…"),
+        );
         let connected = Arc::new(WarmCodexClient::connect(self.account).await?);
         self.warm_codex
             .lock()
@@ -396,6 +658,10 @@ impl ProviderEngine {
                 return Ok(Arc::clone(existing));
             }
         }
+        let _boot = self.begin_startup_status(
+            ProviderKind::Claude,
+            Self::cli_startup_label(&ProviderKind::Claude).unwrap_or("Starting Claude CLI…"),
+        );
         let created = Arc::new(WarmClaudeClient::new(self.account)?);
         self.warm_claude
             .lock()
@@ -414,6 +680,10 @@ impl ProviderEngine {
             }
         }
 
+        let _boot = self.begin_startup_status(
+            kind.clone(),
+            Self::cli_startup_label(&kind).unwrap_or("Starting CLI…"),
+        );
         let connected = Arc::new(WarmAcpClient::connect(kind.clone(), self.account).await?);
         self.warm_acp
             .lock()
@@ -431,4 +701,60 @@ fn is_acp_provider(kind: &ProviderKind) -> bool {
             | ProviderKind::Kiro
             | ProviderKind::OpenCode
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn exposes_cli_startup_labels_and_raii_notifications() {
+        assert_eq!(
+            ProviderEngine::cli_startup_label(&ProviderKind::Antigravity),
+            Some("Starting agy acp…")
+        );
+        assert_eq!(
+            ProviderEngine::cli_startup_label(&ProviderKind::Codex),
+            Some("Starting Codex CLI…")
+        );
+        assert_eq!(
+            ProviderEngine::cli_startup_label(&ProviderKind::Claude),
+            Some("Starting Claude CLI…")
+        );
+        assert_eq!(ProviderEngine::cli_startup_label(&ProviderKind::OpenAiByok), None);
+
+        let engine = ProviderEngine::new();
+        let scoped = engine.for_account(Some(uuid::Uuid::new_v4()));
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_cb = Arc::clone(&wakes);
+        engine.set_startup_notify(move || {
+            wakes_cb.fetch_add(1, Ordering::SeqCst);
+        });
+        assert_eq!(engine.startup_status(), None);
+        {
+            let g1 = scoped.begin_startup_status(ProviderKind::Antigravity, "Starting agy acp…");
+            let g2 = scoped.begin_startup_status(ProviderKind::Codex, "Starting Codex CLI…");
+            assert_eq!(
+                engine.startup_status_for(&ProviderKind::Antigravity).as_deref(),
+                Some("Starting agy acp…")
+            );
+            assert_eq!(
+                engine.startup_status_for(&ProviderKind::Codex).as_deref(),
+                Some("Starting Codex CLI…")
+            );
+            // Dropping g1 BEFORE g2 (out-of-order concurrent completion) must NEVER leak g1 back!
+            drop(g1);
+            assert_eq!(engine.startup_status_for(&ProviderKind::Antigravity), None);
+            assert_eq!(
+                engine.startup_status_for(&ProviderKind::Codex).as_deref(),
+                Some("Starting Codex CLI…")
+            );
+            drop(g2);
+        }
+        assert_eq!(engine.startup_status(), None);
+        assert_eq!(engine.startup_status_for(&ProviderKind::Antigravity), None);
+        assert_eq!(engine.startup_status_for(&ProviderKind::Codex), None);
+        assert_eq!(wakes.load(Ordering::SeqCst), 4);
+    }
 }
