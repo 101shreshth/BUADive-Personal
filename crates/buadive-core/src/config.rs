@@ -482,6 +482,15 @@ pub struct AppConfig {
     /// Apps excluded from UIA reads and screenshot capture for privacy (password managers, etc.)
     #[serde(default = "default_excluded_apps")]
     pub excluded_apps: Vec<String>,
+    /// Stamp crisp `#1..#48` Set-of-Mark badges onto model-bound screenshots for accurate picking
+    #[serde(default = "default_true")]
+    pub set_of_mark_enabled: bool,
+    /// Optional deep-model ID to escalate to for ONE recovery turn after repeated stuck/stale errors
+    #[serde(default)]
+    pub stuck_escalation_model: String,
+    /// Show a native un-bypassable Windows Confirm dialog before consequential actions
+    #[serde(default = "default_true")]
+    pub confirm_dialog_enabled: bool,
     pub hotkeys: HotkeyConfig,
     pub voice: VoiceConfig,
     pub byok: ByokConfig,
@@ -510,6 +519,9 @@ impl Default for AppConfig {
             hide_notch: false,
             close_to_tray: false,
             excluded_apps: default_excluded_apps(),
+            set_of_mark_enabled: true,
+            stuck_escalation_model: String::new(),
+            confirm_dialog_enabled: true,
             hotkeys: HotkeyConfig::default(),
             voice: VoiceConfig::default(),
             byok: ByokConfig::default(),
