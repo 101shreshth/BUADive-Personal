@@ -30,6 +30,99 @@ use windows::Win32::UI::WindowsAndMessaging::{
 static SYNTHETIC_POINTER_ACTIVE: AtomicBool = AtomicBool::new(false);
 static SYNTHETIC_ESCAPE_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
 static BATCH_CURSOR_STATE: Mutex<Option<(usize, Option<POINT>)>> = Mutex::new(None);
+/// Global registry of every key and mouse button currently held by BUA Dive so emergency Stop,
+/// Esc, focus loss, timeout, or errors release ALL physical inputs in <1ms (DIVE2.md §Desktop).
+static HELD_KEYS: Mutex<Vec<u16>> = Mutex::new(Vec::new());
+static HELD_BUTTONS: Mutex<Vec<MouseButton>> = Mutex::new(Vec::new());
+
+fn track_key_down(vk: VIRTUAL_KEY) {
+    let mut g = HELD_KEYS.lock();
+    if !g.contains(&vk.0) {
+        g.push(vk.0);
+    }
+}
+
+fn untrack_key(vk: VIRTUAL_KEY) {
+    HELD_KEYS.lock().retain(|&k| k != vk.0);
+}
+
+fn track_button_down(btn: MouseButton) {
+    let mut g = HELD_BUTTONS.lock();
+    if !g.contains(&btn) {
+        g.push(btn);
+    }
+}
+
+fn untrack_button(btn: MouseButton) {
+    HELD_BUTTONS.lock().retain(|&b| b != btn);
+}
+
+/// Returns `(held_keys, held_mouse_buttons)` currently tracked as pressed by Dive.
+pub fn held_inputs_count() -> (usize, usize) {
+    (HELD_KEYS.lock().len(), HELD_BUTTONS.lock().len())
+}
+
+/// Immediately releases EVERY key and mouse button Dive currently holds (<1 ms, never blocked
+/// by cursor animation). Safe to call from Stop, Esc, focus-loss, timeout, or drop paths.
+pub fn emergency_release_all_inputs() -> (usize, usize) {
+    let keys: Vec<u16> = HELD_KEYS.lock().drain(..).collect();
+    let buttons: Vec<MouseButton> = HELD_BUTTONS.lock().drain(..).collect();
+
+    let mut inputs = Vec::with_capacity(keys.len() + buttons.len());
+    for btn in buttons.iter().rev() {
+        let (_, up) = btn.down_up_flags();
+        inputs.push(mouse_button_input(up));
+    }
+    for &vk in keys.iter().rev() {
+        inputs.push(vk_input(VIRTUAL_KEY(vk), true));
+    }
+    if !inputs.is_empty() {
+        let _ = send_inputs(&inputs);
+    }
+    (keys.len(), buttons.len())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EaseCurve {
+    #[default]
+    Linear,
+    EaseInOut,
+}
+
+impl EaseCurve {
+    pub fn from_str_loose(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "ease_in_out" | "ease-in-out" | "smooth" | "cubic" => Self::EaseInOut,
+            _ => Self::Linear,
+        }
+    }
+
+    pub fn eval(self, t: f64) -> f64 {
+        let t = t.clamp(0.0, 1.0);
+        match self {
+            Self::Linear => t,
+            Self::EaseInOut => {
+                if t < 0.5 {
+                    4.0 * t * t * t
+                } else {
+                    1.0 - (-2.0 * t + 2.0).powi(3) / 2.0
+                }
+            }
+        }
+    }
+}
+
+/// Enforces pointer-independent mode cleanly (DIVE2.md §Desktop): never silently moves the
+/// user's physical OS mouse when `pointer_independent_mode` is enabled.
+pub fn ensure_foreground_pointer_allowed(pointer_independent_mode: bool, action: &str) -> Result<()> {
+    if pointer_independent_mode {
+        return Err(anyhow!(
+            "Pointer-independent mode is enabled: '{}' requires moving the real Windows pointer. Enable foreground pointer gestures in Settings to allow it.",
+            action
+        ));
+    }
+    Ok(())
+}
 
 fn now_epoch_ms() -> u64 {
     SystemTime::now()
@@ -400,6 +493,10 @@ pub struct DragOptions<'a> {
     pub hold_ms: Option<u64>,
     pub step_ms: Option<u64>,
     pub steps: Option<i32>,
+    /// Optional total timed duration (ms) for bounded eased drags (DIVE2.md §Desktop).
+    pub duration_ms: Option<u64>,
+    /// Easing curve for timed drags (`Linear` or `EaseInOut`).
+    pub easing: EaseCurve,
     /// Use pure relative `MOUSEEVENTF_MOVE` deltas while button is held (essential for
     /// Blender/3D viewport Continuous Grab orbit, pan, zoom, and camera rotation).
     pub relative: bool,
@@ -441,13 +538,32 @@ fn mouse_rel_move_input(dx: i32, dy: i32) -> INPUT {
 
 /// Splits a total `(dx, dy)` drag into `steps` integer relative deltas whose exact sum equals `(dx, dy)`.
 pub fn compute_relative_drag_steps(total_dx: i32, total_dy: i32, steps: i32) -> Vec<(i32, i32)> {
+    compute_eased_relative_steps(total_dx, total_dy, steps, EaseCurve::Linear)
+}
+
+/// Splits `(total_dx, total_dy)` along `easing` while preserving the EXACT integer total sum.
+pub fn compute_eased_relative_steps(
+    total_dx: i32,
+    total_dy: i32,
+    steps: i32,
+    easing: EaseCurve,
+) -> Vec<(i32, i32)> {
     let n = steps.max(1);
     let mut out = Vec::with_capacity(n as usize);
     let mut acc_x = 0i32;
     let mut acc_y = 0i32;
     for i in 1..=n {
-        let target_x = ((total_dx as f64) * (i as f64) / (n as f64)).round() as i32;
-        let target_y = ((total_dy as f64) * (i as f64) / (n as f64)).round() as i32;
+        let u = easing.eval(i as f64 / n as f64);
+        let target_x = if i == n {
+            total_dx
+        } else {
+            ((total_dx as f64) * u).round() as i32
+        };
+        let target_y = if i == n {
+            total_dy
+        } else {
+            ((total_dy as f64) * u).round() as i32
+        };
         out.push((target_x - acc_x, target_y - acc_y));
         acc_x = target_x;
         acc_y = target_y;
@@ -460,19 +576,23 @@ struct ModifierReleaseGuard(Vec<VIRTUAL_KEY>);
 impl Drop for ModifierReleaseGuard {
     fn drop(&mut self) {
         if !self.0.is_empty() {
-            let ups: Vec<INPUT> = self.0.iter().rev().map(|&vk| vk_input(vk, true)).collect();
+            let ups: Vec<INPUT> = self.0.iter().rev().map(|&vk| {
+                untrack_key(vk);
+                vk_input(vk, true)
+            }).collect();
             let _ = send_inputs(&ups);
         }
     }
 }
 
 struct MouseButtonReleaseGuard(
-    Option<windows::Win32::UI::Input::KeyboardAndMouse::MOUSE_EVENT_FLAGS>,
+    Option<(MouseButton, windows::Win32::UI::Input::KeyboardAndMouse::MOUSE_EVENT_FLAGS)>,
 );
 
 impl MouseButtonReleaseGuard {
     fn release_now(&mut self) -> Result<()> {
-        if let Some(up_flag) = self.0.take() {
+        if let Some((btn, up_flag)) = self.0.take() {
+            untrack_button(btn);
             send_inputs(&[mouse_button_input(up_flag)])?;
         }
         Ok(())
@@ -481,7 +601,8 @@ impl MouseButtonReleaseGuard {
 
 impl Drop for MouseButtonReleaseGuard {
     fn drop(&mut self) {
-        if let Some(up_flag) = self.0.take() {
+        if let Some((btn, up_flag)) = self.0.take() {
+            untrack_button(btn);
             let _ = send_inputs(&[mouse_button_input(up_flag)]);
         }
     }
@@ -514,6 +635,20 @@ pub fn mouse_drag_ext_tracked(
     opts: &DragOptions<'_>,
     cursor: Option<&crate::CursorAnimator>,
 ) -> Result<()> {
+    mouse_drag_cancellable(window, fx, fy, tx, ty, opts, cursor, || false)
+}
+
+/// Bounded, focus-monitored, cancellable drag gesture with tracked input cleanup.
+pub fn mouse_drag_cancellable<F: Fn() -> bool>(
+    window: isize,
+    fx: i32,
+    fy: i32,
+    tx: i32,
+    ty: i32,
+    opts: &DragOptions<'_>,
+    cursor: Option<&crate::CursorAnimator>,
+    cancelled: F,
+) -> Result<()> {
     let button = opts.button.unwrap_or(MouseButton::Left);
     let use_relative = opts.relative || button == MouseButton::Middle;
     let _start = PointerTarget::at(window, fx, fy)?;
@@ -539,10 +674,6 @@ pub fn mouse_drag_ext_tracked(
         .hold_ms
         .unwrap_or(if is_3d_or_mod { 36 } else { 14 })
         .clamp(6, 500);
-    let step_ms = opts
-        .step_ms
-        .unwrap_or(if is_3d_or_mod { 8 } else { 3 })
-        .clamp(1, 50);
     let dist = (((tx - fx) as f64).hypot((ty - fy) as f64)).max(1.0);
     let default_steps = if is_3d_or_mod {
         ((dist / 10.0).ceil() as i32).clamp(22, 48)
@@ -550,6 +681,13 @@ pub fn mouse_drag_ext_tracked(
         ((dist / 14.0).ceil() as i32).clamp(12, 36)
     };
     let steps = opts.steps.unwrap_or(default_steps).clamp(4, 120);
+    let step_ms = if let Some(dur) = opts.duration_ms {
+        (dur.clamp(20, 4000) / steps.max(1) as u64).clamp(2, 60)
+    } else {
+        opts.step_ms
+            .unwrap_or(if is_3d_or_mod { 8 } else { 3 })
+            .clamp(1, 50)
+    };
     let (down_flag, up_flag) = button.down_up_flags();
 
     // 1. Move to start point & let target window register hover region / gizmo focus
@@ -559,8 +697,11 @@ pub fn mouse_drag_ext_tracked(
     }
     std::thread::sleep(Duration::from_millis(if is_3d_or_mod { 18 } else { 8 }));
 
-    // 2. Press optional modifiers (RAII guard guarantees release even on error)
+    // 2. Press optional modifiers (tracked + RAII guard guarantees release on error/cancel/focus-loss)
     let _mod_guard = if !mod_vks.is_empty() {
+        for &vk in &mod_vks {
+            track_key_down(vk);
+        }
         let downs: Vec<INPUT> = mod_vks.iter().map(|&vk| vk_input(vk, false)).collect();
         send_inputs(&downs)?;
         std::thread::sleep(Duration::from_millis(16));
@@ -569,17 +710,27 @@ pub fn mouse_drag_ext_tracked(
         ModifierReleaseGuard(Vec::new())
     };
 
-    // 3. Send PURE button-down event (not combined with MOVE) and hold so Blender GHOST / WinUI
-    //    definitively enters modal drag (KM_CLICK_DRAG) rather than registering a plain click!
+    // 3. Send PURE button-down event (not combined with MOVE) and track for emergency release
+    track_button_down(button);
     send_inputs(&[mouse_button_input(down_flag)])?;
-    let mut btn_guard = MouseButtonReleaseGuard(Some(up_flag));
+    let mut btn_guard = MouseButtonReleaseGuard(Some((button, up_flag)));
     std::thread::sleep(Duration::from_millis(hold_ms));
 
-    // 4. Smoothly drag across intermediate steps
+    // 4. Smoothly drag across intermediate steps with easing, cancellation, and focus-loss guard
     if use_relative {
-        let deltas = compute_relative_drag_steps(tx - fx, ty - fy, steps);
+        let deltas = compute_eased_relative_steps(tx - fx, ty - fy, steps, opts.easing);
         let (mut x, mut y) = (fx, fy);
         for (sdx, sdy) in deltas {
+            if cancelled() {
+                drop(btn_guard);
+                drop(_mod_guard);
+                return Err(anyhow!("Drag cancelled by user"));
+            }
+            if window != 0 && unsafe { GetForegroundWindow().0 as isize != window } {
+                drop(btn_guard);
+                drop(_mod_guard);
+                return Err(anyhow!("Target window lost focus mid-drag; released held inputs"));
+            }
             if sdx != 0 || sdy != 0 {
                 send_inputs(&[mouse_rel_move_input(sdx, sdy)])?;
                 x += sdx;
@@ -590,8 +741,19 @@ pub fn mouse_drag_ext_tracked(
         }
     } else {
         for i in 1..=steps {
-            let ix = fx + (tx - fx) * i / steps;
-            let iy = fy + (ty - fy) * i / steps;
+            if cancelled() {
+                drop(btn_guard);
+                drop(_mod_guard);
+                return Err(anyhow!("Drag cancelled by user"));
+            }
+            if window != 0 && unsafe { GetForegroundWindow().0 as isize != window } {
+                drop(btn_guard);
+                drop(_mod_guard);
+                return Err(anyhow!("Target window lost focus mid-drag; released held inputs"));
+            }
+            let u = opts.easing.eval(i as f64 / steps as f64);
+            let ix = (fx as f64 + (tx - fx) as f64 * u).round() as i32;
+            let iy = (fy as f64 + (ty - fy) as f64 * u).round() as i32;
             send_inputs(&[mouse_abs_input(ix, iy, Default::default())])?;
             if let Some(c) = cursor { c.follow(ix, iy); }
             std::thread::sleep(Duration::from_millis(step_ms));
@@ -609,6 +771,77 @@ pub fn mouse_drag_ext_tracked(
         unsafe {
             let _ = SetCursorPos(saved.x, saved.y);
         }
+    }
+    Ok(())
+}
+
+/// Bounded keyboard hold gesture (`duration_ms` clamped to `20..=5000` ms) with tracked
+/// emergency release on completion, cancellation, focus loss, timeout, or error (DIVE2.md §Desktop).
+pub fn hold_key<F: Fn() -> bool>(
+    window: isize,
+    combo: &str,
+    duration_ms: u64,
+    cancelled: F,
+) -> Result<u64> {
+    let vks = parse_hotkey_vks(combo)?;
+    let clamped = duration_ms.clamp(20, 5000);
+    if window != 0 {
+        let _ = focus_window_by_hwnd(window);
+    }
+
+    for &vk in &vks {
+        track_key_down(vk);
+    }
+    let downs: Vec<INPUT> = vks.iter().map(|&vk| vk_input(vk, false)).collect();
+    send_inputs(&downs)?;
+    let _guard = ModifierReleaseGuard(vks);
+
+    let started = std::time::Instant::now();
+    let target = Duration::from_millis(clamped);
+    while started.elapsed() < target {
+        if cancelled() {
+            return Err(anyhow!("hold_key cancelled by user; released held keys"));
+        }
+        if window != 0 && unsafe { GetForegroundWindow().0 as isize != window } {
+            return Err(anyhow!("Target window lost focus during hold_key; released held keys"));
+        }
+        let rem = target.saturating_sub(started.elapsed());
+        std::thread::sleep(rem.min(Duration::from_millis(12)));
+    }
+    Ok(started.elapsed().as_millis() as u64)
+}
+
+/// Smooth bounded relative mouse motion without holding a button (useful for 3D look/hover/camera).
+pub fn relative_move<F: Fn() -> bool>(
+    window: isize,
+    dx: i32,
+    dy: i32,
+    duration_ms: u64,
+    easing: EaseCurve,
+    cancelled: F,
+) -> Result<()> {
+    if dx == 0 && dy == 0 {
+        return Ok(());
+    }
+    if window != 0 {
+        let _ = focus_window_by_hwnd(window);
+    }
+    let _guard = SyntheticPointerGuard::enter();
+    let clamped = duration_ms.clamp(16, 4000);
+    let steps = ((clamped / 8) as i32).clamp(4, 120);
+    let step_ms = (clamped / steps as u64).clamp(2, 40);
+    let deltas = compute_eased_relative_steps(dx, dy, steps, easing);
+    for (sdx, sdy) in deltas {
+        if cancelled() {
+            return Err(anyhow!("relative_move cancelled by user"));
+        }
+        if window != 0 && unsafe { GetForegroundWindow().0 as isize != window } {
+            return Err(anyhow!("Target window lost focus during relative_move"));
+        }
+        if sdx != 0 || sdy != 0 {
+            send_inputs(&[mouse_rel_move_input(sdx, sdy)])?;
+        }
+        std::thread::sleep(Duration::from_millis(step_ms));
     }
     Ok(())
 }
@@ -1060,6 +1293,26 @@ mod tests {
         let star = generate_star_points(500, 500, 60, 25, 5);
         assert_eq!(star.len(), 11);
         assert_eq!(star.first(), star.last());
+    }
+
+    #[test]
+    fn eased_relative_steps_preserve_exact_total_and_pointer_guard_blocks_independent_mode() {
+        let steps = compute_eased_relative_steps(317, -149, 28, EaseCurve::EaseInOut);
+        assert_eq!(steps.len(), 28);
+        assert_eq!(steps.iter().map(|p| p.0).sum::<i32>(), 317);
+        assert_eq!(steps.iter().map(|p| p.1).sum::<i32>(), -149);
+        assert_eq!(EaseCurve::from_str_loose("ease_in_out"), EaseCurve::EaseInOut);
+
+        assert!(ensure_foreground_pointer_allowed(true, "drag").is_err());
+        assert!(ensure_foreground_pointer_allowed(false, "drag").is_ok());
+
+        // Registry tracking + emergency release leaves zero held inputs
+        track_key_down(VK_SHIFT);
+        track_button_down(MouseButton::Middle);
+        assert_eq!(held_inputs_count(), (1, 1));
+        let released = emergency_release_all_inputs();
+        assert_eq!(released, (1, 1));
+        assert_eq!(held_inputs_count(), (0, 0));
     }
 }
 

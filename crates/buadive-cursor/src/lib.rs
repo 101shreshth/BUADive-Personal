@@ -18,12 +18,13 @@ pub use cv_watch::{
     wait_for_visual_transition_cancellable, CvTransitionReport, FrameDelta, LumaFrame,
 };
 pub use input::{
-    catmull_rom_resample, compute_relative_drag_steps, focus_window_by_hwnd,
+    catmull_rom_resample, compute_eased_relative_steps, compute_relative_drag_steps,
+    emergency_release_all_inputs, ensure_foreground_pointer_allowed, focus_window_by_hwnd,
     foreground_window_rect, generate_arc_points, generate_ellipse_points, generate_star_points,
-    hover_point, is_synthetic_escape_active, manage_window_hwnd, mouse_click, mouse_drag,
-    mouse_drag_drop, mouse_drag_ext, mouse_draw_strokes, mouse_scroll, send_hotkey,
-    subdivide_polyline, type_unicode_text, BatchCursorScope, DragOptions, MouseButton,
-    WindowAction,
+    held_inputs_count, hold_key, hover_point, is_synthetic_escape_active, manage_window_hwnd,
+    mouse_click, mouse_drag, mouse_drag_cancellable, mouse_drag_drop, mouse_drag_ext,
+    mouse_draw_strokes, mouse_scroll, relative_move, send_hotkey, subdivide_polyline,
+    type_unicode_text, BatchCursorScope, DragOptions, EaseCurve, MouseButton, WindowAction,
 };
 pub use overlay::{CursorAnimator, CursorState};
 pub use screenshot::{
