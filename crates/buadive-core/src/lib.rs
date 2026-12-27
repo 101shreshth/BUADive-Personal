@@ -13,7 +13,7 @@ pub use network::{
     detect_quota_or_rate_limit, diagnose_provider_error, diagnose_slow_turn, FailureDiagnosis,
     NetworkMonitor, NetworkSnapshot, NetworkStatus,
 };
-pub use steer::{SteerEvent, SteerSource, SteeringHub};
+pub use steer::{ControlPriority, SteerEvent, SteerSignal, SteerSource, SteeringHub};
 pub use trace::{
     LatencyStats, RunMetrics, RunTrace, TraceEvent, TraceEventKind, TraceStore, VerificationState,
 };
