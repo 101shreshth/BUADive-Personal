@@ -434,7 +434,7 @@ impl AgentHarness {
         let mut model_executed_actions = 0usize;
         let mut unexecuted_done_rejects = 0usize;
         let mut missing_visual_checks = 0usize;
-        let mut saw_visual_on_last_turn = false;
+        let mut saw_visual_on_last_turn: bool;
         let mut local_actions_count = 0usize;
         let mut streamed_actions_count = 0usize;
         let mut screenshot_bytes_total = 0u64;
