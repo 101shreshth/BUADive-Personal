@@ -184,3 +184,56 @@ For explicitly enabled foreground gestures, extend [input handling](crates/buadi
 Prefer editable rectangles, ellipses and straight segments for geometric drawings. Reserve freehand strokes for organic shapes or explicit pen requests. Check proportions and missing features separately from whether input was delivered.
 
 Expose **executed**, **checking**, **verified**, **blocked** and **uncertain** as distinct states. Capture evidence before navigating away. Run expensive review in the background when possible. Only independent tasks may proceed while a required check is pending. A stale review cannot amend a newer drawing or approve a different target.
+
+## Validation and rollout
+
+### Dive Arena
+
+Extend the [sandbox](crates/buadive-agent/src/sandbox.rs) and [trace format](crates/buadive-core/src/trace.rs) with a replayable clock. Run scripted UI changes and prerecorded speech on schedule even when the provider is slow. Use a fake provider for deterministic timing and real providers for separately labeled end-to-end trials. Never use real recipients or public posts in automated tests.
+
+Record speech onset, first stable intent, final transcript, provider readiness, first output, first valid command, dispatch, visible effect, verification and cancellation. Report median and p95 over repeated trials, split by provider, model, warm versus cold session and hardware. Count failures and timeouts separately. Track calls, screenshot bytes, idle CPU, peak memory and how often a useful action starts before speech ends.
+
+**Proposed acceptance targets, not measured performance**
+
+| Metric | Initial target |
+|---|---|
+| Stop signal to executor cancellation acknowledgement | p95 under 50 ms, with physical input release measured separately |
+| Stable local intent to dispatch with a ready provider | p95 under 100 ms |
+| Complete streamed action to dispatch with all prerequisites met | p95 under 30 ms |
+| Relevant screen event to eligible next action | p95 under 100 ms |
+| Stale, duplicate or unauthorized actions in replay tests | Zero |
+| Physical pointer movement by Dive in independent mode | Zero throughout each action |
+
+Measure recognition latency separately from dispatch. A fast callback does not compensate for a slow transcript. Report time to the first useful visible effect alongside total verified completion.
+
+### Build order
+
+| Phase | Deliverable | Gate before enabling by default |
+|---|---|---|
+| 0 | Record baseline replays and trace timings | Reproduce the speech, missing composer and slow verification cases |
+| 1 | Concurrent readiness, screen preparation and local routing | Invalid accounts, expired sessions and missing models produce zero desktop actions |
+| 2 | Streaming executor behind per-provider flags | Split JSON, duplicate records, disconnects, focus loss and late responses cannot trigger stale effects |
+| 3 | Adaptive steering and task records | Replay pauses, corrections, “send”, “after that” and interruptions without losing clauses or duplicating tasks |
+| 4 | Targeted UIA queries, event-driven waits and background checks | Fewer model calls without lower completion accuracy or false success reports |
+| 5 | Dive Lens and bounded gestures | Pass mixed-DPI, pointer isolation, cancellation and held-input release tests |
+| 6 | Optional speaker filtering, spoken feedback and learned ranking | Demonstrate improvement over the default build on ordinary laptops before offering downloads |
+
+Start each phase in observation mode where feasible. Compare proposed decisions against the existing runner without dispatching twice. Keep a switch back to buffered execution for providers that regress. Preserve Stop, readiness and authorization checks in every mode.
+
+### Experiments worth keeping separate
+
+**GS1-0.8B.** Replay the same candidate lists through Rust rules, GS1 and the selected provider. Compare correct selections, mistaken high-confidence choices, abstentions, memory, power and total latency including model load. Include tasks where the right control is absent. Calibrate thresholds on held-out apps. Verify support for the specialized decision head before considering a Rust port or quantization.
+
+**Native duplex models.** Test interrupt recovery, conversation quality and audio privacy separately from desktop task accuracy. Specialized server timings are not laptop targets. Keep remote audio off unless explicitly enabled. Do not require an extra server for everyday use.
+
+## Research notes
+
+| Source | What to inspect |
+|---|---|
+| MiniSkydive · [paper](https://arxiv.org/pdf/2612.35593) · [Windows client](https://github.com/MiG-NJU/MiniSkydive/blob/main/windows/miniskydive_win.py) · [demos](https://miniskydive.github.io/) | Streaming command boundaries, background planning, session recall and a benchmark clock that keeps moving |
+| Skydive-Neo · [paper](https://arxiv.org/pdf/2612.36607) | Overlap perception with speech and separate stable from changing context. Its inference cache requires model-server access. |
+| AmphionLive · [repository](https://github.com/AmphionTeam/AmphionLive) · [interruption replay tests](https://github.com/AmphionTeam/AmphionLive/blob/main/model_serving/tests/test_replay_barge_in.py) | Recover interrupted speech, separate listening from speaking and keep tools responsive |
+| GS1 · [decision model](https://github.com/bigai-nlco/GS1) · [latency methodology](https://github.com/bigai-nlco/GS1/blob/main/benchmark/latency.md) | Finite choices, uncertainty and deferral. Published CUDA results require separate CPU testing. |
+| QwenDive · [architecture](https://github.com/SSS-Sunshine/QwenDive/blob/main/docs/ARCHITECTURE.md) · [audio](https://github.com/SSS-Sunshine/QwenDive/blob/main/client/edge_audio.py) · [gestures](https://github.com/SSS-Sunshine/QwenDive/blob/main/client/gestures.py) | Visual selection, speaker enrollment, focus guards and input cleanup |
+
+These are design references. Check code licenses, notices, model terms and redistribution rights separately before importing code or shipping weights.
