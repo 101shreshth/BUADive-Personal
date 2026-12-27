@@ -7,6 +7,7 @@ pub mod controller;
 pub mod executor;
 pub mod gate;
 pub mod harness;
+pub mod prepare;
 pub mod prompt;
 pub mod sandbox;
 pub mod task_record;
