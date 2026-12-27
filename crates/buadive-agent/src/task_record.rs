@@ -86,6 +86,43 @@ pub struct CommittedEffect {
     pub verification: VerificationState,
 }
 
+/// Exact screen-coordinate geometry of a shape recently drawn on a canvas/vector app
+/// (Excalidraw, Figma, Paint, Slides, Miro, etc.) so follow-up connectors and z-order
+/// edits ("put the circle behind the boxes") use exact pixel coordinates instead of
+/// eyeballing downscaled screenshots.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CanvasShapeRecord {
+    pub kind: String,
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+impl CanvasShapeRecord {
+    pub fn center(&self) -> (i32, i32) {
+        ((self.left + self.right) / 2, (self.top + self.bottom) / 2)
+    }
+
+    pub fn left_mid(&self) -> (i32, i32) {
+        (self.left, (self.top + self.bottom) / 2)
+    }
+
+    pub fn right_mid(&self) -> (i32, i32) {
+        (self.right, (self.top + self.bottom) / 2)
+    }
+
+    pub fn top_mid(&self) -> (i32, i32) {
+        ((self.left + self.right) / 2, self.top)
+    }
+
+    pub fn bottom_mid(&self) -> (i32, i32) {
+        ((self.left + self.right) / 2, self.bottom)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SendAuthVerdict {
     Authorized {
@@ -112,6 +149,8 @@ pub struct TaskRecord {
     pub bound_target: Option<TargetBinding>,
     pub draft: Option<DraftSlot>,
     pub completed_effects: Vec<CommittedEffect>,
+    #[serde(default)]
+    pub canvas_shapes: Vec<CanvasShapeRecord>,
     pub unresolved_steps: Vec<String>,
     pub verification_state: VerificationState,
     pub verification_evidence: Vec<String>,
@@ -128,6 +167,7 @@ impl TaskRecord {
             bound_target: None,
             draft: None,
             completed_effects: Vec::new(),
+            canvas_shapes: Vec::new(),
             unresolved_steps: Vec::new(),
             verification_state: VerificationState::Executed,
             verification_evidence: Vec::new(),
@@ -332,6 +372,50 @@ impl TaskRecord {
         }
     }
 
+    pub fn record_canvas_drag(&mut self, kind: impl Into<String>, x0: i32, y0: i32, x1: i32, y1: i32) {
+        let left = x0.min(x1);
+        let right = x0.max(x1);
+        let top = y0.min(y1);
+        let bottom = y0.max(y1);
+        if (right - left) < 12 && (bottom - top) < 12 {
+            return;
+        }
+        self.canvas_shapes.push(CanvasShapeRecord {
+            kind: kind.into(),
+            left,
+            top,
+            right,
+            bottom,
+            label: None,
+        });
+        if self.canvas_shapes.len() > 10 {
+            let drop_n = self.canvas_shapes.len() - 10;
+            self.canvas_shapes.drain(0..drop_n);
+        }
+    }
+
+    pub fn attach_canvas_label(&mut self, click_xy: Option<(i32, i32)>, text: &str) {
+        let clean = text.trim();
+        if clean.is_empty() || self.canvas_shapes.is_empty() {
+            return;
+        }
+        if let Some((x, y)) = click_xy {
+            if let Some(shape) = self.canvas_shapes.iter_mut().rev().find(|s| {
+                x >= s.left - 30 && x <= s.right + 30 && y >= s.top - 30 && y <= s.bottom + 30
+            }) {
+                shape.label = Some(clean.chars().take(36).collect());
+                return;
+            }
+        }
+        if let Some(shape) = self.canvas_shapes.iter_mut().rev().find(|s| s.label.is_none()) {
+            shape.label = Some(clean.chars().take(36).collect());
+        }
+    }
+
+    pub fn clear_canvas_shapes(&mut self) {
+        self.canvas_shapes.clear();
+    }
+
     pub fn record_verification(&mut self, state: VerificationState, evidence: impl Into<String>) {
         self.verification_state = state;
         let ev = evidence.into();
@@ -427,6 +511,37 @@ impl TaskRecord {
             out.push_str("[QUEUED DEPENDENCIES]: ");
             out.push_str(&self.dependencies.join(" -> "));
             out.push('\n');
+        }
+        if !self.canvas_shapes.is_empty() {
+            out.push_str(
+                "[RECENT CANVAS SHAPES (exact screen coords; use edge midpoints for connectors & select top shape to send behind)]:\n",
+            );
+            for (idx, s) in self.canvas_shapes.iter().enumerate() {
+                let (cx, cy) = s.center();
+                let (lx, ly) = s.left_mid();
+                let (rx, ry) = s.right_mid();
+                let lbl = s
+                    .label
+                    .as_deref()
+                    .map(|l| format!(" \"{l}\""))
+                    .unwrap_or_default();
+                out.push_str(&format!(
+                    "- #{} {}{} [{},{}..{},{}] center=({},{}) L=({},{}) R=({},{})\n",
+                    idx + 1,
+                    s.kind,
+                    lbl,
+                    s.left,
+                    s.top,
+                    s.right,
+                    s.bottom,
+                    cx,
+                    cy,
+                    lx,
+                    ly,
+                    rx,
+                    ry
+                ));
+            }
         }
         out
     }
@@ -655,5 +770,26 @@ mod tests {
         rec.reset_for_unrelated_task(&unrelated);
         assert!(rec.bound_target.is_none());
         assert!(rec.draft.is_none());
+    }
+
+    #[test]
+    fn tracks_exact_canvas_shape_geometry_edges_and_labels_for_connectors_and_z_order() {
+        let ev = SteerEvent::voice_final("Build two boxes OpenAI and Anthropic", 6);
+        let mut rec = TaskRecord::from_utterance(&ev);
+        rec.record_canvas_drag("Rectangle", 1020, -1330, 1660, -920);
+        rec.attach_canvas_label(Some((1120, -1140)), "OpenAI");
+        rec.record_canvas_drag("Rectangle", 1850, -1330, 2490, -920);
+        rec.attach_canvas_label(Some((1940, -1140)), "Anthropic");
+        rec.record_canvas_drag("Ellipse", 850, -1600, 2640, -760);
+
+        let block = rec.to_prompt_block();
+        assert!(block.contains("Rectangle \"OpenAI\" [1020,-1330..1660,-920]"));
+        assert!(block.contains("R=(1660,-1125)"));
+        assert!(block.contains("Rectangle \"Anthropic\" [1850,-1330..2490,-920]"));
+        assert!(block.contains("L=(1850,-1125)"));
+        assert!(block.contains("Ellipse [850,-1600..2640,-760]"));
+
+        rec.clear_canvas_shapes();
+        assert!(!rec.to_prompt_block().contains("RECENT CANVAS SHAPES"));
     }
 }

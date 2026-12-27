@@ -321,7 +321,8 @@ impl AgentHarness {
             },
         };
 
-        // Structured TaskRecord preserving constraints, target bindings, and pending draft slots!
+        // Structured TaskRecord preserving constraints, target bindings, pending draft slots,
+        // and recent canvas shape geometry across consecutive turns in the same session!
         let mut task_record = match resume.and_then(|p| p.task_record.clone()) {
             Some(mut prev_rec) if resume.is_some_and(|p| p.run_id == run_id) => {
                 if prev_rec.try_fill_pending_draft(&input) {
@@ -339,8 +340,18 @@ impl AgentHarness {
                 }
                 prev_rec
             }
+            Some(prev_rec) => {
+                let mut fresh = TaskRecord::from_utterance(&input);
+                if last_snap.as_ref().is_some_and(is_canvas_app_snap) {
+                    fresh.canvas_shapes = prev_rec.canvas_shapes;
+                }
+                fresh
+            }
             _ => TaskRecord::from_utterance(&input),
         };
+        let mut active_canvas_tool = String::from("Shape");
+        let mut last_canvas_click_xy: Option<(i32, i32)> = None;
+        let mut last_hotkey_was_select_all = false;
         if let Some(onset) = input.speech_onset_ms {
             self.traces.update_metrics(&run_id, |m| {
                 m.speech_onset_ms = Some(onset);
@@ -1469,17 +1480,8 @@ impl AgentHarness {
                 turn_prompt = format!("Review only. Goal: {}\nExecuted: {}\n{}\nReturn one JSON object. Do not repeat the drawing.",
                     input.text, last_action_report, auto_shot_note.lines().next().unwrap_or(""));
             }
-            // Bump Codex from Low -> Medium ONLY on the initial Paint geometry planning turn so
-            // spatial layout, proportions, closed vertices, and color fills look genuinely artistic
-            // while every normal desktop/web/game turn stays lightning-fast at Low (~1.3s)!
-            let turn_effort = if paint_plan
-                && !reviewing_paint
-                && cfg.reasoning_effort == buadive_core::ReasoningEffort::Low
-            {
-                buadive_core::ReasoningEffort::Medium
-            } else {
-                cfg.reasoning_effort
-            };
+            // Honor the user's chosen reasoning effort directly (no silent Low -> Medium slowdown!).
+            let turn_effort = cfg.reasoning_effort;
             let native_form = cfg.provider == buadive_core::ProviderKind::Antigravity
                 && pending_images.is_empty() && last_snap.as_ref().is_some_and(|snap| {
                     let goal = input.text.to_ascii_lowercase();
@@ -1569,6 +1571,7 @@ impl AgentHarness {
             let mut restarted_for_steer = false;
             let mut dom_changed_mid_turn = false;
             let mut streamed_batch_reports: Vec<String> = Vec::new();
+            let mut last_streamed_sig: Option<String> = None;
             let provider_started = Instant::now();
             let slow_turn = tokio::time::sleep(std::time::Duration::from_secs(6));
             tokio::pin!(slow_turn);
@@ -1601,6 +1604,11 @@ impl AgentHarness {
                         {
                             continue;
                         }
+                        // Deduplicate identical consecutive streamed actions (e.g. duplicate switch_tab!)
+                        let s_sig = format!("{}:{}", s_act.step.tool, s_act.step.args);
+                        if last_streamed_sig.as_deref() == Some(s_sig.as_str()) {
+                            continue;
+                        }
                         // Safe early streaming dispatch (DIVE2.md §3): executes validated complete
                         // safe navigation/discovery actions as tokens stream in, deduplicated by
                         // (run_id, plan_rev, seq) so the final full response NEVER replays them!
@@ -1622,6 +1630,7 @@ impl AgentHarness {
                             consequential_authorized: false,
                         });
                         if verdict == GateVerdict::Allow {
+                            last_streamed_sig = Some(s_sig);
                             streamed_actions_count += 1;
                             if !first_dispatch_recorded {
                                 first_dispatch_recorded = true;
@@ -2276,10 +2285,32 @@ impl AgentHarness {
                             break;
                         }
                         if interrupted_by_steer.is_some() || !input.is_final {
-                            // Execute EVERY real tool mid-sentence (click, screenshot, window_control,
-                            // open_url, open_app, hotkey, type_text, scroll, memory_*) right away!
-                            // Only defer `done` until the user finishes speaking, and replace pointless
-                            // mid-speech `wait` with a snappy 140ms chunk check!
+                            // Never type unstable half-heard ASR text mid-sentence into diagram boxes
+                            // or compositors! Wait briefly for speech to finalize before typing labels.
+                            if !input.is_final
+                                && planned.tool == "type_text"
+                                && last_snap.as_ref().is_some_and(is_canvas_app_snap)
+                            {
+                                if let Ok(Ok(ev)) = tokio::time::timeout(
+                                    std::time::Duration::from_millis(450),
+                                    steer_rx.recv(),
+                                )
+                                .await
+                                {
+                                    if ev.is_user_intent() {
+                                        if let Some(change) = agenda::route(&input, &ev) {
+                                            transition = Some(change);
+                                            continue 'planning;
+                                        }
+                                        self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes);
+                                    }
+                                }
+                                recovery_note = format!(
+                                    "Wait until speech finishes before typing canvas text labels so half-heard words aren't typed. Latest cumulative goal: \"{}\".",
+                                    input.text
+                                );
+                                break;
+                            }
                             if planned.tool == "done" {
                                 recovery_note = format!(
                                     "The user is still speaking. Cumulative goal so far: \"{}\". Do NOT call done yet; act on the latest chunk or continue.",
@@ -2378,6 +2409,25 @@ impl AgentHarness {
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("Completed.")
                                 .to_string();
+                            // If a canvas visual review admits an uncolored/unfinished part while we still
+                            // have polish budget left, reject premature `done` and finish it cleanly!
+                            let admits_unfinished = {
+                                let low = final_summary.to_ascii_lowercase();
+                                ["remains uncolored", "still uncolored", "uncolored", "not yet colored", "still unfilled", "half finished", "still missing"]
+                                    .iter()
+                                    .any(|p| low.contains(p))
+                            };
+                            if admits_unfinished
+                                && last_snap.as_ref().is_some_and(is_canvas_app_snap)
+                                && verify_passes < MAX_VISUAL_VERIFY_PASSES
+                                && !self.hub.is_cancelled()
+                            {
+                                recovery_note = format!(
+                                    "You reported an unfinished part ('{}'). Finish coloring/fixing that remaining part in ONE clean batch now before calling done!",
+                                    final_summary
+                                );
+                                break;
+                            }
                             final_success = !is_clarification_or_incomplete(&final_summary);
                             if final_success && !pending.is_empty() && !is_placeholder_done(&final_summary) {
                                 transition = Some(Change::Finished);
@@ -2525,6 +2575,70 @@ impl AgentHarness {
                                     &exec.summary,
                                     VerificationState::Executed,
                                 );
+                                // Track exact canvas shape geometry & labels across turns (100% general
+                                // across Excalidraw, Figma, Paint, Slides, Miro, etc.)!
+                                if last_snap.as_ref().is_some_and(is_canvas_app_snap) {
+                                    match exec.tool.as_str() {
+                                        "click" => {
+                                            if let Some(n) = planned.args.get("name").and_then(|v| v.as_str()) {
+                                                let nl = n.to_ascii_lowercase();
+                                                if matches!(
+                                                    nl.as_str(),
+                                                    "rectangle" | "diamond" | "ellipse" | "oval" | "circle"
+                                                        | "arrow" | "line" | "draw" | "text" | "sticky note"
+                                                ) {
+                                                    active_canvas_tool = n.to_string();
+                                                }
+                                            }
+                                            if let (Some(x), Some(y)) = (
+                                                planned.args.get("x").and_then(|v| v.as_i64()),
+                                                planned.args.get("y").and_then(|v| v.as_i64()),
+                                            ) {
+                                                last_canvas_click_xy = Some((x as i32, y as i32));
+                                            }
+                                        }
+                                        "drag" => {
+                                            if let (Some(fx), Some(fy), Some(tx), Some(ty)) = (
+                                                planned.args.get("from_x").and_then(|v| v.as_i64()),
+                                                planned.args.get("from_y").and_then(|v| v.as_i64()),
+                                                planned.args.get("to_x").and_then(|v| v.as_i64()),
+                                                planned.args.get("to_y").and_then(|v| v.as_i64()),
+                                            ) {
+                                                task_record.record_canvas_drag(
+                                                    &active_canvas_tool,
+                                                    fx as i32,
+                                                    fy as i32,
+                                                    tx as i32,
+                                                    ty as i32,
+                                                );
+                                            }
+                                        }
+                                        "type_text" => {
+                                            if let Some(txt) = planned.args.get("text").and_then(|v| v.as_str()) {
+                                                task_record.attach_canvas_label(last_canvas_click_xy, txt);
+                                            }
+                                        }
+                                        "hotkey" => {
+                                            let k = planned
+                                                .args
+                                                .get("keys")
+                                                .and_then(|v| v.as_str())
+                                                .unwrap_or("")
+                                                .to_ascii_lowercase();
+                                            if k == "ctrl+a" {
+                                                last_hotkey_was_select_all = true;
+                                            } else if matches!(k.as_str(), "delete" | "backspace")
+                                                && last_hotkey_was_select_all
+                                            {
+                                                task_record.clear_canvas_shapes();
+                                                last_hotkey_was_select_all = false;
+                                            } else {
+                                                last_hotkey_was_select_all = false;
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
                                 if let Some(ref img) = exec.attached_image {
                                     screenshot_bytes_total += img.base64_data.len() as u64;
                                 }
@@ -3493,7 +3607,7 @@ fn excalidraw_canvas_hint(snap: &UiSnapshot) -> Option<String> {
     let right_x = r.left + (w * 74) / 100;
     let label_y = r.top + (h * 72) / 100;
     Some(format!(
-        "EXCALIDRAW: Prefer editable shapes. Use R rectangles, O ellipses and L straight lines with one drag per element. Align shared edges. Use P only for organic curves or explicit pen requests. Escape to deselect. Inspect the result before claiming completion. CANVAS LAYOUT (doc [{},{}..{},{}]): Paste lands at Center=({cx},{cy}). For side-by-side comparison: Left slot=({left_x},{cy}), Center VS=({cx},{cy}), Right slot=({right_x},{cy}), Below-Left label=({left_x},{label_y}), Below-Right label=({right_x},{label_y}). Press hotkey('escape') after dragging an image so the floating left properties panel closes cleanly!\n",
+        "EXCALIDRAW: Prefer editable shapes. Use R rectangles, O ellipses and L straight lines with one drag per element. Align shared edges using `[RECENT CANVAS SHAPES]` exact edge midpoints (never eyeball downscaled pixels!). For enclosing circles/boxes around existing shapes, keep background fill transparent OR select the circle border and send it to back (`Ctrl+Shift+[` or right-click -> Send to back) — NEVER claim hidden shapes behind an opaque fill are missing! Use P only for organic curves. Escape to deselect. Inspect the result before claiming completion. CANVAS LAYOUT (doc [{},{}..{},{}]): Paste lands at Center=({cx},{cy}). For side-by-side comparison: Left slot=({left_x},{cy}), Center VS=({cx},{cy}), Right slot=({right_x},{cy}), Below-Left label=({left_x},{label_y}), Below-Right label=({right_x},{label_y}).\n",
         r.left, r.top, r.right, r.bottom
     ))
 }
