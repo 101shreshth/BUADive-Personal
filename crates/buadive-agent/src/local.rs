@@ -19,71 +19,70 @@ fn command(goal: &str) -> String {
     if let Some(english) = buadive_core::russian::command(goal) {
         return english;
     }
-    let text = goal
+    let normalized = goal
         .trim()
         .trim_end_matches(['.', '!', '?'])
-        .to_ascii_lowercase();
-    let mut rest = text.as_str().trim();
+        .to_ascii_lowercase()
+        // Normalize Cohere/ASR mid-pause punctuation & hesitations like
+        // "open? uh, tic-tac-toe" or "can you? okay, can you? open docs"
+        .replace("? uh, ", " ")
+        .replace("? uh ", " ")
+        .replace("? um, ", " ")
+        .replace("? um ", " ")
+        .replace(", uh, ", " ")
+        .replace(", um, ", " ")
+        .replace(" uh, ", " ")
+        .replace(" um, ", " ")
+        .replace(" uh ", " ")
+        .replace(" um ", " ");
+    let mut rest = normalized.as_str().trim();
     loop {
         let before = rest;
         for prefix in [
-            "uh, ",
-            "uh ",
-            "um, ",
-            "um ",
-            "erm, ",
-            "erm ",
-            "oh, ",
-            "oh ",
-            "hey, ",
-            "hey ",
-            "yo, ",
-            "yo ",
-            "bro, ",
-            "bro ",
-            "okay, ",
-            "okay ",
-            "ok, ",
-            "ok ",
-            "alright, ",
-            "alright ",
-            "cool, ",
-            "cool ",
-            "nice, ",
-            "nice ",
-            "yeah, ",
-            "yeah ",
-            "yes, ",
-            "yes ",
-            "so, ",
-            "so ",
-            "but, ",
-            "but ",
-            "and, ",
-            "and ",
-            "now, ",
-            "now ",
-            "actually, ",
-            "actually ",
-            "wait no, ",
-            "wait no ",
-            "wait, ",
-            "again you ",
-            "can you ",
-            "could you ",
-            "would you ",
-            "please ",
-            "just ",
+            "uh",
+            "um",
+            "erm",
+            "oh",
+            "hey",
+            "yo",
+            "bro",
+            "okay",
+            "ok",
+            "alright",
+            "cool",
+            "nice",
+            "yeah",
+            "yes",
+            "so",
+            "but",
+            "and",
+            "now",
+            "actually",
+            "wait no",
+            "wait",
+            "how can you",
+            "again you",
+            "can you",
+            "could you",
+            "would you",
+            "please",
+            "just",
         ] {
-            if let Some(stripped) = rest.strip_prefix(prefix) {
-                rest = stripped.trim_start();
+            if let Some(after) = rest.strip_prefix(prefix) {
+                if after.starts_with([' ', ',', '?', '.', '!']) {
+                    rest = after.trim_start_matches([' ', ',', '?', '.', '!']);
+                }
             }
         }
         if rest == before {
             break;
         }
     }
-    rest.to_string()
+    // Collapse any lingering pause punctuation right after the launch verb (e.g. "open? docs")
+    rest.replace("open? ", "open ")
+        .replace("open, ", "open ")
+        .replace("launch? ", "launch ")
+        .replace("play? ", "play ")
 }
 
 #[allow(dead_code)]
@@ -127,6 +126,9 @@ fn known_site_url(name: &str) -> Option<&'static str> {
         "google calendar" | "calendar" => Some("https://calendar.google.com/"),
         "google maps" | "maps" => Some("https://maps.google.com/"),
         "chess" | "chess.com" | "chess dot com" => Some("https://www.chess.com/"),
+        "tic tac toe" | "tic-tac-toe" | "tictactoe" => {
+            Some("https://www.google.com/search?q=tic+tac+toe")
+        }
         "krillion" | "krillian" | "krilion" | "krilian" | "grillian" | "guralian" | "crillion"
         | "krillion game" => Some("https://krillion.io/"),
         _ => None,
@@ -342,6 +344,12 @@ pub fn launch_with_catalog_state(
         .or_else(|| cmd.strip_prefix("launch "))
         .or_else(|| cmd.strip_prefix("start "))?
         .trim();
+    let name = name
+        .strip_prefix("a ")
+        .or_else(|| name.strip_prefix("an "))
+        .or_else(|| name.strip_prefix("the "))
+        .unwrap_or(name)
+        .trim();
     let (name, explicit_browser) = [
         " on my browser",
         " in my browser",
@@ -402,6 +410,9 @@ pub fn launch_with_catalog_state(
         }
         "dia" | "dia browser" => Some(("open_app", json!({"app":"Dia"}))),
         "chess" | "chess.com" | "chess dot com" => Some(("open_url", json!({"url":"https://www.chess.com/"}))),
+        "tic tac toe" | "tic-tac-toe" | "tictactoe" => {
+            Some(("open_url", json!({"url":"https://www.google.com/search?q=tic+tac+toe"})))
+        }
         "krillion" | "krillian" | "krilion" | "krilian" | "grillian" | "guralian" | "crillion"
         | "krillion game" => Some(("open_url", json!({"url":"https://krillion.io/"}))),
         "downloads" | "my downloads" | "downloads folder" | "file explorer downloads" => {
@@ -661,6 +672,16 @@ fn action_in_target_launch(goal: &str) -> Option<LocalLaunch> {
             has_trailing_clause: true,
         });
     }
+    if cmd.starts_with("play tic tac toe")
+        || cmd.starts_with("play tic-tac-toe")
+        || cmd.starts_with("play tictactoe")
+    {
+        return Some(LocalLaunch {
+            tool: "open_url",
+            args: json!({"url": "https://www.google.com/search?q=tic+tac+toe"}),
+            has_trailing_clause: true,
+        });
+    }
     None
 }
 
@@ -853,6 +874,51 @@ pub(crate) fn point_out(goal: &str, snap: &UiSnapshot) -> Option<LocalLaunch> {
     Some(LocalLaunch {
         tool: "annotate_screen",
         args: json!({"id": node.id, "label": label, "arrow": false}),
+        has_trailing_clause: false,
+    })
+}
+
+/// Zero-LLM local click when a finalized spoken/typed command directly names a unique
+/// visible enabled UIA button (e.g. `"show full message"`, `"click show full message"`).
+pub(crate) fn click_visible_button(goal: &str, snap: &UiSnapshot) -> Option<LocalLaunch> {
+    let cmd = command(goal);
+    let raw = cmd
+        .strip_prefix("click on ")
+        .or_else(|| cmd.strip_prefix("click the "))
+        .or_else(|| cmd.strip_prefix("click "))
+        .or_else(|| cmd.strip_prefix("press the "))
+        .or_else(|| cmd.strip_prefix("press "))
+        .or_else(|| cmd.strip_prefix("tap the "))
+        .or_else(|| cmd.strip_prefix("tap "))
+        .unwrap_or(&cmd)
+        .trim();
+    let target = raw
+        .strip_suffix(" button")
+        .or_else(|| raw.strip_suffix(" btn"))
+        .unwrap_or(raw)
+        .trim();
+    if target.len() < 4 || target.contains(" and ") || target.contains(" then ") {
+        return None;
+    }
+    let mut matches = snap.nodes.iter().filter(|n| {
+        matches!(n.role.as_str(), "btn" | "link" | "tab")
+            && n.is_enabled
+            && !n.is_protected
+            && !n.rect.is_empty()
+            && n.name.trim().eq_ignore_ascii_case(target)
+    });
+    let node = matches.next()?;
+    // Must be unique and non-consequential so Send/Delete/Submit still go through full safety gates
+    if matches.next().is_some() {
+        return None;
+    }
+    let args = json!({"id": node.id, "name": node.name});
+    if buadive_providers::is_consequential_step("click", &args) {
+        return None;
+    }
+    Some(LocalLaunch {
+        tool: "click",
+        args,
         has_trailing_clause: false,
     })
 }
@@ -1248,5 +1314,54 @@ mod tests {
         for text in ["Нарисуй дом и дерево", "Открой видео про котов", "Не открывай калькулятор"] {
             assert!(early_launch(&event(text), None).is_none(), "{text}");
         }
+    }
+
+    #[test]
+    fn launches_immediately_through_cohere_pause_punctuation_and_clicks_visible_button() {
+        let partial = |text: &str| {
+            buadive_core::SteerEvent::voice_partial(text, text, text.split_whitespace().count())
+        };
+        let final_ev = |text: &str| {
+            buadive_core::SteerEvent::voice_final(text, text.split_whitespace().count())
+        };
+
+        // Exact Cohere 2 live partial transcripts from real logs
+        let docs = early_launch(&partial("Can you? Okay, can you? Open docs and"), None).unwrap();
+        assert_eq!(docs.tool, "open_url");
+        assert_eq!(docs.args["url"], "https://docs.new");
+        assert!(docs.has_trailing_clause);
+
+        let yt = early_launch(&partial("Okay, uh, can you open a YouTube?"), None).unwrap();
+        assert_eq!(yt.tool, "open_url");
+        assert_eq!(yt.args["url"], "https://www.youtube.com/");
+
+        let ttt = early_launch(
+            &partial("Uh, can you open? uh, tic-tac-toe on browser and"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(ttt.tool, "open_url");
+        assert_eq!(ttt.args["url"], "https://www.google.com/search?q=tic+tac+toe");
+        assert!(ttt.has_trailing_clause);
+
+        let mut snap = UiSnapshot::default();
+        snap.nodes.push(buadive_uia::UiNode {
+            id: "e56".into(),
+            role: "btn".into(),
+            name: "Show full message".into(),
+            rect: buadive_uia::Rect {
+                left: 100,
+                top: 200,
+                right: 220,
+                bottom: 230,
+            },
+            is_enabled: true,
+            ..Default::default()
+        });
+        let btn = click_visible_button("Uh, can you show full message?", &snap).unwrap();
+        assert_eq!(btn.tool, "click");
+        assert_eq!(btn.args["id"], "e56");
+        assert_eq!(early_launch(&final_ev("play tic-tac-toe for me"), None).unwrap().args["url"],
+            "https://www.google.com/search?q=tic+tac+toe");
     }
 }
