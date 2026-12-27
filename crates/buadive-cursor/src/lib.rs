@@ -3,6 +3,7 @@ pub mod apps;
 pub mod clipboard;
 pub mod cv_watch;
 pub mod input;
+pub mod lens;
 pub mod overlay;
 pub mod screenshot;
 pub mod typography;
@@ -25,6 +26,9 @@ pub use input::{
     mouse_click, mouse_drag, mouse_drag_cancellable, mouse_drag_drop, mouse_drag_ext,
     mouse_draw_strokes, mouse_scroll, relative_move, send_hotkey, subdivide_polyline,
     type_unicode_text, BatchCursorScope, DragOptions, EaseCurve, MouseButton, WindowAction,
+};
+pub use lens::{
+    classify_lens_stroke, DiveLensStore, LensGesture, LensMode, LensSelection, MonitorBinding,
 };
 pub use overlay::{CursorAnimator, CursorState};
 pub use screenshot::{
