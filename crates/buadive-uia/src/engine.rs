@@ -137,6 +137,16 @@ enum UiaCommand {
         direction: String,
         reply: oneshot::Sender<Result<UiaActionResult>>,
     },
+    VerifyTarget {
+        element_id: String,
+        expected_role: String,
+        expected_name: String,
+        expected_rect: Rect,
+        reply: oneshot::Sender<Result<TargetVerification>>,
+    },
+    ForegroundWindow {
+        reply: oneshot::Sender<Result<WindowInfo>>,
+    },
 }
 
 /// Thread-safe handle to a dedicated COM MTA Windows UI Automation worker.
@@ -370,6 +380,26 @@ impl UiaEngine {
                         } => {
                             let res = exec_scroll(&element_cache, &element_id, &direction);
                             let _ = reply.send(res);
+                        }
+                        UiaCommand::VerifyTarget {
+                            element_id,
+                            expected_role,
+                            expected_name,
+                            expected_rect,
+                            reply,
+                        } => {
+                            let res = exec_verify_target(
+                                &element_cache,
+                                &element_id,
+                                &expected_role,
+                                &expected_name,
+                                expected_rect,
+                            );
+                            let _ = reply.send(res);
+                        }
+                        UiaCommand::ForegroundWindow { reply } => {
+                            let hwnd = unsafe { GetForegroundWindow() };
+                            let _ = reply.send(Ok(window_info_from_hwnd(hwnd, true)));
                         }
                     }
                 }
@@ -611,6 +641,37 @@ impl UiaEngine {
             })
             .map_err(|_| anyhow!("UIA worker disconnected"))?;
         Self::await_reply(rx, "scroll", Duration::from_millis(2500)).await
+    }
+
+    /// Re-reads the live UIA properties of `element_id` immediately before clicking so
+    /// moving lists, role swaps, or morphed destructive labels abort with `StaleTarget`.
+    pub async fn verify_target(
+        &self,
+        element_id: &str,
+        expected_role: &str,
+        expected_name: &str,
+        expected_rect: Rect,
+    ) -> Result<TargetVerification> {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send(UiaCommand::VerifyTarget {
+                element_id: element_id.to_string(),
+                expected_role: expected_role.to_string(),
+                expected_name: expected_name.to_string(),
+                expected_rect,
+                reply: tx,
+            })
+            .map_err(|_| anyhow!("UIA worker disconnected"))?;
+        Self::await_reply(rx, "verify_target", Duration::from_millis(1200)).await
+    }
+
+    /// Lightweight `<1ms` foreground window identity check (for privacy exclusions & focus guards).
+    pub async fn foreground_window_info(&self) -> Result<WindowInfo> {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send(UiaCommand::ForegroundWindow { reply: tx })
+            .map_err(|_| anyhow!("UIA worker disconnected"))?;
+        Self::await_reply(rx, "foreground_window_info", Duration::from_millis(1000)).await
     }
 }
 
@@ -1154,6 +1215,63 @@ fn control_type_to_short_role(ct: i32) -> &'static str {
         "toolbar"
     } else {
         "custom"
+    }
+}
+
+fn exec_verify_target(
+    cache: &HashMap<String, (IUIAutomationElement, Rect)>,
+    id: &str,
+    expected_role: &str,
+    expected_name: &str,
+    expected_rect: Rect,
+) -> Result<TargetVerification> {
+    let Some((elem, _)) = cache.get(id) else {
+        return Ok(TargetVerification::StaleTarget {
+            reason: format!("element '{}' no longer in latest snapshot", id),
+        });
+    };
+    unsafe {
+        let Ok(ct) = elem.CurrentControlType() else {
+            return Ok(TargetVerification::StaleTarget {
+                reason: format!("element '{}' is no longer alive in UIA", id),
+            });
+        };
+        let live_role = control_type_to_short_role(ct.0);
+        let live_name = elem
+            .CurrentName()
+            .map(|b| b.to_string())
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let live_enabled = elem.CurrentIsEnabled().map(|b| b.as_bool()).unwrap_or(true);
+        let live_offscreen = elem.CurrentIsOffscreen().map(|b| b.as_bool()).unwrap_or(false);
+        let live_rect = elem
+            .CurrentBoundingRectangle()
+            .map(|r| Rect {
+                left: r.left,
+                top: r.top,
+                right: r.right,
+                bottom: r.bottom,
+            })
+            .unwrap_or_default();
+        let is_protected = elem
+            .GetCurrentPropertyValue(UIA_IsPasswordPropertyId)
+            .ok()
+            .and_then(|v| bool::try_from(&v).ok())
+            .unwrap_or(false)
+            || (live_role == "edit" && live_name.to_ascii_lowercase().contains("password"));
+
+        Ok(verify_live_target(
+            expected_role,
+            expected_name,
+            expected_rect,
+            live_role,
+            &live_name,
+            live_rect,
+            live_enabled,
+            live_offscreen,
+            is_protected,
+        ))
     }
 }
 
