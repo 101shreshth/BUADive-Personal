@@ -212,13 +212,20 @@ impl UiaEventWatcher {
                         }
                     }
 
-                    if !active_deb.load(Ordering::Relaxed) {
+                    if shutdown_deb.load(Ordering::Relaxed) || !active_deb.load(Ordering::Relaxed) {
                         continue;
                     }
 
                     // Take a bounded foreground UIA snapshot and emit only meaningful structural diffs
-                    // (ignore our own `buadive.exe` Companion UI updates so we never self-steer!)
-                    if let Ok(curr) = runtime.block_on(uia.capture_foreground(55, true)) {
+                    // (ignore our own `buadive.exe` Companion UI updates so we never self-steer!).
+                    // Catch Tokio shutdown panics cleanly when CLI exits while the debouncer is awake.
+                    let captured = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        runtime.block_on(uia.capture_foreground(55, true))
+                    }));
+                    let Ok(snap_res) = captured else {
+                        break;
+                    };
+                    if let Ok(curr) = snap_res {
                         if curr.window.process_name.eq_ignore_ascii_case("buadive.exe") {
                             continue;
                         }
@@ -258,6 +265,7 @@ impl Drop for UiaEventWatcher {
         self.active_task.store(false, Ordering::SeqCst);
         self.shutdown.store(true, Ordering::SeqCst);
         HOOK_ACTIVE.store(false, Ordering::SeqCst);
+        *hook_tx_slot().lock() = None;
     }
 }
 
