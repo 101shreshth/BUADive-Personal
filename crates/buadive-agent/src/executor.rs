@@ -2083,9 +2083,10 @@ impl ToolExecutor {
                     true
                 } else if let Some(prev) = last_snap {
                     match tool {
-                        "wait" => now.diff_from(prev).is_none(),
+                        "wait" => !crate::settle::has_meaningful_ui_change(prev, now),
                         "open_url" | "open_app" | "open_path" => {
-                            now.diff_from(prev).is_none() || channel_loading(now)
+                            !crate::settle::has_meaningful_ui_change(prev, now)
+                                || channel_loading(now)
                         }
                         "click" | "select" => {
                             let target = prev.find_node(args["id"].as_str(), args["name"].as_str());
