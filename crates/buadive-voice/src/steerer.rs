@@ -154,6 +154,7 @@ impl IncrementalWordSteerer {
         // Strip leading conversational filler before checking control phrases so a partial
         // never spawns a zombie discard fragment onto the task stack.
         let lower = trimmed.to_ascii_lowercase().replace('’', "'");
+        let lower = buadive_core::russian::interpret(&lower).unwrap_or(lower);
         let mut command = lower.as_str();
         loop {
             let before = command;
@@ -275,6 +276,9 @@ fn has_actionable_starter(words: &[String]) -> bool {
     if meaningful.is_empty() {
         return false;
     }
+    if meaningful.len() == 1 && buadive_core::russian::is_bare_verb(&meaningful[0]) {
+        return false;
+    }
     if meaningful.len() == 1
         && matches!(
             meaningful[0].as_str(),
@@ -337,6 +341,7 @@ pub fn classify_speech_signal(raw: &str) -> SteerSignal {
         .trim_end_matches(['.', '!', '?', ','])
         .to_ascii_lowercase()
         .replace('’', "'");
+    let clean = buadive_core::russian::interpret(&clean).unwrap_or(clean);
     let text = clean.strip_prefix("please ").unwrap_or(&clean).trim();
 
     if matches!(
@@ -381,7 +386,7 @@ pub fn classify_speech_signal(raw: &str) -> SteerSignal {
         return SteerSignal::PrepareSession;
     }
 
-    if is_complete_two_word_local(text) {
+    if is_complete_two_word_local(text) && !buadive_core::russian::may_continue(raw) {
         return SteerSignal::DirectLocal;
     }
 
@@ -436,7 +441,7 @@ pub(crate) fn has_actionable_content(words: &[String]) -> bool {
 }
 
 fn is_filler_word(clean: &str) -> bool {
-    matches!(
+    buadive_core::russian::is_filler(clean) || matches!(
         clean,
         "uh" | "um"
             | "erm"
@@ -649,6 +654,31 @@ mod tests {
         s.on_partial("open the browser ", true);
         assert_eq!(s.on_final("open the browser"), SteerDecision::None);
         assert!(matches!(s.on_final("open the browser"), SteerDecision::Finalize { is_initial: true, .. }));
+    }
+
+    #[test]
+    fn russian_speech_follows_the_same_policy() {
+        for (text, signal) in [
+            ("Стоп.", SteerSignal::Stop),
+            ("Подожди, не то", SteerSignal::Hold),
+            ("А потом открой WhatsApp", SteerSignal::AppendDependency),
+            ("Пока грузится, открой Spotify", SteerSignal::ParallelPrep),
+            ("Ну, можешь", SteerSignal::PrepareSession),
+            ("Можешь открыть... открой", SteerSignal::Speech),
+            ("Открой", SteerSignal::PrepareSession),
+            ("Открой калькулятор.", SteerSignal::DirectLocal),
+            ("Прокрути вниз.", SteerSignal::DirectLocal),
+            ("Открой настройки.", SteerSignal::Speech),
+            ("Нарисуй дом", SteerSignal::Speech),
+        ] {
+            assert_eq!(classify_speech_signal(text), signal, "{text}");
+        }
+        let mut s = IncrementalWordSteerer::new(3);
+        assert_eq!(s.on_partial("Забудь предыдущую задачу, ", false), SteerDecision::None);
+        assert_eq!(s.on_partial("Не надо закрывать окно ", false), SteerDecision::None);
+        // The model still gets the original words.
+        assert!(matches!(s.on_partial("Нарисуй дом с красной ", false),
+            SteerDecision::EmitPartial { full, .. } if full == "Нарисуй дом с"));
     }
 
     #[test]

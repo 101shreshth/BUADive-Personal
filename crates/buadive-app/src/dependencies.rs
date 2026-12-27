@@ -3,19 +3,12 @@ use anyhow::{Context, Result, ensure};
 use buadive_core::ProviderKind;
 use buadive_cursor::AppCatalog;
 use buadive_providers::{
-    discovery::{account_env, command_for_provider, login_command_for_provider, signed_in, spawn_cli_command},
+    discovery::{account_env, command_for_provider, login_command_for_provider, signed_in, spawn_cli_command, winget_package},
     resolve_executable,
 };
 
 pub fn package(kind: &ProviderKind) -> Option<&'static str> {
-    use ProviderKind::*;
-    Some(match kind {
-        Codex => "OpenAI.Codex",
-        Antigravity => "Google.AntigravityCLI",
-        Claude => "Anthropic.ClaudeCode",
-        OpenCode => "Anomaly.OpenCode",
-        _ => return None,
-    })
+    winget_package(command_for_provider(kind))
 }
 
 fn guide(kind: &ProviderKind) -> Option<&'static str> {
@@ -27,6 +20,13 @@ fn guide(kind: &ProviderKind) -> Option<&'static str> {
         Pi => "https://pi.dev/",
         _ => return None,
     })
+}
+
+/// `winget install` reports an up-to-date package as an error.
+fn already_installed(code: Option<i32>) -> bool {
+    const UPDATE_NOT_APPLICABLE: i32 = 0x8A15_002B_u32 as i32;
+    const PACKAGE_ALREADY_INSTALLED: i32 = 0x8A15_0061_u32 as i32;
+    matches!(code, Some(UPDATE_NOT_APPLICABLE | PACKAGE_ALREADY_INSTALLED))
 }
 
 async fn winget(id: &str) -> Result<()> {
@@ -52,7 +52,7 @@ async fn winget(id: &str) -> Result<()> {
         .await
         .context("Windows Package Manager could not start")?;
     ensure!(
-        status.success(),
+        status.success() || already_installed(status.code()),
         "WinGet could not install {id} ({status}). Check App Installer and retry."
     );
     Ok(())
@@ -63,16 +63,17 @@ pub async fn speech_runtime() -> Result<()> {
         std::env::var_os("SystemRoot").context("Missing Windows directory")?,
     )
     .join("System32");
-    if [
+    let missing = || [
         "vcruntime140.dll",
         "vcruntime140_1.dll",
         "msvcp140.dll",
         "msvcp140_1.dll",
     ]
     .iter()
-    .any(|name| !system.join(name).is_file())
-    {
+    .any(|name| !system.join(name).is_file());
+    if missing() {
         winget("Microsoft.VCRedist.2015+.x64").await?;
+        ensure!(!missing(), "Visual C++ Runtime files are missing. Repair it in Windows Settings, then retry.");
     }
     Ok(())
 }
@@ -152,6 +153,14 @@ fn auth_commands_use_the_vendor_entrypoint() {
         assert_eq!(auth_args(&kind, false).unwrap(), ["auth", "login"]);
     }
     assert!(auth_args(&OpenAiByok, true).is_err());
+}
+
+#[test]
+fn up_to_date_packages_are_not_install_failures() {
+    assert!(already_installed(Some(0x8A15_002B_u32 as i32)));
+    assert!(already_installed(Some(0x8A15_0061_u32 as i32)));
+    assert!(!already_installed(Some(1)));
+    assert!(!already_installed(None));
 }
 
 #[test]

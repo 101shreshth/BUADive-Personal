@@ -336,12 +336,14 @@ impl WarmByokClient {
         }
 
         let url = format!(
-            "{}/v1beta/models/{}:streamGenerateContent?alt=sse&key={}",
-            base, req.model, key
+            "{}/v1beta/models/{}:streamGenerateContent?alt=sse",
+            base, req.model
         );
         let resp = self
             .http
             .post(url)
+            // reqwest errors include the URL, so the key must not be part of it.
+            .header("x-goog-api-key", key)
             .json(&body)
             .send()
             .await?
@@ -377,12 +379,13 @@ async fn read_sse_or_json(
 
     let mut text = String::new();
     let mut thoughts = String::new();
-    let mut buf = String::new();
+    // Keep raw bytes until a line is complete: a chunk can end inside a multi-byte character.
+    let mut buf: Vec<u8> = Vec::new();
 
     while let Some(chunk) = resp.chunk().await? {
-        buf.push_str(&String::from_utf8_lossy(&chunk));
-        while let Some(nl) = buf.find('\n') {
-            let line = buf[..nl].trim().to_string();
+        buf.extend_from_slice(&chunk);
+        while let Some(nl) = buf.iter().position(|&b| b == b'\n') {
+            let line = String::from_utf8_lossy(&buf[..nl]).trim().to_string();
             buf.drain(..=nl);
             let Some(data) = line.strip_prefix("data:").map(str::trim) else {
                 continue;
@@ -398,7 +401,8 @@ async fn read_sse_or_json(
     }
 
     // Drain any final line without trailing newline
-    if let Some(data) = buf.trim().strip_prefix("data:").map(str::trim) {
+    let tail = String::from_utf8_lossy(&buf);
+    if let Some(data) = tail.trim().strip_prefix("data:").map(str::trim) {
         if !data.is_empty() && data != "[DONE]" {
             if let Ok(evt) = serde_json::from_str::<Value>(data) {
                 consume_sse_event(&evt, vendor, &mut text, &mut thoughts, delta_tx);
@@ -740,5 +744,141 @@ mod tests {
         let reqs = srv.await.unwrap();
         assert!(reqs[0].contains("streamGenerateContent?alt=sse"));
         assert!(reqs[0].contains("\"thinkingBudget\":0"));
+    }
+
+    /// "Test API" in Settings shows errors as they are, so they must never contain the key.
+    #[tokio::test]
+    async fn gemini_errors_do_not_contain_the_api_key() {
+        const KEY: &str = "AIza-secret-key";
+        let request = TurnRequest {
+            system_prompt: String::new(),
+            prompt: "Go".into(),
+            images: vec![],
+            model: "gemini-2.5-flash".into(),
+            effort: ReasoningEffort::Low,
+            new_session: true,
+        };
+        let config = |base: String| ByokConfig {
+            gemini_api_key: KEY.into(),
+            gemini_base_url: base,
+            ..Default::default()
+        };
+
+        // The provider rejects the request.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut bytes = vec![0u8; 4096];
+            let n = sock.read(&mut bytes).await.unwrap();
+            sock.write_all(b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            let _ = sock.shutdown().await;
+            // Closing with unread request bytes could reset the connection.
+            let _ = sock.read_to_end(&mut Vec::new()).await;
+            String::from_utf8_lossy(&bytes[..n]).to_string()
+        });
+        let err = WarmByokClient::new()
+            .send_turn(&ProviderKind::GeminiByok, &config(base.clone()), &request, None)
+            .await
+            .unwrap_err();
+        let sent = server.await.unwrap();
+        let shown = format!("{err:#}");
+        assert!(shown.contains("429"), "{shown}");
+        assert!(!shown.contains(KEY), "{shown}");
+        assert!(sent.contains(&format!("x-goog-api-key: {KEY}")), "{sent}");
+        assert!(!sent.lines().next().unwrap().contains(KEY), "{sent}");
+
+        // The server is gone, so the connection itself fails.
+        let err = WarmByokClient::new()
+            .send_turn(&ProviderKind::GeminiByok, &config(base.clone()), &request, None)
+            .await
+            .unwrap_err();
+        assert!(!format!("{err:#} {err:?}").contains(KEY), "{err:#}");
+        let err = crate::test_byok_connection(&ProviderKind::GeminiByok, &config(base), "")
+            .await
+            .unwrap_err();
+        assert!(!format!("{err:#} {err:?}").contains(KEY), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn gemini_connection_test_sends_the_key_as_a_header() {
+        let body = r#"{"models":[{"name":"models/gemini-2.5-flash"}]}"#.to_string();
+        let (base, srv) = spawn_mock_http(vec![("application/json", body)]).await;
+        let cfg = ByokConfig {
+            gemini_api_key: "AIza-test".into(),
+            gemini_base_url: base,
+            ..Default::default()
+        };
+        let status = crate::test_byok_connection(&ProviderKind::GeminiByok, &cfg, "").await.unwrap();
+        assert!(status.contains("1 models visible"), "{status}");
+        let reqs = srv.await.unwrap();
+        assert!(reqs[0].starts_with("GET /v1beta/models HTTP/1.1"), "{}", reqs[0]);
+        assert!(reqs[0].contains("x-goog-api-key: AIza-test"), "{}", reqs[0]);
+    }
+
+    /// Network chunks can end anywhere, including inside a multi-byte UTF-8 character.
+    #[tokio::test]
+    async fn sse_keeps_characters_split_across_network_chunks() {
+        let expected = "café 日本語 🚀";
+        let events = [
+            (ProviderKind::OpenAiByok, json!({"choices": [{"delta": {"content": expected}}]})),
+            (ProviderKind::AnthropicByok, json!({
+                "type": "content_block_delta",
+                "delta": {"type": "text_delta", "text": expected}
+            })),
+            (ProviderKind::GeminiByok, json!({
+                "candidates": [{"content": {"parts": [{"text": expected}]}}]
+            })),
+        ];
+        for (kind, event) in events {
+            // The second form has no trailing newline, so it covers the end-of-stream path.
+            for sse in [format!("data: {event}\n\n"), format!("data: {event}")] {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let base = format!("http://{}", listener.local_addr().unwrap());
+                let server = tokio::spawn(async move {
+                    let (mut sock, _) = listener.accept().await.unwrap();
+                    let mut request = [0u8; 4096];
+                    let _ = sock.read(&mut request).await.unwrap();
+                    let mut resp = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n".to_vec();
+                    // One HTTP chunk per byte splits every multi-byte character.
+                    for byte in sse.bytes() {
+                        resp.extend_from_slice(b"1\r\n");
+                        resp.push(byte);
+                        resp.extend_from_slice(b"\r\n");
+                    }
+                    resp.extend_from_slice(b"0\r\n\r\n");
+                    sock.write_all(&resp).await.unwrap();
+                    let _ = sock.shutdown().await;
+                    // Closing with unread request bytes could reset the connection.
+                    let _ = sock.read_to_end(&mut Vec::new()).await;
+                });
+                let cfg = ByokConfig {
+                    openai_api_key: "test".into(),
+                    openai_base_url: base.clone(),
+                    anthropic_api_key: "test".into(),
+                    anthropic_base_url: base.clone(),
+                    gemini_api_key: "test".into(),
+                    gemini_base_url: base,
+                };
+                let request = TurnRequest {
+                    system_prompt: String::new(),
+                    prompt: "Go".into(),
+                    images: vec![],
+                    model: "test-model".into(),
+                    effort: ReasoningEffort::Low,
+                    new_session: true,
+                };
+                let (delta_tx, mut delta_rx) = mpsc::unbounded_channel();
+                let reply = WarmByokClient::new()
+                    .send_turn(&kind, &cfg, &request, Some(delta_tx))
+                    .await
+                    .unwrap();
+                server.await.unwrap();
+                assert_eq!(reply.raw_text, expected, "{kind:?}");
+                assert!(matches!(delta_rx.try_recv(), Ok(TurnDelta::Text(t)) if t == expected));
+            }
+        }
     }
 }
