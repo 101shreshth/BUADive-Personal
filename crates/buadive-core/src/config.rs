@@ -201,6 +201,10 @@ fn default_readiness_ttl_secs() -> u64 {
     120
 }
 
+fn default_voice_idle_unload_secs() -> u64 {
+    300
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum VoiceFeedbackMode {
@@ -265,6 +269,9 @@ pub struct VoiceConfig {
     /// Optional spoken feedback mode (defaults to Silent)
     #[serde(default)]
     pub feedback_mode: VoiceFeedbackMode,
+    /// Automatically unload the local STT model from RAM after this many idle seconds (0 = never unload)
+    #[serde(default = "default_voice_idle_unload_secs")]
+    pub idle_unload_secs: u64,
 }
 
 impl Default for VoiceConfig {
@@ -316,6 +323,7 @@ impl Default for VoiceConfig {
             speaker_filter_enabled: false,
             speaker_threshold: default_speaker_threshold(),
             feedback_mode: VoiceFeedbackMode::Silent,
+            idle_unload_secs: default_voice_idle_unload_secs(),
         }
     }
 }
@@ -537,9 +545,12 @@ pub struct AppConfig {
     /// Keep the notch off screen. Shortcuts, the tray icon and Esc keep working.
     #[serde(default)]
     pub hide_notch: bool,
-    /// Closing the companion window hides it and leaves BUA Dive running in the tray
-    #[serde(default)]
+    /// Closing the companion window hides it to the system tray and keeps the Dynamic Notch & hotkeys active
+    #[serde(default = "default_true")]
     pub close_to_tray: bool,
+    /// Launch BUA Dive quietly in the background (notch + tray) when Windows starts
+    #[serde(default)]
+    pub launch_at_startup: bool,
     /// Apps excluded from UIA reads and screenshot capture for privacy (password managers, etc.)
     #[serde(default = "default_excluded_apps")]
     pub excluded_apps: Vec<String>,
@@ -578,7 +589,8 @@ impl Default for AppConfig {
             network_health_monitoring: true,
             notch_mode: NotchMode::Compact,
             hide_notch: false,
-            close_to_tray: false,
+            close_to_tray: true,
+            launch_at_startup: false,
             excluded_apps: default_excluded_apps(),
             set_of_mark_enabled: true,
             stuck_escalation_model: String::new(),
@@ -810,17 +822,23 @@ mod tests {
     }
 
     #[test]
-    fn notch_and_tray_preferences_are_opt_in_and_survive_a_reload() {
-        // Configs written before these settings existed must still load, with both off.
+    fn notch_and_tray_preferences_are_independent_and_survive_a_reload() {
+        // Configs written before these settings existed must still load cleanly:
+        // close_to_tray defaults to true so closing keeps the Dynamic Notch & tray alive,
+        // while hide_notch and launch_at_startup default to false.
         let mut old = serde_json::to_value(AppConfig::default()).unwrap();
         let fields = old.as_object_mut().unwrap();
         assert!(fields.remove("hide_notch").is_some());
         assert!(fields.remove("close_to_tray").is_some());
+        assert!(fields.remove("launch_at_startup").is_some());
         let mut cfg: AppConfig = serde_json::from_value(old).unwrap();
         assert!(!cfg.hide_notch);
-        assert!(!cfg.close_to_tray);
+        assert!(cfg.close_to_tray);
+        assert!(!cfg.launch_at_startup);
+        assert_eq!(cfg.voice.idle_unload_secs, 300);
 
         cfg.hide_notch = true;
+        cfg.close_to_tray = false;
         let cfg: AppConfig = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
         assert!(cfg.hide_notch);
         assert!(!cfg.close_to_tray, "the two settings are independent");
