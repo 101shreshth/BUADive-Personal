@@ -744,9 +744,18 @@ impl ToolExecutor {
                                 )
                         });
                     if !prefer_hw_click {
-                        // Prefer instant UIA pattern first, fall back cleanly to a targeted window message
+                        // Prefer instant UIA pattern first, fall back cleanly to a real hardware click.
+                        // CRITICAL: On Chromium/Electron React apps (T3 Code, VS Code, Dia, Chrome, Discord),
+                        // `LegacyIAccessible.DoDefaultAction` often returns S_OK without firing React's
+                        // pointer `onClick` (e.g. "Show full message") — always use verified `mouse_click`
+                        // whenever invoke only fell back to `LegacyIAccessible`!
+                        let is_chromium = last_snap
+                            .is_some_and(|s| is_chromium_or_browser(&s.window.process_name));
                         match self.uia.invoke(&node.id).await {
-                            Ok(res) if res.used_pattern => {
+                            Ok(res)
+                                if res.used_pattern
+                                    && !(is_chromium && res.message.contains("LegacyIAccessible")) =>
+                            {
                                 output = format!("{} (\"{}\")", res.message, node.name);
                             }
                             _ => {
@@ -1605,8 +1614,13 @@ impl ToolExecutor {
                 let _ = clear_screen_annotations();
                 summary = format!("Clicking #{} \"{}\"", num, short_label(&cand.name, 18));
                 cue(Some((cx, cy)), &summary, true)?;
+                let is_chromium = last_snap
+                    .is_some_and(|s| is_chromium_or_browser(&s.window.process_name));
                 match self.uia.invoke(&cand.element_id).await {
-                    Ok(res) if res.used_pattern => {
+                    Ok(res)
+                        if res.used_pattern
+                            && !(is_chromium && res.message.contains("LegacyIAccessible")) =>
+                    {
                         output = format!("{} (#{} \"{}\")", res.message, num, cand.name);
                     }
                     _ => {
