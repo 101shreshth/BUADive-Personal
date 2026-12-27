@@ -76,7 +76,7 @@ pub enum ControllerDecision {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CandidateIntent {
+pub enum CandidateIntent {
     TypeMessage,
     Search,
     Click,

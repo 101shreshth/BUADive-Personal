@@ -5,6 +5,7 @@ mod agenda;
 mod local;
 pub mod controller;
 pub mod executor;
+pub mod gate;
 pub mod harness;
 pub mod prompt;
 pub mod sandbox;
