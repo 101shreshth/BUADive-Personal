@@ -96,3 +96,45 @@ One executor owns desktop input. Deduplicate by run, plan revision and sequence.
 Give Stop and emergency release a direct path to the executor. Prioritize corrections over pending actions, and actions over screenshots or memory compaction. Bound queues and replace outdated observations with the latest relevant one. Never drop a cancellation or a committed result.
 
 Stop increments the cancellation generation, clears outstanding work, cancels provider requests where supported and releases held inputs. Late responses from old generations cannot act. Already completed effects remain in the timeline. Toggling the microphone off only ends capture, as it does today.
+
+## Voice and memory
+
+### Speak naturally
+
+Extend [capture](crates/buadive-voice/src/capture.rs), [word steering](crates/buadive-voice/src/steerer.rs) and [steering events](crates/buadive-core/src/steer.rs). Every utterance gets an ID, revision, timestamps, stable prefix and provisional tail. Replace the provisional tail on correction. Keep earlier finalized clauses intact. Typed input follows the same rules without audio processing.
+
+| Signal | Policy |
+|---|---|
+| “Stop” or Esc | Cancel locally without waiting for a word count, speaker check or model. |
+| “Wait” or “Actually…” | Hold the next action. Determine whether to pause, replace a target or resume. |
+| “Uh, can you…” | Prepare the session without spending a planning turn. |
+| “Open Calculator” | Dispatch once stable and ready, even before three words. |
+| Ordinary speech | Send the evolving instruction about every three new words. Coalesce updates while a request is busy. |
+| “And then…” | Append a dependency to the current task. |
+| “While that loads…” | Allow independent preparation. Serialize foreground actions to avoid stealing focus. |
+| Silence | Finalize the utterance. Keep unresolved instructions and drafts alive. |
+
+Use voice activity, pauses, energy and transcript revisions to detect a possible interruption. Preserve a short in-memory audio buffer across the boundary. Replay only unconsumed frames, tagged by timestamp, so “no, Ahmed” neither loses “no” nor repeats earlier words. Background sound alone should not permanently cancel a task.
+
+Use app names, visible labels and approved vocabulary to suggest corrections such as “X Cali draw” → “Excalidraw”. Preserve the original transcript. Never silently rewrite quoted text, recipients, credentials or dictated messages.
+
+### Remember the task, not just the last utterance
+
+Extend the [agenda](crates/buadive-agent/src/agenda.rs) with a short task record containing goal, constraints, source utterances, dependencies, bound window, target identity, exact draft, completed effects, unresolved steps and verification evidence.
+
+| Event | Expected state |
+|---|---|
+| “Type ‘Who is this?’ in this WhatsApp chat.” | Bind the visible chat identity and composer. Draft only. |
+| “Send.” | Check the same conversation, unchanged draft and clear authorization. Ask if any binding is missing. |
+| User switches chats before dispatch | Invalidate the target. Never send in the new chat. |
+| Provider times out after submission | Report uncertain delivery. Check visible evidence before any further action. |
+
+Maintain five small views of state — static instructions, current screen, session history, live speech and execution results. This is application-level caching. Closed subscription APIs do not give us control of their internal inference caches.
+
+Keep exact pending requirements through context compaction and provider handoffs. Retrieve prior events by task or time when needed. Default to bounded session memory. Keep raw audio ephemeral, exclude protected fields and avoid persistent screenshots unless the user enables diagnostic capture. Give users a way to inspect and clear saved history.
+
+### Optional voice features
+
+- **Recognize my voice.** Offer explicit enrollment, local profile storage, recalibration and deletion. Evaluate CAM++ against background television, multiple people, quiet speech and changed microphones. Never use speaker similarity as sole authorization. Keep physical Stop available.
+- **Silent, brief or conversational output.** Default to silent. For speech output, cancel playback on interruption, suppress echo and test for self-triggering. Keep listening and desktop execution independent of speech synthesis.
+- **Notch feedback.** Show one short public status such as “Finding Popular”, “Draft ready” or “Checking the drawing”. Put details in the timeline. Distinguish provider delay, transport failure, quota and invalid model. A slow response alone does not prove weak internet.
