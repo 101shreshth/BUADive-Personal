@@ -213,10 +213,10 @@ pub enum VoiceFeedbackMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum NotchMode {
-    /// Sleek single-row Dynamic Island pill with bespoke state animations (Speaking, Thinking, Acting, Starting CLI).
-    Compact,
-    /// Multi-row rich notch showing live speech, plan, tool log, and expandable replies.
+    /// Sleek single-row monotone Dynamic Island pill with expandable/hideable output drawer.
     #[default]
+    Compact,
+    /// Full original multi-row notch showing live speech, plan, tools, and reply.
     Detailed,
 }
 
@@ -447,7 +447,7 @@ impl Default for AppConfig {
             controller_observation_mode: false,
             readiness_ttl_secs: default_readiness_ttl_secs(),
             network_health_monitoring: true,
-            notch_mode: NotchMode::Detailed,
+            notch_mode: NotchMode::Compact,
             hotkeys: HotkeyConfig::default(),
             voice: VoiceConfig::default(),
             byok: ByokConfig::default(),
@@ -661,8 +661,8 @@ mod tests {
         assert!(cfg.streaming_execution);
         assert!(!cfg.pointer_independent_mode);
         assert!(cfg.network_health_monitoring);
-        assert_eq!(cfg.notch_mode, NotchMode::Detailed);
-        assert_eq!(cfg.notch_mode.toggled(), NotchMode::Compact);
+        assert_eq!(cfg.notch_mode, NotchMode::Compact);
+        assert_eq!(cfg.notch_mode.toggled(), NotchMode::Detailed);
         assert_eq!(cfg.readiness_ttl_secs, 120);
         cfg.model = "gemini-4-neon-high".into();
         cfg.normalize_model_variant();
