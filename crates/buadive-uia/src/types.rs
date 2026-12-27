@@ -255,7 +255,12 @@ pub struct UiSnapshot {
 
 impl UiSnapshot {
     /// Renders an ultra-compact, high-signal DOM representation (<500 tokens target).
+    /// Active overlay layers (`menu`, `popover`, `sheet`, `dialog`) are emitted FIRST so
+    /// low-reasoning models target popups instead of same-named controls behind them.
     pub fn to_compact_prompt(&self, max_nodes: usize) -> String {
+        if self.is_excluded_window {
+            return "WIN: [EXCLUDED PRIVACY APP] — UIA reads and screenshots are blocked by privacy settings.\n".to_string();
+        }
         let mut out = String::with_capacity(2048);
         let r = self.window.rect;
         out.push_str(&format!(
@@ -321,8 +326,17 @@ impl UiSnapshot {
             self.captured_ms
         ));
 
+        let mut ordered: Vec<&UiNode> = self.nodes.iter().collect();
+        ordered.sort_by_key(|n| match n.layer {
+            Some(UiLayer::Menu) => 0u8,
+            Some(UiLayer::Popover) => 1,
+            Some(UiLayer::Sheet) => 2,
+            Some(UiLayer::Dialog) => 3,
+            None => 4,
+        });
+
         let mut shown = 0usize;
-        for node in &self.nodes {
+        for node in ordered {
             if shown >= max_nodes {
                 let remaining = self.nodes.len().saturating_sub(shown);
                 if remaining > 0 {
@@ -331,7 +345,11 @@ impl UiSnapshot {
                 break;
             }
             let (cx, cy) = node.center();
-            let mut line = format!("{} {} ", node.id, node.role);
+            let mut line = if let Some(layer) = node.layer {
+                format!("[{}] {} {} ", layer.tag(), node.id, node.role)
+            } else {
+                format!("{} {} ", node.id, node.role)
+            };
             let name_limit = if matches!(node.role.as_str(), "text" | "item" | "link" | "edit") {
                 120
             } else {
@@ -344,7 +362,26 @@ impl UiSnapshot {
             } else {
                 line.push_str("\"\"");
             }
-            if let Some(val) = &node.value {
+            if node.name.is_empty() || node.name.chars().count() <= 2 {
+                if let Some(help) = &node.help {
+                    if !help.is_empty() && !help.eq_ignore_ascii_case(&node.name) {
+                        line.push_str(&format!(" help=\"{}\"", truncate_str(help, 48)));
+                    }
+                }
+                if let Some(anc) = &node.ancestor {
+                    if !anc.is_empty() {
+                        line.push_str(&format!(" in=\"{}\"", truncate_str(anc, 36)));
+                    }
+                }
+            }
+            if let Some(dlg) = &node.dialog_title {
+                if !dlg.is_empty() {
+                    line.push_str(&format!(" dlg=\"{}\"", truncate_str(dlg, 36)));
+                }
+            }
+            if node.is_protected {
+                line.push_str(" val=\"[PROTECTED]\"");
+            } else if let Some(val) = &node.value {
                 if !val.is_empty() && val != &node.name {
                     line.push_str(&format!(" val=\"{}\"", truncate_str(val, 64)));
                 }
@@ -395,7 +432,7 @@ impl UiSnapshot {
         for node in &self.nodes {
             let fp = node.fingerprint();
             if let Some(old) = prev_map.get(&fp) {
-                if node.value != old.value {
+                if !node.is_protected && node.value != old.value {
                     if let Some(v) = &node.value {
                         changed.push(format!(
                             "~ {} {} \"{}\" val=\"{}\"",
@@ -704,5 +741,82 @@ mod tests {
             verify_live_target("edit", "Password", r, "edit", "Password", r, true, false, true),
             TargetVerification::ProtectedField { .. }
         ));
+    }
+
+    #[test]
+    fn layer_first_prompt_prioritizes_overlays_and_redacts_protected_fields() {
+        let snap = UiSnapshot {
+            window: WindowInfo {
+                hwnd: 7,
+                title: "Account Settings".into(),
+                process_name: "chrome.exe".into(),
+                rect: Rect { left: 0, top: 0, right: 1280, bottom: 800 },
+                ..Default::default()
+            },
+            nodes: vec![
+                UiNode {
+                    id: "e1".into(),
+                    role: "btn".into(),
+                    name: "Save".into(),
+                    rect: Rect { left: 10, top: 10, right: 90, bottom: 40 },
+                    actions: vec![UiAction::Invoke],
+                    is_enabled: true,
+                    ..Default::default()
+                },
+                UiNode {
+                    id: "e2".into(),
+                    role: "edit".into(),
+                    name: "Password".into(),
+                    value: Some("super-secret-123".into()),
+                    rect: Rect { left: 10, top: 50, right: 200, bottom: 80 },
+                    actions: vec![UiAction::Value],
+                    is_enabled: true,
+                    is_protected: true,
+                    ..Default::default()
+                },
+                UiNode {
+                    id: "e3".into(),
+                    role: "btn".into(),
+                    name: String::new(),
+                    help: Some("Export CSV".into()),
+                    ancestor: Some("Toolbar".into()),
+                    rect: Rect { left: 220, top: 10, right: 250, bottom: 40 },
+                    actions: vec![UiAction::Invoke],
+                    is_enabled: true,
+                    ..Default::default()
+                },
+                UiNode {
+                    id: "e4".into(),
+                    role: "btn".into(),
+                    name: "Confirm Save".into(),
+                    layer: Some(UiLayer::Dialog),
+                    dialog_title: Some("Confirm changes".into()),
+                    rect: Rect { left: 400, top: 300, right: 520, bottom: 340 },
+                    actions: vec![UiAction::Invoke],
+                    is_enabled: true,
+                    ..Default::default()
+                },
+            ],
+            captured_ms: 9,
+            is_sparse: false,
+            ..Default::default()
+        };
+
+        let prompt = snap.to_compact_prompt(20);
+        let dlg_pos = prompt.find("[dialog] e4").expect("dialog control must appear");
+        let base_pos = prompt.find("e1 btn \"Save\"").expect("base control must appear");
+        assert!(dlg_pos < base_pos, "dialog layer must be listed before base controls:\n{prompt}");
+        assert!(prompt.contains("help=\"Export CSV\""), "{prompt}");
+        assert!(prompt.contains("in=\"Toolbar\""), "{prompt}");
+        assert!(prompt.contains("val=\"[PROTECTED]\""), "{prompt}");
+        assert!(!prompt.contains("super-secret-123"), "secret leaked in prompt:\n{prompt}");
+
+        let excluded = UiSnapshot {
+            is_excluded_window: true,
+            ..snap
+        };
+        let blocked = excluded.to_compact_prompt(20);
+        assert!(blocked.contains("EXCLUDED PRIVACY APP"));
+        assert!(!blocked.contains("Confirm Save"));
     }
 }
