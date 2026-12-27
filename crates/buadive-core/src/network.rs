@@ -188,6 +188,12 @@ pub fn diagnose_provider_error(
         "network error",
         "broken pipe",
         "unexpected eof",
+        "503 service unavailable",
+        "502 bad gateway",
+        "504 gateway timeout",
+        "connection closed before message completed",
+        "error trying to connect",
+        "failed to lookup address",
     ]
     .iter()
     .any(|e| low.contains(e));
