@@ -332,6 +332,23 @@ impl StreamingActionParser {
             return;
         };
 
+        // Optional thought/plan-only JSONL header record (e.g. `{"thought":"..."}`)
+        let has_action_key = obj.contains_key("op")
+            || obj.contains_key("tool")
+            || obj.contains_key("done");
+        if let Some(th) = obj
+            .get("thought")
+            .or_else(|| obj.get("plan"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            out.push(StreamParseEvent::Thought(th.to_string()));
+            if !has_action_key {
+                return;
+            }
+        }
+
         // Validate optional explicit `seq` strictly increases
         let seq = if let Some(seq_val) = obj.get("seq") {
             let Some(s) = seq_val.as_u64() else {
