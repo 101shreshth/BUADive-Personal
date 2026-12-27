@@ -2292,6 +2292,7 @@ impl AgentHarness {
                     let in_chess_game = pre_batch_snap
                         .as_ref()
                         .is_some_and(is_chess_snap);
+                    let batch_has_draw_strokes = batch_steps.iter().any(|s| s.tool == "draw_strokes");
                     let batch_needs_verify = !in_chess_game
                         && is_visual_creation_batch(&batch_steps, in_static_canvas, &input.text)
                         && verify_passes < MAX_VISUAL_VERIFY_PASSES;
@@ -2881,6 +2882,8 @@ impl AgentHarness {
                                         }
                                     }
                                 } else if batch_needs_verify
+                                    && (!batch_has_draw_strokes
+                                        || matches!(planned.tool.as_str(), "draw_strokes" | "drag"))
                                     && !matches!(
                                         planned.tool.as_str(),
                                         "screenshot"
@@ -4021,6 +4024,10 @@ fn is_clarification_or_incomplete(summary: &str) -> bool {
         || low.contains("please specify")
         || low.contains("haven't said what")
         || low.contains("what would you like me to")
+        || low.contains("unable to verify")
+        || low.contains("cannot verify")
+        || low.contains("canvas is blank")
+        || low.contains("nothing was drawn")
 }
 
 #[cfg(test)]

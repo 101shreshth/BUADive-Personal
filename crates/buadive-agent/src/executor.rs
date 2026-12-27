@@ -55,7 +55,7 @@ pub(crate) fn action_label(tool: &str) -> &'static str {
         "toggle" => "Toggling",
         "select" => "Selecting",
         "expand" => "Updating menu",
-        "hotkey" => "Sending shortcut",
+        "hotkey" | "press" | "press_key" | "keypress" | "key" => "Sending shortcut",
         "scroll" => "Scrolling",
         "drag" => "Dragging",
         "drag_drop" => "Dragging and dropping",
@@ -94,7 +94,7 @@ pub(crate) fn action_caption(tool: &str, args: &Value) -> String {
                 .trim(),
         ),
         "scroll" => ("Scrolling", arg("direction")),
-        "hotkey" => ("Pressing", arg("keys")),
+        "hotkey" | "press" | "press_key" | "keypress" | "key" => ("Pressing", arg("keys")),
         "click" | "select" | "toggle" => (action_label(tool), arg("name")),
         "clipboard_write" | "clipboard_copy_files" if args["paste"] == true => return "Pasting".into(),
         _ => return action_label(tool).into(),
@@ -865,7 +865,7 @@ impl ToolExecutor {
                 settle_ms = 24;
             }
 
-            "hotkey" | "escape" => {
+            "hotkey" | "escape" | "press" | "press_key" | "keypress" | "key" => {
                 let keys_owned = if tool == "escape" {
                     "escape".to_string()
                 } else {
