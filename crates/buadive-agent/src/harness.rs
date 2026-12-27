@@ -1757,7 +1757,6 @@ impl AgentHarness {
                             | FailureDiagnosis::InvalidModel
                     ) {
                         providers.invalidate_readiness(&cfg.provider);
-                        model_ready = false;
                     }
                     provider_blocked = matches!(diag, FailureDiagnosis::QuotaExceeded);
                     {
@@ -1808,7 +1807,6 @@ impl AgentHarness {
                     if let Some(msg) = provider_limit(&resp.raw_text, cfg.provider.display_name()) {
                         provider_blocked = true;
                         providers.invalidate_readiness(&cfg.provider);
-                        model_ready = false;
                         self.traces.push_event(&run_id, TraceEvent::new(
                             step, TraceEventKind::Error, "Provider limit", &msg,
                         ).with_duration(resp.elapsed_ms));

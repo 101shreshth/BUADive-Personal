@@ -112,6 +112,7 @@ struct NotchRows<'a> {
     tools: &'a str,
     tool_history: &'a [String],
     output: &'a str,
+    network_badge: Option<&'a str>,
     running: bool,
     listening: bool,
 }
@@ -513,7 +514,10 @@ fn ensure_timer(hwnd: HWND, st: &mut NotchWindowState, run: bool) {
 fn toggle_mic(hwnd: HWND) {
     if let Some(st) = state_slot().lock().as_mut() {
         let on = st.shared.voice.toggle_listening();
-        if !on {
+        if on {
+            // DIVE2 §1: Trigger concurrent UIA, readiness, and network preparation on mic activation!
+            st.shared.hub.send(buadive_core::SteerEvent::prepare_session(""));
+        } else {
             st.expanded_row = None;
         }
         st.last_tick = Instant::now();
@@ -607,7 +611,9 @@ fn handle_notch_click(hwnd: HWND, x: i32, y: i32) {
         if over_stop {
             let live = st.shared.harness.status();
             let already_stopping = st.shared.hub.is_cancelled();
+            let _ = buadive_cursor::emergency_release_all_inputs();
             st.shared.hub.request_cancel();
+            st.shared.harness.lens.clear();
             st.expanded_row = None;
             if live.running {
                 st.shared.harness.set_status_text("Stopping…");
@@ -703,6 +709,8 @@ fn tick_notch_animation(hwnd: HWND) {
             && !buadive_cursor::is_synthetic_escape_active()
             && unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) } < 0
         {
+            let _ = buadive_cursor::emergency_release_all_inputs();
+            st.shared.harness.lens.clear();
             st.shared.hub.request_cancel();
         }
         let listening = st.shared.voice.is_listening();
@@ -734,6 +742,7 @@ fn tick_notch_animation(hwnd: HWND) {
             tools: &live.tool_text,
             tool_history: &live.tool_history,
             output: &live.output_text,
+            network_badge: live.network_badge.as_deref(),
             running: live.running,
             listening,
         };
@@ -815,6 +824,7 @@ fn render_and_present(hwnd: HWND) {
         tools: &live.tool_text,
         tool_history: &live.tool_history,
         output: &live.output_text,
+        network_badge: live.network_badge.as_deref(),
         running: live.running,
         listening: st.shared.voice.is_listening(),
     };
@@ -954,20 +964,32 @@ fn paint_notch(
     }
 
     // A steady label and a motion signature remain visible even before the first model token.
-    let (phase, active_row) = match rows.activity {
-        Activity::Thinking => ("Thinking", 1),
-        Activity::Verifying => ("Verifying", 1),
-        Activity::Reading => ("Reading", 2),
-        Activity::Acting => ("Acting", 2),
-        Activity::Watching => ("Watching", 2),
-        Activity::Idle if rows.listening => ("Listening", 0),
-        Activity::Idle => ("", 0),
+    // Surface degraded/offline internet status distinctly when active so users know immediately!
+    let (phase_owned, active_row, is_net_alert) = if let Some(net_badge) = rows.network_badge {
+        (net_badge.to_string(), 1usize, true)
+    } else {
+        let (p, r) = match rows.activity {
+            Activity::Thinking => ("Thinking", 1),
+            Activity::Verifying => ("Verifying", 1),
+            Activity::Reading => ("Reading", 2),
+            Activity::Acting => ("Acting", 2),
+            Activity::Watching => ("Watching", 2),
+            Activity::Idle if rows.listening => ("Listening", 0),
+            Activity::Idle => ("", 0),
+        };
+        (p.to_string(), r, false)
     };
+    let phase = phase_owned.as_str();
     let face = bold.or(regular);
     let badge_w = 34. + buadive_cursor::typography::measure_text(phase, 11. * scale, face) / scale;
     let badge_x = lw - 43. - badge_w;
     if !phase.is_empty() {
-        paint.set_color(Color::from_rgba8(239, 239, 241, alpha));
+        let badge_bg = if is_net_alert {
+            Color::from_rgba8(245, 158, 11, alpha)
+        } else {
+            Color::from_rgba8(239, 239, 241, alpha)
+        };
+        paint.set_color(badge_bg);
         let badge = rounded_rect(badge_x, 9.5, badge_w, 21., 7.)?;
         frame.fill_path(&badge, &paint, FillRule::Winding, transform, None);
         // One restrained progress glyph, with a different cadence for action and thought.
@@ -1447,6 +1469,7 @@ pub fn preview(path: &str) -> Result<()> {
         tools: "Drawing the roof and windows",
         tool_history: &history,
         output: "Drew the house in Paint with a red roof and two windows.",
+        network_badge: None,
         running: false,
         listening: true,
     };
