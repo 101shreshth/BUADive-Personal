@@ -971,6 +971,24 @@ impl AgentHarness {
                             needs_session = true;
                             model_ready = true;
                             self.live_status.write().thinking_text.clear();
+                            if direct.is_some() {
+                                // Overlap SYSTEM_PROMPT thread/session warm-up with local app/URL launch
+                                // so Step 2 hits a pre-warmed standby thread with 0ms setup!
+                                let warm_p = providers.clone();
+                                let warm_kind = cfg.provider.clone();
+                                let warm_model = cfg.model.clone();
+                                let warm_effort = cfg.reasoning_effort;
+                                tokio::spawn(async move {
+                                    let _ = warm_p
+                                        .warm_up_session(
+                                            warm_kind,
+                                            &warm_model,
+                                            warm_effort,
+                                            SYSTEM_PROMPT,
+                                        )
+                                        .await;
+                                });
+                            }
                             if !cached && (last_snap.is_some() || !steer_rx.is_empty()) {
                                 if last_snap.is_some() {
                                     last_snap = self.executor.uia.snapshot_foreground(90).await.ok();
