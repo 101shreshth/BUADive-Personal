@@ -9,6 +9,8 @@ pub use config::{
 };
 pub use memory::{MemoryHit, MemoryStore, RecentVisit};
 pub use steer::{SteerEvent, SteerSource, SteeringHub};
-pub use trace::{RunTrace, TraceEvent, TraceEventKind, TraceStore};
+pub use trace::{
+    LatencyStats, RunMetrics, RunTrace, TraceEvent, TraceEventKind, TraceStore, VerificationState,
+};
 
 pub use uuid::Uuid;
