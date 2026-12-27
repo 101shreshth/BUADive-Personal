@@ -3,6 +3,7 @@ mod updates;
 mod package;
 mod art;
 mod confirm;
+mod connect;
 mod install;
 mod companion;
 mod instance;
@@ -110,6 +111,15 @@ enum Commands {
     },
     /// Run built-in stdio MCP server (`desktop_observe`, `desktop_act`, `desktop_lens`, `desktop_status`, `desktop_stop`)
     Mcp,
+    /// Register BUA Dive MCP server in Claude Code, Codex, Antigravity, Cursor, or OpenCode
+    Connect {
+        /// Target client: claude, codex, antigravity, cursor, opencode, or all
+        #[arg(default_value = "all")]
+        client: String,
+        /// Print config updates without writing to disk
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Render the Rune UI headlessly to a PNG screenshot for visual inspection
     Snap {
         #[arg(long, default_value = "buadive-ui.png")]
@@ -209,6 +219,7 @@ fn main() -> Result<()> {
         }),
         Commands::SandboxWindow { state_file } => run_sandbox_window_process(Path::new(&state_file)),
         Commands::Mcp => rt.block_on(mcp::run_stdio_server()),
+        Commands::Connect { client, dry_run } => connect::run_connect(&client, dry_run),
         Commands::Snap { out, tab } => {
             if tab == "notch" { return notch::preview(&out); }
             if tab == "annotations" { return buadive_cursor::annotate::preview(&out); }
