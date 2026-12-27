@@ -662,11 +662,16 @@ impl CompanionState {
     fn install_voice(&mut self) {
         let (Some(deps), Some(handle)) = (self.deps.clone(), self.app_handle.clone()) else { return };
         if self.installing.is_some() { return; }
-        let runtime_ready = std::path::Path::new(&self.cfg_snapshot.voice.transcribe_dll_path).is_file()
-            && std::path::Path::new(&self.cfg_snapshot.voice.vad_model_path).is_file();
+        let model = self.speech_model;
+        let dll_path = std::path::Path::new(&self.cfg_snapshot.voice.transcribe_dll_path);
+        let vad_path = std::path::Path::new(&self.cfg_snapshot.voice.vad_model_path);
+        let dll_supports_cohere2 = self.cfg_snapshot.voice.transcribe_dll_path.contains("voice-0.6")
+            || self.voice_ui.backend_label.contains("0.6.");
+        let runtime_ready = dll_path.is_file()
+            && vad_path.is_file()
+            && (model != SpeechModel::Cohere2Nano || dll_supports_cohere2);
         self.installing = Some(0);
         self.setup_error = None;
-        let model = self.speech_model;
         deps.runtime.spawn(async move {
             let result = if runtime_ready {
                 let p = crate::install::download_model(model, |percent| {
@@ -1018,9 +1023,20 @@ fn welcome(s: &CompanionState, page: usize, k: &Kit) -> El {
         1 => {
             center = center.child(crate::art::light(470., 1.))
                 .child(heading("Give your computer a voice command."))
-                .child(note("Speech is transcribed on this PC. Use the shortcut to toggle your microphone."))
+                .child(note("Speech is transcribed locally on this PC. Cohere Transcribe 2 Nano (14 languages) is the recommended default."))
                 .child(note("Commands and screen context go to your chosen model for planning."))
-                .child(el().h(12.))
+                .child(el().h(6.))
+                .child(
+                    SegmentedControl::new(
+                        &SpeechModel::ALL.map(SpeechModel::languages),
+                        SpeechModel::ALL.iter().position(|m| *m == s.speech_model),
+                    )
+                    .key("welcome-speech-model")
+                    .fit()
+                    .on_pick(|s: &mut CompanionState, idx: usize, _| s.choose_speech_model(SpeechModel::ALL[idx]))
+                    .build(k),
+                )
+                .child(el().h(6.))
                 .child(voice_setup(s, k))
                 .child(el().h(8.))
                 .child(next(if s.voice_ui.ready { "Continue" } else { "Continue with text" }, "voice-next", 2));
@@ -1934,7 +1950,30 @@ fn voice_setup(s: &CompanionState, k: &Kit) -> El {
                 .child(el().w(2.8 * p as f32).h(5.).radius(2.5).fill(text_primary())));
     }
     if s.voice_ui.ready && s.speech_installed {
-        return panel.child(field_label(&format!("{} is ready on this computer.", s.voice_ui.backend_label)));
+        panel = panel.child(field_label(&format!("{} is ready on this computer.", s.voice_ui.backend_label)));
+        // Give existing Dive 2 users on Moonshine a direct 1-click upgrade button to Cohere Transcribe 2 Nano!
+        if s.speech_model == SpeechModel::Moonshine && SpeechModel::Cohere2Nano.installed_path().is_none() {
+            let dll_ok = s.cfg_snapshot.voice.transcribe_dll_path.contains("voice-0.6")
+                || s.voice_ui.backend_label.contains("0.6.");
+            let runtime_ready = std::path::Path::new(&s.cfg_snapshot.voice.transcribe_dll_path).is_file()
+                && std::path::Path::new(&s.cfg_snapshot.voice.vad_model_path).is_file()
+                && dll_ok;
+            let mb = crate::install::download_mb(SpeechModel::Cohere2Nano, runtime_ready);
+            panel = panel
+                .child(
+                    Button::new(&format!("Upgrade to Cohere Transcribe 2 Nano  ·  {mb} MB"))
+                        .variant(ButtonVariant::Contrast)
+                        .control_size(ControlSize::Regular)
+                        .on_press(|s: &mut CompanionState| {
+                            s.choose_speech_model(SpeechModel::Cohere2Nano);
+                            s.install_voice();
+                        })
+                        .build(k)
+                        .key("upgrade-cohere2"),
+                )
+                .child(field_label("2x faster on CPU, half the English word errors of Moonshine, 14 languages."));
+        }
+        return panel;
     }
     if s.voice_ui.last_error.is_none() && (s.voice_ui.backend_label.starts_with("Initializing")
         || s.voice_ui.backend_label.starts_with("Loading")) {
