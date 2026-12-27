@@ -17,7 +17,10 @@ pub use ring::{AudioRingBuffer, TimestampedFrame};
 pub use silero::{SileroVad, VadEngine};
 pub use speaker::{extract_voice_embedding, SpeakerProfile, SpeakerVerdict, SpeakerVerifier};
 pub use speech_out::SpeechFeedbackGuard;
-pub use steerer::{classify_speech_signal, IncrementalWordSteerer, SteerDecision};
+pub use steerer::{
+    classify_dormant_wake, classify_speech_signal, DormantWakeDecision, IncrementalWordSteerer,
+    SteerDecision,
+};
 pub use vad::SimpleVad;
 
 pub use steerer::next_session;
