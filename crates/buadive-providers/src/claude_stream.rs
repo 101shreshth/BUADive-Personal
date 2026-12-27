@@ -15,6 +15,12 @@ use tokio::sync::{mpsc, oneshot, Mutex};
 /// `.cmd` shims pass it verbatim while replacing Claude Code's heavy coding prompt).
 const CLAUDE_COMPACT_BASE_PROMPT: &str = "You are BUA Dive, a fast Windows desktop automation planner. Reply only with one raw JSON object. Never call built-in CLI tools.";
 
+/// Matches the harness, which starts a new session after this many turns.
+const MAX_CLAUDE_HISTORY_TURNS: usize = 10;
+
+/// A request and its reply. The reply is `None` when the turn was cancelled or failed.
+type PastTurn = (String, Option<String>);
+
 #[derive(Debug)]
 struct ClaudeTurnDone {
     is_error: bool,
@@ -168,6 +174,9 @@ pub struct WarmClaudeClient {
     use_env: bool,
     active: Arc<Mutex<Option<LiveClaudeProcess>>>,
     standby: Arc<Mutex<Option<LiveClaudeProcess>>>,
+    /// The conversation lives in the process, which is killed when a turn is cancelled.
+    /// Its replacement gets these turns.
+    history: Mutex<Vec<PastTurn>>,
 }
 
 impl WarmClaudeClient {
@@ -181,6 +190,7 @@ impl WarmClaudeClient {
             use_env: true,
             active: Arc::new(Mutex::new(None)),
             standby: Arc::new(Mutex::new(None)),
+            history: Mutex::new(Vec::new()),
         })
     }
 
@@ -192,6 +202,7 @@ impl WarmClaudeClient {
             use_env: false,
             active: Arc::new(Mutex::new(None)),
             standby: Arc::new(Mutex::new(None)),
+            history: Mutex::new(Vec::new()),
         }
     }
 
@@ -230,17 +241,40 @@ impl WarmClaudeClient {
         let started = Instant::now();
         let clean_model = req.model.trim();
 
+        // Record the request before anything can cancel it.
+        let earlier = {
+            let mut history = self.history.lock().await;
+            if req.new_session {
+                history.clear();
+            }
+            let earlier = history.clone();
+            let request = if req.images.is_empty() {
+                req.prompt.clone()
+            } else {
+                format!("[{} screenshot(s) attached]\n{}", req.images.len(), req.prompt)
+            };
+            history.push((request, None));
+            if history.len() > MAX_CLAUDE_HISTORY_TURNS {
+                history.remove(0);
+            }
+            earlier
+        };
+
         let mut proc = self.take_or_spawn_active(clean_model, req.effort, req.new_session).await?;
 
         // Include full SYSTEM_PROMPT once on turn 1 (or if system_prompt switched mid-session),
         // then omit on follow-up turns so Claude reuses its persistent KV-cached conversation!
         let include_sys = !req.system_prompt.is_empty()
             && (proc.turns_sent == 0 || proc.last_system_prompt != req.system_prompt);
-        let prompt_text = if include_sys {
-            format!("{}\n\n{}", req.system_prompt, req.prompt)
-        } else {
-            req.prompt.clone()
-        };
+        let mut prompt_text = String::new();
+        if include_sys {
+            prompt_text.push_str(&req.system_prompt);
+            prompt_text.push_str("\n\n");
+        }
+        if proc.turns_sent == 0 {
+            prompt_text.push_str(&earlier_turns_block(&earlier));
+        }
+        prompt_text.push_str(&req.prompt);
         let payload = build_claude_user_message(&prompt_text, &req.images);
 
         let (local_tx, mut local_rx) = mpsc::unbounded_channel::<TurnDelta>();
@@ -325,6 +359,9 @@ impl WarmClaudeClient {
             return Err(anyhow!("Claude error: {msg}"));
         }
 
+        if let Some(turn) = self.history.lock().await.last_mut() {
+            turn.1 = Some(text.clone());
+        }
         proc.turns_sent += 1;
         if include_sys {
             proc.last_system_prompt = req.system_prompt.clone();
@@ -388,6 +425,20 @@ impl WarmClaudeClient {
             proc.shutdown().await;
         }
     }
+}
+
+/// Tells a new process what happened before it started.
+fn earlier_turns_block(turns: &[PastTurn]) -> String {
+    if turns.is_empty() {
+        return String::new();
+    }
+    let mut block = String::from("[EARLIER IN THIS SESSION: context only, do not repeat these actions]\n");
+    for (request, reply) in turns {
+        let reply = reply.as_deref().unwrap_or("(no reply recorded)");
+        block.push_str(&format!("REQUEST: {request}\nYOUR REPLY: {reply}\n"));
+    }
+    block.push_str("[CURRENT REQUEST]\n");
+    block
 }
 
 pub(crate) fn build_claude_stream_args(model: &str, effort: ReasoningEffort) -> Vec<String> {
@@ -505,6 +556,24 @@ fn parse_claude_stream_line(evt: &Value) -> ClaudeStreamEvent {
 mod tests {
     use super::*;
 
+    /// Wraps a Python script in something that can be started like the Claude CLI.
+    fn python_shim(script: &Path) -> PathBuf {
+        #[cfg(windows)]
+        {
+            let shim = script.with_extension("cmd");
+            std::fs::write(&shim, format!("@echo off\r\npython \"{}\" %*\r\n", script.display())).unwrap();
+            shim
+        }
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let shim = script.with_extension("sh");
+            std::fs::write(&shim, format!("#!/bin/sh\nexec python3 \"{}\" \"$@\"\n", script.display())).unwrap();
+            std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+            shim
+        }
+    }
+
     #[test]
     fn builds_stream_json_args_and_multimodal_user_messages() {
         let args = build_claude_stream_args("claude-sonnet-5-6", ReasoningEffort::XHigh);
@@ -536,7 +605,6 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("buadive-mock-claude-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let py_script = dir.join("mock_claude.py");
-        let shim = dir.join("mock_claude.cmd");
         std::fs::write(
             &py_script,
             r#"import sys, json, os
@@ -558,13 +626,7 @@ for line in sys.stdin:
 "#,
         )
         .unwrap();
-        std::fs::write(
-            &shim,
-            format!("@echo off\r\npython \"{}\" %*\r\n", py_script.display()),
-        )
-        .unwrap();
-
-        let client = WarmClaudeClient::for_test_exe(shim.clone());
+        let client = WarmClaudeClient::for_test_exe(python_shim(&py_script));
         let (tx, mut rx) = mpsc::unbounded_channel();
 
         // Turn 1: sends SYS_CONTRACT + image
@@ -618,6 +680,64 @@ for line in sys.stdin:
             }
         }
         assert!(got_thought);
+
+        client.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Correcting the user's request mid-turn kills the process that holds the conversation.
+    #[tokio::test]
+    async fn a_cancelled_turn_does_not_lose_the_earlier_steps() {
+        let dir = std::env::temp_dir().join(format!("buadive-mock-claude-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("mock_claude.py");
+        // Replies with everything it was sent, except to a prompt containing HANG.
+        std::fs::write(
+            &script,
+            r#"import sys, json
+for line in sys.stdin:
+    text = json.loads(line)["message"]["content"][-1]["text"]
+    print(json.dumps({"type":"stream_event","event":{"delta":{"type":"thinking_delta","thinking":"received"}}}), flush=True)
+    if "HANG" not in text.split("CURRENT:")[-1]:
+        print(json.dumps({"type":"result","is_error":False,"result":"REPLY<" + text + ">"}), flush=True)
+"#,
+        )
+        .unwrap();
+        let client = WarmClaudeClient::for_test_exe(python_shim(&script));
+        let request = |prompt: &str, new_session| TurnRequest {
+            system_prompt: "SYS_CONTRACT".into(),
+            prompt: format!("CURRENT:{prompt}"),
+            images: vec![],
+            model: "claude-sonnet-5-6".into(),
+            effort: ReasoningEffort::Low,
+            new_session,
+        };
+
+        client.send_turn(&request("open mail", true), None).await.unwrap();
+
+        // The user corrects the request while Claude is still working on it.
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let interrupted = request("HANG write to Bob", false);
+        tokio::select! {
+            _ = client.send_turn(&interrupted, Some(tx)) => panic!("the mock never answers this"),
+            received = rx.recv() => assert!(received.is_some()),
+        }
+        client.cancel_active_turn().await;
+
+        let r = client.send_turn(&request("write to Ann", false), None).await.unwrap().raw_text;
+        assert!(r.contains("SYS_CONTRACT"), "{r}");
+        assert!(r.contains("open mail") && r.contains("REPLY<"), "{r}");
+        assert!(r.contains("write to Bob"), "{r}");
+        assert!(r.ends_with("CURRENT:write to Ann>"), "{r}");
+
+        // The new process now knows the earlier steps, so they are sent only once.
+        let r = client.send_turn(&request("send it", false), None).await.unwrap().raw_text;
+        assert_eq!(r, "REPLY<CURRENT:send it>");
+
+        // A new session starts without them.
+        client.cancel_active_turn().await;
+        let r = client.send_turn(&request("open maps", true), None).await.unwrap().raw_text;
+        assert!(!r.contains("mail") && !r.contains("Ann"), "{r}");
 
         client.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
