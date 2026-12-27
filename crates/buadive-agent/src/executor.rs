@@ -1,10 +1,11 @@
 use anyhow::{anyhow, Result};
 use buadive_core::{AppConfig, MemoryStore, SteeringHub};
 use buadive_cursor::{
-    capture_cv_region, capture_screenshot, capture_snippet, capture_snippet_sized,
-    clear_screen_annotations, clipboard_read, clipboard_write_files, clipboard_write_image_file,
-    clipboard_write_text, emergency_release_all_inputs, ensure_foreground_pointer_allowed,
-    focus_window_by_hwnd, foreground_window_rect, generate_arc_points, generate_ellipse_points,
+    apply_set_of_mark, candidates_to_number_annotations, capture_cv_region, capture_screenshot,
+    capture_snippet, capture_snippet_sized, clear_screen_annotations, clipboard_read,
+    clipboard_write_files, clipboard_write_image_file, clipboard_write_text,
+    emergency_release_all_inputs, ensure_foreground_pointer_allowed, focus_window_by_hwnd,
+    foreground_window_rect, format_som_legend, generate_arc_points, generate_ellipse_points,
     generate_star_points, hold_key, hover_point, manage_window_hwnd, mouse_click,
     mouse_drag_cancellable, mouse_scroll, relative_move, send_hotkey, show_screen_annotations,
     type_unicode_text, wait_for_visual_transition, wait_for_visual_transition_cancellable,
@@ -15,6 +16,7 @@ use buadive_cursor::input::{mouse_drag_drop_tracked, draw_paced};
 use buadive_providers::ChatImage;
 use buadive_uia::{BrowserTab, UiNode, UiSnapshot, UiaChangeSignal, UiaEngine, WindowInfo};
 use serde_json::Value;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
@@ -35,6 +37,7 @@ pub struct ToolExecutor {
     pub apps: AppCatalog,
     pub memory: MemoryStore,
     pub uia_signal: Option<UiaChangeSignal>,
+    pub numbers: Arc<crate::numbers::NumberOverlayStore>,
 }
 
 /// Short verbs for the notch and overlay. Never expose clipboard or typed content here.
@@ -69,6 +72,9 @@ pub(crate) fn action_label(tool: &str) -> &'static str {
         "screenshot" => "Capturing screen",
         "annotate_screen" | "highlight" => "Highlighting",
         "clear_annotations" => "Clearing highlights",
+        "show_numbers" => "Showing numbers",
+        "hide_numbers" => "Hiding numbers",
+        "click_number" => "Clicking number",
         "inspect" => "Reading controls",
         "wait" | "watch_dom" => "Watching for changes",
         "memory_save" => "Saving memory",
@@ -110,6 +116,7 @@ impl ToolExecutor {
             apps,
             memory: MemoryStore::new_default(),
             uia_signal: None,
+            numbers: Arc::new(crate::numbers::NumberOverlayStore::new()),
         }
     }
 
@@ -647,7 +654,20 @@ impl ToolExecutor {
                     _ => None,
                 };
 
-                let matched_node: Option<&UiNode> = last_snap.and_then(|s| s.find_node(id, name));
+                let mut matched_node: Option<&UiNode> = last_snap.and_then(|s| s.find_node(id, name));
+                let number_hit = if matched_node.is_none() {
+                    args.get("number")
+                        .and_then(|v| v.as_u64())
+                        .and_then(|n| self.numbers.resolve(n as usize))
+                } else {
+                    None
+                };
+                if matched_node.is_none() {
+                    if let Some((_, ref cand)) = number_hit {
+                        matched_node = last_snap.and_then(|s| s.find_node(Some(&cand.element_id), None));
+                    }
+                }
+                let explicit_xy = explicit_xy.or_else(|| number_hit.as_ref().map(|(_, c)| c.center()));
                 let target_label = matched_node
                     .map(|n| if !n.name.is_empty() { n.name.clone() } else { n.id.clone() })
                     .or_else(|| name.map(|s| s.to_string()))
@@ -1490,8 +1510,117 @@ impl ToolExecutor {
 
             "clear_annotations" => {
                 clear_screen_annotations()?;
+                self.numbers.clear();
                 summary = "Cleared screen annotations".into();
                 output = "Cleared all on-screen highlights and drawings.".into();
+            }
+
+            "show_numbers" => {
+                let snap = match last_snap {
+                    Some(s) => s.clone(),
+                    None => self.uia.snapshot_foreground(90).await?,
+                };
+                if cfg.is_app_excluded(&snap.window.process_name, &snap.window.title) {
+                    return Err(anyhow!(
+                        "Blocked: '{}' is in privacy excluded_apps",
+                        snap.window.process_name
+                    ));
+                }
+                let cands = crate::numbers::build_som_candidates(&snap);
+                if cands.is_empty() {
+                    self.numbers.clear();
+                    summary = "No numbered controls found".into();
+                    output = "No interactive controls available to number on this window.".into();
+                } else {
+                    let anns = candidates_to_number_annotations(&cands);
+                    let count = show_screen_annotations(
+                        anns,
+                        crate::numbers::NUMBER_OVERLAY_TTL.as_millis() as u64,
+                        false,
+                    )?;
+                    self.numbers.set(snap.window.hwnd, cands.clone());
+                    summary = format!("Showing {} numbered controls", count);
+                    output = format!(
+                        "Displayed {} numbered badges (auto-clears in 20s). {}",
+                        count,
+                        format_som_legend(&cands)
+                    );
+                }
+            }
+
+            "hide_numbers" => {
+                self.numbers.clear();
+                let _ = clear_screen_annotations();
+                summary = "Hid control numbers".into();
+                output = "Cleared numbered control badges.".into();
+            }
+
+            "click_number" => {
+                let num = args
+                    .get("number")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| anyhow!("click_number requires a positive integer 'number'"))?
+                    as usize;
+                let Some((badge_hwnd, cand)) = self.numbers.resolve(num) else {
+                    self.numbers.clear();
+                    let _ = clear_screen_annotations();
+                    return Err(anyhow!(
+                        "Number #{num} is not active or has expired. Say 'Show numbers' first."
+                    ));
+                };
+                let (mut cx, mut cy) = cand.center();
+                let expected_rect = buadive_uia::Rect {
+                    left: cand.rect.0,
+                    top: cand.rect.1,
+                    right: cand.rect.2,
+                    bottom: cand.rect.3,
+                };
+                if let Ok(ver) = self
+                    .uia
+                    .verify_target(&cand.element_id, &cand.role, &cand.name, expected_rect)
+                    .await
+                {
+                    match ver {
+                        buadive_uia::TargetVerification::Matched { center } => {
+                            cx = center.0;
+                            cy = center.1;
+                        }
+                        buadive_uia::TargetVerification::StaleTarget { reason } => {
+                            self.numbers.clear();
+                            let _ = clear_screen_annotations();
+                            return Err(anyhow!(
+                                "stale_target for #{num}: {reason}; say 'Show numbers' to refresh"
+                            ));
+                        }
+                        buadive_uia::TargetVerification::ProtectedField { name } => {
+                            return Err(anyhow!(
+                                "Blocked: '{}' is a protected password field",
+                                name
+                            ));
+                        }
+                        buadive_uia::TargetVerification::NotCached => {}
+                    }
+                }
+                self.numbers.clear();
+                let _ = clear_screen_annotations();
+                summary = format!("Clicking #{} \"{}\"", num, short_label(&cand.name, 18));
+                cue(Some((cx, cy)), &summary, true)?;
+                match self.uia.invoke(&cand.element_id).await {
+                    Ok(res) if res.used_pattern => {
+                        output = format!("{} (#{} \"{}\")", res.message, num, cand.name);
+                    }
+                    _ => {
+                        ensure_foreground_pointer_allowed(
+                            cfg.pointer_independent_mode,
+                            "click_number",
+                        )?;
+                        let target_hwnd = if badge_hwnd != 0 { badge_hwnd } else { window };
+                        mouse_click(target_hwnd, cx, cy, false, false)?;
+                        output = format!("Clicked #{} \"{}\" at ({},{})", num, cand.name, cx, cy);
+                    }
+                }
+                need_dom_refresh = true;
+                settle_ms = 24;
             }
 
             "wait" | "watch_dom" => {
@@ -1606,7 +1735,7 @@ impl ToolExecutor {
                     ScreenshotScope::Window
                 };
 
-                let (shot, extra_note) = if copy_to_clipboard || save_path.is_some() {
+                let (mut shot, extra_note) = if copy_to_clipboard || save_path.is_some() {
                     let snip = capture_snippet(resolution, scope, copy_to_clipboard, save_path)?;
                     let mut notes = Vec::new();
                     if snip.copied_to_clipboard {
@@ -1632,6 +1761,37 @@ impl ToolExecutor {
                     };
                     (capture_screenshot(resolution, scope, &boxes)?, String::new())
                 };
+                // DIVE3 §3.3: Stamp model-side Set-of-Mark `#1..#48` badges onto fallback screenshots
+                // (never cluttering the user's screen) so cheap models pick `#7` cleanly.
+                let want_som = args
+                    .get("som")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(cfg.set_of_mark_enabled && !copy_to_clipboard && save_path.is_none());
+                let som_note = if want_som {
+                    if let Some(snap) = last_snap {
+                        let cands = crate::numbers::build_som_candidates(snap);
+                        if !cands.is_empty() {
+                            if let Ok(applied) =
+                                apply_set_of_mark(&mut shot, &cands, resolution.jpeg_quality())
+                            {
+                                if !applied.is_empty() {
+                                    self.numbers.set(snap.window.hwnd, applied.clone());
+                                    format!(" {}", format_som_legend(&applied))
+                                } else {
+                                    String::new()
+                                }
+                            } else {
+                                String::new()
+                            }
+                        } else {
+                            String::new()
+                        }
+                    } else {
+                        String::new()
+                    }
+                } else {
+                    String::new()
+                };
                 summary = format!(
                     "Captured {} {} ({}KB)",
                     shot.resolution,
@@ -1639,7 +1799,7 @@ impl ToolExecutor {
                     (shot.size_bytes + 512) / 1024
                 );
                 output = format!(
-                    "Screenshot captured ({}, {}x{}, {} bytes). Screen origin=({},{}), original size={}x{}. To click a visual pixel (ix,iy) in this image, convert to screen coords: x = {} + ix*{}/{}, y = {} + iy*{}/{}.{}",
+                    "Screenshot captured ({}, {}x{}, {} bytes). Screen origin=({},{}), original size={}x{}. To click a visual pixel (ix,iy) in this image, convert to screen coords: x = {} + ix*{}/{}, y = {} + iy*{}/{}.{}{}",
                     shot.resolution,
                     shot.img_width,
                     shot.img_height,
@@ -1654,7 +1814,8 @@ impl ToolExecutor {
                     shot.orig_top,
                     shot.orig_height,
                     shot.img_height.max(1),
-                    if extra_note.is_empty() { String::new() } else { format!(" {extra_note}") }
+                    if extra_note.is_empty() { String::new() } else { format!(" {extra_note}") },
+                    som_note
                 );
                 cue(Some((shot.orig_left + shot.orig_width as i32 / 2,
                     shot.orig_top + shot.orig_height as i32 / 2)), action_label(tool), false)?;
