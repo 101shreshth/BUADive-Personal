@@ -4,7 +4,7 @@ use std::{
     fs,
     os::windows::process::CommandExt,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
 };
 use windows::{
     Win32::{
@@ -49,16 +49,27 @@ fn copy_app(source: &Path, target: &Path, shortcut: &Path) -> Result<()> {
     }
 }
 
+/// Explorer may give setup a private console that has already been detached.
+/// Do not duplicate invalid console handles into the installed GUI process.
+pub fn launch_app(target: &Path) -> Result<()> {
+    Command::new(target)
+        .current_dir(target.parent().context("Missing application directory")?)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(0x08000000) // CREATE_NO_WINDOW
+        .spawn()
+        .with_context(|| format!("Could not launch {}", target.display()))?;
+    Ok(())
+}
+
 pub fn setup(source: &Path, launch: bool) -> Result<()> {
     let target = installed_path()?;
     let shortcut = PathBuf::from(std::env::var_os("APPDATA").context("Missing AppData")?)
         .join(r"Microsoft\Windows\Start Menu\Programs\BUA Dive.lnk");
     copy_app(source, &target, &shortcut)?;
     if launch {
-        Command::new(&target)
-            .current_dir(target.parent().unwrap())
-            .creation_flags(0x08000000)
-            .spawn()?;
+        launch_app(&target)?;
     }
     Ok(())
 }

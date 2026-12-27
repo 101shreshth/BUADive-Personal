@@ -174,9 +174,7 @@ fn replace_image(
         return Err(err.into());
     }
     if restart {
-        if let Err(err) = std::process::Command::new(target)
-            .current_dir(target.parent().unwrap())
-            .spawn()
+        if let Err(err) = package::launch_app(target)
         {
             std::fs::rename(&backup, target)?;
             return Err(err.into());
