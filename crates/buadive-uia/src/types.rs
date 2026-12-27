@@ -25,6 +25,23 @@ impl Rect {
     pub fn center(&self) -> (i32, i32) {
         ((self.left + self.right) / 2, (self.top + self.bottom) / 2)
     }
+
+    pub fn area(&self) -> i64 {
+        (self.width() as i64) * (self.height() as i64)
+    }
+
+    pub fn contains_point(&self, x: i32, y: i32) -> bool {
+        !self.is_empty() && x >= self.left && x <= self.right && y >= self.top && y <= self.bottom
+    }
+
+    pub fn intersects(&self, other: &Rect) -> bool {
+        !self.is_empty()
+            && !other.is_empty()
+            && self.left <= other.right
+            && self.right >= other.left
+            && self.top <= other.bottom
+            && self.bottom >= other.top
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -483,5 +500,14 @@ mod tests {
         assert!(crate::score_browser_tab_match("(39) lofi music", &["lofi music".into()]) >= 70);
         assert!(crate::is_browser_process("Dia.exe"));
         assert!(!crate::is_browser_process("msedgewebview2.exe"));
+
+        let r1 = Rect { left: 100, top: 100, right: 200, bottom: 160 };
+        let r2 = Rect { left: 150, top: 120, right: 260, bottom: 200 };
+        let r3 = Rect { left: 300, top: 300, right: 350, bottom: 350 };
+        assert_eq!(r1.area(), 6000);
+        assert!(r1.contains_point(150, 130));
+        assert!(!r1.contains_point(99, 130));
+        assert!(r1.intersects(&r2));
+        assert!(!r1.intersects(&r3));
     }
 }
