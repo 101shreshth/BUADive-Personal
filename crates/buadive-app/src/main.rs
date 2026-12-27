@@ -304,7 +304,14 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
     if let Some(ref w) = watcher {
         executor = executor.with_uia_signal(w.change_signal());
     }
-    let mut harness = AgentHarness::new(providers.clone(), executor, traces, hub.clone());
+    let mut harness = AgentHarness::new(providers.clone(), executor, traces, hub.clone())
+        .with_confirm_handler(|action, target, detail| {
+            confirm::request_human_confirmation(&confirm::ConfirmRequest {
+                action: action.to_string(),
+                target: target.to_string(),
+                detail: detail.to_string(),
+            }) == confirm::ConfirmOutcome::Approved
+        });
     if let Some(ref w) = watcher {
         harness = harness.with_dom_watch_flag(w.active_flag());
     }

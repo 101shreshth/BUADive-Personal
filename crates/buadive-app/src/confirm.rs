@@ -79,7 +79,6 @@ unsafe extern "system" fn cbt_confirm_hook(code: i32, wparam: WPARAM, lparam: LP
 }
 
 /// Shows an un-bypassable native Windows confirmation dialog on a blocking OS thread.
-#[allow(dead_code)]
 pub fn request_human_confirmation(req: &ConfirmRequest) -> ConfirmOutcome {
     let title: Vec<u16> = "BUA Dive — Confirm Consequential Action\0"
         .encode_utf16()
