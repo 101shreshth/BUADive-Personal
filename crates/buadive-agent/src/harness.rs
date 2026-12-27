@@ -1117,6 +1117,12 @@ impl AgentHarness {
                                 has_trailing_clause: false,
                             }
                         })
+                    })
+                    .or_else(|| {
+                        input
+                            .is_final
+                            .then(|| crate::local::click_visible_button(&input.text, last_snap.as_ref()?))
+                            .flatten()
                     });
                 if !model_ready && (direct.is_some() || crate::bot::requested(&input.text)) {
                     // Scoped ReadinessCache with single-flight coalescing (DIVE2.md §1):
@@ -3578,7 +3584,10 @@ fn apply_cumulative_voice_update(
         return;
     }
     if same_utterance {
-        let merged = merge_voice_clauses(committed_prefix, &ev.text);
+        let effective_text = crate::agenda::strip_mid_sentence_reversal(&ev.text)
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| ev.text.clone());
+        let merged = merge_voice_clauses(committed_prefix, &effective_text);
         let wc = merged.split_whitespace().count();
         let mut next = ev.clone();
         next.text = merged;
