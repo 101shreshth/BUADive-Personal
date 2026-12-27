@@ -176,6 +176,12 @@ impl ProviderEngine {
         ProviderCapabilities::for_kind(kind)
     }
 
+    /// Supply a network monitor with custom probe endpoints for isolated deployments and tests.
+    pub fn with_network_monitor(mut self, monitor: NetworkMonitor) -> Self {
+        self.network = monitor;
+        self
+    }
+
     pub fn network_monitor(&self) -> &NetworkMonitor {
         &self.network
     }
