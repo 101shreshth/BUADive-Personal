@@ -105,6 +105,9 @@ impl ContextSpeechCorrector {
         if ["password", "passcode", "api key", "secret", "otp", "pin code", "verification code"]
             .iter()
             .any(|kw| low_full.contains(kw))
+            || ["пароль", "пин-код", "код подтверждения", "секретный код"]
+                .iter()
+                .any(|kw| original.to_lowercase().contains(kw))
         {
             return CorrectionOutcome {
                 raw_transcript: original.clone(),
@@ -266,6 +269,17 @@ fn protected_payload_start(s: &str) -> usize {
         "tell him ",
         "tell her ",
         "tell them ",
+        // `low` only folds ASCII, so list both cases.
+        "Напиши ",
+        "напиши ",
+        "Напечатай ",
+        "напечатай ",
+        "Введи ",
+        "введи ",
+        "Ответь ",
+        "ответь ",
+        "Скажи ",
+        "скажи ",
     ] {
         if let Some(pos) = find_word_boundary_marker(&low, marker) {
             earliest = earliest.min(pos + marker.len());
@@ -291,7 +305,7 @@ fn find_word_boundary_marker(low: &str, marker: &str) -> Option<usize> {
         if boundary_ok {
             return Some(pos);
         }
-        offset = pos + 1;
+        offset = pos + marker.len();
     }
     None
 }
@@ -372,7 +386,8 @@ fn apply_context_vocab(
     let mut tokens: Vec<String> = text.split_whitespace().map(str::to_string).collect();
     for tok in &mut tokens {
         let trimmed = tok.trim_matches(|c: char| !c.is_alphanumeric());
-        if trimmed.len() < 6 {
+        // One edit apart is often just another Russian word form ("окна" / "окно").
+        if trimmed.len() < 6 || !trimmed.is_ascii() {
             continue;
         }
         let low = trimmed.to_ascii_lowercase();
@@ -464,6 +479,16 @@ mod tests {
         let c3 = corr.correct("Enter my password x cali draw");
         assert!(!c3.was_modified());
         assert_eq!(c3.corrected, c3.raw_transcript);
+    }
+
+    #[test]
+    fn russian_word_forms_and_dictation_stay_verbatim() {
+        let corr = ContextSpeechCorrector::new();
+        corr.set_installed_apps(vec!["Проводник".into()]);
+        for text in ["Открой проводники", "Перенапиши это письмо", "Напиши x cali draw", "Введи мой пароль x cali draw"] {
+            assert_eq!(corr.correct(text).corrected, text);
+        }
+        assert_eq!(corr.correct("Открой x cali draw").corrected, "Открой Excalidraw");
     }
 
     #[test]

@@ -316,6 +316,56 @@ impl Default for VoiceConfig {
     }
 }
 
+/// Speech models offered in Settings. The configured `stt_model_path` decides which one is active.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SpeechModel {
+    #[default]
+    Moonshine,
+    GigaAm,
+}
+
+impl SpeechModel {
+    pub const ALL: [Self; 2] = [Self::Moonshine, Self::GigaAm];
+
+    pub fn from_path(path: &str) -> Self {
+        let name = path.rsplit(['\\', '/']).next().unwrap_or(path).to_ascii_lowercase();
+        if name.contains("gigaam") { Self::GigaAm } else { Self::Moonshine }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Moonshine => "Moonshine Medium",
+            Self::GigaAm => "GigaAM v4",
+        }
+    }
+
+    pub fn languages(self) -> &'static str {
+        match self {
+            Self::Moonshine => "English",
+            Self::GigaAm => "Russian + English",
+        }
+    }
+
+    pub fn file_name(self) -> &'static str {
+        match self {
+            Self::Moonshine => "moonshine-streaming-medium-Q8_0.gguf",
+            Self::GigaAm => "gigaam-v4-e2e-rnnt-Q8_0.gguf",
+        }
+    }
+
+    pub fn installed_path(self) -> Option<String> {
+        if self == Self::Moonshine {
+            return find_moonshine_medium();
+        }
+        let base = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("BUADive-Computer");
+        ["models", "voice-0.6"]
+            .iter()
+            .map(|dir| base.join(dir).join(self.file_name()))
+            .find(|p| p.is_file())
+            .map(|p| p.to_string_lossy().into_owned())
+    }
+}
+
 pub fn find_moonshine_medium() -> Option<String> {
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
         let base = PathBuf::from(local).join("BUADive-Computer");
@@ -668,6 +718,14 @@ mod tests {
         cfg.normalize_model_variant();
         assert_eq!(cfg.model, "gemini-4-neon");
         assert_eq!(cfg.reasoning_effort, ReasoningEffort::High);
+    }
+
+    #[test]
+    fn speech_model_follows_the_configured_file() {
+        for model in SpeechModel::ALL {
+            assert_eq!(SpeechModel::from_path(&format!(r"C:\gigaam\models\{}", model.file_name())), model);
+        }
+        assert_eq!(SpeechModel::from_path("nemotron-3.5-asr-streaming-0.6b-Q8_0.gguf"), SpeechModel::Moonshine);
     }
 
     #[test]

@@ -748,6 +748,7 @@ fn is_cancel_command(text: &str) -> bool {
         .collect::<String>()
         .trim()
         .to_ascii_lowercase();
+    let clean = buadive_core::russian::command(&clean).unwrap_or(clean);
     matches!(clean.as_str(), "stop" | "cancel" | "abort" | "stop now" | "cancel that")
 }
 
@@ -765,6 +766,11 @@ fn confirmation_and_stray_speech_do_not_redirect_a_command() {
     assert!(is_filler_noise("And you know"));
     assert!(!is_filler_noise("Pause."));
     assert!(!is_filler_noise("Open Google Docs"));
+    assert!(is_filler_noise("Ну, эм"));
+    assert!(!is_filler_noise("Да."));
+    assert!(is_cancel_command("Стоп.") && is_cancel_command("Отмена."));
+    // The start of "отмени последнее действие" must not cancel the run.
+    assert!(!is_cancel_command("Отмени.") && !is_cancel_command("Отмени последнее действие"));
 }
 
 fn is_filler_noise(text: &str) -> bool {

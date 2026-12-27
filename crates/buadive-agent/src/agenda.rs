@@ -35,6 +35,9 @@ fn clean(s: &str) -> String {
 /// A VAD boundary after a determiner isn't a new task, even if the
 /// recognizer emitted a final transcript for the first half.
 pub(crate) fn unfinished_request(s: &str) -> bool {
+    if buadive_core::russian::is_unfinished(s) {
+        return true;
+    }
     let text = clean(s);
     ["draw a", "draw an", "draw the", "paint a", "sketch a", "open the",
      "find the", "search for", "show me where", "make a", "create a", "like a"]
@@ -46,7 +49,8 @@ pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
         return None;
     }
     let raw = clean(&ev.text);
-    let mut text = raw.as_str();
+    let english = buadive_core::russian::interpret(&raw);
+    let mut text = english.as_deref().unwrap_or(&raw);
     loop {
         let before = text;
         for lead in [
@@ -140,7 +144,7 @@ pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
                 continue;
             }
             let rest = tail.trim_start_matches([' ', ',', '.']);
-            let rest = rest.strip_prefix("and ").unwrap_or(rest).trim();
+            let rest = rest.strip_prefix("and ").or_else(|| rest.strip_prefix("и ")).unwrap_or(rest).trim();
             let rest_clean = rest
                 .trim_start_matches("scratches ")
                 .trim_start_matches("scratch ")
@@ -213,7 +217,7 @@ pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
     if !active.is_final && active.session == ev.session && active.utterance == ev.utterance {
         return None;
     }
-    if text == clean(&active.text) {
+    if text == clean(&active.text) || raw == clean(&active.text) {
         return None;
     }
     if text.ends_with(" instead")
@@ -329,6 +333,23 @@ mod tests {
             route(&first, &SteerEvent::text_final("Open Calculator", 2)),
             Some(Change::Interrupt(_))
         ));
+    }
+
+    #[test]
+    fn russian_follow_ups_reach_the_right_task() {
+        let first = voice(1, "Нарисуй дом");
+        for text in ["И добавь трубу", "Сделай его красным", "Да", "Продолжай", "Нарисуй дом."] {
+            assert!(route(&first, &voice(2, text)).is_none(), "{text}");
+        }
+        for text in ["Открой калькулятор", "Также открой Blender", "Не надо закрывать окно"] {
+            assert!(matches!(route(&first, &voice(2, text)), Some(Change::Interrupt(_))), "{text}");
+        }
+        assert!(matches!(route(&first, &voice(2, "Забудь об этом")), Some(Change::Discard)));
+        assert!(matches!(route(&first, &voice(2, "Отмени предыдущую задачу")), Some(Change::DropPrevious)));
+        assert!(matches!(route(&first, &voice(2, "Останови всё")), Some(Change::Stop)));
+        let Some(Change::Replace(ev)) = route(&first, &voice(2, "Забудь это, открой Paint")) else { panic!() };
+        assert_eq!(ev.text, "открой Paint");
+        assert!(route(&voice(1, "Нарисуй"), &voice(2, "дом у озера")).is_none());
     }
 
     #[test]

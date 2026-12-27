@@ -4,7 +4,7 @@ use buadive_agent::{
     TestMode,
 };
 use buadive_core::{
-    moonshine_medium_installed, AppConfig, NotchMode, ProviderKind, ReasoningEffort, RunTrace,
+    AppConfig, NotchMode, ProviderKind, ReasoningEffort, RunTrace, SpeechModel,
     SteerEvent, SteeringHub, TraceEventKind,
 };
 use buadive_providers::{
@@ -135,7 +135,9 @@ pub struct CompanionState {
     network_summary: Option<String>,
     cli_startup: Option<String>,
     active_lens_label: Option<String>,
-    moonshine_installed: bool,
+    /// Speech model picked in Settings. It becomes active once its file is installed.
+    speech_model: SpeechModel,
+    speech_installed: bool,
 
     live_word_steer: bool,
     text_steerer: IncrementalWordSteerer,
@@ -195,7 +197,8 @@ impl CompanionState {
             network_summary: None,
             cli_startup: deps.harness.providers.startup_status_for(&cfg.provider),
             active_lens_label: None,
-            moonshine_installed: moonshine_medium_installed(),
+            speech_model: SpeechModel::from_path(&cfg.voice.stt_model_path),
+            speech_installed: SpeechModel::from_path(&cfg.voice.stt_model_path).installed_path().is_some(),
             live_word_steer: true,
             text_session: buadive_voice::next_session(),
             text_steerer: IncrementalWordSteerer::new(stride),
@@ -324,7 +327,8 @@ impl CompanionState {
             network_summary: Some("Online · 24 ms".into()),
             cli_startup: None,
             active_lens_label: None,
-            moonshine_installed: true,
+            speech_model: SpeechModel::Moonshine,
+            speech_installed: true,
             live_word_steer: true,
             text_session: buadive_voice::next_session(),
             text_steerer: IncrementalWordSteerer::new(3),
@@ -628,6 +632,32 @@ impl CompanionState {
         }
     }
 
+    /// Switch the recognition language. A model that is not on disk yet only offers its download.
+    fn choose_speech_model(&mut self, model: SpeechModel) {
+        if self.installing.is_some() || model == self.speech_model { return; }
+        self.speech_model = model;
+        self.setup_error = None;
+        let path = model.installed_path();
+        self.speech_installed = path.is_some();
+        if let Some(path) = path {
+            self.cfg_snapshot.voice.stt_model_path = path;
+            self.activate_speech_model("active");
+        }
+    }
+
+    fn activate_speech_model(&mut self, status: &str) {
+        let label = self.speech_model.label();
+        self.cfg_snapshot.voice.enabled = true;
+        self.speech_installed = true;
+        self.commit_config(true);
+        if let Some(d) = &self.deps {
+            d.voice.reload(self.cfg_snapshot.voice.clone());
+            self.voice_ui.last_error = None;
+            self.voice_ui.backend_label = format!("Loading {label}…");
+        }
+        self.toast = Some(format!("{label} {status}"));
+    }
+
     fn install_voice(&mut self) {
         let (Some(deps), Some(handle)) = (self.deps.clone(), self.app_handle.clone()) else { return };
         if self.installing.is_some() { return; }
@@ -635,9 +665,10 @@ impl CompanionState {
             && std::path::Path::new(&self.cfg_snapshot.voice.vad_model_path).is_file();
         self.installing = Some(0);
         self.setup_error = None;
+        let model = self.speech_model;
         deps.runtime.spawn(async move {
             let result = if runtime_ready {
-                let p = crate::install::download_moonshine_only(|percent| {
+                let p = crate::install::download_model(model, |percent| {
                     handle.update(move |s, _| { s.installing = Some(percent); });
                 }).await;
                 p.map(|model_path| (None, Some(model_path)))
@@ -645,7 +676,7 @@ impl CompanionState {
                 async {
                     crate::dependencies::speech_runtime().await?;
                     let dir = crate::install::folder()?;
-                    crate::install::download(&dir, |percent| {
+                    crate::install::download(&dir, model, |percent| {
                         handle.update(move |s, _| { s.installing = Some(percent); });
                     }).await?;
                     Ok::<_, anyhow::Error>((Some(dir), None))
@@ -655,27 +686,12 @@ impl CompanionState {
                 s.installing = None;
                 match result {
                     Ok((Some(dir), _)) => {
-                        crate::install::configure(&mut s.cfg_snapshot.voice, &dir);
-                        s.moonshine_installed = true;
-                        s.commit_config(true);
-                        if let Some(d) = &s.deps {
-                            d.voice.reload(s.cfg_snapshot.voice.clone());
-                            s.voice_ui.last_error = None;
-                            s.voice_ui.backend_label = "Loading Moonshine Medium…".into();
-                        }
-                        s.toast = Some("Moonshine Medium Streaming installed and active".into());
+                        crate::install::configure(&mut s.cfg_snapshot.voice, &dir, model);
+                        s.activate_speech_model("installed and active");
                     }
                     Ok((None, Some(model_path))) => {
-                        s.cfg_snapshot.voice.enabled = true;
                         s.cfg_snapshot.voice.stt_model_path = model_path.to_string_lossy().into_owned();
-                        s.moonshine_installed = true;
-                        s.commit_config(true);
-                        if let Some(d) = &s.deps {
-                            d.voice.reload(s.cfg_snapshot.voice.clone());
-                            s.voice_ui.last_error = None;
-                            s.voice_ui.backend_label = "Loading Moonshine Medium…".into();
-                        }
-                        s.toast = Some("Moonshine Medium Streaming installed and active".into());
+                        s.activate_speech_model("installed and active");
                     }
                     Ok((None, None)) => {}
                     Err(e) => s.setup_error = Some(format!("{e:#}")),
@@ -1116,10 +1132,11 @@ fn build_custom_titlebar(s: &CompanionState) -> El {
         )
 }
 
-fn moonshine_prompt_banner(s: &CompanionState, k: &Kit) -> Option<El> {
-    if s.moonshine_installed && s.installing.is_none() {
+fn speech_model_banner(s: &CompanionState, k: &Kit) -> Option<El> {
+    if s.speech_installed && s.installing.is_none() {
         return None;
     }
+    let model = s.speech_model.label();
     let content = if let Some(p) = s.installing {
         row()
             .w_full()
@@ -1127,7 +1144,7 @@ fn moonshine_prompt_banner(s: &CompanionState, k: &Kit) -> Option<El> {
             .justify_between()
             .gap(12.0)
             .child(
-                text(format!("Installing Moonshine Medium STT · {p}%"))
+                text(format!("Installing {model} STT · {p}%"))
                     .font(inter_style(12.0, 500.0).lh(15.0))
                     .color(text_primary()),
             )
@@ -1152,7 +1169,7 @@ fn moonshine_prompt_banner(s: &CompanionState, k: &Kit) -> Option<El> {
                     .min_w(0.0)
                     .gap(2.0)
                     .child(
-                        text("Moonshine Medium voice model not installed")
+                        text(format!("{model} voice model not installed"))
                             .font(inter_style(12.5, 600.0).lh(16.0))
                             .color(text_primary()),
                     )
@@ -1160,7 +1177,8 @@ fn moonshine_prompt_banner(s: &CompanionState, k: &Kit) -> Option<El> {
                         text(
                             s.setup_error
                                 .clone()
-                                .unwrap_or_else(|| "Higher accuracy & 2× lighter local streaming STT (282 MB).".into()),
+                                .unwrap_or_else(|| format!("{} speech recognition on this PC ({} MB).",
+                                    s.speech_model.languages(), crate::install::download_mb(s.speech_model, true))),
                         )
                         .font(inter_style(11.5, 400.0).lh(15.0))
                         .color(text_muted())
@@ -1168,12 +1186,12 @@ fn moonshine_prompt_banner(s: &CompanionState, k: &Kit) -> Option<El> {
                     ),
             )
             .child(
-                Button::new("Install Moonshine Medium")
+                Button::new(&format!("Install {model}"))
                     .variant(ButtonVariant::Contrast)
                     .control_size(ControlSize::Small)
                     .on_press(|s: &mut CompanionState| s.install_voice())
                     .build(k)
-                    .key("banner-install-moonshine"),
+                    .key("banner-install-speech"),
             )
     };
 
@@ -1202,7 +1220,7 @@ pub fn view(s: &CompanionState, _cx: &mut Cx<CompanionState>) -> El {
         welcome(s, page, &k)
     } else {
         let mut main_col = col().grow(1.0).shrink().min_w(0.0).h_full().fill(bg_void());
-        if let Some(banner) = moonshine_prompt_banner(s, &k) {
+        if let Some(banner) = speech_model_banner(s, &k) {
             main_col = main_col.child(banner);
         }
         main_col = main_col.child(match s.tab {
@@ -1891,12 +1909,13 @@ fn provider_button(s: &CompanionState, p: &ProviderStatus, k: &Kit, prefix: &str
 
 fn voice_setup(s: &CompanionState, k: &Kit) -> El {
     let mut panel = col().w_full().gap(12.).items_center();
+    let model = s.speech_model.label();
     if let Some(p) = s.installing {
-        return panel.child(field_label(&format!("Installing Moonshine Medium  ·  {p}%")))
+        return panel.child(field_label(&format!("Installing {model}  ·  {p}%")))
             .child(row().w(280.).h(5.).radius(2.5).fill(bg_hover())
                 .child(el().w(2.8 * p as f32).h(5.).radius(2.5).fill(text_primary())));
     }
-    if s.voice_ui.ready && s.moonshine_installed {
+    if s.voice_ui.ready && s.speech_installed {
         return panel.child(field_label(&format!("{} is ready on this computer.", s.voice_ui.backend_label)));
     }
     if s.voice_ui.last_error.is_none() && (s.voice_ui.backend_label.starts_with("Initializing")
@@ -1909,16 +1928,14 @@ fn voice_setup(s: &CompanionState, k: &Kit) -> El {
     let runtime_ready = std::path::Path::new(&s.cfg_snapshot.voice.transcribe_dll_path).is_file()
         && std::path::Path::new(&s.cfg_snapshot.voice.vad_model_path).is_file();
     let label = if s.setup_error.is_some() {
-        "Retry Moonshine download"
-    } else if runtime_ready {
-        "Install Moonshine Medium  ·  282 MB"
+        format!("Retry {model} download")
     } else {
-        "Install Moonshine Medium  ·  333 MB"
+        format!("Install {model}  ·  {} MB", crate::install::download_mb(s.speech_model, runtime_ready))
     };
-    panel.child(Button::new(label)
+    panel.child(Button::new(&label)
         .variant(ButtonVariant::Contrast).control_size(ControlSize::Large)
         .on_press(|s: &mut CompanionState| s.install_voice()).build(k).key("install-voice"))
-        .child(field_label("Moonshine Medium Streaming (Q8_0), Silero VAD and Windows speech libraries"))
+        .child(field_label(&format!("{model} (Q8_0), Silero VAD and Windows speech libraries")))
 }
 
 fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
@@ -2324,6 +2341,41 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                     ),
             )
             .child(mic_chips)
+            .child(
+                row()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap(12.0)
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0)
+                            .gap(2.0)
+                            .child(
+                                text("Speech language")
+                                    .font(inter_style(13.0, 500.0).lh(16.0))
+                                    .color(text_primary()),
+                            )
+                            .child(
+                                text("English uses Moonshine Medium. Russian + English uses GigaAM v4. Both run on this PC.")
+                                    .font(inter_style(11.5, 400.0).lh(15.0))
+                                    .color(text_dim())
+                                    .wrap(),
+                            ),
+                    )
+                    .child(
+                        SegmentedControl::new(
+                            &SpeechModel::ALL.map(SpeechModel::languages),
+                            SpeechModel::ALL.iter().position(|m| *m == s.speech_model),
+                        )
+                        .key("seg-speech-model")
+                        .fit()
+                        .on_pick(|s: &mut CompanionState, idx: usize, _| s.choose_speech_model(SpeechModel::ALL[idx]))
+                        .build(k),
+                    ),
+            )
             .child(toggle_row(
                 "Listen on startup",
                 "The shortcut toggles listening. Stop cancels the task.",
