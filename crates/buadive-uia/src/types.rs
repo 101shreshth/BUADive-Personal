@@ -565,8 +565,10 @@ mod tests {
         assert!(prompt.contains("TABS: [\"WhatsApp\", \"*ACTIVE* (39) lofi music\"]"));
         assert!(crate::score_browser_tab_match("WhatsApp", &["whatsapp".into()]) >= 90);
         assert!(crate::score_browser_tab_match("(39) lofi music", &["lofi music".into()]) >= 70);
-        assert!(crate::is_browser_process("Dia.exe"));
-        assert!(!crate::is_browser_process("msedgewebview2.exe"));
+        if cfg!(windows) {
+            assert!(crate::is_browser_process("Dia.exe"));
+            assert!(!crate::is_browser_process("msedgewebview2.exe"));
+        }
 
         let r1 = Rect { left: 100, top: 100, right: 200, bottom: 160 };
         let r2 = Rect { left: 150, top: 120, right: 260, bottom: 200 };

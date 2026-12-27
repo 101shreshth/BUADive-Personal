@@ -208,7 +208,7 @@ fn switch_target_action(
             | "previous"
             | "before"
     ) {
-        return is_final.then(|| ("hotkey", json!({"keys": "alt+left"})));
+        return is_final.then(|| ("hotkey", json!({"keys": BACK})));
     }
 
     let mut target = raw_target;
@@ -499,35 +499,52 @@ fn instant_scroll(cmd: &str) -> Option<(&'static str, Value)> {
     Some(("scroll", json!({"direction": dir, "amount": amount})))
 }
 
+#[cfg(target_os = "macos")]
+const BACK: &str = "cmd+[";
+#[cfg(target_os = "macos")]
+const FORWARD: &str = "cmd+]";
+#[cfg(target_os = "macos")]
+const REDO: &str = "cmd+shift+z";
+#[cfg(not(target_os = "macos"))]
+const BACK: &str = "alt+left";
+#[cfg(not(target_os = "macos"))]
+const FORWARD: &str = "alt+right";
+#[cfg(not(target_os = "macos"))]
+const REDO: &str = "ctrl+y";
+
+fn key(letter: &str) -> String {
+    format!("{}+{letter}", if cfg!(target_os = "macos") { "cmd" } else { "ctrl" })
+}
+
 /// Instant <20ms local fast-path for standard browser/desktop navigation, editing, zoom,
 /// window, and volume/media hotkeys.
 fn instant_nav_hotkey(cmd: &str) -> Option<(&'static str, Value)> {
     match cmd {
-        "go back" | "navigate back" => Some(("hotkey", json!({"keys": "alt+left"}))),
-        "go forward" | "navigate forward" => Some(("hotkey", json!({"keys": "alt+right"}))),
+        "go back" | "navigate back" => Some(("hotkey", json!({"keys": BACK}))),
+        "go forward" | "navigate forward" => Some(("hotkey", json!({"keys": FORWARD}))),
         "refresh" | "reload" | "refresh page" | "reload page" | "refresh this page" | "reload this page" => {
-            Some(("hotkey", json!({"keys": "ctrl+r"})))
+            Some(("hotkey", json!({"keys": key("r")})))
         }
-        "close tab" | "close this tab" => Some(("hotkey", json!({"keys": "ctrl+w"}))),
-        "new tab" | "open new tab" | "open a new tab" => Some(("hotkey", json!({"keys": "ctrl+t"}))),
+        "close tab" | "close this tab" => Some(("hotkey", json!({"keys": key("w")}))),
+        "new tab" | "open new tab" | "open a new tab" => Some(("hotkey", json!({"keys": key("t")}))),
         "next tab" | "switch to next tab" => Some(("hotkey", json!({"keys": "ctrl+tab"}))),
         "previous tab" | "prev tab" | "last tab" | "switch to previous tab" => {
             Some(("hotkey", json!({"keys": "ctrl+shift+tab"})))
         }
         "reopen tab" | "reopen closed tab" | "reopen last tab" => {
-            Some(("hotkey", json!({"keys": "ctrl+shift+t"})))
+            Some(("hotkey", json!({"keys": key("shift+t")})))
         }
-        "undo" | "undo that" | "undo last" | "undo it" => Some(("hotkey", json!({"keys": "ctrl+z"}))),
-        "redo" | "redo that" | "redo it" => Some(("hotkey", json!({"keys": "ctrl+y"}))),
-        "copy" | "copy that" | "copy this" | "copy it" => Some(("hotkey", json!({"keys": "ctrl+c"}))),
-        "paste" | "paste it" | "paste that" | "paste here" => Some(("hotkey", json!({"keys": "ctrl+v"}))),
-        "cut" | "cut that" | "cut this" => Some(("hotkey", json!({"keys": "ctrl+x"}))),
-        "select all" | "select everything" => Some(("hotkey", json!({"keys": "ctrl+a"}))),
-        "save" | "save this" | "save file" | "save it" => Some(("hotkey", json!({"keys": "ctrl+s"}))),
-        "zoom in" | "zoom in a bit" => Some(("hotkey", json!({"keys": "ctrl++"}))),
-        "zoom out" | "zoom out a bit" => Some(("hotkey", json!({"keys": "ctrl+-"}))),
-        "reset zoom" | "actual size" => Some(("hotkey", json!({"keys": "ctrl+0"}))),
-        "find on page" | "open find" => Some(("hotkey", json!({"keys": "ctrl+f"}))),
+        "undo" | "undo that" | "undo last" | "undo it" => Some(("hotkey", json!({"keys": key("z")}))),
+        "redo" | "redo that" | "redo it" => Some(("hotkey", json!({"keys": REDO}))),
+        "copy" | "copy that" | "copy this" | "copy it" => Some(("hotkey", json!({"keys": key("c")}))),
+        "paste" | "paste it" | "paste that" | "paste here" => Some(("hotkey", json!({"keys": key("v")}))),
+        "cut" | "cut that" | "cut this" => Some(("hotkey", json!({"keys": key("x")}))),
+        "select all" | "select everything" => Some(("hotkey", json!({"keys": key("a")}))),
+        "save" | "save this" | "save file" | "save it" => Some(("hotkey", json!({"keys": key("s")}))),
+        "zoom in" | "zoom in a bit" => Some(("hotkey", json!({"keys": key("+")}))),
+        "zoom out" | "zoom out a bit" => Some(("hotkey", json!({"keys": key("-")}))),
+        "reset zoom" | "actual size" => Some(("hotkey", json!({"keys": key("0")}))),
+        "find on page" | "open find" => Some(("hotkey", json!({"keys": key("f")}))),
         "press enter" | "hit enter" => Some(("hotkey", json!({"keys": "enter"}))),
         "press escape" | "hit escape" | "deselect" => Some(("hotkey", json!({"keys": "escape"}))),
         "volume up" | "turn up the volume" | "turn volume up" | "louder" => {
@@ -1100,7 +1117,7 @@ mod tests {
 
         let back = early_launch(&final_ev("Go back"), None).unwrap();
         assert_eq!(back.tool, "hotkey");
-        assert_eq!(back.args["keys"], "alt+left");
+        assert_eq!(back.args["keys"], BACK);
 
         let browser_q = early_launch(&final_ev("Can you open Krillian on my browser?"), None).unwrap();
         assert_eq!(browser_q.tool, "open_url");
@@ -1156,10 +1173,10 @@ mod tests {
         // Finalized pure "Now go back." or "Go back to the previous page" DOES use alt+left
         let hist = early_launch(&final_ev("Now go back."), None).unwrap();
         assert_eq!(hist.tool, "hotkey");
-        assert_eq!(hist.args["keys"], "alt+left");
+        assert_eq!(hist.args["keys"], BACK);
         let prev_pg = early_launch(&final_ev("Go back to the previous page"), None).unwrap();
         assert_eq!(prev_pg.tool, "hotkey");
-        assert_eq!(prev_pg.args["keys"], "alt+left");
+        assert_eq!(prev_pg.args["keys"], BACK);
 
         // "Now go back to WhatsApp." MUST route to switch_tab (never alt+left, never blind duplicate open_url!)
         let wa = early_launch(&final_ev("Now go back to WhatsApp."), None).unwrap();
@@ -1211,11 +1228,11 @@ mod tests {
         assert_eq!(bare_li.args["fallback_url"], "https://www.linkedin.com/");
 
         // Instant <20ms mini-actions (edit, zoom, tabs, scroll, volume, media)
-        assert_eq!(early_launch(&final_ev("Undo"), None).unwrap().args["keys"], "ctrl+z");
-        assert_eq!(early_launch(&final_ev("Redo that"), None).unwrap().args["keys"], "ctrl+y");
-        assert_eq!(early_launch(&final_ev("Copy that"), None).unwrap().args["keys"], "ctrl+c");
-        assert_eq!(early_launch(&final_ev("Paste here"), None).unwrap().args["keys"], "ctrl+v");
-        assert_eq!(early_launch(&final_ev("Zoom in"), None).unwrap().args["keys"], "ctrl++");
+        assert_eq!(early_launch(&final_ev("Undo"), None).unwrap().args["keys"], key("z"));
+        assert_eq!(early_launch(&final_ev("Redo that"), None).unwrap().args["keys"], REDO);
+        assert_eq!(early_launch(&final_ev("Copy that"), None).unwrap().args["keys"], key("c"));
+        assert_eq!(early_launch(&final_ev("Paste here"), None).unwrap().args["keys"], key("v"));
+        assert_eq!(early_launch(&final_ev("Zoom in"), None).unwrap().args["keys"], key("+"));
         assert_eq!(early_launch(&final_ev("Next tab"), None).unwrap().args["keys"], "ctrl+tab");
         assert_eq!(early_launch(&final_ev("Page down"), None).unwrap().args["keys"], "pagedown");
         assert_eq!(early_launch(&final_ev("Volume up"), None).unwrap().args["keys"], "volume_up");

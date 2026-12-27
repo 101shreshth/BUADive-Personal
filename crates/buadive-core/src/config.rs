@@ -242,7 +242,7 @@ pub struct VoiceConfig {
     /// Auto-start always-on mic on app launch (pressing Alt+Shift+Space always toggles always-on mic ON/OFF)
     #[serde(default = "default_false")]
     pub always_listening: bool,
-    /// Preferred Windows microphone device name (`None` = system default input device)
+    /// Preferred microphone device name (`None` = system default input device)
     #[serde(default)]
     pub input_device: Option<String>,
     pub transcribe_dll_path: String,
@@ -267,8 +267,24 @@ pub struct VoiceConfig {
     pub feedback_mode: VoiceFeedbackMode,
 }
 
-impl Default for VoiceConfig {
-    fn default() -> Self {
+/// Speech library, speech model and voice detector.
+#[cfg(not(windows))]
+fn default_voice_paths() -> [String; 3] {
+    let pack = crate::paths::local_data_root()
+        .unwrap_or_default()
+        .join("BUADive-Computer")
+        .join("voice-0.6");
+    let file = |name: &str| pack.join(name).to_string_lossy().into_owned();
+    [
+        file(crate::paths::TRANSCRIBE_LIB),
+        find_moonshine_medium().unwrap_or_else(|| file("moonshine-streaming-medium-Q8_0.gguf")),
+        file("silero_vad.onnx"),
+    ]
+}
+
+/// Speech library, speech model and voice detector.
+#[cfg(windows)]
+fn default_voice_paths() -> [String; 3] {
         let local_app_data = std::env::var("LOCALAPPDATA")
             .unwrap_or_else(|_| r"C:\Users\alish\AppData\Local".to_string());
         let pack = PathBuf::from(&local_app_data).join(r"BUADive-Computer\voice-0.6");
@@ -297,13 +313,23 @@ impl Default for VoiceConfig {
         } else {
             r"C:\AppsNew\LocalJarvis\models\nemotron-3.5-asr-streaming-0.6b-Q5_K_M.gguf".to_string()
         };
+        [
+            if pack_runtime { dll.to_string_lossy().into_owned() } else { transcribe_dll_path },
+            stt_model_path,
+            if pack_runtime { vad.to_string_lossy().into_owned() } else { r"C:\AppsNew\LocalJarvis\models\silero_vad.onnx".to_string() },
+        ]
+}
+
+impl Default for VoiceConfig {
+    fn default() -> Self {
+        let [transcribe_dll_path, stt_model_path, vad_model_path] = default_voice_paths();
         Self {
             enabled: true,
             always_listening: false,
             input_device: None,
-            transcribe_dll_path: if pack_runtime { dll.to_string_lossy().into_owned() } else { transcribe_dll_path },
+            transcribe_dll_path,
             stt_model_path,
-            vad_model_path: if pack_runtime { vad.to_string_lossy().into_owned() } else { r"C:\AppsNew\LocalJarvis\models\silero_vad.onnx".to_string() },
+            vad_model_path,
             steer_word_stride: 3,
             vad_silence_ms: 780,
             n_threads: 4,
@@ -357,7 +383,7 @@ impl SpeechModel {
         if self == Self::Moonshine {
             return find_moonshine_medium();
         }
-        let base = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("BUADive-Computer");
+        let base = crate::paths::local_data_root()?.join("BUADive-Computer");
         ["models", "voice-0.6"]
             .iter()
             .map(|dir| base.join(dir).join(self.file_name()))
@@ -367,22 +393,20 @@ impl SpeechModel {
 }
 
 pub fn find_moonshine_medium() -> Option<String> {
-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        let base = PathBuf::from(local).join("BUADive-Computer");
-        for rel in [
-            r"models\moonshine-streaming-medium-Q8_0.gguf",
-            r"voice-0.6\moonshine-streaming-medium-Q8_0.gguf",
-            r"models\moonshine-streaming-medium-F16.gguf",
+    if let Some(local) = crate::paths::local_data_root() {
+        let base = local.join("BUADive-Computer");
+        for (folder, file) in [
+            ("models", "moonshine-streaming-medium-Q8_0.gguf"),
+            ("voice-0.6", "moonshine-streaming-medium-Q8_0.gguf"),
+            ("models", "moonshine-streaming-medium-F16.gguf"),
         ] {
-            let p = base.join(rel);
+            let p = base.join(folder).join(file);
             if p.is_file() {
                 return Some(p.to_string_lossy().into_owned());
             }
         }
     }
-    let profile = std::env::var("USERPROFILE").ok()?;
-    let snapshots = PathBuf::from(profile)
-        .join(r".cache\huggingface\hub\models--handy-computer--moonshine-streaming-medium-gguf\snapshots");
+    let snapshots = huggingface_snapshots("models--handy-computer--moonshine-streaming-medium-gguf")?;
     let entries = std::fs::read_dir(snapshots).ok()?;
     for entry in entries.flatten() {
         let candidate = entry.path().join("moonshine-streaming-medium-Q8_0.gguf");
@@ -393,14 +417,16 @@ pub fn find_moonshine_medium() -> Option<String> {
     None
 }
 
+fn huggingface_snapshots(repo: &str) -> Option<PathBuf> {
+    Some(crate::paths::home_dir()?.join(".cache").join("huggingface").join("hub").join(repo).join("snapshots"))
+}
+
 pub fn moonshine_medium_installed() -> bool {
     find_moonshine_medium().is_some()
 }
 
 fn find_handy_q8_nemotron() -> Option<String> {
-    let profile = std::env::var("USERPROFILE").ok()?;
-    let snapshots = PathBuf::from(profile)
-        .join(r".cache\huggingface\hub\models--handy-computer--nemotron-3.5-asr-streaming-0.6b-gguf\snapshots");
+    let snapshots = huggingface_snapshots("models--handy-computer--nemotron-3.5-asr-streaming-0.6b-gguf")?;
     let entries = std::fs::read_dir(snapshots).ok()?;
     for entry in entries.flatten() {
         let candidate = entry.path().join("nemotron-3.5-asr-streaming-0.6b-Q8_0.gguf");
@@ -563,10 +589,7 @@ impl AppConfig {
     }
 
     pub fn config_path() -> PathBuf {
-        let base = std::env::var("APPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| std::env::temp_dir());
-        base.join("BUADive-Computer").join("config.json")
+        crate::paths::config_root().join("BUADive-Computer").join("config.json")
     }
 
     pub fn load() -> Self {

@@ -8,6 +8,12 @@ use std::sync::OnceLock;
 
 static ORT_ENV: OnceLock<std::result::Result<Environment, String>> = OnceLock::new();
 
+#[cfg(not(windows))]
+fn find_onnxruntime_dll(model: &Path) -> Option<PathBuf> {
+    Some(model.with_file_name(buadive_core::paths::ONNX_LIB)).filter(|p| p.is_file())
+}
+
+#[cfg(windows)]
 fn find_onnxruntime_dll(model: &Path) -> Option<PathBuf> {
     let local_app_data = std::env::var("LOCALAPPDATA")
         .unwrap_or_else(|_| r"C:\Users\alish\AppData\Local".to_string());

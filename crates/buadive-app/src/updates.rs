@@ -49,7 +49,7 @@ fn candidate(rel: Release) -> Result<Option<Candidate>> {
         .assets
         .into_iter()
         .find(|a| a.name == ASSET)
-        .context("Release has no Windows installer")?;
+        .context("Release has no installer for this computer")?;
     ensure!(
         (1..=LIMIT).contains(&asset.size),
         "Unexpected installer size"
@@ -105,7 +105,7 @@ pub async fn check() -> Result<String> {
     let Some(next) = candidate(response.error_for_status()?.json().await?)? else {
         return Ok("Up to date".into());
     };
-    let dir = package::installed_path()?.parent().unwrap().join("Updates");
+    let dir = package::updates_dir()?;
     tokio::fs::create_dir_all(&dir).await?;
     let file = dir.join(format!("{}.download", std::process::id()));
     let mut response = client.get(next.url).send().await?.error_for_status()?;
@@ -143,9 +143,26 @@ pub fn finish() -> Result<()> {
     let Some(next) = PENDING.lock().take() else {
         return Ok(());
     };
+    install(next, RESTART.load(Ordering::Acquire))
+}
+
+#[cfg(target_os = "macos")]
+fn install(next: Pending, restart: bool) -> Result<()> {
+    let result = match package::installed_path() {
+        Err(err) if restart => Err(err),
+        Err(_) => Ok(()),
+        Ok(target) => verify_file(&next.file, &next.hash)
+            .and_then(|_| package::replace_bundle(&target, &next.file))
+            .and_then(|_| if restart { package::launch(&target) } else { Ok(()) }),
+    };
+    let _ = std::fs::remove_file(next.file);
+    result
+}
+
+#[cfg(windows)]
+fn install(next: Pending, restart: bool) -> Result<()> {
     let target = package::installed_path()?;
     let installed = std::env::current_exe()? == target;
-    let restart = RESTART.load(Ordering::Acquire);
     if !installed && !restart {
         let _ = std::fs::remove_file(next.file);
         return Ok(());
@@ -159,6 +176,7 @@ pub fn finish() -> Result<()> {
     replace_image(&target, &next.file, &next.hash, restart)
 }
 
+#[cfg(windows)]
 fn replace_image(
     target: &std::path::Path,
     staged: &std::path::Path,
@@ -202,7 +220,7 @@ fn stable_upgrades_require_matching_asset_and_digest() -> Result<()> {
         candidate(release("v99.0.0"))?
             .unwrap()
             .url
-            .ends_with("/v99.0.0/BUA-Dive-Setup.exe")
+            .ends_with(&format!("/v99.0.0/{ASSET}"))
     );
     let mut bad = release("v99.0.0");
     bad.assets[0].digest = None;
@@ -222,6 +240,7 @@ fn verify_file(file: &std::path::Path, expected: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
 #[test]
 fn update_rejects_tampering_and_restores_unlaunchable_replacements() -> Result<()> {
     let root = std::env::temp_dir().join(format!("bua-swap-{}", std::process::id()));

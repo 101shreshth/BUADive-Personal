@@ -228,7 +228,7 @@ fn run_with_config(
                 tracing::warn!("Local STT unavailable (text steering still active): {e:#}");
                 let mut st = ui.write();
                 st.ready = false;
-                st.backend_label = "Text mode (local STT model/DLL unavailable)".into();
+                st.backend_label = "Text mode (local speech model unavailable)".into();
                 st.last_error = Some(format!("{e:#}"));
             }
         }
