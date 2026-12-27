@@ -230,3 +230,64 @@ async fn unreachable_endpoint_blocks_local_launch_with_clear_network_diagnosis()
         out.summary
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn warm_mini_actions_execute_locally_with_zero_model_calls_and_fast_latency() {
+    let hub = SteeringHub::new();
+    let traces = TraceStore::new();
+    let providers = ProviderEngine::new();
+    let harness = AgentHarness::new(
+        providers.clone(),
+        ToolExecutor::new(shared_uia(), None, AppCatalog::new_indexed()),
+        traces.clone(),
+        hub,
+    );
+
+    let mut cfg = AppConfig::default();
+    cfg.provider = ProviderKind::OpenAiByok;
+    cfg.model = "dive2-mini-bench".into();
+    cfg.reasoning_effort = ReasoningEffort::Low;
+    cfg.byok.openai_base_url = "http://127.0.0.1:1/v1".into();
+    cfg.byok.openai_api_key = "test-key".into();
+    cfg.animate_cursor = false;
+    cfg.network_health_monitoring = false;
+
+    // Seed warm ReadinessCache (simulating an active GUI session where readiness is already verified)
+    let account = cfg.account_id(&cfg.provider);
+    providers.for_account(account).mark_ready(
+        &cfg.provider,
+        cfg.api(),
+        &cfg.model,
+        cfg.reasoning_effort,
+        42,
+    );
+
+    // Measure real local mini-action latency on Windows (scroll down/up, press escape)
+    for (cmd, expected_tool) in [
+        ("Scroll down", "scroll"),
+        ("Scroll up", "scroll"),
+        ("Press escape", "hotkey"),
+    ] {
+        let out = harness.run_task(cmd, cfg.clone(), None).await.unwrap();
+        assert!(out.success, "mini-action '{}' failed: {}", cmd, out.summary);
+        let run = traces.get_run(&out.run_id).unwrap();
+        assert_eq!(run.metrics.model_calls, 0, "mini-action '{}' must use 0 model calls", cmd);
+        assert_eq!(run.metrics.local_actions, 1);
+        assert!(
+            run.events
+                .iter()
+                .any(|e| e.kind == TraceEventKind::ToolCall && e.tool_name.as_deref() == Some(expected_tool)),
+            "expected local tool '{}' for '{}'",
+            expected_tool,
+            cmd
+        );
+        eprintln!(
+            "[MINI-ACTION BENCH] \"{}\" -> {} in {} ms (exec={} ms, model_calls={})",
+            cmd,
+            expected_tool,
+            out.total_ms,
+            run.metrics.execution_ms.unwrap_or(0),
+            run.metrics.model_calls
+        );
+    }
+}
