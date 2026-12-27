@@ -514,7 +514,7 @@ fn replay_streaming_dedup_nav_barrier_and_stop() -> (ArenaScenarioOutcome, u64, 
 fn replay_excalidraw_verification_separation() -> ArenaScenarioOutcome {
     let tracker = VerificationTracker::new();
     let geom = verify_canvas_geometry_delta(8, 12.4);
-    let g1 = tracker.note_scene_mutated(900, 5900);
+    let _g1 = tracker.note_scene_mutated(900, 5900);
     let (h, rgen) = tracker.begin_background_check(900);
     // New drawing mutation happens while slow 34s aesthetic check was still running!
     let _g2 = tracker.note_scene_mutated(900, 800);

@@ -2,16 +2,18 @@ use anyhow::{anyhow, Result};
 use buadive_core::{AppConfig, MemoryStore, SteeringHub};
 use buadive_cursor::{
     capture_cv_region, capture_screenshot, capture_snippet, capture_snippet_sized,
-    clear_screen_annotations, clipboard_read, clipboard_write_files, clipboard_write_image_file, clipboard_write_text, focus_window_by_hwnd, foreground_window_rect,
-    generate_arc_points, generate_ellipse_points, generate_star_points, hover_point,
-    manage_window_hwnd, mouse_click, mouse_scroll, send_hotkey, show_screen_annotations,
+    clear_screen_annotations, clipboard_read, clipboard_write_files, clipboard_write_image_file,
+    clipboard_write_text, emergency_release_all_inputs, ensure_foreground_pointer_allowed,
+    focus_window_by_hwnd, foreground_window_rect, generate_arc_points, generate_ellipse_points,
+    generate_star_points, hold_key, hover_point, manage_window_hwnd, mouse_click,
+    mouse_drag_cancellable, mouse_scroll, relative_move, send_hotkey, show_screen_annotations,
     type_unicode_text, wait_for_visual_transition, wait_for_visual_transition_cancellable,
     AnnotationItem, AppCatalog, BatchCursorScope, ClipboardContent, CursorAnimator, DragOptions,
-    MouseButton, ScreenResolution, ScreenshotScope, WindowAction,
+    EaseCurve, MouseButton, ScreenResolution, ScreenshotScope, WindowAction,
 };
-use buadive_cursor::input::{mouse_drag_drop_tracked, mouse_drag_ext_tracked, draw_paced};
+use buadive_cursor::input::{mouse_drag_drop_tracked, draw_paced};
 use buadive_providers::ChatImage;
-use buadive_uia::{BrowserTab, UiNode, UiSnapshot, UiaEngine, WindowInfo};
+use buadive_uia::{BrowserTab, UiNode, UiSnapshot, UiaChangeSignal, UiaEngine, WindowInfo};
 use serde_json::Value;
 use std::time::{Duration, Instant};
 
@@ -32,6 +34,7 @@ pub struct ToolExecutor {
     pub cursor: Option<CursorAnimator>,
     pub apps: AppCatalog,
     pub memory: MemoryStore,
+    pub uia_signal: Option<UiaChangeSignal>,
 }
 
 /// Short verbs for the notch and overlay. Never expose clipboard or typed content here.
@@ -56,6 +59,8 @@ pub(crate) fn action_label(tool: &str) -> &'static str {
         "scroll" => "Scrolling",
         "drag" => "Dragging",
         "drag_drop" => "Dragging and dropping",
+        "hold_key" => "Holding key",
+        "relative_move" => "Moving pointer",
         "clipboard_copy_files" => "Copying files",
         "clipboard_read" => "Reading clipboard",
         "clipboard_write" => "Copying to clipboard",
@@ -104,7 +109,13 @@ impl ToolExecutor {
             cursor,
             apps,
             memory: MemoryStore::new_default(),
+            uia_signal: None,
         }
+    }
+
+    pub fn with_uia_signal(mut self, signal: UiaChangeSignal) -> Self {
+        self.uia_signal = Some(signal);
+        self
     }
 
     pub async fn execute(
@@ -131,6 +142,8 @@ impl ToolExecutor {
         let mut aborted_by_user = false;
         let summary: String;
         let mut output: String;
+        // Subscribe BEFORE dispatch so event-driven DOM waits wake immediately on real WinEvents!
+        let mut uia_rev_rx = self.uia_signal.as_ref().map(|s| s.subscribe());
 
         let window = last_snap.map_or(0, |s| s.window.hwnd);
         let has_dom_watch_args = matches!(tool, "wait" | "watch_dom")
@@ -680,17 +693,20 @@ impl ToolExecutor {
                                 output = format!("{} (\"{}\")", res.message, node.name);
                             }
                             _ => {
+                                ensure_foreground_pointer_allowed(cfg.pointer_independent_mode, "click fallback")?;
                                 let (cx, cy) = node.center();
                                 mouse_click(window, cx, cy, false, false)?;
                                 output = format!("Sent click to \"{}\" at ({},{})", node.name, cx, cy);
                             }
                         }
                     } else {
+                        ensure_foreground_pointer_allowed(cfg.pointer_independent_mode, "pointer click")?;
                         let (cx, cy) = node.center();
                         mouse_click(window, cx, cy, right, double)?;
                         output = format!("Sent click to \"{}\" at ({},{})", node.name, cx, cy);
                     }
                 } else if let Some((cx, cy)) = explicit_xy {
+                    ensure_foreground_pointer_allowed(cfg.pointer_independent_mode, "coordinate click")?;
                     mouse_click(window, cx, cy, right, double)?;
                     output = format!("Sent click to ({},{})", cx, cy);
                 } else {
@@ -948,6 +964,7 @@ impl ToolExecutor {
             }
 
             "drag" => {
+                ensure_foreground_pointer_allowed(cfg.pointer_independent_mode, "drag")?;
                 let req = parse_drag_request(args, last_snap)?;
                 let mod_prefix = req
                     .modifiers
@@ -978,18 +995,76 @@ impl ToolExecutor {
                     easing: args
                         .get("easing")
                         .and_then(|v| v.as_str())
-                        .map(buadive_cursor::EaseCurve::from_str_loose)
+                        .map(EaseCurve::from_str_loose)
                         .unwrap_or_default(),
                     relative: req.relative,
                 };
                 cue(Some((req.fx, req.fy)), &format!("{} drag", req.button.label()), false)?;
-                mouse_drag_ext_tracked(window, req.fx, req.fy, req.tx, req.ty, &opts, cursor)?;
+                let res = mouse_drag_cancellable(window, req.fx, req.fy, req.tx, req.ty, &opts, cursor, || {
+                    cancel_hub.as_ref().is_some_and(|h| h.is_cancelled())
+                });
+                if res.is_err() {
+                    let _ = emergency_release_all_inputs();
+                }
+                res?;
                 output = summary.clone();
                 need_dom_refresh = true;
                 settle_ms = if req.is_3d { 48 } else { 24 };
             }
 
+            "hold_key" => {
+                let key = args
+                    .get("key")
+                    .or_else(|| args.get("keys"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                if key.is_empty() {
+                    return Err(anyhow!("hold_key requires non-empty 'key'"));
+                }
+                let duration_ms = args
+                    .get("duration_ms")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(300)
+                    .clamp(20, 5000);
+                summary = format!("Holding '{}' ({}ms)", key, duration_ms);
+                let res = hold_key(window, key, duration_ms, || {
+                    cancel_hub.as_ref().is_some_and(|h| h.is_cancelled())
+                });
+                if res.is_err() {
+                    let _ = emergency_release_all_inputs();
+                }
+                let held_ms = res?;
+                output = format!("Held '{}' for {}ms and released cleanly.", key, held_ms);
+                need_dom_refresh = true;
+                settle_ms = 20;
+            }
+
+            "relative_move" => {
+                ensure_foreground_pointer_allowed(cfg.pointer_independent_mode, "relative_move")?;
+                let dx = args.get("dx").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                let dy = args.get("dy").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                let duration_ms = args
+                    .get("duration_ms")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(160)
+                    .clamp(16, 4000);
+                let easing = args
+                    .get("easing")
+                    .and_then(|v| v.as_str())
+                    .map(EaseCurve::from_str_loose)
+                    .unwrap_or(EaseCurve::EaseInOut);
+                summary = format!("Moving pointer ({:+},{:+})", dx, dy);
+                relative_move(window, dx, dy, duration_ms, easing, || {
+                    cancel_hub.as_ref().is_some_and(|h| h.is_cancelled())
+                })?;
+                output = format!("Moved pointer relatively by ({:+},{:+}) over {}ms.", dx, dy, duration_ms);
+                need_dom_refresh = false;
+                settle_ms = 16;
+            }
+
             "drag_drop" => {
+                ensure_foreground_pointer_allowed(cfg.pointer_independent_mode, "drag_drop")?;
                 let from_id = args.get("from_id").or_else(|| args.get("id")).and_then(|v| v.as_str());
                 let from_name = args.get("from_name").or_else(|| args.get("name")).and_then(|v| v.as_str());
                 let from_node = last_snap.and_then(|s| s.find_node(from_id, from_name));
@@ -1149,6 +1224,7 @@ impl ToolExecutor {
             }
 
             "draw_strokes" => {
+                ensure_foreground_pointer_allowed(cfg.pointer_independent_mode, "draw_strokes")?;
                 let smooth = args.get("smooth").and_then(|v| v.as_bool()).unwrap_or(true);
                 let strokes = parse_draw_strokes_args(args)?;
                 summary = format!("Drawing {} stroke(s)", strokes.len());
@@ -1583,12 +1659,29 @@ impl ToolExecutor {
                 }
                 let sleep_dur = Duration::from_millis(60).min(deadline - now);
                 if let Some(ref hub) = cancel_hub {
-                    tokio::select! {
-                        biased;
-                        _ = hub.cancelled() => {
-                            aborted_by_user = true;
-                            break;
+                    if let Some(ref mut rev_rx) = uia_rev_rx {
+                        tokio::select! {
+                            biased;
+                            _ = hub.cancelled() => {
+                                aborted_by_user = true;
+                                break;
+                            }
+                            _ = rev_rx.changed() => {}
+                            _ = tokio::time::sleep(sleep_dur) => {}
                         }
+                    } else {
+                        tokio::select! {
+                            biased;
+                            _ = hub.cancelled() => {
+                                aborted_by_user = true;
+                                break;
+                            }
+                            _ = tokio::time::sleep(sleep_dur) => {}
+                        }
+                    }
+                } else if let Some(ref mut rev_rx) = uia_rev_rx {
+                    tokio::select! {
+                        _ = rev_rx.changed() => {}
                         _ = tokio::time::sleep(sleep_dur) => {}
                     }
                 } else {
