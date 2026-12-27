@@ -1,8 +1,9 @@
-﻿# BUA Dive V2 · Patch notes
+## Faster starts and corrections
 
-**Review draft for Windows · dive2 branch · Unreleased**
-
-You can interrupt Dive while it works and see the words it hears alongside the current action. The new compact notch also shows when your microphone is muted, when a provider is starting and when Dive is retrying a connection.
+- Dive prepares the desktop snapshot and checks provider readiness while you begin speaking. It reuses recent successful checks for the same provider session.
+- Short, clear commands can start early. Filler and incomplete requests give you time to finish. Context from visible apps helps correct misheard names.
+- Compatible providers can stream individual actions. Dive checks for duplicate actions and can interrupt a pending model turn or wait.
+- Common controls such as scrolling, media playback, zoom and tab changes can run locally once the provider is ready. Actual response time still depends on speech recognition, provider startup and the active app.
 
 ## A quieter notch
 
@@ -11,13 +12,6 @@ You can interrupt Dive while it works and see the words it hears alongside the c
 - During an interruption, the latest partial transcript appears in light gray. Older words scroll out of view as you speak.
 - Replies expand below the compact bar. **Hide** dismisses the current reply. A new reply opens the drawer again.
 - **Stop** appears only during an active task. Stop or **Esc** cancels work. Background startup messages no longer cover active tasks or stay stuck when provider sessions start together.
-
-## Faster starts and corrections
-
-- Dive prepares the desktop snapshot and checks provider readiness while you begin speaking. It reuses recent successful checks for the same provider session.
-- Short, clear commands can start early. Filler and incomplete requests give you time to finish. Context from visible apps helps correct misheard names.
-- Compatible providers can stream individual actions. Dive checks for duplicate actions and can interrupt a pending model turn or wait.
-- Common controls such as scrolling, media playback, zoom and tab changes can run locally once the provider is ready. Actual response time still depends on speech recognition, provider startup and the active app.
 
 ## Desktop control
 
@@ -32,11 +26,9 @@ With network health monitoring enabled, Dive checks connectivity every five seco
 
 Dive does not restart a partially executed task automatically. Check the last result before continuing, especially after a message or submission. Sign-in, quota and model-selection errors need separate attention.
 
-## Suggested review
+## Try it out
 
 1. Start a task and interrupt it with “Actually, open Calculator.” Check that the newest words appear while the task status remains visible.
 2. Mute during a task, then press Stop. Confirm the mic changes state independently and Stop disappears on cancellation.
 3. Hide a reply and ask another question. Confirm that only the new reply opens.
 4. Review a run in the timeline. Compare provider startup, first output, first valid command and action execution separately.
-
-For developers, the [Dive 2 design](DIVE2.md) includes future experiments as well as implemented features. Run `buadive arena --trials 20` for deterministic replay checks. Replay timings do not measure live speech or cloud latency.
