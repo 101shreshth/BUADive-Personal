@@ -111,6 +111,7 @@ pub struct AppDeps {
     pub quit_signal: Arc<AtomicBool>,
     pub instance: Arc<crate::instance::Instance>,
     pub new_session_signal: Arc<AtomicBool>,
+    pub start_in_background: bool,
 }
 
 pub struct CompanionState {
@@ -369,12 +370,10 @@ impl CompanionState {
                 ready: true,
                 listening: true,
                 mic_name: "Microphone (Brio 105)".into(),
-                backend_label: "Moonshine Medium Streaming (0.6.0)".into(),
-                partial_transcript: String::new(),
+                backend_label: "Cohere Transcribe 2 Nano (0.6.0)".into(),
                 last_heard: "open youtube and go to mrbeast".into(),
                 rms_level: 0.012,
-                waveform: [0.0; 16],
-                last_error: None,
+                ..Default::default()
             },
             input_devices: vec![
                 "Microphone (Brio 105)".into(),
@@ -3296,6 +3295,9 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
         .on_ready(move |_| {
             #[cfg(windows)]
             apply_window_icon_from_exe();
+            if ready_deps.start_in_background && crate::notch::tray_ready() {
+                ready_handle.hide();
+            }
             if !welcome_marker().is_file() {
                 let intro = ready_handle.clone();
                 ready_deps.runtime.spawn(async move {

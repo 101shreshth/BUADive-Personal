@@ -9,6 +9,7 @@ mod companion;
 mod instance;
 mod mcp;
 mod notch;
+mod startup;
 
 use anyhow::Result;
 use buadive_agent::{
@@ -44,7 +45,11 @@ struct Cli {
 #[derive(Subcommand)]
 enum Commands {
     /// Launch Dynamic Notch + Full Companion Observability App (default)
-    Gui,
+    Gui {
+        /// Start silently in the system tray with Dynamic Notch active (used for Windows login startup)
+        #[arg(long)]
+        background: bool,
+    },
     /// Run a live Windows task and print the full observability trace + timings
     Run {
         goal: String,
@@ -155,7 +160,7 @@ fn main() -> Result<()> {
             return result;
         }
     }
-    if matches!(&cli.command, None | Some(Commands::Gui)) {
+    if matches!(&cli.command, None | Some(Commands::Gui { .. })) {
         // Explorer creates a private console for console-subsystem executables.
         // Keep CLI output and any terminal the user actually launched from.
         use windows::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
@@ -167,8 +172,8 @@ fn main() -> Result<()> {
         .enable_all()
         .build()?;
 
-    match cli.command.unwrap_or(Commands::Gui) {
-        Commands::Gui => run_gui(rt),
+    match cli.command.unwrap_or(Commands::Gui { background: false }) {
+        Commands::Gui { background } => run_gui(rt, background),
         Commands::Run {
             goal,
             provider,
@@ -238,7 +243,7 @@ fn main() -> Result<()> {
     }
 }
 
-fn run_gui(rt: tokio::runtime::Runtime) -> Result<()> {
+fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()> {
     let Some(instance) = instance::claim(&AppConfig::config_path()).map(Arc::new) else {
         return Ok(());
     };
@@ -391,6 +396,7 @@ fn run_gui(rt: tokio::runtime::Runtime) -> Result<()> {
         quit_signal: quit,
         instance: Arc::clone(&instance),
         new_session_signal,
+        start_in_background,
     });
 
     companion::run_rune_companion(deps);
