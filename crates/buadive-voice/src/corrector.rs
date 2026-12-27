@@ -421,7 +421,12 @@ fn apply_context_vocab(
             }
         }
     }
-    tokens.join(" ")
+    let mut joined = tokens.join(" ");
+    // Dictated text follows directly. Without this space "type hello" becomes "typehello".
+    if text.ends_with(char::is_whitespace) {
+        joined.push(' ');
+    }
+    joined
 }
 
 fn is_common_english_word(w: &str) -> bool {
@@ -489,6 +494,8 @@ mod tests {
             assert_eq!(corr.correct(text).corrected, text);
         }
         assert_eq!(corr.correct("Открой x cali draw").corrected, "Открой Excalidraw");
+        // The same boundary in English, with a non-empty vocabulary.
+        assert_eq!(corr.correct("type hello there").corrected, "type hello there");
     }
 
     #[test]
