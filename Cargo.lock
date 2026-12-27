@@ -241,6 +241,7 @@ version = "2.0.1"
 dependencies = [
  "anyhow",
  "arboard",
+ "base64 0.22.1",
  "buadive-agent",
  "buadive-core",
  "buadive-cursor",
@@ -254,6 +255,7 @@ dependencies = [
  "keyframe",
  "parking_lot",
  "reqwest",
+ "ring",
  "rune",
  "rune-kit",
  "rune-theme-opencode",
