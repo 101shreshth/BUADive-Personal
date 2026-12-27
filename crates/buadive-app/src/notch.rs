@@ -987,7 +987,7 @@ fn tick_notch_animation(hwnd: HWND) {
             output: &live.output_text,
             show_compact_output: compact && compact_output_visible,
             partial: voice.partial_transcript.trim(),
-            network_badge: live.network_badge.as_deref(),
+            network_badge: live.offline_retry.as_deref().or(live.network_badge.as_deref()),
             cli_startup: cli_startup.as_deref(),
             speaking,
             compact,
@@ -1110,7 +1110,7 @@ fn render_and_present(hwnd: HWND) {
         output: &live.output_text,
         show_compact_output: compact && compact_output_visible,
         partial: voice.partial_transcript.trim(),
-        network_badge: live.network_badge.as_deref(),
+        network_badge: live.offline_retry.as_deref().or(live.network_badge.as_deref()),
         cli_startup: cli_startup.as_deref(),
         speaking,
         compact,
@@ -1154,6 +1154,9 @@ enum CompactPhase {
 fn resolve_compact_phase<'a>(rows: &'a NotchRows<'a>) -> (CompactPhase, &'a str, String) {
     // Active execution (Thinking / Acting / Reading / Verifying / Watching) always takes priority
     // over any background warm-up so the user sees live progress immediately.
+    if let Some(net) = rows.network_badge.filter(|s| s.starts_with("Offline - retrying")) {
+        return (CompactPhase::NetworkAlert, net, String::new());
+    }
     if rows.running {
         return match rows.activity {
             Activity::StartingCli => {
@@ -1770,7 +1773,9 @@ fn paint_notch(
 
     // A steady monochrome label and motion signature remain visible even before the first token.
     // Surface first-time CLI cold-start status and degraded/offline internet distinctly!
-    let (phase_owned, active_row) = if rows.running {
+    let (phase_owned, active_row) = if let Some(net) = rows.network_badge.filter(|s| s.starts_with("Offline - retrying")) {
+        (net.to_string(), 1usize)
+    } else if rows.running {
         match rows.activity {
             Activity::StartingCli => (
                 rows.cli_startup.unwrap_or("Starting CLI…").to_string(),
@@ -2432,6 +2437,17 @@ pub fn preview(path: &str) -> Result<()> {
                 listening: false,
                 running: false,
                 output: "",
+                ..rows
+            },
+            0.0,
+        ),
+        (
+            "compact-offline",
+            NotchRows {
+                compact: true,
+                running: true,
+                listening: false,
+                network_badge: Some("Offline - retrying 2/3"),
                 ..rows
             },
             0.0,
