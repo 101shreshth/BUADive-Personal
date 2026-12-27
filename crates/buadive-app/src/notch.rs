@@ -120,6 +120,7 @@ struct NotchRows<'a> {
     clock: &'a str,
     seconds: f32,
     speech: &'a str,
+    partial: &'a str,
     thinking: &'a str,
     tools: &'a str,
     tool_history: &'a [String],
@@ -981,7 +982,8 @@ fn tick_notch_animation(hwnd: HWND) {
             tool_history: &live.tool_history,
             output: &live.output_text,
             show_compact_output: compact && compact_output_visible,
-            network_badge: live.network_badge.as_deref(),
+            partial: voice.partial_transcript.trim(),
+        network_badge: live.network_badge.as_deref(),
             cli_startup: cli_startup.as_deref(),
             speaking,
             compact,
@@ -1103,6 +1105,7 @@ fn render_and_present(hwnd: HWND) {
         tool_history: &live.tool_history,
         output: &live.output_text,
         show_compact_output: compact && compact_output_visible,
+        partial: voice.partial_transcript.trim(),
         network_badge: live.network_badge.as_deref(),
         cli_startup: cli_startup.as_deref(),
         speaking,
@@ -1512,7 +1515,10 @@ fn paint_compact_notch(
 
         let primary_w = buadive_cursor::typography::measure_text(&shown_primary, primary_px, Some(fb));
         let rem_w = max_text_w - primary_w - 8.0 * scale;
-        let inline_sub = if phase == CompactPhase::Done && rows.show_compact_output {
+        let transcribing = rows.listening && !rows.partial.is_empty();
+        let inline_sub = if transcribing {
+            rows.partial
+        } else if phase == CompactPhase::Done && rows.show_compact_output {
             rows.clock
         } else {
             sub_label.trim()
@@ -1522,7 +1528,7 @@ fn paint_compact_notch(
                 let dot_prefix = "· ";
                 let dot_w = buadive_cursor::typography::measure_text(dot_prefix, sub_px, Some(fr));
                 let body_max = (rem_w - dot_w).max(20.0 * scale);
-                let shown_body = if phase == CompactPhase::Speaking {
+                let shown_body = if transcribing || phase == CompactPhase::Speaking {
                     truncate_tail(inline_sub, fr, sub_px, body_max)
                 } else {
                     truncate_head(inline_sub, fr, sub_px, body_max)
@@ -1535,7 +1541,7 @@ fn paint_compact_notch(
                     sub_px,
                     (text_x * scale + primary_w + 6.0 * scale) as i32,
                     baseline,
-                    scale_rgb((156, 156, 164), alpha_f),
+                    scale_rgb(if transcribing { (195,195,201) } else { (156,156,164) }, alpha_f),
                 );
             }
         }
@@ -1795,7 +1801,9 @@ fn paint_notch(
         } else {
             truncate_tail(rows.speech, f, size, max_w)
         };
-        let col = if rows.speech.is_empty() {
+        let col = if rows.listening && !rows.partial.is_empty() {
+            scale_rgb((195,195,201), alpha_f)
+        } else if rows.speech.is_empty() {
             scale_rgb((138, 138, 146), alpha_f)
         } else {
             scale_rgb((246, 246, 249), alpha_f)
@@ -1965,6 +1973,7 @@ fn compact_notch_prioritizes_cli_startup_speaking_and_active_phases() {
         tool_history: &[],
         output: "",
         show_compact_output: false,
+        partial: "",
         network_badge: None,
         cli_startup: None,
         speaking: false,
@@ -2314,6 +2323,7 @@ pub fn preview(path: &str) -> Result<()> {
         tool_history: &history,
         output: "Drew the house in Paint with a red roof and two windows.",
         show_compact_output: false,
+        partial: "",
         network_badge: None,
         cli_startup: None,
         speaking: false,
@@ -2397,6 +2407,7 @@ pub fn preview(path: &str) -> Result<()> {
         (
             "compact-thinking",
             NotchRows {
+                partial: "actually, go back to the first tab",
                 compact: true,
                 activity: Activity::Thinking,
                 running: true,
