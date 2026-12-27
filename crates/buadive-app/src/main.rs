@@ -6,6 +6,7 @@ mod confirm;
 mod install;
 mod companion;
 mod instance;
+mod mcp;
 mod notch;
 
 use anyhow::Result;
@@ -107,6 +108,8 @@ enum Commands {
         #[arg(long)]
         state_file: String,
     },
+    /// Run built-in stdio MCP server (`desktop_observe`, `desktop_act`, `desktop_lens`, `desktop_status`, `desktop_stop`)
+    Mcp,
     /// Render the Rune UI headlessly to a PNG screenshot for visual inspection
     Snap {
         #[arg(long, default_value = "buadive-ui.png")]
@@ -205,6 +208,7 @@ fn main() -> Result<()> {
             Ok(())
         }),
         Commands::SandboxWindow { state_file } => run_sandbox_window_process(Path::new(&state_file)),
+        Commands::Mcp => rt.block_on(mcp::run_stdio_server()),
         Commands::Snap { out, tab } => {
             if tab == "notch" { return notch::preview(&out); }
             if tab == "annotations" { return buadive_cursor::annotate::preview(&out); }
