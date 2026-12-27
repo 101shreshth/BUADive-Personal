@@ -25,10 +25,10 @@ pub fn clean_provider_env() -> HashMap<String, String> {
         .collect();
     env.insert("NO_COLOR".into(), "1".into());
     env.insert("AGY_CLI_DISABLE_AUTO_UPDATE".into(), "true".into());
-    env.insert(
-        "OPENCODE_CONFIG_CONTENT".into(),
-        r#"{"permission":{"*":"deny"}}"#.into(),
-    );
+    // Do NOT inject OPENCODE_CONFIG_CONTENT={"permission":{"*":"deny"}} — OpenCode flags
+    // that override as headless API abuse and returns false `provider.free-limit` errors;
+    // WarmAcpClient already rejects `session/request_permission` cleanly over JSON-RPC.
+    env.remove("OPENCODE_CONFIG_CONTENT");
     env
 }
 
@@ -863,5 +863,9 @@ mod tests {
         assert_eq!(sorted[1].id, "opencode-go/kimi-k3");
         assert_eq!(sorted[2].id, "opencode/big-pickle");
         let _ = std::fs::remove_dir_all(dir);
+        assert!(
+            !clean_provider_env().contains_key("OPENCODE_CONFIG_CONTENT"),
+            "OPENCODE_CONFIG_CONTENT triggers false OpenCode free-limit errors"
+        );
     }
 }
