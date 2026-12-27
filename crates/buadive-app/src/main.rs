@@ -87,7 +87,11 @@ enum Commands {
         #[arg(long, default_value = "sandbox")]
         mode: String,
         #[arg(long)]
+        provider: Option<String>,
+        #[arg(long)]
         model: Option<String>,
+        #[arg(long)]
+        effort: Option<String>,
     },
     /// Run deterministic Dive Arena replay benchmark suite and check Dive 2 acceptance gates
     Arena {
@@ -174,7 +178,12 @@ fn main() -> Result<()> {
             println!("{}", buadive_voice::probe_microphone(ms)?);
             Ok(())
         }
-        Commands::TestSuite { mode, model } => rt.block_on(run_test_suite(mode, model)),
+        Commands::TestSuite {
+            mode,
+            provider,
+            model,
+            effort,
+        } => rt.block_on(run_test_suite(mode, provider, model, effort)),
         Commands::Arena { trials } => {
             let report = run_dive_arena(trials);
             println!("{}", report.to_markdown());
@@ -652,10 +661,21 @@ fn load_pcm16_wav_resampled(path: &str) -> Result<(Vec<f32>, u32, usize)> {
     Ok((out, sample_rate, channels))
 }
 
-async fn run_test_suite(mode: String, model: Option<String>) -> Result<()> {
+async fn run_test_suite(
+    mode: String,
+    provider: Option<String>,
+    model: Option<String>,
+    effort: Option<String>,
+) -> Result<()> {
     let mut cfg = AppConfig::load();
+    if let Some(p) = provider.and_then(|s| ProviderKind::from_id(&s)) {
+        cfg.provider = p;
+    }
     if let Some(m) = model {
         cfg.model = m;
+    }
+    if let Some(e) = effort.and_then(|s| ReasoningEffort::from_str_loose(&s)) {
+        cfg.reasoning_effort = e;
     }
     let hub = SteeringHub::new();
     let traces = TraceStore::new();

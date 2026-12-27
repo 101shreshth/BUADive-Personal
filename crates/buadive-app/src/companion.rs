@@ -2249,6 +2249,51 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                 },
                 k,
             ))
+            .child(toggle_row(
+                "Stream actions incrementally",
+                "Dispatch validated actions as tokens arrive instead of waiting for full replies.",
+                s.cfg_snapshot.streaming_execution,
+                "sw-stream-exec",
+                |s: &mut CompanionState| {
+                    s.cfg_snapshot.streaming_execution = !s.cfg_snapshot.streaming_execution;
+                    s.commit_config(true);
+                },
+                k,
+            ))
+            .child(toggle_row(
+                "Pointer-independent mode",
+                "Never move the real Windows cursor; explain if a gesture needs foreground pointer.",
+                s.cfg_snapshot.pointer_independent_mode,
+                "sw-ptr-indep",
+                |s: &mut CompanionState| {
+                    s.cfg_snapshot.pointer_independent_mode = !s.cfg_snapshot.pointer_independent_mode;
+                    s.commit_config(true);
+                },
+                k,
+            ))
+            .child(toggle_row(
+                "Track network health",
+                "Detect weak or offline internet and distinguish it from slow AI providers.",
+                s.cfg_snapshot.network_health_monitoring,
+                "sw-net-health",
+                |s: &mut CompanionState| {
+                    s.cfg_snapshot.network_health_monitoring = !s.cfg_snapshot.network_health_monitoring;
+                    s.commit_config(true);
+                },
+                k,
+            ))
+            .child(toggle_row(
+                "Context speech correction",
+                "Normalize app & channel names from screen context without changing dictated text.",
+                s.cfg_snapshot.voice.contextual_correction,
+                "sw-ctx-corr",
+                |s: &mut CompanionState| {
+                    s.cfg_snapshot.voice.contextual_correction =
+                        !s.cfg_snapshot.voice.contextual_correction;
+                    s.commit_config(true);
+                },
+                k,
+            ))
             .child(
                 row()
                     .w_full()
