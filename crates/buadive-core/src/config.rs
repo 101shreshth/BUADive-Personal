@@ -479,6 +479,9 @@ pub struct AppConfig {
     /// Closing the companion window hides it and leaves BUA Dive running in the tray
     #[serde(default)]
     pub close_to_tray: bool,
+    /// Apps excluded from UIA reads and screenshot capture for privacy (password managers, etc.)
+    #[serde(default = "default_excluded_apps")]
+    pub excluded_apps: Vec<String>,
     pub hotkeys: HotkeyConfig,
     pub voice: VoiceConfig,
     pub byok: ByokConfig,
@@ -506,6 +509,7 @@ impl Default for AppConfig {
             notch_mode: NotchMode::Compact,
             hide_notch: false,
             close_to_tray: false,
+            excluded_apps: default_excluded_apps(),
             hotkeys: HotkeyConfig::default(),
             voice: VoiceConfig::default(),
             byok: ByokConfig::default(),
@@ -514,6 +518,10 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    pub fn is_app_excluded(&self, process_name: &str, window_title: &str) -> bool {
+        is_excluded_app(&self.excluded_apps, process_name, window_title)
+    }
+
     pub fn account(&self, kind: &ProviderKind) -> Option<&ProviderAccount> {
         self.accounts.iter().find(|a| &a.kind == kind && a.selected)
     }
@@ -759,4 +767,57 @@ mod tests {
             assert_eq!(ProviderKind::from_id(p.id()), Some(p.clone()));
         }
     }
+
+    #[test]
+    fn privacy_excluded_apps_block_password_managers_and_survive_old_configs() {
+        let mut old = serde_json::to_value(AppConfig::default()).unwrap();
+        assert!(old.as_object_mut().unwrap().remove("excluded_apps").is_some());
+        let cfg: AppConfig = serde_json::from_value(old).unwrap();
+        assert!(cfg.is_app_excluded("1Password.exe", "Personal Vault"));
+        assert!(cfg.is_app_excluded("Bitwarden.exe", ""));
+        assert!(cfg.is_app_excluded("KeePassXC.exe", "Passwords.kdbx"));
+        assert!(cfg.is_app_excluded("chrome.exe", "1Password — Unlock Vault"));
+        assert!(!cfg.is_app_excluded("chrome.exe", "YouTube"));
+        assert!(!cfg.is_app_excluded("CalculatorApp.exe", "Calculator"));
+    }
+}
+
+pub fn default_excluded_apps() -> Vec<String> {
+    vec![
+        "1password".into(),
+        "bitwarden".into(),
+        "keepass".into(),
+        "keepassxc".into(),
+        "lastpass".into(),
+        "dashlane".into(),
+        "protonpass".into(),
+    ]
+}
+
+/// Checks whether a window's process name or title matches any configured privacy exclusion entry.
+pub fn is_excluded_app(excluded: &[String], process_name: &str, window_title: &str) -> bool {
+    let proc_low = process_name
+        .trim()
+        .strip_suffix(".exe")
+        .or_else(|| process_name.trim().strip_suffix(".EXE"))
+        .unwrap_or(process_name.trim())
+        .to_ascii_lowercase();
+    let title_low = window_title.trim().to_ascii_lowercase();
+    for raw in excluded {
+        let entry = raw
+            .trim()
+            .strip_suffix(".exe")
+            .or_else(|| raw.trim().strip_suffix(".EXE"))
+            .unwrap_or(raw.trim())
+            .to_ascii_lowercase();
+        if entry.is_empty() {
+            continue;
+        }
+        if (!proc_low.is_empty() && (proc_low == entry || proc_low.contains(&entry)))
+            || (!title_low.is_empty() && title_low.contains(&entry))
+        {
+            return true;
+        }
+    }
+    false
 }
