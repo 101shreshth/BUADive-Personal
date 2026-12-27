@@ -165,13 +165,17 @@ pub fn can_quick_click_next(
     if current.tool != "click" || next.tool != "click" {
         return false;
     }
-    let has_id = |s: &PlannedStep| {
+    let has_target = |s: &PlannedStep| {
         s.args
             .get("id")
             .and_then(|v| v.as_str())
             .is_some_and(|id| !id.trim().is_empty())
+            || s.args
+                .get("name")
+                .and_then(|v| v.as_str())
+                .is_some_and(|n| !n.trim().is_empty())
     };
-    if !has_id(current) || !has_id(next) {
+    if !has_target(current) || !has_target(next) {
         return false;
     }
     if !StepExpectation::from_step(current).is_empty() {
