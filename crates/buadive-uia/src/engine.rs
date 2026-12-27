@@ -1,5 +1,8 @@
 use crate::chromium::wake_chromium_accessibility;
-use crate::types::{BrowserTab, Rect, UiAction, UiNode, UiSnapshot, WindowInfo};
+use crate::types::{
+    verify_live_target, BrowserTab, Rect, TargetVerification, UiAction, UiLayer, UiNode,
+    UiSnapshot, WindowInfo,
+};
 use anyhow::{anyhow, Context, Result};
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc;
@@ -27,10 +30,11 @@ use windows::Win32::UI::Accessibility::{
     UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId, UIA_DataItemControlTypeId,
     UIA_DocumentControlTypeId, UIA_EditControlTypeId,
     UIA_ExpandCollapseExpandCollapseStatePropertyId, UIA_ExpandCollapsePatternId,
-    UIA_GroupControlTypeId, UIA_HasKeyboardFocusPropertyId, UIA_HyperlinkControlTypeId,
-    UIA_ImageControlTypeId, UIA_InvokePatternId, UIA_IsEnabledPropertyId,
-    UIA_IsExpandCollapsePatternAvailablePropertyId, UIA_IsInvokePatternAvailablePropertyId,
-    UIA_IsOffscreenPropertyId, UIA_IsScrollPatternAvailablePropertyId,
+    UIA_GroupControlTypeId, UIA_HasKeyboardFocusPropertyId, UIA_HelpTextPropertyId,
+    UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId, UIA_InvokePatternId,
+    UIA_IsEnabledPropertyId, UIA_IsExpandCollapsePatternAvailablePropertyId,
+    UIA_IsInvokePatternAvailablePropertyId, UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId,
+    UIA_IsScrollPatternAvailablePropertyId,
     UIA_IsSelectionItemPatternAvailablePropertyId, UIA_IsTogglePatternAvailablePropertyId,
     UIA_IsValuePatternAvailablePropertyId, UIA_LegacyIAccessiblePatternId, UIA_ListControlTypeId,
     UIA_ListItemControlTypeId, UIA_MenuBarControlTypeId, UIA_MenuControlTypeId,
@@ -621,6 +625,8 @@ fn build_cache_request(automation: &IUIAutomation) -> Result<IUIAutomationCacheR
             UIA_BoundingRectanglePropertyId,
             UIA_IsEnabledPropertyId,
             UIA_IsOffscreenPropertyId,
+            UIA_IsPasswordPropertyId,
+            UIA_HelpTextPropertyId,
             UIA_HasKeyboardFocusPropertyId,
             UIA_ValueValuePropertyId,
             UIA_ToggleToggleStatePropertyId,
@@ -980,7 +986,23 @@ fn extract_node(elem: &IUIAutomationElement, idx: usize, win_rect: &Rect) -> Opt
             actions.push(UiAction::Scroll);
         }
 
-        let value = get_cached_string(elem, UIA_ValueValuePropertyId).filter(|s| !s.is_empty());
+        let is_protected = get_cached_bool(elem, UIA_IsPasswordPropertyId)
+            || (role == "edit"
+                && (name.to_ascii_lowercase().contains("password")
+                    || automation_id.to_ascii_lowercase().contains("password")));
+        let help = get_cached_string(elem, UIA_HelpTextPropertyId).filter(|s| !s.is_empty());
+        let layer = if ctrl_type == UIA_MenuControlTypeId || ctrl_type == UIA_MenuItemControlTypeId {
+            Some(UiLayer::Menu)
+        } else if ctrl_type == UIA_WindowControlTypeId && !name.is_empty() {
+            Some(UiLayer::Dialog)
+        } else {
+            None
+        };
+        let value = if is_protected {
+            None
+        } else {
+            get_cached_string(elem, UIA_ValueValuePropertyId).filter(|s| !s.is_empty())
+        };
 
         let mut states = Vec::new();
         if !is_enabled {
@@ -1050,6 +1072,9 @@ fn extract_node(elem: &IUIAutomationElement, idx: usize, win_rect: &Rect) -> Opt
             actions,
             has_focus,
             is_enabled,
+            layer,
+            help,
+            is_protected,
             runtime_id: Vec::new(),
             ..Default::default()
         };
