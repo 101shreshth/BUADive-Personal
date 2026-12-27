@@ -19,6 +19,11 @@ use std::time::{Duration, Instant};
 pub struct VoiceUiState {
     pub ready: bool,
     pub listening: bool,
+    /// True when the local STT model was automatically unloaded after inactivity to free RAM.
+    /// Pressing the mic shortcut reloads it seamlessly on demand.
+    pub unloaded_idle: bool,
+    /// True during the brief ~500ms window while an unloaded STT model is reloading into RAM.
+    pub reloading: bool,
     pub mic_name: String,
     pub backend_label: String,
     pub partial_transcript: String,
@@ -208,6 +213,8 @@ fn run_with_config(
         profile,
     );
     let mut engine: Option<TranscribeEngine> = None;
+    let mut active_backend_label = String::new();
+    let mut unloaded_for_idle = false;
     if cfg.enabled {
         match TranscribeEngine::load(
             Path::new(&cfg.transcribe_dll_path),
@@ -218,8 +225,11 @@ fn run_with_config(
             Ok(eng) => {
                 let label = format!("{} (transcribe.cpp {})", eng.model_label(), eng.version());
                 tracing::info!("Local STT ready: {}", label);
+                active_backend_label = label.clone();
                 let mut st = ui.write();
                 st.ready = true;
+                st.unloaded_idle = false;
+                st.reloading = false;
                 st.backend_label = label;
                 st.last_error = None;
                 engine = Some(eng);
@@ -228,23 +238,28 @@ fn run_with_config(
                 tracing::warn!("Local STT unavailable (text steering still active): {e:#}");
                 let mut st = ui.write();
                 st.ready = false;
+                st.unloaded_idle = false;
+                st.reloading = false;
                 st.backend_label = "Text mode (local STT model/DLL unavailable)".into();
                 st.last_error = Some(format!("{e:#}"));
             }
         }
     } else {
         let mut st = ui.write();
+        st.unloaded_idle = false;
+        st.reloading = false;
         st.backend_label = "Voice disabled in settings".into();
     }
 
     let mut steerer = IncrementalWordSteerer::new(cfg.steer_word_stride);
-    let mut vad = VadEngine::load_or_fallback(
+    let mut vad: Option<VadEngine> = Some(VadEngine::load_or_fallback(
         Path::new(&cfg.vad_model_path),
         cfg.vad_silence_ms.clamp(380, 1100),
         32,
-    );
+    ));
 
     let mut selected_device: Option<String> = cfg.input_device.clone();
+    let mut idle_since = Instant::now();
 
     // Auto-start true always-listening mode as soon as local STT is ready!
     if engine.is_some() && cfg.always_listening {
@@ -253,13 +268,64 @@ fn run_with_config(
 
     loop {
         if listening_flag.load(Ordering::SeqCst) {
+            // If the STT model was unloaded during idle standby, reload it seamlessly on demand!
+            if engine.is_none() && unloaded_for_idle && cfg.enabled {
+                {
+                    let mut st = ui.write();
+                    st.reloading = true;
+                    st.backend_label = "Loading speech model…".into();
+                    st.last_error = None;
+                }
+                match TranscribeEngine::load(
+                    Path::new(&cfg.transcribe_dll_path),
+                    Path::new(&cfg.stt_model_path),
+                    cfg.n_threads,
+                    cfg.use_vulkan,
+                ) {
+                    Ok(eng) => {
+                        let label = format!("{} (transcribe.cpp {})", eng.model_label(), eng.version());
+                        tracing::info!("Reloaded local STT on shortcut wake: {}", label);
+                        active_backend_label = label.clone();
+                        engine = Some(eng);
+                        vad = Some(VadEngine::load_or_fallback(
+                            Path::new(&cfg.vad_model_path),
+                            cfg.vad_silence_ms.clamp(380, 1100),
+                            32,
+                        ));
+                        unloaded_for_idle = false;
+                        let mut st = ui.write();
+                        st.ready = true;
+                        st.unloaded_idle = false;
+                        st.reloading = false;
+                        st.backend_label = label;
+                    }
+                    Err(e) => {
+                        tracing::error!("Failed to reload STT model on wake: {e:#}");
+                        listening_flag.store(false, Ordering::SeqCst);
+                        let mut st = ui.write();
+                        st.ready = false;
+                        st.reloading = false;
+                        st.unloaded_idle = false;
+                        st.last_error = Some(format!("Speech reload failed: {e:#}"));
+                        continue;
+                    }
+                }
+            }
+
             let Some(ref mut stt) = engine else {
                 listening_flag.store(false, Ordering::SeqCst);
                 continue;
             };
+            let vad_ref = vad.get_or_insert_with(|| {
+                VadEngine::load_or_fallback(
+                    Path::new(&cfg.vad_model_path),
+                    cfg.vad_silence_ms.clamp(380, 1100),
+                    32,
+                )
+            });
 
             steerer.reset();
-            vad.reset();
+            vad_ref.reset();
             {
                 let mut st = ui.write();
                 st.listening = true;
@@ -270,7 +336,7 @@ fn run_with_config(
             let res = run_continuous_listening(
                 stt,
                 &mut steerer,
-                &mut vad,
+                vad_ref,
                 &hub,
                 &ui,
                 &listening_flag,
@@ -283,6 +349,7 @@ fn run_with_config(
             );
 
             stt.reset();
+            idle_since = Instant::now();
             match res {
                 Ok(ListenExit::Reload(cfg)) => return Some(cfg),
                 Ok(ListenExit::Shutdown) => {
@@ -320,12 +387,44 @@ fn run_with_config(
             continue;
         }
 
-        // Idle / muted: block on commands with 0% CPU usage
-        match cmd_rx.recv() {
+        // Idle / muted: block on commands with 0% CPU usage; if `idle_unload_secs > 0` and
+        // the STT model is still loaded in RAM, wake once when the timeout expires to free it!
+        let cmd_res = if cfg.idle_unload_secs > 0 && engine.is_some() {
+            let limit = Duration::from_secs(cfg.idle_unload_secs);
+            let remaining = limit.saturating_sub(idle_since.elapsed());
+            if remaining.is_zero() {
+                Err(mpsc::RecvTimeoutError::Timeout)
+            } else {
+                cmd_rx.recv_timeout(remaining)
+            }
+        } else {
+            cmd_rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+        };
+
+        match cmd_res {
             Ok(VoiceCmd::Reload(cfg)) => return Some(cfg),
-            Ok(VoiceCmd::Shutdown) | Err(_) => break,
+            Ok(VoiceCmd::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if engine.take().is_some() {
+                    vad = None;
+                    unloaded_for_idle = true;
+                    tracing::info!(
+                        "Unloaded local STT model after {}s of inactivity to save RAM (will reload on shortcut)",
+                        cfg.idle_unload_secs
+                    );
+                    let mut st = ui.write();
+                    st.ready = true;
+                    st.unloaded_idle = true;
+                    st.reloading = false;
+                    st.backend_label = if active_backend_label.is_empty() {
+                        "Standby (model unloaded to save RAM)".into()
+                    } else {
+                        format!("{} · Standby (unloaded)", active_backend_label)
+                    };
+                }
+            }
             Ok(VoiceCmd::StartListening) => {
-                if engine.is_some() {
+                if engine.is_some() || (unloaded_for_idle && cfg.enabled) {
                     listening_flag.store(true, Ordering::SeqCst);
                 } else {
                     listening_flag.store(false, Ordering::SeqCst);
@@ -335,6 +434,7 @@ fn run_with_config(
                 selected_device = dev;
             }
             Ok(VoiceCmd::StopListening) => {
+                idle_since = Instant::now();
                 listening_flag.store(false, Ordering::SeqCst);
                 let mut st = ui.write();
                 st.listening = false;
