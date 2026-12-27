@@ -90,6 +90,8 @@ pub struct VoiceEngine {
     tx: mpsc::Sender<VoiceCmd>,
     ui_state: Arc<RwLock<VoiceUiState>>,
     listening_flag: Arc<AtomicBool>,
+    confirm_intercept: Arc<AtomicBool>,
+    confirm_transcript: Arc<RwLock<String>>,
     corrector: ContextSpeechCorrector,
     speech_guard: SpeechFeedbackGuard,
 }
@@ -102,17 +104,31 @@ impl VoiceEngine {
             ..Default::default()
         }));
         let listening_flag = Arc::new(AtomicBool::new(false));
+        let confirm_intercept = Arc::new(AtomicBool::new(false));
+        let confirm_transcript = Arc::new(RwLock::new(String::new()));
         let corrector = ContextSpeechCorrector::new();
         let speech_guard = SpeechFeedbackGuard::new(cfg.feedback_mode);
 
         let ui_bg = Arc::clone(&ui_state);
         let flag_bg = Arc::clone(&listening_flag);
+        let confirm_flag_bg = Arc::clone(&confirm_intercept);
+        let confirm_text_bg = Arc::clone(&confirm_transcript);
         let corr_bg = corrector.clone();
         let guard_bg = speech_guard.clone();
         std::thread::Builder::new()
             .name("buadive-voice-worker".into())
             .spawn(move || {
-                run_voice_worker(cfg, hub, rx, ui_bg, flag_bg, corr_bg, guard_bg);
+                run_voice_worker(
+                    cfg,
+                    hub,
+                    rx,
+                    ui_bg,
+                    flag_bg,
+                    confirm_flag_bg,
+                    confirm_text_bg,
+                    corr_bg,
+                    guard_bg,
+                );
             })
             .ok();
 
@@ -120,9 +136,22 @@ impl VoiceEngine {
             tx,
             ui_state,
             listening_flag,
+            confirm_intercept,
+            confirm_transcript,
             corrector,
             speech_guard,
         }
+    }
+
+    /// Routes live STT transcripts into the human confirmation popup without sending
+    /// `"yes"` / `"no"` as a new agent task into `SteeringHub`.
+    pub fn set_confirm_intercept(&self, active: bool) {
+        self.confirm_transcript.write().clear();
+        self.confirm_intercept.store(active, Ordering::SeqCst);
+    }
+
+    pub fn confirm_transcript(&self) -> String {
+        self.confirm_transcript.read().clone()
     }
 
     pub fn corrector(&self) -> &ContextSpeechCorrector {
@@ -176,32 +205,46 @@ impl VoiceEngine {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_voice_worker(
     cfg: VoiceConfig,
     hub: SteeringHub,
     cmd_rx: mpsc::Receiver<VoiceCmd>,
     ui: Arc<RwLock<VoiceUiState>>,
     listening_flag: Arc<AtomicBool>,
+    confirm_intercept: Arc<AtomicBool>,
+    confirm_transcript: Arc<RwLock<String>>,
     corrector: ContextSpeechCorrector,
     speech_guard: SpeechFeedbackGuard,
 ) {
     let mut cfg = cfg;
     loop {
-        let Some(next) =
-            run_with_config(&cfg, &hub, &cmd_rx, &ui, &listening_flag, &corrector, &speech_guard)
-        else {
+        let Some(next) = run_with_config(
+            &cfg,
+            &hub,
+            &cmd_rx,
+            &ui,
+            &listening_flag,
+            &confirm_intercept,
+            &confirm_transcript,
+            &corrector,
+            &speech_guard,
+        ) else {
             break;
         };
         cfg = next;
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_with_config(
     cfg: &VoiceConfig,
     hub: &SteeringHub,
     cmd_rx: &mpsc::Receiver<VoiceCmd>,
     ui: &Arc<RwLock<VoiceUiState>>,
     listening_flag: &Arc<AtomicBool>,
+    confirm_intercept: &Arc<AtomicBool>,
+    confirm_transcript: &Arc<RwLock<String>>,
     corrector: &ContextSpeechCorrector,
     speech_guard: &SpeechFeedbackGuard,
 ) -> Option<VoiceConfig> {
@@ -340,6 +383,8 @@ fn run_with_config(
                 &hub,
                 &ui,
                 &listening_flag,
+                &confirm_intercept,
+                &confirm_transcript,
                 &cmd_rx,
                 &mut selected_device,
                 cfg.contextual_correction,
@@ -535,6 +580,8 @@ fn run_continuous_listening(
     hub: &SteeringHub,
     ui: &Arc<RwLock<VoiceUiState>>,
     listening_flag: &Arc<AtomicBool>,
+    confirm_intercept: &Arc<AtomicBool>,
+    confirm_transcript: &Arc<RwLock<String>>,
     cmd_rx: &mpsc::Receiver<VoiceCmd>,
     selected_device: &mut Option<String>,
     contextual_correction: bool,
@@ -676,8 +723,11 @@ fn run_continuous_listening(
                     last_partial = trimmed.to_string();
                     ui.write().partial_transcript = last_partial.clone();
 
-                    // Instant voice abort command while an agent task is running (bypasses speaker & echo filters)
-                    if is_cancel_command(&last_partial) {
+                    // While the confirmation card is waiting for a spoken Yes/No, route speech
+                    // exclusively to the confirm prompt without launching a separate agent task.
+                    if confirm_intercept.load(Ordering::Relaxed) {
+                        *confirm_transcript.write() = last_partial.clone();
+                    } else if is_cancel_command(&last_partial) {
                         tracing::info!("Voice cancel keyword detected: {:?}", last_partial);
                         hub.request_cancel();
                     } else if speech_guard.is_likely_self_echo(&last_partial, false) {
@@ -770,7 +820,16 @@ fn run_continuous_listening(
                     final_text.trim().to_string()
                 };
 
-                if !chosen_raw.is_empty() && !is_filler_noise(&chosen_raw) {
+                if confirm_intercept.load(Ordering::Relaxed) {
+                    if !chosen_raw.is_empty() {
+                        *confirm_transcript.write() = chosen_raw.clone();
+                        let mut st = ui.write();
+                        st.last_heard = chosen_raw;
+                        st.partial_transcript.clear();
+                    } else {
+                        ui.write().partial_transcript.clear();
+                    }
+                } else if !chosen_raw.is_empty() && !is_filler_noise(&chosen_raw) {
                     let is_stop = is_cancel_command(&chosen_raw);
                     let spk = speaker_verifier.verify(&utterance_pcm, is_stop);
                     let echo = speech_guard.is_likely_self_echo(&chosen_raw, is_stop);

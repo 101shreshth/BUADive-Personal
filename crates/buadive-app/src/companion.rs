@@ -2664,9 +2664,9 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                 k,
             ))
             .child(toggle_row(
-                "Native Confirm dialog",
-                "Show an un-bypassable Windows confirmation prompt before consequential actions.",
-                s.cfg_snapshot.confirm_dialog_enabled,
+                "Bypass action permissions",
+                "Skip confirmation popups before sending, posting, commenting, or deleting. When off, a dark monotone popup asks by click or voice (\"Yes\" / \"No\").",
+                !s.cfg_snapshot.confirm_dialog_enabled,
                 "sw-confirm-dlg",
                 |s: &mut CompanionState| {
                     s.cfg_snapshot.confirm_dialog_enabled = !s.cfg_snapshot.confirm_dialog_enabled;

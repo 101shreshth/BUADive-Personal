@@ -1762,7 +1762,7 @@ impl ToolExecutor {
                     Vec::new()
                 };
 
-                let (mut shot, extra_note, applied_som) = if copy_to_clipboard || save_path.is_some() {
+                let (shot, extra_note, applied_som) = if copy_to_clipboard || save_path.is_some() {
                     let snip = capture_snippet(resolution, scope, copy_to_clipboard, save_path)?;
                     let mut notes = Vec::new();
                     if snip.copied_to_clipboard {

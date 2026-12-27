@@ -335,19 +335,38 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
     if let Some(ref w) = watcher {
         executor = executor.with_uia_signal(w.change_signal());
     }
+    let voice = VoiceEngine::start(cfg.read().voice.clone(), hub.clone());
+    let confirm_cfg = Arc::clone(&cfg);
+    let confirm_voice = voice.clone();
+    let confirm_hub = hub.clone();
     let mut harness = AgentHarness::new(providers.clone(), executor, traces, hub.clone())
-        .with_confirm_handler(|action, target, detail| {
-            confirm::request_human_confirmation(&confirm::ConfirmRequest {
-                action: action.to_string(),
-                target: target.to_string(),
-                detail: detail.to_string(),
-            }) == confirm::ConfirmOutcome::Approved
+        .with_confirm_handler(move |action, target, detail| {
+            // Respect live config toggle even if flipped mid-run via "Bypass all"
+            if !confirm_cfg.read().confirm_dialog_enabled {
+                return true;
+            }
+            match confirm::request_human_confirmation_live(
+                &confirm::ConfirmRequest {
+                    action: action.to_string(),
+                    target: target.to_string(),
+                    detail: detail.to_string(),
+                },
+                Some(confirm_voice.clone()),
+                Some(confirm_hub.clone()),
+            ) {
+                confirm::ConfirmOutcome::Approved => true,
+                confirm::ConfirmOutcome::BypassAll => {
+                    let mut c = confirm_cfg.write();
+                    c.confirm_dialog_enabled = false;
+                    let _ = c.save();
+                    true
+                }
+                confirm::ConfirmOutcome::Denied => false,
+            }
         });
     if let Some(ref w) = watcher {
         harness = harness.with_dom_watch_flag(w.active_flag());
     }
-
-    let voice = VoiceEngine::start(cfg.read().voice.clone(), hub.clone());
     let installed_names: Vec<String> = apps
         .search(None, 200)
         .into_iter()
