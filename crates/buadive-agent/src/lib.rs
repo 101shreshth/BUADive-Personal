@@ -11,6 +11,7 @@ pub mod prepare;
 pub mod prompt;
 pub mod sandbox;
 pub mod task_record;
+pub mod verify;
 
 pub use executor::{ExecutedAction, ToolExecutor};
 pub use harness::{AgentHarness, AgentRunOutcome, LiveStatus, SessionTurn};
