@@ -3,6 +3,7 @@ mod bot;
 mod search;
 mod agenda;
 mod local;
+pub mod arena;
 pub mod controller;
 pub mod executor;
 pub mod gate;
