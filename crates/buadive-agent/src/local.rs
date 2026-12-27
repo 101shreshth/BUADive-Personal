@@ -465,13 +465,24 @@ fn instant_scroll(cmd: &str) -> Option<(&'static str, Value)> {
         .strip_prefix("keep ")
         .unwrap_or(cmd)
         .trim();
+    match normalized {
+        "page down" | "go down a page" => return Some(("hotkey", json!({"keys": "pagedown"}))),
+        "page up" | "go up a page" => return Some(("hotkey", json!({"keys": "pageup"}))),
+        "go to top" | "go to the top" | "scroll to top" | "scroll to the top" => {
+            return Some(("hotkey", json!({"keys": "home"})));
+        }
+        "go to bottom" | "go to the bottom" | "scroll to bottom" | "scroll to the bottom" => {
+            return Some(("hotkey", json!({"keys": "end"})));
+        }
+        _ => {}
+    }
     let rest = normalized.strip_prefix("scroll ")?.trim();
     let (dir, amount) = match rest {
         "down" | "down more" | "more down" | "further down" | "more" => ("down", 7),
-        "down a bit" | "down a little" | "a bit down" | "a little down" => ("down", 4),
+        "down a bit" | "down a little" | "down slightly" | "slightly down" | "a bit down" | "a little down" => ("down", 4),
         "down a lot" | "way down" | "all the way down" | "to bottom" | "to the bottom" => ("down", 12),
         "up" | "back up" | "up more" | "more up" | "further up" => ("up", 7),
-        "up a bit" | "up a little" | "a bit up" | "a little up" | "back up a bit" | "back up a little" => ("up", 4),
+        "up a bit" | "up a little" | "up slightly" | "slightly up" | "a bit up" | "a little up" | "back up a bit" | "back up a little" => ("up", 4),
         "up a lot" | "way up" | "all the way up" | "back up a lot" | "to top" | "to the top" => ("up", 12),
         "left" | "more left" | "left more" => ("left", 6),
         "right" | "more right" | "right more" => ("right", 6),
@@ -480,7 +491,8 @@ fn instant_scroll(cmd: &str) -> Option<(&'static str, Value)> {
     Some(("scroll", json!({"direction": dir, "amount": amount})))
 }
 
-/// Instant <20ms local fast-path for standard browser/desktop navigation hotkeys.
+/// Instant <20ms local fast-path for standard browser/desktop navigation, editing, zoom,
+/// window, and volume/media hotkeys.
 fn instant_nav_hotkey(cmd: &str) -> Option<(&'static str, Value)> {
     match cmd {
         "go back" | "navigate back" => Some(("hotkey", json!({"keys": "alt+left"}))),
@@ -490,6 +502,44 @@ fn instant_nav_hotkey(cmd: &str) -> Option<(&'static str, Value)> {
         }
         "close tab" | "close this tab" => Some(("hotkey", json!({"keys": "ctrl+w"}))),
         "new tab" | "open new tab" | "open a new tab" => Some(("hotkey", json!({"keys": "ctrl+t"}))),
+        "next tab" | "switch to next tab" => Some(("hotkey", json!({"keys": "ctrl+tab"}))),
+        "previous tab" | "prev tab" | "last tab" | "switch to previous tab" => {
+            Some(("hotkey", json!({"keys": "ctrl+shift+tab"})))
+        }
+        "reopen tab" | "reopen closed tab" | "reopen last tab" => {
+            Some(("hotkey", json!({"keys": "ctrl+shift+t"})))
+        }
+        "undo" | "undo that" | "undo last" | "undo it" => Some(("hotkey", json!({"keys": "ctrl+z"}))),
+        "redo" | "redo that" | "redo it" => Some(("hotkey", json!({"keys": "ctrl+y"}))),
+        "copy" | "copy that" | "copy this" | "copy it" => Some(("hotkey", json!({"keys": "ctrl+c"}))),
+        "paste" | "paste it" | "paste that" | "paste here" => Some(("hotkey", json!({"keys": "ctrl+v"}))),
+        "cut" | "cut that" | "cut this" => Some(("hotkey", json!({"keys": "ctrl+x"}))),
+        "select all" | "select everything" => Some(("hotkey", json!({"keys": "ctrl+a"}))),
+        "save" | "save this" | "save file" | "save it" => Some(("hotkey", json!({"keys": "ctrl+s"}))),
+        "zoom in" | "zoom in a bit" => Some(("hotkey", json!({"keys": "ctrl++"}))),
+        "zoom out" | "zoom out a bit" => Some(("hotkey", json!({"keys": "ctrl+-"}))),
+        "reset zoom" | "actual size" => Some(("hotkey", json!({"keys": "ctrl+0"}))),
+        "find on page" | "open find" => Some(("hotkey", json!({"keys": "ctrl+f"}))),
+        "press enter" | "hit enter" => Some(("hotkey", json!({"keys": "enter"}))),
+        "press escape" | "hit escape" | "deselect" => Some(("hotkey", json!({"keys": "escape"}))),
+        "volume up" | "turn up the volume" | "turn volume up" | "louder" => {
+            Some(("hotkey", json!({"keys": "volume_up"})))
+        }
+        "volume down" | "turn down the volume" | "turn volume down" | "quieter" => {
+            Some(("hotkey", json!({"keys": "volume_down"})))
+        }
+        "next song" | "next track" | "skip song" | "skip track" => {
+            Some(("hotkey", json!({"keys": "media_next"})))
+        }
+        "previous song" | "previous track" | "last song" => {
+            Some(("hotkey", json!({"keys": "media_prev"})))
+        }
+        "minimize" | "minimize window" | "minimize this" | "minimize this window" => {
+            Some(("window_control", json!({"action": "minimize", "title": ""})))
+        }
+        "maximize" | "maximize window" | "maximize this" | "maximize this window" => {
+            Some(("window_control", json!({"action": "maximize", "title": ""})))
+        }
         _ => None,
     }
 }
@@ -800,17 +850,119 @@ pub(crate) fn point_out(goal: &str, snap: &UiSnapshot) -> Option<LocalLaunch> {
 }
 
 pub fn playback(goal: &str, snap: &UiSnapshot) -> Option<(&'static str, Value)> {
-    let verb = match command(goal).as_str() {
-        "pause" | "pause it" | "pause video" | "pause the video" | "pause this video" => "Pause",
-        "resume" | "resume video" | "resume the video" | "play it" => "Play",
-        _ => return None,
+    let cmd = command(goal);
+    let is_youtube_watch = snap.nodes.iter().any(|n| {
+        n.role == "doc"
+            && n.value
+                .as_deref()
+                .is_some_and(|url| url.starts_with("https://www.youtube.com/watch?"))
+    });
+    let is_media_window = is_youtube_watch || {
+        let t = snap.window.title.to_ascii_lowercase();
+        let p = snap.window.process_name.to_ascii_lowercase();
+        [
+            "youtube",
+            "spotify",
+            "netflix",
+            "twitch",
+            "vlc",
+            "media player",
+            "prime video",
+            "disney+",
+            "soundcloud",
+        ]
+        .iter()
+        .any(|k| t.contains(k) || p.contains(k))
     };
-    if !snap.nodes.iter().any(|n| n.role == "doc" && n.value.as_deref()
-        .is_some_and(|url| url.starts_with("https://www.youtube.com/watch?"))) { return None; }
-    let mut buttons = snap.nodes.iter().filter(|n| n.role == "btn" && n.is_enabled
-        && (n.name == format!("{verb} (k)") || n.name == format!("{verb} keyboard shortcut k")));
-    let button = buttons.next()?;
-    buttons.next().is_none().then(|| ("click", json!({"id": button.id})))
+
+    // Helper: click an unambiguous UIA button matching any of the prefixes on YouTube watch
+    let find_yt_btn = |prefixes: &[&str]| -> Option<(&'static str, Value)> {
+        if !is_youtube_watch {
+            return None;
+        }
+        let mut matches = snap.nodes.iter().filter(|n| {
+            n.role == "btn"
+                && n.is_enabled
+                && prefixes.iter().any(|p| n.name.eq_ignore_ascii_case(p))
+        });
+        let first = matches.next()?;
+        matches
+            .next()
+            .is_none()
+            .then(|| ("click", json!({"id": first.id})))
+    };
+
+    match cmd.as_str() {
+        "pause" | "pause it" | "pause video" | "pause the video" | "pause this video"
+        | "pause music" | "pause the music" => {
+            if let Some(hit) = find_yt_btn(&["Pause (k)", "Pause keyboard shortcut k"]) {
+                return Some(hit);
+            }
+            if is_youtube_watch {
+                return Some(("hotkey", json!({"keys": "k"})));
+            }
+            is_media_window.then(|| ("hotkey", json!({"keys": "media_play_pause"})))
+        }
+        "play" | "play it" | "play video" | "play the video" | "play this video"
+        | "resume" | "resume video" | "resume the video" | "resume music" | "unpause" => {
+            if let Some(hit) = find_yt_btn(&["Play (k)", "Play keyboard shortcut k"]) {
+                return Some(hit);
+            }
+            if is_youtube_watch {
+                return Some(("hotkey", json!({"keys": "k"})));
+            }
+            is_media_window.then(|| ("hotkey", json!({"keys": "media_play_pause"})))
+        }
+        "mute" | "mute it" | "mute video" | "mute the video" => {
+            if let Some(hit) = find_yt_btn(&["Mute (m)", "Mute keyboard shortcut m"]) {
+                return Some(hit);
+            }
+            if is_youtube_watch {
+                return Some(("hotkey", json!({"keys": "m"})));
+            }
+            Some(("hotkey", json!({"keys": "volume_mute"})))
+        }
+        "unmute" | "unmute it" | "unmute video" | "unmute the video" => {
+            if let Some(hit) = find_yt_btn(&["Unmute (m)", "Unmute keyboard shortcut m"]) {
+                return Some(hit);
+            }
+            if is_youtube_watch {
+                return Some(("hotkey", json!({"keys": "m"})));
+            }
+            Some(("hotkey", json!({"keys": "volume_mute"})))
+        }
+        "fullscreen" | "full screen" | "make it fullscreen" | "make it full screen" => {
+            if let Some(hit) = find_yt_btn(&["Full screen (f)", "Full screen keyboard shortcut f"]) {
+                return Some(hit);
+            }
+            is_media_window.then(|| ("hotkey", json!({"keys": "f"})))
+        }
+        "exit fullscreen" | "exit full screen" | "leave fullscreen" => {
+            if let Some(hit) = find_yt_btn(&["Exit full screen (f)", "Exit full screen keyboard shortcut f"]) {
+                return Some(hit);
+            }
+            is_media_window.then(|| ("hotkey", json!({"keys": "escape"})))
+        }
+        "skip forward" | "fast forward" | "forward 10 seconds" | "skip 10 seconds" => {
+            if is_youtube_watch {
+                return Some(("hotkey", json!({"keys": "l"})));
+            }
+            is_media_window.then(|| ("hotkey", json!({"keys": "right"})))
+        }
+        "rewind" | "skip back" | "go back 10 seconds" | "rewind 10 seconds" => {
+            if is_youtube_watch {
+                return Some(("hotkey", json!({"keys": "j"})));
+            }
+            is_media_window.then(|| ("hotkey", json!({"keys": "left"})))
+        }
+        "next video" => {
+            if is_youtube_watch {
+                return Some(("hotkey", json!({"keys": "shift+n"})));
+            }
+            is_media_window.then(|| ("hotkey", json!({"keys": "media_next"})))
+        }
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -1049,5 +1201,24 @@ mod tests {
         let bare_li = early_launch(&final_ev("LinkedIn."), None).unwrap();
         assert_eq!(bare_li.tool, "switch_tab");
         assert_eq!(bare_li.args["fallback_url"], "https://www.linkedin.com/");
+
+        // Instant <20ms mini-actions (edit, zoom, tabs, scroll, volume, media)
+        assert_eq!(early_launch(&final_ev("Undo"), None).unwrap().args["keys"], "ctrl+z");
+        assert_eq!(early_launch(&final_ev("Redo that"), None).unwrap().args["keys"], "ctrl+y");
+        assert_eq!(early_launch(&final_ev("Copy that"), None).unwrap().args["keys"], "ctrl+c");
+        assert_eq!(early_launch(&final_ev("Paste here"), None).unwrap().args["keys"], "ctrl+v");
+        assert_eq!(early_launch(&final_ev("Zoom in"), None).unwrap().args["keys"], "ctrl++");
+        assert_eq!(early_launch(&final_ev("Next tab"), None).unwrap().args["keys"], "ctrl+tab");
+        assert_eq!(early_launch(&final_ev("Page down"), None).unwrap().args["keys"], "pagedown");
+        assert_eq!(early_launch(&final_ev("Volume up"), None).unwrap().args["keys"], "volume_up");
+
+        // Playback mini-actions work across Spotify/YouTube/general media players
+        let mut yt_snap = UiSnapshot::default();
+        yt_snap.window.title = "Spotify".into();
+        yt_snap.window.process_name = "Spotify.exe".into();
+        assert_eq!(playback("Pause", &yt_snap).unwrap().1["keys"], "media_play_pause");
+        assert_eq!(playback("Play", &yt_snap).unwrap().1["keys"], "media_play_pause");
+        assert_eq!(playback("Mute", &yt_snap).unwrap().1["keys"], "volume_mute");
+        assert_eq!(playback("Skip forward", &yt_snap).unwrap().1["keys"], "right");
     }
 }
