@@ -9,6 +9,7 @@ pub mod executor;
 pub mod gate;
 pub mod harness;
 pub mod lens_flow;
+pub mod model_profile;
 pub mod numbers;
 pub mod plan_guard;
 pub mod prepare;
