@@ -166,6 +166,18 @@ enum SttModelFamily {
     Generic,
 }
 
+impl SttModelFamily {
+    /// Samples to collect before the first partial of a window.
+    fn first_decode_len(self) -> usize {
+        match self {
+            // On the first ~400 ms GigaAM guesses words such as "Okay." for Russian speech.
+            // From 600 ms on it returns the start of the real word, and a full "Стоп".
+            Self::GigaAm => 9_600,
+            _ => 0,
+        }
+    }
+}
+
 fn detect_model_family_and_label(model_path: &Path) -> (SttModelFamily, String) {
     let stem = model_path
         .file_stem()
@@ -626,7 +638,7 @@ impl TranscribeEngine {
                 16_000 // 1000ms @ 16kHz
             };
             let since_last = cur_len.saturating_sub(self.moonshine_window.last_decoded_len);
-            if voiced_len >= 5_120 && since_last >= cadence {
+            if voiced_len >= 5_120 && cur_len >= self.model_family.first_decode_len() && since_last >= cadence {
                 let pcm = self.moonshine_window.window_pcm.clone();
                 let decoded = self.run_oneshot(&pcm)?;
                 self.moonshine_window.active_text = decoded;
