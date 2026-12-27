@@ -44,6 +44,7 @@ pub struct LiveStatus {
     pub output_clock: String,
     pub action_flash: Option<(Instant, Instant, String)>,
     pub running: bool,
+    pub offline_retry: Option<String>,
     pub step: usize,
     pub goal: String,
     pub status_text: String,
@@ -237,6 +238,24 @@ impl AgentHarness {
 
     /// Runs a full observe-plan-act-steer computer-use task with live 3-word user steering
     /// and real-time UIA DOM-change event steering.
+    async fn retry_offline(&self, attempt: u8, run_id: &str, step: usize) {
+        let label = format!("Offline - retrying {attempt}/3");
+        {
+            let mut st = self.live_status.write();
+            st.offline_retry = Some(label.clone());
+            st.status_text = label.clone();
+            st.thinking_text = label.clone();
+        }
+        self.traces.push_event(run_id, TraceEvent::new(
+            step, TraceEventKind::StatusUpdate, "Offline retry", &label,
+        ));
+        tokio::select! {
+            _ = self.hub.cancelled() => {}
+            _ = tokio::time::sleep(Duration::from_secs(1 << (attempt - 1))) => {}
+        }
+        self.live_status.write().offline_retry = None;
+    }
+
     pub async fn run_task(
         &self,
         initial_goal: impl Into<String>,
@@ -276,6 +295,7 @@ impl AgentHarness {
             fn drop(&mut self) {
                 let mut st = self.live_status.write();
                 st.running = false;
+            st.offline_retry = None;
                 st.activity = Activity::Idle;
                 if let Some(ref flag) = self.dom_watch_flag {
                     flag.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -546,6 +566,7 @@ impl AgentHarness {
             .map(|p| p.pending_tasks.clone()).unwrap_or_default();
         let mut transition: Option<Change> = None;
         let mut round = 0usize;
+        let mut offline_attempts = 0u8;
         let readiness_ttl = Duration::from_secs(cfg.readiness_ttl_secs.max(15));
         let mut model_ready = providers.is_ready_cached(
             &cfg.provider,
@@ -1086,7 +1107,7 @@ impl AgentHarness {
                             } else {
                                 providers.network_monitor().snapshot()
                             };
-                            let (_diag, msg) = diagnose_provider_error(
+                            let (diag, msg) = diagnose_provider_error(
                                 &raw_err,
                                 &model_label,
                                 cfg.provider.display_name(),
@@ -1096,6 +1117,18 @@ impl AgentHarness {
                                 let mut st = self.live_status.write();
                                 st.network_badge = net.notch_badge();
                                 st.network_prompt = net.user_prompt();
+                            }
+                            // Only restart an untouched first turn. Re-enter planning to drain
+                            // new speech and rebuild the request, never replay a committed tool.
+                            if cfg.network_health_monitoring && retry_initial_turn(
+                                &diag, offline_attempts, round, local_actions_count + streamed_actions_count,
+                            ) {
+                                offline_attempts += 1;
+                                providers.invalidate_readiness(&cfg.provider);
+                                model_ready = false;
+                                self.retry_offline(offline_attempts, &run_id, step).await;
+                                round -= 1;
+                                continue 'planning;
                             }
                             final_summary = msg;
                             self.traces.push_event(
@@ -1953,6 +1986,18 @@ impl AgentHarness {
                             | FailureDiagnosis::InvalidModel
                     ) {
                         providers.invalidate_readiness(&cfg.provider);
+                    }
+                    // Only restart an untouched first turn. Re-enter planning to drain
+                    // new speech and rebuild the request, never replay a committed tool.
+                    if cfg.network_health_monitoring && retry_initial_turn(
+                        &diag, offline_attempts, round, local_actions_count + streamed_actions_count,
+                    ) {
+                        offline_attempts += 1;
+                        providers.invalidate_readiness(&cfg.provider);
+                        model_ready = false;
+                        self.retry_offline(offline_attempts, &run_id, step).await;
+                        round -= 1;
+                        continue 'planning;
                     }
                     provider_blocked = matches!(diag, FailureDiagnosis::QuotaExceeded);
                     {
@@ -3003,6 +3048,7 @@ impl AgentHarness {
         {
             let mut st = self.live_status.write();
             st.running = false;
+            st.offline_retry = None;
             st.activity = Activity::Idle;
             if !final_success { st.action_flash = None; }
             st.publish_reply(&final_summary);
@@ -4479,5 +4525,23 @@ mod tests {
             &snap,
             "Checkmate the bot as fast as you can"
         ));
+    }
+}
+
+fn retry_initial_turn(diag: &FailureDiagnosis, attempts: u8, round: usize, dispatched: usize) -> bool {
+    matches!(diag, FailureDiagnosis::Offline) && attempts < 3 && round == 1 && dispatched == 0
+}
+
+#[test]
+fn offline_retries_are_bounded_and_never_replay_actions() {
+    use FailureDiagnosis::*;
+    for n in 0..3 {
+        assert!(retry_initial_turn(&Offline, n, 1, 0));
+    }
+    assert!(!retry_initial_turn(&Offline, 3, 1, 0));
+    assert!(!retry_initial_turn(&Offline, 0, 1, 1));
+    assert!(!retry_initial_turn(&Offline, 0, 2, 0));
+    for reason in [InvalidModel, AuthRequired, QuotaExceeded] {
+        assert!(!retry_initial_turn(&reason, 0, 1, 0));
     }
 }
