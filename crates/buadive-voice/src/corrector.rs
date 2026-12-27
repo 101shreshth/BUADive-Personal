@@ -35,8 +35,23 @@ pub struct ContextSpeechCorrector {
 const BUILTIN_HOMOPHONES: &[(&str, &str)] = &[
     ("x cali draw", "Excalidraw"),
     ("ex cali draw", "Excalidraw"),
+    ("xcalidraw", "Excalidraw"),
+    ("xkly draw", "Excalidraw"),
+    ("x-carry draw", "Excalidraw"),
+    ("x carry draw", "Excalidraw"),
+    ("x-carry drawn", "Excalidraw"),
+    ("x carry drawn", "Excalidraw"),
     ("excaliber draw", "Excalidraw"),
     ("excalibur draw", "Excalidraw"),
+    ("d3 code", "T3 Code"),
+    ("d3 chord", "T3 Code"),
+    ("t3 chord", "T3 Code"),
+    ("t 3 code", "T3 Code"),
+    ("open my link then", "open my LinkedIn"),
+    ("open link then", "open LinkedIn"),
+    ("open a i", "OpenAI"),
+    ("an tropic", "Anthropic"),
+    ("and tropic", "Anthropic"),
     ("niko om lhew", "Niko Omilana"),
     ("nico om lhew", "Niko Omilana"),
     ("nico omilana", "Niko Omilana"),
@@ -98,12 +113,19 @@ impl ContextSpeechCorrector {
             };
         }
 
+        // Repair missing space where ASR glues a command verb onto a Capitalized brand
+        // (e.g. "sayOpenAI" -> "say OpenAI") without altering quoted literals.
+        let spaced = split_stuck_verb_brand(&original);
+
         // Split into editable command prefix and protected dictated/quoted tail!
-        let protected_start = protected_payload_start(&original);
-        let (editable_part, protected_part) = original.split_at(protected_start);
+        let protected_start = protected_payload_start(&spaced);
+        let (editable_part, protected_part) = spaced.split_at(protected_start);
 
         let mut working = editable_part.to_string();
         let mut applied = Vec::new();
+        if spaced != original {
+            applied.push(("stuck_space".into(), "split_verb_brand".into()));
+        }
 
         // 1. Approved technical/brand homophone normalization on word boundaries
         for &(from, to) in BUILTIN_HOMOPHONES {
@@ -120,13 +142,94 @@ impl ContextSpeechCorrector {
             working = apply_context_vocab(&working, &candidates, &mut applied);
         }
 
-        let corrected = format!("{}{}", working, protected_part);
+        // 3. Surgical unquoted ASR phonetic repairs in diagram/label tails (never inside quotes!)
+        let mut tail = protected_part.to_string();
+        if !protected_part.is_empty() && !has_quote_before(&spaced, protected_start) {
+            for &(from, to) in &[
+                ("say and draw a pic", "say Anthropic"),
+                ("say an tropic", "say Anthropic"),
+                ("say and tropic", "say Anthropic"),
+                ("write and draw a pic", "write Anthropic"),
+                ("label and draw a pic", "label Anthropic"),
+                ("xcalidraw", "Excalidraw"),
+                ("xkly draw", "Excalidraw"),
+            ] {
+                if let Some(updated) = replace_phrase_ci(&tail, from, to) {
+                    applied.push((from.to_string(), to.to_string()));
+                    tail = updated;
+                }
+            }
+            let win_low = ctx_snapshot.active_window_title.to_ascii_lowercase();
+            let is_canvas = ["excalidraw", "paint", "figma", "miro", "whiteboard", "tldraw"]
+                .iter()
+                .any(|w| win_low.contains(w))
+                || low_full.contains("boxes")
+                || low_full.contains("circle")
+                || low_full.contains("rectangle");
+            if is_canvas {
+                for &(from, to) in &[
+                    ("joined with a nine", "joined with a line"),
+                    ("connected with a nine", "connected with a line"),
+                    ("connect them with a nine", "connect them with a line"),
+                    ("draw a nine", "draw a line"),
+                ] {
+                    if let Some(updated) = replace_phrase_ci(&tail, from, to) {
+                        applied.push((from.to_string(), to.to_string()));
+                        tail = updated;
+                    }
+                }
+            }
+        }
+
+        let corrected = format!("{}{}", working, tail);
         CorrectionOutcome {
             raw_transcript: original,
             corrected,
             applied_replacements: applied,
         }
     }
+}
+
+fn has_quote_before(s: &str, idx: usize) -> bool {
+    let prefix = &s[..idx.min(s.len())];
+    prefix.contains('"') || prefix.contains('“') || prefix.contains('‘') || {
+        // Check for standalone single quote (not contraction apostrophe)
+        prefix.char_indices().any(|(i, c)| {
+            if c != '\'' {
+                return false;
+            }
+            let before = prefix[..i].chars().next_back().is_some_and(char::is_alphanumeric);
+            let after = s[i + 1..].chars().next().is_some_and(char::is_alphanumeric);
+            !(before && after)
+        })
+    }
+}
+
+/// Inserts a missing space when ASR glues a lowercase command verb directly onto a Capitalized
+/// proper noun (e.g. `"sayOpenAI"` -> `"say OpenAI"`), skipping quoted regions.
+fn split_stuck_verb_brand(s: &str) -> String {
+    let mut in_quote = false;
+    let mut out = Vec::new();
+    for tok in s.split_whitespace() {
+        if tok.contains('"') || tok.starts_with('\'') || tok.starts_with('“') {
+            in_quote = !in_quote;
+        }
+        if !in_quote {
+            if let Some(split) = ["say", "write", "type", "open", "draw"].iter().find_map(|v| {
+                tok.strip_prefix(v).and_then(|rest| {
+                    rest.chars()
+                        .next()
+                        .filter(|c| c.is_ascii_uppercase())
+                        .map(|_| format!("{v} {rest}"))
+                })
+            }) {
+                out.push(split);
+                continue;
+            }
+        }
+        out.push(tok.to_string());
+    }
+    out.join(" ")
 }
 
 /// Finds the byte offset where quoted text or a dictated message payload begins so that
@@ -370,5 +473,24 @@ mod tests {
         let out = corr.correct("Open Blendar");
         assert_eq!(out.corrected, "Open Blender");
         assert_eq!(out.raw_transcript, "Open Blendar");
+    }
+
+    #[test]
+    fn repairs_real_asr_splits_for_anthropic_excalidraw_t3code_and_canvas_line() {
+        let corr = ContextSpeechCorrector::new();
+        corr.set_visible_labels("Main: Excalidraw Whiteboard", vec![]);
+
+        let c1 = corr.correct(
+            "Okay now built two boxes in which sayOpenAI in the other say and draw a pic and then make them be joined with a nine",
+        );
+        assert!(c1.corrected.contains("say OpenAI"), "got: {}", c1.corrected);
+        assert!(c1.corrected.contains("say Anthropic"), "got: {}", c1.corrected);
+        assert!(c1.corrected.contains("joined with a line"), "got: {}", c1.corrected);
+
+        let c2 = corr.correct("go to xkly draw");
+        assert_eq!(c2.corrected, "go to Excalidraw");
+
+        let c3 = corr.correct("open d3 code");
+        assert_eq!(c3.corrected, "open T3 Code");
     }
 }

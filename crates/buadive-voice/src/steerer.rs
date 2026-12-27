@@ -150,10 +150,24 @@ impl IncrementalWordSteerer {
         if trimmed.is_empty() {
             return SteerDecision::None;
         }
-        // "Don't do the ..." can refer to a paused task. Route control phrases once,
-        // after the target is known, so a partial cannot discard multiple goals.
+        // "Don't do the ..." or "Okay okay scratch this ..." can refer to a paused task.
+        // Strip leading conversational filler before checking control phrases so a partial
+        // never spawns a zombie discard fragment onto the task stack.
         let lower = trimmed.to_ascii_lowercase().replace('’', "'");
-        let command = lower.strip_prefix("please ").unwrap_or(&lower);
+        let mut command = lower.as_str();
+        loop {
+            let before = command;
+            for filler in [
+                "please ", "okay ", "ok ", "alright ", "uh ", "um ", "so ", "no ", "bro ",
+            ] {
+                if let Some(rest) = command.strip_prefix(filler) {
+                    command = rest.trim_start_matches([' ', ',']);
+                }
+            }
+            if command == before {
+                break;
+            }
+        }
         if ["scratch ", "cancel ", "forget ", "drop ", "skip ", "don't ", "do not ",
             "never mind", "nevermind", "stop "].iter().any(|p| command.starts_with(p)) {
             return SteerDecision::None;
@@ -269,6 +283,10 @@ fn has_actionable_starter(words: &[String]) -> bool {
                 | "start"
                 | "close"
                 | "draw"
+                | "build"
+                | "built"
+                | "create"
+                | "add"
                 | "click"
                 | "press"
                 | "type"
@@ -291,6 +309,15 @@ fn has_actionable_starter(words: &[String]) -> bool {
                 | "cant"
                 | "dont"
                 | "first"
+                | "sure"
+                | "going"
+                | "good"
+                | "enough"
+                | "easier"
+                | "bro"
+                | "app"
+                | "then"
+                | "which"
         )
     {
         return false;
@@ -669,5 +696,13 @@ mod tests {
             classify_speech_signal("While that loads open Spotify"),
             SteerSignal::ParallelPrep
         );
+
+        // Conversational filler before scratch/discard or incomplete clause starters must NOT fire premature partials!
+        let mut s3 = IncrementalWordSteerer::new(3);
+        assert_eq!(s3.on_partial("Okay okay scratch this ", false), SteerDecision::None);
+        assert_eq!(s3.on_partial("Make sure the ", false), SteerDecision::None);
+        assert_eq!(s3.on_partial("Okay now built ", false), SteerDecision::None);
+        let d_real = s3.on_partial("Okay now built two boxes ", false);
+        assert!(matches!(d_real, SteerDecision::EmitPartial { .. }));
     }
 }
