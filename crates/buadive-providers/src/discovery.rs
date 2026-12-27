@@ -148,10 +148,32 @@ pub fn fallback_models(kind: &ProviderKind) -> Vec<ModelInfo> {
             ModelInfo { id: "auto".into(), name: "Auto".into(), description: "".into(), supported_efforts: effort_none() },
             ModelInfo { id: "sonnet-4.5".into(), name: "Sonnet 4.5".into(), description: "".into(), supported_efforts: effort_none() },
         ],
-        ProviderKind::OpenCode => vec![
-            ModelInfo { id: "opencode/glm-5.3-flash-free".into(), name: "GLM 5.3 Flash".into(), description: "".into(), supported_efforts: effort_3() },
-            ModelInfo { id: "opencode/big-pickle".into(), name: "Big Pickle".into(), description: "".into(), supported_efforts: effort_3() },
-        ],
+        ProviderKind::OpenCode => {
+            let mut models: Vec<ModelInfo> = read_opencode_preferred_models()
+                .into_iter()
+                .take(8)
+                .map(|id| ModelInfo {
+                    name: id.clone(),
+                    id,
+                    description: "Recent OpenCode model".into(),
+                    supported_efforts: effort_none(),
+                })
+                .collect();
+            for (id, name) in [
+                ("opencode/deepseek-v4.1-flash-free", "DeepSeek V4.1 Flash Free"),
+                ("opencode/big-pickle", "Big Pickle"),
+            ] {
+                if !models.iter().any(|m| m.id == id) {
+                    models.push(ModelInfo {
+                        id: id.into(),
+                        name: name.into(),
+                        description: "".into(),
+                        supported_efforts: effort_none(),
+                    });
+                }
+            }
+            models
+        }
         ProviderKind::Grok => vec![
             ModelInfo { id: "grok-4.7".into(), name: "Grok 4.7".into(), description: "".into(), supported_efforts: effort_none() },
             ModelInfo { id: "grok-4.6".into(), name: "Grok 4.6".into(), description: "".into(), supported_efforts: effort_none() },
@@ -439,7 +461,11 @@ async fn probe_acp_models(kind: &ProviderKind, exe: &Path, id: Option<uuid::Uuid
 
         send_rpc(&mut stdin, 3, "session/new", json!({ "cwd": cwd.to_string_lossy(), "mcpServers": [] })).await?;
         let sess = read_rpc_response(&mut lines, 3).await?;
-        let models = parse_acp_session_models(&sess);
+        let mut models = parse_acp_session_models(&sess);
+        if matches!(kind, ProviderKind::OpenCode) {
+            let preferred = read_opencode_preferred_models();
+            models = prioritize_opencode_models(models, &preferred);
+        }
         Ok::<_, anyhow::Error>(Some(models))
     }).await;
 
@@ -452,6 +478,83 @@ async fn probe_acp_models(kind: &ProviderKind, exe: &Path, id: Option<uuid::Uuid
 
 /// Parses ACP `session/new` into clean base model families (e.g. `gemini-helium` -> `"Gemini Helium"`)
 /// paired with their exact supported reasoning effort levels (no duplicate `-low`/`-high` model entries!).
+/// Reads the user's configured / favorite / recently-used OpenCode models from
+/// `~/.config/opencode/opencode.json` and `~/.local/state/opencode/model.json` so BUA Dive
+/// starts on the same model the user actually uses in OpenCode instead of anonymous free-tier
+/// defaults that hit `provider.free-limit`.
+pub fn read_opencode_preferred_models() -> Vec<String> {
+    let Some(home) = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+    else {
+        return Vec::new();
+    };
+    read_opencode_preferred_models_from(&home)
+}
+
+pub fn read_opencode_preferred_models_from(home: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push_unique = |id: String| {
+        let trimmed = id.trim().to_string();
+        if !trimmed.is_empty() && !out.iter().any(|existing: &String| existing == &trimmed) {
+            out.push(trimmed);
+        }
+    };
+
+    // 1. Explicit default model in ~/.config/opencode/opencode.json
+    let cfg_path = home.join(".config").join("opencode").join("opencode.json");
+    if let Ok(raw) = std::fs::read_to_string(&cfg_path) {
+        if let Ok(v) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')) {
+            if let Some(m) = v.get("model").and_then(|m| m.as_str()) {
+                push_unique(m.to_string());
+            }
+        }
+    }
+
+    // 2. Favorite and recent models in ~/.local/state/opencode/model.json
+    let state_path = home
+        .join(".local")
+        .join("state")
+        .join("opencode")
+        .join("model.json");
+    if let Ok(raw) = std::fs::read_to_string(&state_path) {
+        if let Ok(v) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')) {
+            for key in ["favorite", "recent"] {
+                if let Some(arr) = v.get(key).and_then(|a| a.as_array()) {
+                    for item in arr {
+                        let pid = item.get("providerID").and_then(|s| s.as_str()).unwrap_or("");
+                        let mid = item.get("modelID").and_then(|s| s.as_str()).unwrap_or("");
+                        if !pid.is_empty() && !mid.is_empty() {
+                            push_unique(format!("{pid}/{mid}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn is_opencode_anonymous_free_model(id: &str) -> bool {
+    let low = id.to_ascii_lowercase();
+    low == "opencode/big-pickle" || (low.starts_with("opencode/") && low.ends_with("-free"))
+}
+
+/// Orders OpenCode ACP models so the user's own configured/recent models and connected
+/// non-free providers appear BEFORE anonymous rate-limited `opencode/*-free` models.
+pub fn prioritize_opencode_models(mut models: Vec<ModelInfo>, preferred: &[String]) -> Vec<ModelInfo> {
+    models.sort_by_key(|m| {
+        if let Some(pos) = preferred.iter().position(|p| p == &m.id) {
+            (0usize, pos)
+        } else if !is_opencode_anonymous_free_model(&m.id) {
+            (1usize, 0usize)
+        } else {
+            (2usize, 0usize)
+        }
+    });
+    models
+}
+
 pub fn parse_acp_session_models(sess: &Value) -> Vec<ModelInfo> {
     // 1. Collect per-base-model supported efforts from `models.availableModels`
     let mut efforts_by_base: HashMap<String, Vec<String>> = HashMap::new();
@@ -733,5 +836,32 @@ mod tests {
         assert_eq!(models[1].id, "gemini-4-carbon");
         assert_eq!(models[1].supported_efforts, vec!["medium"]);
         assert!(models[2].supported_efforts.is_empty());
+    }
+
+    #[test]
+    fn prioritizes_opencode_user_recent_and_connected_models_above_free_tier() {
+        let dir = std::env::temp_dir().join(format!("buadive-oc-pref-{}", std::process::id()));
+        let state_dir = dir.join(".local").join("state").join("opencode");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::write(
+            state_dir.join("model.json"),
+            r#"{"favorite":[],"recent":[{"providerID":"opencode-go","modelID":"gpt-6-luna"}]}"#,
+        )
+        .unwrap();
+
+        let pref = read_opencode_preferred_models_from(&dir);
+        assert_eq!(pref, vec!["opencode-go/gpt-6-luna"]);
+
+        let raw = vec![
+            ModelInfo { id: "opencode/big-pickle".into(), name: "Big Pickle".into(), description: "".into(), supported_efforts: vec![] },
+            ModelInfo { id: "opencode/deepseek-v4.1-flash-free".into(), name: "Free".into(), description: "".into(), supported_efforts: vec![] },
+            ModelInfo { id: "opencode-go/kimi-k3".into(), name: "Kimi".into(), description: "".into(), supported_efforts: vec![] },
+            ModelInfo { id: "opencode-go/gpt-6-luna".into(), name: "Luna".into(), description: "".into(), supported_efforts: vec![] },
+        ];
+        let sorted = prioritize_opencode_models(raw, &pref);
+        assert_eq!(sorted[0].id, "opencode-go/gpt-6-luna");
+        assert_eq!(sorted[1].id, "opencode-go/kimi-k3");
+        assert_eq!(sorted[2].id, "opencode/big-pickle");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
