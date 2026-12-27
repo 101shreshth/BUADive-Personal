@@ -1,6 +1,6 @@
 use anyhow::{anyhow, Result};
 use parking_lot::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
@@ -32,6 +32,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 static SYNTHETIC_POINTER_ACTIVE: AtomicBool = AtomicBool::new(false);
 static SYNTHETIC_ESCAPE_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+static CONFIRM_DIALOG_HWND: AtomicIsize = AtomicIsize::new(0);
 static BATCH_CURSOR_STATE: Mutex<Option<(usize, Option<POINT>)>> = Mutex::new(None);
 /// Global registry of every key and mouse button currently held by BUA Dive so emergency Stop,
 /// Esc, focus loss, timeout, or errors release ALL physical inputs in <1ms (DIVE2.md §Desktop).
@@ -65,6 +66,42 @@ pub fn held_inputs_count() -> (usize, usize) {
     (HELD_KEYS.lock().len(), HELD_BUTTONS.lock().len())
 }
 
+/// Registers or clears the active native Confirm dialog HWND (DIVE3 §3.5).
+/// While non-zero, ALL synthetic mouse clicks, drags, scrolls, and keystrokes aimed at the
+/// Confirm dialog (or while it holds foreground focus) are rejected so the agent can NEVER
+/// click or press Enter on its own confirmation prompt.
+pub fn set_confirm_dialog_hwnd(hwnd: isize) {
+    CONFIRM_DIALOG_HWND.store(hwnd, Ordering::Release);
+}
+
+pub fn confirm_dialog_hwnd() -> isize {
+    CONFIRM_DIALOG_HWND.load(Ordering::Acquire)
+}
+
+pub fn is_confirm_dialog_protected(hwnd: isize) -> bool {
+    let active = CONFIRM_DIALOG_HWND.load(Ordering::Acquire);
+    active != 0 && hwnd == active
+}
+
+pub fn ensure_not_confirm_dialog(target_hwnd: isize) -> Result<()> {
+    let active = CONFIRM_DIALOG_HWND.load(Ordering::Acquire);
+    if active == 0 {
+        return Ok(());
+    }
+    if target_hwnd != 0 && target_hwnd == active {
+        return Err(anyhow!(
+            "Blocked: synthetic input cannot target BUA Dive's active Confirm dialog."
+        ));
+    }
+    let fg = unsafe { GetForegroundWindow().0 as isize };
+    if fg == active {
+        return Err(anyhow!(
+            "Blocked: synthetic input paused while BUA Dive's Confirm dialog is awaiting human approval."
+        ));
+    }
+    Ok(())
+}
+
 /// Immediately releases EVERY key and mouse button Dive currently holds (<1 ms, never blocked
 /// by cursor animation). Safe to call from Stop, Esc, focus-loss, timeout, or drop paths.
 pub fn emergency_release_all_inputs() -> (usize, usize) {
@@ -80,7 +117,7 @@ pub fn emergency_release_all_inputs() -> (usize, usize) {
         inputs.push(vk_input(VIRTUAL_KEY(vk), true));
     }
     if !inputs.is_empty() {
-        let _ = send_inputs(&inputs);
+        let _ = send_inputs_raw(&inputs);
     }
     (keys.len(), buttons.len())
 }
@@ -226,7 +263,7 @@ pub enum WindowAction {
     Close,
 }
 
-fn send_inputs(inputs: &[INPUT]) -> Result<()> {
+fn send_inputs_raw(inputs: &[INPUT]) -> Result<()> {
     if inputs.is_empty() {
         return Ok(());
     }
@@ -235,6 +272,11 @@ fn send_inputs(inputs: &[INPUT]) -> Result<()> {
         return Err(anyhow!("SendInput returned 0 (input may be blocked by UIPI/elevated window)"));
     }
     Ok(())
+}
+
+fn send_inputs(inputs: &[INPUT]) -> Result<()> {
+    ensure_not_confirm_dialog(0)?;
+    send_inputs_raw(inputs)
 }
 
 /// Resolve a point against the observed application (including same-process Chromium/Win32 popups
@@ -295,6 +337,7 @@ impl PointerTarget {
                 return Err(anyhow!("Point ({x},{y}) is outside any visible window."));
             }
             let root = GetAncestor(hwnd, GA_ROOT);
+            ensure_not_confirm_dialog(root.0 as isize)?;
             let shell = is_windows_shell_surface(root);
             if expected != 0 {
                 let expected_hwnd = HWND(expected as *mut core::ffi::c_void);
@@ -1358,6 +1401,16 @@ mod tests {
         let released = emergency_release_all_inputs();
         assert_eq!(released, (1, 1));
         assert_eq!(held_inputs_count(), (0, 0));
+
+        // Un-bypassable Confirm dialog guard blocks synthetic targeting of its HWND
+        set_confirm_dialog_hwnd(0x4242);
+        assert!(is_confirm_dialog_protected(0x4242));
+        assert!(!is_confirm_dialog_protected(0x9999));
+        assert!(ensure_not_confirm_dialog(0x4242).is_err());
+        assert!(ensure_not_confirm_dialog(0x9999).is_ok());
+        set_confirm_dialog_hwnd(0);
+        assert!(!is_confirm_dialog_protected(0x4242));
+        assert!(ensure_not_confirm_dialog(0x4242).is_ok());
     }
 }
 

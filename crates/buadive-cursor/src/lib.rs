@@ -21,11 +21,12 @@ pub use cv_watch::{
 };
 pub use input::{
     catmull_rom_resample, compute_eased_relative_steps, compute_relative_drag_steps,
-    emergency_release_all_inputs, ensure_foreground_pointer_allowed, focus_window_by_hwnd,
-    foreground_window_rect, generate_arc_points, generate_ellipse_points, generate_star_points,
-    held_inputs_count, hold_key, hover_point, is_synthetic_escape_active, manage_window_hwnd,
-    mouse_click, mouse_drag, mouse_drag_cancellable, mouse_drag_drop, mouse_drag_ext,
-    mouse_draw_strokes, mouse_scroll, relative_move, send_hotkey, subdivide_polyline,
+    confirm_dialog_hwnd, emergency_release_all_inputs, ensure_foreground_pointer_allowed,
+    ensure_not_confirm_dialog, focus_window_by_hwnd, foreground_window_rect, generate_arc_points,
+    generate_ellipse_points, generate_star_points, held_inputs_count, hold_key, hover_point,
+    is_confirm_dialog_protected, is_synthetic_escape_active, manage_window_hwnd, mouse_click,
+    mouse_drag, mouse_drag_cancellable, mouse_drag_drop, mouse_drag_ext, mouse_draw_strokes,
+    mouse_scroll, relative_move, send_hotkey, set_confirm_dialog_hwnd, subdivide_polyline,
     type_unicode_text, BatchCursorScope, DragOptions, EaseCurve, MouseButton, WindowAction,
 };
 pub use lens::{
