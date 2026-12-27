@@ -186,6 +186,31 @@ impl AgentHarness {
         st.network_prompt = ctx.network.user_prompt();
     }
 
+    /// Probes internet reachability/RTT and updates (or clears) the live network status badge
+    /// & actionable prompt in both Dynamic Notch and Companion App.
+    pub async fn refresh_network_status(
+        &self,
+        cfg: &AppConfig,
+        force: bool,
+    ) -> buadive_core::NetworkSnapshot {
+        let account = cfg.account_id(&cfg.provider);
+        let providers = self.providers.for_account(account);
+        let snap = if cfg.network_health_monitoring {
+            providers.network_monitor().probe(force).await
+        } else {
+            providers.network_monitor().snapshot()
+        };
+        let mut st = self.live_status.write();
+        if cfg.network_health_monitoring {
+            st.network_badge = snap.notch_badge();
+            st.network_prompt = snap.user_prompt();
+        } else {
+            st.network_badge = None;
+            st.network_prompt = None;
+        }
+        snap
+    }
+
     pub fn status(&self) -> LiveStatus {
         self.live_status.read().clone()
     }
@@ -341,8 +366,9 @@ impl AgentHarness {
         let mut started_before_speech_end = false;
         let mut verification_state = VerificationState::Executed;
         let mut active_lens_prompt: Option<String> = None;
+        let mut pending_images: Vec<ChatImage> = Vec::new();
 
-        // Resolve any active Dive Lens visual selection (ShowMe / AssistMe / DoIt)
+        // Resolve any active Dive Lens visual selection ONCE (ShowMe / AssistMe / DoIt)
         if let Some(sel) = self.lens.current() {
             let resolved = resolve_lens_selection(&self.executor.uia, &sel).await;
             self.traces.push_event(
@@ -357,8 +383,7 @@ impl AgentHarness {
             active_lens_prompt = Some(resolved.prompt_block);
             if let Some(crop) = resolved.crop_image {
                 screenshot_bytes_total += crop.base64_data.len() as u64;
-                // Attached cleanly right after pending_images is initialized below
-                let _ = crop;
+                pending_images.push(crop);
             }
         }
 
@@ -374,15 +399,6 @@ impl AgentHarness {
                 )
                 .with_duration(snap.captured_ms),
             );
-        }
-
-        let mut pending_images: Vec<ChatImage> = Vec::new();
-        if let Some(sel) = self.lens.current() {
-            let resolved = resolve_lens_selection(&self.executor.uia, &sel).await;
-            if let Some(crop) = resolved.crop_image {
-                screenshot_bytes_total += crop.base64_data.len() as u64;
-                pending_images.push(crop);
-            }
         }
         let mut verification_frame = false;
         let mut parse_failures = 0;
@@ -1563,13 +1579,13 @@ impl AgentHarness {
                     res = &mut turn_future => break Some(res),
                     Some(s_act) = stream_act_rx.recv(), if stream_enabled && pinned_hwnd.is_none() => {
                         if s_act.is_consequential
-                            || !matches!(s_act.step.tool.as_str(), "open_url" | "open_app" | "switch_tab")
+                            || !matches!(s_act.step.tool.as_str(), "open_url" | "open_app" | "switch_tab" | "list_apps")
                         {
                             continue;
                         }
                         // Safe early streaming dispatch (DIVE2.md §3): executes validated complete
-                        // navigation actions as tokens stream in, deduplicated by (run_id, plan_rev, seq)
-                        // so the final full response NEVER replays them!
+                        // safe navigation/discovery actions as tokens stream in, deduplicated by
+                        // (run_id, plan_rev, seq) so the final full response NEVER replays them!
                         let skey = ActionKey {
                             run_id: run_id.clone(),
                             plan_revision: turn_plan_rev,
@@ -1617,6 +1633,11 @@ impl AgentHarness {
                                 .await
                             {
                                 exec_total_ms += exec.duration_ms;
+                                if !first_effect_recorded {
+                                    first_effect_recorded = true;
+                                    let e_ms = started.elapsed().as_millis() as u64;
+                                    self.traces.update_metrics(&run_id, |m| m.first_effect_ms = Some(e_ms));
+                                }
                                 streamed_batch_reports.push(format!("- {}: {}", exec.tool, exec.output));
                                 task_record.record_effect(step, &exec.tool, &exec.summary, VerificationState::Executed);
                                 if let Some(s) = exec.new_snapshot {
