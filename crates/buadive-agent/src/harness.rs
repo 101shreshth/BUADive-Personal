@@ -236,12 +236,11 @@ impl AgentHarness {
         self.live_status.write().status_text = text.into();
     }
 
-    /// Runs a full observe-plan-act-steer computer-use task with live 3-word user steering
-    /// and real-time UIA DOM-change event steering.
     async fn retry_offline(&self, attempt: u8, run_id: &str, step: usize) {
         let label = format!("Offline - retrying {attempt}/3");
         {
             let mut st = self.live_status.write();
+            st.network_prompt = Some(label.clone());
             st.offline_retry = Some(label.clone());
             st.status_text = label.clone();
             st.thinking_text = label.clone();
@@ -253,9 +252,12 @@ impl AgentHarness {
             _ = self.hub.cancelled() => {}
             _ = tokio::time::sleep(Duration::from_secs(1 << (attempt - 1))) => {}
         }
-        self.live_status.write().offline_retry = None;
+        let mut st = self.live_status.write();
+        st.offline_retry = None;
+        st.network_prompt = None;
     }
 
+    /// Run a desktop task with live speech and UIA steering.
     pub async fn run_task(
         &self,
         initial_goal: impl Into<String>,
@@ -295,7 +297,7 @@ impl AgentHarness {
             fn drop(&mut self) {
                 let mut st = self.live_status.write();
                 st.running = false;
-            st.offline_retry = None;
+                st.offline_retry = None;
                 st.activity = Activity::Idle;
                 if let Some(ref flag) = self.dom_watch_flag {
                     flag.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -1127,6 +1129,7 @@ impl AgentHarness {
                                 providers.invalidate_readiness(&cfg.provider);
                                 model_ready = false;
                                 self.retry_offline(offline_attempts, &run_id, step).await;
+                                if pinned_hwnd.is_none() { last_snap = None; }
                                 round -= 1;
                                 continue 'planning;
                             }
@@ -1996,6 +1999,7 @@ impl AgentHarness {
                         providers.invalidate_readiness(&cfg.provider);
                         model_ready = false;
                         self.retry_offline(offline_attempts, &run_id, step).await;
+                        if pinned_hwnd.is_none() { last_snap = None; }
                         round -= 1;
                         continue 'planning;
                     }
