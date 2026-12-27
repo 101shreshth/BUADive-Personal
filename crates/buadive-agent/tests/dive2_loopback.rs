@@ -291,3 +291,250 @@ async fn warm_mini_actions_execute_locally_with_zero_model_calls_and_fast_latenc
         );
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mid_way_stop_redirect_and_tool_interruption_complete_in_milliseconds() {
+    use buadive_core::SteerEvent;
+    use std::time::Instant;
+
+    // ── 1. Mid-turn Stop while provider HTTP stream is stalled ──────────────────────────
+    let listener1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr1 = listener1.local_addr().unwrap();
+    let stream_started1 = Arc::new(tokio::sync::Notify::new());
+    let stream_started1_srv = Arc::clone(&stream_started1);
+    let srv1 = tokio::spawn(async move {
+        if let Ok((sock, _)) = listener1.accept().await {
+            let mut reader = BufReader::new(sock);
+            let _ = read_http_request(&mut reader).await;
+            let mut sock = reader.into_inner();
+            let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+            let _ = sock.write_all(headers.as_bytes()).await;
+            let _ = sock.write_all(sse_chunk("{\"thought\":\"working").as_bytes()).await;
+            let _ = sock.flush().await;
+            stream_started1_srv.notify_one();
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        }
+    });
+
+    let hub1 = SteeringHub::new();
+    let traces1 = TraceStore::new();
+    let providers1 = ProviderEngine::new();
+    let harness1 = AgentHarness::new(
+        providers1.clone(),
+        ToolExecutor::new(shared_uia(), None, AppCatalog::new_indexed()),
+        traces1.clone(),
+        hub1.clone(),
+    );
+    let mut cfg1 = AppConfig::default();
+    cfg1.provider = ProviderKind::OpenAiByok;
+    cfg1.model = "dive2-interrupt-bench".into();
+    cfg1.byok.openai_base_url = format!("http://{addr1}");
+    cfg1.byok.openai_api_key = "test-key".into();
+    cfg1.animate_cursor = false;
+    cfg1.network_health_monitoring = false;
+    providers1.for_account(cfg1.account_id(&cfg1.provider)).mark_ready(
+        &cfg1.provider,
+        cfg1.api(),
+        &cfg1.model,
+        cfg1.reasoning_effort,
+        15,
+    );
+
+    let stop_sent_at = Arc::new(parking_lot::Mutex::new(None::<Instant>));
+    let stop_slot = Arc::clone(&stop_sent_at);
+    let hub1_cancel = hub1.clone();
+    tokio::spawn(async move {
+        stream_started1.notified().await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        *stop_slot.lock() = Some(Instant::now());
+        hub1_cancel.request_cancel();
+    });
+    let out1 = harness1
+        .run_task("Analyze the entire screen carefully", cfg1, None)
+        .await
+        .unwrap();
+    let stop_total_ms = stop_sent_at.lock().unwrap().elapsed().as_millis() as u64;
+    let run1 = traces1.get_run(&out1.run_id).unwrap();
+    let ack_ms = run1.metrics.cancel_ack_ms.unwrap_or(9999);
+    eprintln!(
+        "[INTERRUPT BENCH 1] Mid-turn Stop: cancel_ack={} ms | full_exit={} ms",
+        ack_ms, stop_total_ms
+    );
+    assert!(!out1.success && out1.summary.contains("Cancelled"));
+    assert!(ack_ms < 50, "cancel_ack_ms was {} ms (expected <50ms)", ack_ms);
+    assert!(stop_total_ms < 180, "mid-turn Stop exit took {} ms (expected <180ms)", stop_total_ms);
+    srv1.abort();
+
+    // ── 2. Mid-turn voice redirect to instant local mini-action ("Actually scratch that, scroll down")
+    let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr2 = listener2.local_addr().unwrap();
+    let stream_started2 = Arc::new(tokio::sync::Notify::new());
+    let stream_started2_srv = Arc::clone(&stream_started2);
+    let srv2 = tokio::spawn(async move {
+        if let Ok((sock, _)) = listener2.accept().await {
+            let mut reader = BufReader::new(sock);
+            let _ = read_http_request(&mut reader).await;
+            let mut sock = reader.into_inner();
+            let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+            let _ = sock.write_all(headers.as_bytes()).await;
+            let _ = sock.write_all(sse_chunk("{\"thought\":\"thinking slowly").as_bytes()).await;
+            let _ = sock.flush().await;
+            stream_started2_srv.notify_one();
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        }
+    });
+
+    let hub2 = SteeringHub::new();
+    let traces2 = TraceStore::new();
+    let providers2 = ProviderEngine::new();
+    let harness2 = AgentHarness::new(
+        providers2.clone(),
+        ToolExecutor::new(shared_uia(), None, AppCatalog::new_indexed()),
+        traces2.clone(),
+        hub2.clone(),
+    );
+    let mut cfg2 = AppConfig::default();
+    cfg2.provider = ProviderKind::OpenAiByok;
+    cfg2.model = "dive2-interrupt-bench".into();
+    cfg2.byok.openai_base_url = format!("http://{addr2}");
+    cfg2.byok.openai_api_key = "test-key".into();
+    cfg2.animate_cursor = false;
+    cfg2.network_health_monitoring = false;
+    providers2.for_account(cfg2.account_id(&cfg2.provider)).mark_ready(
+        &cfg2.provider,
+        cfg2.api(),
+        &cfg2.model,
+        cfg2.reasoning_effort,
+        15,
+    );
+
+    let redir_sent_at = Arc::new(parking_lot::Mutex::new(None::<Instant>));
+    let redir_slot = Arc::clone(&redir_sent_at);
+    let hub2_steer = hub2.clone();
+    tokio::spawn(async move {
+        stream_started2.notified().await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        *redir_slot.lock() = Some(Instant::now());
+        hub2_steer.send(
+            SteerEvent::voice_final("Actually scratch that, scroll down", 5)
+                .in_session(77)
+                .in_utterance(2),
+        );
+    });
+    let mut rx2 = hub2.subscribe();
+    let init2 = SteerEvent::voice_final("Analyze the entire screen carefully", 5)
+        .in_session(77)
+        .in_utterance(1);
+    let out2 = harness2
+        .run_with_events(init2, cfg2, None, None, &mut rx2)
+        .await
+        .unwrap();
+    let redir_ms = redir_sent_at.lock().unwrap().elapsed().as_millis() as u64;
+    let run2 = traces2.get_run(&out2.run_id).unwrap();
+    eprintln!(
+        "[INTERRUPT BENCH 2] Mid-turn redirect -> local scroll: {} ms (local_actions={}, model_calls={})",
+        redir_ms, run2.metrics.local_actions, run2.metrics.model_calls
+    );
+    assert!(out2.success, "mid-turn redirect failed: {}", out2.summary);
+    assert_eq!(run2.metrics.local_actions, 1);
+    assert!(
+        run2.events
+            .iter()
+            .any(|e| e.kind == TraceEventKind::ToolCall && e.tool_name.as_deref() == Some("scroll")),
+        "expected redirected local scroll action"
+    );
+    assert!(redir_ms < 250, "mid-turn redirect took {} ms (expected <250ms)", redir_ms);
+    srv2.abort();
+
+    // ── 3. Mid-tool interruption during a 10-second `wait` -> instant local `hotkey(Escape)`
+    let listener3 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr3 = listener3.local_addr().unwrap();
+    let srv3 = tokio::spawn(async move {
+        if let Ok((sock, _)) = listener3.accept().await {
+            let mut reader = BufReader::new(sock);
+            let _ = read_http_request(&mut reader).await;
+            let mut sock = reader.into_inner();
+            let body = json!({
+                "choices": [{
+                    "message": {
+                        "content": "{\"tool\":\"wait\",\"args\":{\"ms\":10000}}"
+                    }
+                }]
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.flush().await;
+        }
+    });
+
+    let hub3 = SteeringHub::new();
+    let traces3 = TraceStore::new();
+    let mut trace_rx3 = traces3.subscribe();
+    let providers3 = ProviderEngine::new();
+    let harness3 = AgentHarness::new(
+        providers3.clone(),
+        ToolExecutor::new(shared_uia(), None, AppCatalog::new_indexed()),
+        traces3.clone(),
+        hub3.clone(),
+    );
+    let mut cfg3 = AppConfig::default();
+    cfg3.provider = ProviderKind::OpenAiByok;
+    cfg3.model = "dive2-interrupt-bench".into();
+    cfg3.byok.openai_base_url = format!("http://{addr3}");
+    cfg3.byok.openai_api_key = "test-key".into();
+    cfg3.animate_cursor = false;
+    cfg3.network_health_monitoring = false;
+    providers3.for_account(cfg3.account_id(&cfg3.provider)).mark_ready(
+        &cfg3.provider,
+        cfg3.api(),
+        &cfg3.model,
+        cfg3.reasoning_effort,
+        15,
+    );
+
+    let tool_int_at = Arc::new(parking_lot::Mutex::new(None::<Instant>));
+    let tool_slot = Arc::clone(&tool_int_at);
+    let hub3_steer = hub3.clone();
+    tokio::spawn(async move {
+        while let Ok((_, ev)) = trace_rx3.recv().await {
+            if ev.title == "Tool: wait" {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                *tool_slot.lock() = Some(Instant::now());
+                hub3_steer.send(
+                    SteerEvent::voice_final("Actually scratch that, press escape", 5)
+                        .in_session(88)
+                        .in_utterance(2),
+                );
+                break;
+            }
+        }
+    });
+    let mut rx3 = hub3.subscribe();
+    let init3 = SteerEvent::voice_final("Wait for something slow", 4)
+        .in_session(88)
+        .in_utterance(1);
+    let out3 = harness3
+        .run_with_events(init3, cfg3, None, None, &mut rx3)
+        .await
+        .unwrap();
+    let tool_int_ms = tool_int_at.lock().unwrap().elapsed().as_millis() as u64;
+    let run3 = traces3.get_run(&out3.run_id).unwrap();
+    eprintln!(
+        "[INTERRUPT BENCH 3] Mid-wait(10s) interrupt -> local Escape: {} ms (local_actions={})",
+        tool_int_ms, run3.metrics.local_actions
+    );
+    assert!(out3.success, "mid-tool interrupt failed: {}", out3.summary);
+    assert!(
+        run3.events
+            .iter()
+            .any(|e| e.kind == TraceEventKind::ToolCall && e.tool_name.as_deref() == Some("hotkey")),
+        "expected redirected local hotkey action"
+    );
+    assert!(tool_int_ms < 250, "mid-tool interrupt took {} ms (expected <250ms)", tool_int_ms);
+    srv3.abort();
+}
