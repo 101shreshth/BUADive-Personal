@@ -2431,6 +2431,24 @@ impl AgentHarness {
                             continue;
                         }
                     }
+                    if model_executed_actions == 0
+                        && unexecuted_done_rejects == 0
+                        && !self.hub.is_cancelled()
+                        && should_reject_unexecuted_done(&input.text, &summary)
+                    {
+                        unexecuted_done_rejects += 1;
+                        recovery_note = "You have NOT executed any UI actions yet (0 clicks/scrolls/pastes/edits ran). NEVER claim actions were completed without calling the tools first — emit the actual tool calls for the user's goal now!".into();
+                        self.traces.push_event(
+                            &run_id,
+                            TraceEvent::new(
+                                step,
+                                TraceEventKind::LocalDecision,
+                                "Rejected 0-action hallucinated done",
+                                &recovery_note,
+                            ),
+                        );
+                        continue;
+                    }
                     final_success = !is_clarification_or_incomplete(&summary);
                     final_summary = summary;
                     if final_success && !pending.is_empty() {
@@ -2467,9 +2485,18 @@ impl AgentHarness {
                             && steps.len() <= 24
                             && steps
                                 .iter()
-                                .all(|s| matches!(s.tool.as_str(), "click" | "done"));
-                        if (!small_stroke_fix && !fill_color_fix)
-                            || verify_passes >= MAX_VISUAL_VERIFY_PASSES
+                                .all(|s| matches!(s.tool.as_str(), "click" | "snippet" | "done"));
+                        let post_export = !steps.is_empty()
+                            && steps.len() <= 6
+                            && steps.iter().all(|s| {
+                                matches!(
+                                    s.tool.as_str(),
+                                    "snippet" | "hotkey" | "switch_tab" | "window_control" | "done"
+                                )
+                            });
+                        if !post_export
+                            && ((!small_stroke_fix && !fill_color_fix)
+                                || verify_passes >= MAX_VISUAL_VERIFY_PASSES)
                         {
                             final_summary = "Drawing made. Verification requested another redraw, so I stopped to preserve the canvas.".into();
                             self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::Error,
