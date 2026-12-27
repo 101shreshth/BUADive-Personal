@@ -5,6 +5,10 @@ pub mod cv_watch;
 pub mod input;
 pub mod lens;
 pub mod overlay;
+#[cfg(windows)]
+mod panel;
+#[cfg(target_os = "macos")]
+pub mod panel;
 pub mod screenshot;
 pub mod typography;
 
@@ -19,7 +23,7 @@ pub use cv_watch::{
     wait_for_visual_transition_cancellable, CvTransitionReport, FrameDelta, LumaFrame,
 };
 pub use input::{
-    catmull_rom_resample, compute_eased_relative_steps, compute_relative_drag_steps,
+    catmull_rom_resample, compute_eased_relative_steps, compute_relative_drag_steps, cursor_pos,
     emergency_release_all_inputs, ensure_foreground_pointer_allowed, focus_window_by_hwnd,
     foreground_window_rect, generate_arc_points, generate_ellipse_points, generate_star_points,
     held_inputs_count, hold_key, hover_point, is_synthetic_escape_active, manage_window_hwnd,

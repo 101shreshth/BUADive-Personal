@@ -303,13 +303,14 @@ unsafe impl Send for TranscribeEngine {}
 impl TranscribeEngine {
     pub fn load(dll_path: &Path, model_path: &Path, n_threads: i32, use_vulkan: bool) -> Result<Self> {
         if !dll_path.is_file() {
-            return Err(anyhow!("transcribe.dll not found at {}", dll_path.display()));
+            return Err(anyhow!("Speech library not found at {}", dll_path.display()));
         }
         if !model_path.is_file() {
             return Err(anyhow!("STT model not found at {}", model_path.display()));
         }
 
         // Ensure sibling DLLs (ggml.dll, ggml-cpu-*.dll, ggml-vulkan.dll) next to transcribe.dll resolve cleanly
+        #[cfg(windows)]
         if let Some(dir) = dll_path.parent() {
             let current_path = std::env::var("PATH").unwrap_or_default();
             let dir_str = dir.to_string_lossy();

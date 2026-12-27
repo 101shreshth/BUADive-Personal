@@ -687,9 +687,9 @@ fn codex_reasoning_summary(effort: ReasoningEffort) -> &'static str {
 }
 
 fn codex_base_instructions(system_prompt: &str) -> String {
-    let contract = "Produce ONLY one raw JSON object for the external BUA Dive Windows desktop runner. BUA Dive executes all desktop actions after you respond. Never invoke built-in shell, file, patch, or MCP tools.";
+    let contract = format!("Produce ONLY one raw JSON object for the external BUA Dive {} desktop runner. BUA Dive executes all desktop actions after you respond. Never invoke built-in shell, file, patch, or MCP tools.", buadive_core::paths::OS);
     if system_prompt.trim().is_empty() {
-        contract.to_string()
+        contract
     } else {
         format!("{contract}\n\n{system_prompt}")
     }

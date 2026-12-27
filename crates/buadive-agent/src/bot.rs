@@ -266,6 +266,9 @@ mod tests {
         assert!(replay("1. e5".split_whitespace(), &[]).is_none());
         assert!(replay("1. d4".split_whitespace(), &moves).is_none());
     }
+    #[cfg(not(windows))]
+    fn match_app_dpi() {}
+    #[cfg(windows)]
     fn match_app_dpi() {
         use windows::Win32::UI::HiDpi::*;
         unsafe {
@@ -312,15 +315,9 @@ mod tests {
         let mv = game.next();
         let start = Instant::now();
         println!("{} | {:?} | {:?}", game.board, game.rect, mv);
-        let mut before = windows::Win32::Foundation::POINT::default();
-        let mut after = before;
-        unsafe {
-            windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut before)?;
-        }
+        let before = buadive_cursor::cursor_pos();
         let result = game.play(mv, &uia, None).await;
-        unsafe {
-            windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut after)?;
-        }
+        let after = buadive_cursor::cursor_pos();
         println!(
             "Mouse unchanged: {} {:?} {:?}",
             before == after,

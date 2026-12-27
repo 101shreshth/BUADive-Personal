@@ -1,4 +1,5 @@
 use anyhow::{anyhow, Result};
+use crate::panel::{monitor_at, pump_messages, Panel};
 use fontdue::Font;
 use crate::typography::{inter, measure_text, draw_text as draw_text_premul};
 use serde::{Deserialize, Serialize};
@@ -6,20 +7,6 @@ use std::sync::{mpsc, OnceLock};
 use std::time::{Duration, Instant};
 use tiny_skia::{
     Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, Transform,
-};
-use windows::core::w;
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
-use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject, AC_SRC_ALPHA,
-    AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS,
-};
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, PeekMessageW,
-    RegisterClassW, SetWindowPos, ShowWindow, TranslateMessage, UpdateLayeredWindow, CS_HREDRAW,
-    CS_VREDRAW, HWND_TOPMOST, MSG, PM_REMOVE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE,
-    SW_SHOWNOACTIVATE, ULW_ALPHA, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -138,61 +125,9 @@ pub fn clear_screen_annotations() -> Result<()> {
     Ok(())
 }
 
-unsafe extern "system" fn annotate_wnd_proc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-}
-
-fn create_annotate_window() -> Result<HWND> {
-    unsafe {
-        let hinstance = GetModuleHandleW(None)?;
-        let class_name = w!("BUADiveScreenAnnotateClass");
-        let wc = WNDCLASSW {
-            style: CS_HREDRAW | CS_VREDRAW,
-            lpfnWndProc: Some(annotate_wnd_proc),
-            hInstance: hinstance.into(),
-            lpszClassName: class_name,
-            ..Default::default()
-        };
-        let _ = RegisterClassW(&wc);
-
-        let hwnd = CreateWindowExW(
-            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-            class_name,
-            w!("BUADive Screen Annotations"),
-            WS_POPUP,
-            0,
-            0,
-            16,
-            16,
-            None,
-            None,
-            hinstance,
-            None,
-        )?;
-        if hwnd.0.is_null() {
-            return Err(anyhow!("CreateWindowExW for screen annotations returned null"));
-        }
-        let _ = SetWindowPos(
-            hwnd,
-            HWND_TOPMOST,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-        );
-        Ok(hwnd)
-    }
-}
-
 fn run_annotate_loop(rx: mpsc::Receiver<AnnotateCmd>) -> Result<()> {
     let font = inter(true);
-    let hwnd = create_annotate_window()?;
+    let panel = Panel::new("BUADiveScreenAnnotateClass", "BUADive Screen Annotations")?;
     let mut active_items: Vec<AnnotationItem> = Vec::new();
     let mut expires_at: Option<Instant> = None;
     let mut visible = false;
@@ -228,9 +163,7 @@ fn run_annotate_loop(rx: mpsc::Receiver<AnnotateCmd>) -> Result<()> {
                 active_items.clear();
                 expires_at = None;
                 if visible {
-                    unsafe {
-                        let _ = ShowWindow(hwnd, SW_HIDE);
-                    }
+                    panel.set_visible(false);
                     visible = false;
                 }
             }
@@ -243,9 +176,7 @@ fn run_annotate_loop(rx: mpsc::Receiver<AnnotateCmd>) -> Result<()> {
                 if Instant::now() >= exp {
                     active_items.clear();
                     expires_at = None;
-                    unsafe {
-                        let _ = ShowWindow(hwnd, SW_HIDE);
-                    }
+                    panel.set_visible(false);
                     visible = false;
                     dirty = false;
                 }
@@ -254,28 +185,14 @@ fn run_annotate_loop(rx: mpsc::Receiver<AnnotateCmd>) -> Result<()> {
 
         if dirty && !active_items.is_empty() {
             if let Some((ox, oy, pixmap)) = render_annotations(&active_items, font) {
-                present_layered_pixmap(hwnd, ox, oy, &pixmap);
-                unsafe {
-                    let _ = SetWindowPos(
-                        hwnd,
-                        HWND_TOPMOST,
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                    );
-                    if !visible {
-                        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                        visible = true;
-                    }
+                panel.present(ox, oy, &pixmap, 1.0);
+                panel.raise();
+                if !visible {
+                    panel.set_visible(true);
+                    visible = true;
                 }
             }
         }
-    }
-
-    unsafe {
-        let _ = DestroyWindow(hwnd);
     }
     Ok(())
 }
@@ -286,7 +203,6 @@ struct Callout {
 }
 
 fn callout(item: &AnnotationItem, font: Option<&Font>) -> Option<Callout> {
-    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST};
     let (x, top, bottom, label, color, standalone) = match item {
         AnnotationItem::Box { x, y, height, label, color, .. } =>
             (*x, *y, y + height, label.as_ref()?, color, false),
@@ -305,13 +221,10 @@ fn callout(item: &AnnotationItem, font: Option<&Font>) -> Option<Callout> {
     let width = measure_text(&text, 14., font).ceil() as i32 + 24;
     let mut pos = Callout { x, y: if standalone { top } else { top - 38 }, width, text,
         color: parse_color(color.as_deref()) };
-    let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-    let monitor = unsafe { MonitorFromPoint(POINT { x, y: top }, MONITOR_DEFAULTTONEAREST) };
-    if unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
-        let r = info.rcMonitor;
-        pos.x = x.clamp(r.left + 6, (r.right - width - 6).max(r.left + 6));
-        if !standalone && pos.y < r.top + 6 { pos.y = bottom + 8; }
-        pos.y = pos.y.clamp(r.top + 6, (r.bottom - 36).max(r.top + 6));
+    if let Some((left, screen_top, right, screen_bottom)) = monitor_at(x, top) {
+        pos.x = x.clamp(left + 6, (right - width - 6).max(left + 6));
+        if !standalone && pos.y < screen_top + 6 { pos.y = bottom + 8; }
+        pos.y = pos.y.clamp(screen_top + 6, (screen_bottom - 36).max(screen_top + 6));
     }
     Some(pos)
 }
@@ -631,88 +544,6 @@ fn ellipse_path(cx: f32, cy: f32, rx: f32, ry: f32) -> Option<tiny_skia::Path> {
     }
     pb.close();
     pb.finish()
-}
-
-fn present_layered_pixmap(hwnd: HWND, screen_x: i32, screen_y: i32, pixmap: &Pixmap) {
-    let w = pixmap.width() as i32;
-    let h = pixmap.height() as i32;
-    unsafe {
-        let mem_dc = CreateCompatibleDC(None);
-        if mem_dc.is_invalid() {
-            return;
-        }
-        let bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: w,
-                biHeight: -h,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut bits_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
-        let Ok(hbmp) = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0)
-        else {
-            let _ = DeleteDC(mem_dc);
-            return;
-        };
-        if bits_ptr.is_null() {
-            let _ = DeleteObject(hbmp);
-            let _ = DeleteDC(mem_dc);
-            return;
-        }
-
-        let src = pixmap.data();
-        let dst = std::slice::from_raw_parts_mut(bits_ptr as *mut u8, (w * h * 4) as usize);
-        for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
-            d[0] = s[2];
-            d[1] = s[1];
-            d[2] = s[0];
-            d[3] = s[3];
-        }
-
-        let old = SelectObject(mem_dc, hbmp);
-        let dst_pt = POINT {
-            x: screen_x,
-            y: screen_y,
-        };
-        let size = SIZE { cx: w, cy: h };
-        let src_pt = POINT { x: 0, y: 0 };
-        let blend = BLENDFUNCTION {
-            BlendOp: AC_SRC_OVER as u8,
-            BlendFlags: 0,
-            SourceConstantAlpha: 255,
-            AlphaFormat: AC_SRC_ALPHA as u8,
-        };
-        let _ = UpdateLayeredWindow(
-            hwnd,
-            None,
-            Some(&dst_pt),
-            Some(&size),
-            mem_dc,
-            Some(&src_pt),
-            COLORREF(0),
-            Some(&blend),
-            ULW_ALPHA,
-        );
-
-        let _ = SelectObject(mem_dc, old);
-        let _ = DeleteObject(hbmp);
-        let _ = DeleteDC(mem_dc);
-    }
-}
-
-fn pump_messages() {
-    let mut msg = MSG::default();
-    unsafe {
-        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-    }
 }
 
 #[cfg(test)]

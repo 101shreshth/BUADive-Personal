@@ -31,7 +31,7 @@ use std::time::Duration;
 #[command(
     name = "buadive",
     version,
-    about = "BUA Dive: Ultra-fast pure-Rust Windows computer-use agent"
+    about = "BUA Dive: Ultra-fast pure-Rust computer-use agent"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -42,7 +42,7 @@ struct Cli {
 enum Commands {
     /// Launch Dynamic Notch + Full Companion Observability App (default)
     Gui,
-    /// Run a live Windows task and print the full observability trace + timings
+    /// Run a live desktop task and print the full observability trace + timings
     Run {
         goal: String,
         #[arg(long)]
@@ -61,7 +61,7 @@ enum Commands {
         #[arg(long)]
         trace_out: Option<String>,
     },
-    /// Inspect foreground window UIA DOM + estimated token count
+    /// Inspect foreground window accessibility DOM + estimated token count
     UiaDump {
         #[arg(long, default_value_t = 60)]
         max_nodes: usize,
@@ -71,14 +71,14 @@ enum Commands {
         #[arg(long)]
         discover: bool,
     },
-    /// Verify local streaming STT (`transcribe.dll` + Moonshine Medium / Nemotron GGUF, optional --wav real speech test)
+    /// Verify local streaming STT (transcribe.cpp + Moonshine Medium / Nemotron GGUF, optional --wav real speech test)
     TestStt {
         #[arg(long)]
         wav: Option<String>,
         #[arg(long)]
         model: Option<String>,
     },
-    /// Probe the default Windows WASAPI microphone + 16 kHz resampler + VAD levels
+    /// Probe the default microphone + 16 kHz resampler + VAD levels
     TestMic {
         #[arg(long, default_value_t = 1500)]
         ms: u64,
@@ -101,7 +101,7 @@ enum Commands {
     },
     /// Probe internet reachability & latency to distinguish weak Wi-Fi from slow AI providers
     NetCheck,
-    /// Internal: run the out-of-process Win32 accessible sandbox target window
+    /// Internal: run the out-of-process accessible sandbox target window
     SandboxWindow {
         #[arg(long)]
         state_file: String,
@@ -124,6 +124,7 @@ fn main() -> Result<()> {
         .init();
 
     // Ensure DPI awareness on Windows so UIA rects, BitBlt screenshots, and cursor overlay align 1:1!
+    #[cfg(windows)]
     unsafe {
         let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(
             windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -131,6 +132,7 @@ fn main() -> Result<()> {
     }
 
     let cli = Cli::parse();
+    #[cfg(windows)]
     if cli.command.is_none() {
         let path = std::env::current_exe()?;
         if package::is_setup(&path) {
@@ -139,6 +141,7 @@ fn main() -> Result<()> {
             return result;
         }
     }
+    #[cfg(windows)]
     if matches!(&cli.command, None | Some(Commands::Gui)) {
         // Explorer creates a private console for console-subsystem executables.
         // Keep CLI output and any terminal the user actually launched from.
@@ -162,7 +165,7 @@ fn main() -> Result<()> {
             steer_after,
             steer_delay_ms,
             trace_out,
-        } => rt.block_on(run_cli_task(
+        } => run_desktop_task(&rt, run_cli_task(
             goal,
             provider,
             model,
@@ -184,7 +187,7 @@ fn main() -> Result<()> {
             provider,
             model,
             effort,
-        } => rt.block_on(run_test_suite(mode, provider, model, effort)),
+        } => run_desktop_task(&rt, run_test_suite(mode, provider, model, effort)),
         Commands::Arena { trials } => {
             let report = run_dive_arena(trials);
             println!("{}", report.to_markdown());
@@ -219,10 +222,47 @@ fn main() -> Result<()> {
     }
 }
 
+#[cfg(windows)]
+fn run_desktop_task(rt: &tokio::runtime::Runtime, task: impl Future<Output = Result<()>>) -> Result<()> {
+    rt.block_on(task)
+}
+
+/// The main thread draws the overlays, so it has to run its loop while the task works.
+#[cfg(target_os = "macos")]
+fn run_desktop_task(
+    rt: &tokio::runtime::Runtime,
+    task: impl Future<Output = Result<()>> + Send + 'static,
+) -> Result<()> {
+    use objc2_core_foundation::CFRunLoop;
+    anyhow::ensure!(buadive_uia::ax::request_access(), "{}", buadive_uia::ax::ACCESS_HELP);
+    if !buadive_cursor::screenshot::request_screen_recording() {
+        tracing::warn!("Screen Recording is off, so screenshots will fail. Enable it in System Settings > Privacy & Security.");
+    }
+    let mtm = objc2::MainThreadMarker::new().expect("called from main");
+    objc2_app_kit::NSApplication::sharedApplication(mtm)
+        .setActivationPolicy(objc2_app_kit::NSApplicationActivationPolicy::Accessory);
+    let task = rt.spawn(task);
+    let waiter = rt.spawn(async move {
+        let result = task.await;
+        buadive_cursor::panel::on_main(|_| {
+            if let Some(main) = CFRunLoop::main() { main.stop(); }
+        });
+        result
+    });
+    CFRunLoop::run();
+    rt.block_on(waiter)??
+}
+
 fn run_gui(rt: tokio::runtime::Runtime) -> Result<()> {
     let Some(instance) = instance::claim(&AppConfig::config_path()).map(Arc::new) else {
         return Ok(());
     };
+    // Both calls show the system prompt once. The timeline reports a missing permission.
+    #[cfg(target_os = "macos")]
+    {
+        buadive_uia::ax::request_access();
+        buadive_cursor::screenshot::request_screen_recording();
+    }
     let cfg = Arc::new(RwLock::new(AppConfig::load()));
     let hub = SteeringHub::new();
     let traces = TraceStore::new();
@@ -268,7 +308,7 @@ fn run_gui(rt: tokio::runtime::Runtime) -> Result<()> {
                 warm_cfg.provider.clone(),
                 &warm_cfg.model,
                 warm_cfg.reasoning_effort,
-                buadive_agent::SYSTEM_PROMPT,
+                buadive_agent::system_prompt(),
             )
             .await
         {
@@ -533,7 +573,7 @@ fn run_test_stt(wav_path: Option<String>, model_override: Option<String>) -> Res
     if let Some(m) = model_override {
         cfg.voice.stt_model_path = m;
     }
-    println!("Loading transcribe.dll: {}", cfg.voice.transcribe_dll_path);
+    println!("Loading transcribe.cpp: {}", cfg.voice.transcribe_dll_path);
     println!("Loading STT model:      {}", cfg.voice.stt_model_path);
     let started = std::time::Instant::now();
     let mut eng = TranscribeEngine::load(

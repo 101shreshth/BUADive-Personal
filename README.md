@@ -4,13 +4,13 @@
 
 # BUA Dive
 
-**A Ultra Fast Computer Use Agent For Windows, built in RUST.**
+**A Ultra Fast Computer Use Agent For Windows and macOS, built in RUST.**
 
 **Completely free to use with your existing subscriptions.** BUA Dive adds no subscription fee or per-task charge.
 
 Speak while it works. Change your mind mid-task. See every move.
 
-[Get started](#install-on-windows-x64) · [How it works](#how-it-works) · [Build from source](#developer-quick-start) · [Benchmarks](#benchmarks)
+[Windows](#install-on-windows-x64) · [macOS](#install-on-macos) · [How it works](#how-it-works) · [Build from source](#developer-quick-start) · [Benchmarks](#benchmarks)
 
 <img src="assets/bua-dive-demo.gif" width="880" alt="BUA Dive performing desktop tasks in real time with Gemini Pro Helium Low">
 
@@ -114,6 +114,19 @@ Speech recognition runs locally. Model-based commands send the transcript, relev
 
 Open **Settings → Voice → Speech language** and pick **Russian + English**. BUA Dive downloads [GigaAM v4](https://huggingface.co/handy-computer/gigaam-v4-e2e-rnnt-gguf) (243 MiB, MIT) and checks its SHA-256 hash. Stop, scrolling, tab control and opening common apps also work in Russian without a model turn: “Стоп”, “Прокрути вниз”, “Закрой вкладку”, “Открой калькулятор”. The provider receives your original words.
 
+## Install on macOS
+
+Needs macOS 14 or later on Apple Silicon.
+
+1. Open **BUA-Dive-macOS-arm64.dmg** from [Releases](https://github.com/AliSharjeell/BUADive/releases) when available, or [build from source](#developer-quick-start). Drag **BUA Dive** to Applications. The app isn't notarized yet, so macOS blocks the first launch. Allow it under **System Settings → Privacy & Security → Open Anyway**.
+2. Under **System Settings → Privacy & Security**, turn on BUA Dive in **Accessibility** (to read and use controls) and in **Screen & System Audio Recording** (for screenshots), then reopen the app. macOS asks for the microphone the first time you talk.
+3. Choose **Install voice** (about 308 MiB) or continue with text. The voice files go in `~/Library/Application Support/BUADive-Computer/voice-0.6`.
+4. Choose a provider and sign in. The install buttons use [Homebrew](https://brew.sh). Sign-in opens in Terminal.
+
+An update that isn't signed with the same Developer ID counts as a new app to macOS, so it asks for both permissions again.
+
+What differs on a Mac: the notch sits at the top of the main display, below the camera housing if there is one. Clicking the menu bar icon toggles the mic, and right-clicking it opens or quits the app. **Close to tray** is called **Close to menu bar**. Settings live in `~/Library/Application Support/BUADive-Computer`. A click that Accessibility can't perform moves the pointer and puts it back. Shortcuts are typed by key position on a US layout.
+
 ## Using BUA Dive
 
 - Press **Alt+Shift+Space** to toggle listening. Change it in **Settings → Controls** and click **Save**. Try `Ctrl+Shift+K`. If Windows rejects the shortcut, the current binding stays active. Right-click the tray icon to open or quit the app.
@@ -173,11 +186,15 @@ cargo test --locked -p buadive-cursor --test overlay -- --ignored
 .\target\release\buadive.exe snap --out notch.png --tab notch
 ```
 
+On a Mac, `cargo build --locked --release --workspace` and `cargo test --locked --workspace` need only the Rust toolchain and Xcode Command Line Tools. The commands above work the same with `./target/release/buadive`. Grant Accessibility and Screen Recording to the terminal you run it from.
+
 ## Packaging and releases
 
 Run `.\scripts\package.ps1` from the repository root to create `target\release\BUA-Dive-Setup.exe`. Keep that filename when distributing it. Running `buadive.exe` directly starts the portable version.
 
-For a stable release, update the workspace version and lockfile, push to main, then run [Publish BUA Dive for Windows](https://github.com/AliSharjeell/BUADive/actions/workflows/windows-release.yml) from main. This manual workflow tests the workspace, builds the installer and creates a GitHub release tagged with the executable version. Pushing commits alone does not publish anything. The public updater needs a stable release with that exact asset name and GitHub's SHA-256 digest. A private repository or an empty release list shows “No public release yet”.
+On a Mac, run `./scripts/package-mac.sh` to create `target/release/BUA-Dive-macOS-arm64.dmg` and the `.zip` that the updater downloads. Set `SIGN_IDENTITY` and `NOTARY_PROFILE` to sign and notarize it for distribution.
+
+For a stable release, update the workspace version and lockfile, push to main, then run [Publish BUA Dive](https://github.com/AliSharjeell/BUADive/actions/workflows/windows-release.yml) from main. This manual workflow tests the workspace, builds the Windows installer and creates a GitHub release tagged with the executable version. [Publish BUA Dive for macOS](https://github.com/AliSharjeell/BUADive/actions/workflows/macos-release.yml) then builds the Mac app and adds it to that release, so a failed Mac build never blocks Windows. Run it by hand to retry. Pushing commits alone does not publish anything. The public updater needs a stable release with those exact asset names and GitHub's SHA-256 digest. A private repository or an empty release list shows “No public release yet”.
 
 ## Benchmarks
 

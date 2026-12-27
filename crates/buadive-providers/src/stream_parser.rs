@@ -620,7 +620,10 @@ pub fn is_consequential_step(tool: &str, args: &Value) -> bool {
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            matches!(keys.as_str(), "ctrl+enter" | "shift+delete")
+            matches!(
+                keys.as_str(),
+                "ctrl+enter" | "shift+delete" | "cmd+enter" | "cmd+return" | "command+enter" | "cmd+option+delete"
+            )
         }
         _ => false,
     }
@@ -757,5 +760,13 @@ mod tests {
         assert!(matches!(done.as_slice(), [StreamParseEvent::Done { .. }]));
         let prose = p3.push_chunk("Hope that helps!");
         assert!(matches!(prose.as_slice(), [StreamParseEvent::Rejected { .. }]));
+    }
+
+    #[test]
+    fn mac_send_and_delete_shortcuts_need_authorization() {
+        for keys in ["cmd+enter", "Cmd+Return", "cmd+option+delete", "ctrl+enter"] {
+            assert!(is_consequential_step("hotkey", &serde_json::json!({"keys": keys})), "{keys}");
+        }
+        assert!(!is_consequential_step("hotkey", &serde_json::json!({"keys": "cmd+c"})));
     }
 }
