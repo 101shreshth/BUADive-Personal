@@ -210,6 +210,32 @@ pub enum VoiceFeedbackMode {
     Conversational,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NotchMode {
+    /// Sleek single-row Dynamic Island pill with bespoke state animations (Speaking, Thinking, Acting, Starting CLI).
+    Compact,
+    /// Multi-row rich notch showing live speech, plan, tool log, and expandable replies.
+    #[default]
+    Detailed,
+}
+
+impl NotchMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            NotchMode::Compact => "Compact",
+            NotchMode::Detailed => "Detailed",
+        }
+    }
+
+    pub fn toggled(self) -> Self {
+        match self {
+            NotchMode::Compact => NotchMode::Detailed,
+            NotchMode::Detailed => NotchMode::Compact,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VoiceConfig {
     pub enabled: bool,
@@ -394,6 +420,9 @@ pub struct AppConfig {
     /// Monitor network reachability & latency to distinguish weak internet from slow providers
     #[serde(default = "default_true")]
     pub network_health_monitoring: bool,
+    /// Dynamic Notch presentation style (`compact` animated pill or `detailed` 4-row HUD)
+    #[serde(default)]
+    pub notch_mode: NotchMode,
     pub hotkeys: HotkeyConfig,
     pub voice: VoiceConfig,
     pub byok: ByokConfig,
@@ -418,6 +447,7 @@ impl Default for AppConfig {
             controller_observation_mode: false,
             readiness_ttl_secs: default_readiness_ttl_secs(),
             network_health_monitoring: true,
+            notch_mode: NotchMode::Detailed,
             hotkeys: HotkeyConfig::default(),
             voice: VoiceConfig::default(),
             byok: ByokConfig::default(),
@@ -631,6 +661,8 @@ mod tests {
         assert!(cfg.streaming_execution);
         assert!(!cfg.pointer_independent_mode);
         assert!(cfg.network_health_monitoring);
+        assert_eq!(cfg.notch_mode, NotchMode::Detailed);
+        assert_eq!(cfg.notch_mode.toggled(), NotchMode::Compact);
         assert_eq!(cfg.readiness_ttl_secs, 120);
         cfg.model = "gemini-4-neon-high".into();
         cfg.normalize_model_variant();
