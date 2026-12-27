@@ -44,6 +44,7 @@ rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "fe9b5c
 windows = { version = "0.58", features = [
     "implement",
     "Win32_Foundation",
+    "Win32_Security",
     "Win32_System_Com",
     "Win32_System_Console",
     "Win32_System_Registry",

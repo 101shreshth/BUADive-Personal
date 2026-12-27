@@ -423,6 +423,12 @@ pub struct AppConfig {
     /// Dynamic Notch presentation style (`compact` animated pill or `detailed` 4-row HUD)
     #[serde(default)]
     pub notch_mode: NotchMode,
+    /// Keep the notch off screen. Shortcuts, the tray icon and Esc keep working.
+    #[serde(default)]
+    pub hide_notch: bool,
+    /// Closing the companion window hides it and leaves BUA Dive running in the tray
+    #[serde(default)]
+    pub close_to_tray: bool,
     pub hotkeys: HotkeyConfig,
     pub voice: VoiceConfig,
     pub byok: ByokConfig,
@@ -448,6 +454,8 @@ impl Default for AppConfig {
             readiness_ttl_secs: default_readiness_ttl_secs(),
             network_health_monitoring: true,
             notch_mode: NotchMode::Compact,
+            hide_notch: false,
+            close_to_tray: false,
             hotkeys: HotkeyConfig::default(),
             voice: VoiceConfig::default(),
             byok: ByokConfig::default(),
@@ -668,6 +676,23 @@ mod tests {
         cfg.normalize_model_variant();
         assert_eq!(cfg.model, "gemini-4-neon");
         assert_eq!(cfg.reasoning_effort, ReasoningEffort::High);
+    }
+
+    #[test]
+    fn notch_and_tray_preferences_are_opt_in_and_survive_a_reload() {
+        // Configs written before these settings existed must still load, with both off.
+        let mut old = serde_json::to_value(AppConfig::default()).unwrap();
+        let fields = old.as_object_mut().unwrap();
+        assert!(fields.remove("hide_notch").is_some());
+        assert!(fields.remove("close_to_tray").is_some());
+        let mut cfg: AppConfig = serde_json::from_value(old).unwrap();
+        assert!(!cfg.hide_notch);
+        assert!(!cfg.close_to_tray);
+
+        cfg.hide_notch = true;
+        let cfg: AppConfig = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert!(cfg.hide_notch);
+        assert!(!cfg.close_to_tray, "the two settings are independent");
     }
 
     #[test]

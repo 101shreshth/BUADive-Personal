@@ -15,7 +15,7 @@ use buadive_voice::{
 };
 use parking_lot::RwLock;
 use rune::{
-    col, el, icon, row, text, App, AppHandle, AppSpec, Color, ColorScheme, Cx, El, Icon, Key,
+    col, el, icon, row, text, App, AppHandle, AppSpec, CloseResponse, Color, ColorScheme, Cx, El, Icon, Key,
     KeyEvent, ScrollSpec, TextEdit, TextStyle, Titlebar, Tx,
 };
 use rune_kit::{
@@ -108,6 +108,8 @@ pub struct AppDeps {
     pub config: Arc<RwLock<AppConfig>>,
     pub runtime: tokio::runtime::Handle,
     pub open_companion_signal: Arc<AtomicBool>,
+    pub quit_signal: Arc<AtomicBool>,
+    pub instance: Arc<crate::instance::Instance>,
     pub new_session_signal: Arc<AtomicBool>,
 }
 
@@ -832,6 +834,17 @@ impl CompanionState {
         });
     }
 
+    /// Hides the window to the tray when that setting is on. Returns `false` when the window
+    /// should close as usual, including when there is no tray icon to bring it back.
+    fn hide_to_tray(&self, tray_ready: bool) -> bool {
+        let Some(app) = &self.app_handle else { return false };
+        if !self.cfg_snapshot.close_to_tray || !tray_ready {
+            return false;
+        }
+        app.hide();
+        true
+    }
+
     fn commit_config(&mut self, save_to_disk: bool) {
         self.cfg_snapshot.model = self.model_edit.text.trim().to_string();
         self.cfg_snapshot.normalize_model_variant();
@@ -1004,7 +1017,8 @@ fn welcome(s: &CompanionState, page: usize, k: &Kit) -> El {
             }
             let available = s.providers.iter().any(|p| p.kind == s.cfg_snapshot.provider && p.installed);
             center = center.child(logo(84.)).child(heading("You’re in control."))
-                .child(note(&format!("{} toggles the microphone. Stop on the notch ends the task.", s.cfg_snapshot.hotkeys.toggle_notch)))
+                .child(note(&format!("{} toggles the microphone. {} ends the task.", s.cfg_snapshot.hotkeys.toggle_notch,
+                    if s.cfg_snapshot.hide_notch { "Esc" } else { "Stop on the notch" })))
                 .child(note("Try saying “Open YouTube” or type a command below the timeline."))
                 .child(el().h(12.))
                 .child(note(&format!("{}  ·  {}", s.cfg_snapshot.model_pill_label(),
@@ -1112,7 +1126,12 @@ fn build_custom_titlebar(s: &CompanionState) -> El {
         )
         .child(
             win_btn("win-close", &ICON_WIN_CLOSE, Color::srgb(0xB91C1C), "Close")
-                .on_press(|_: &mut CompanionState, tx: &mut Tx| tx.close_window()),
+                .on_press(|s: &mut CompanionState, tx: &mut Tx| {
+                    // `close_window` skips the close-request hook, so check here as well.
+                    if !s.hide_to_tray(crate::notch::tray_ready()) {
+                        tx.close_window();
+                    }
+                }),
         )
 }
 
@@ -2394,6 +2413,28 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                             .build(k),
                     ),
             )
+            .child(toggle_row(
+                "Hide notch",
+                "Keep the top notch off screen. Shortcuts, the tray icon and Esc to stop still work.",
+                s.cfg_snapshot.hide_notch,
+                "sw-hide-notch",
+                |s: &mut CompanionState| {
+                    s.cfg_snapshot.hide_notch = !s.cfg_snapshot.hide_notch;
+                    s.commit_config(true);
+                },
+                k,
+            ))
+            .child(toggle_row(
+                "Close to tray",
+                "Closing the window keeps BUA Dive running. Right-click the tray icon to open or quit.",
+                s.cfg_snapshot.close_to_tray,
+                "sw-close-tray",
+                |s: &mut CompanionState| {
+                    s.cfg_snapshot.close_to_tray = !s.cfg_snapshot.close_to_tray;
+                    s.commit_config(true);
+                },
+                k,
+            ))
             .child(toggle_row("Live typing", "Start after three words while typing", s.live_word_steer,
                 "sw-3word", |s| s.live_word_steer = !s.live_word_steer, k))
             .child(toggle_row(
@@ -3110,6 +3151,15 @@ fn handle_key_capture(s: &mut CompanionState, ev: &KeyEvent, _tx: &mut Tx) -> bo
     true
 }
 
+/// Handles closes that come from Windows, such as Alt+F4 or the taskbar's Close window.
+fn handle_close_request(s: &mut CompanionState, _tx: &mut Tx) -> CloseResponse {
+    if s.hide_to_tray(crate::notch::tray_ready()) {
+        CloseResponse::Defer
+    } else {
+        CloseResponse::Close
+    }
+}
+
 /// Applies the executable's embedded BUA PNG icon (`buadive.ico` resource #1) to our Win32 window
 /// so the Windows taskbar and Alt-Tab switcher show the crisp BUA Dive logo instead of a generic exe icon.
 #[cfg(windows)]
@@ -3157,7 +3207,8 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
     let app = App::new(spec)
         .color_scheme(ColorScheme::Dark)
         .titlebar(Titlebar::new(34.0).controls(false))
-        .on_key_capture(handle_key_capture);
+        .on_key_capture(handle_key_capture)
+        .on_close_request(handle_close_request);
     let handle = app.handle();
     let ready_handle = handle.clone();
     let init_handle = handle.clone();
@@ -3254,13 +3305,18 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
                 let mut voice_state = None;
                 loop {
                     tokio::time::sleep(Duration::from_millis(120)).await;
+                    if pulse_deps.quit_signal.load(Ordering::SeqCst) {
+                        pulse_handle.quit();
+                        break;
+                    }
                     let running = pulse_deps.harness.status().running;
                     let listening = pulse_deps.voice.is_listening();
                     let open_req = pulse_deps
                         .open_companion_signal
-                        .swap(false, Ordering::SeqCst);
+                        .swap(false, Ordering::SeqCst)
+                        | pulse_deps.instance.open_requested();
 
-                    if open_req { pulse_handle.show(); pulse_handle.focus(); }
+                    if open_req { pulse_handle.open(); }
                     if (running || listening) && !was_active { crate::notch::wake(); }
                     let pulse_voice = pulse_deps.voice.ui_state();
                     let next = (pulse_voice.ready, pulse_voice.last_error.clone());
@@ -3389,4 +3445,46 @@ pub fn render_headless_snap(out_path: &str, tab: ActiveTab, screen: &str) -> any
         .ok_or_else(|| anyhow::anyhow!("FramePixels::to_png returned None"))?;
     std::fs::write(out_path, png)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn runtime(close_to_tray: bool) -> rune::Runtime<CompanionState> {
+        let app = App::new(AppSpec::new(
+            "BUA Dive test",
+            (1140.0, 720.0),
+            CompanionState::preview_demo,
+            view,
+        ));
+        let handle = app.handle();
+        app.init(move || {
+            let mut state = CompanionState::preview_demo();
+            state.app_handle = Some(handle);
+            state.cfg_snapshot.close_to_tray = close_to_tray;
+            state
+        })
+        .headless_runtime((1140.0, 720.0), rune::Env::new(true, 1.0))
+    }
+
+    #[test]
+    fn closing_only_hides_to_tray_when_enabled_and_recoverable() {
+        assert!(runtime(true).state.hide_to_tray(true));
+        assert!(!runtime(false).state.hide_to_tray(true), "off by default: close still quits");
+        assert!(!runtime(true).state.hide_to_tray(false), "never hide without a tray icon to return from");
+
+        let mut detached = CompanionState::preview_demo();
+        detached.cfg_snapshot.close_to_tray = true;
+        assert!(!detached.hide_to_tray(true), "nothing to hide without a window");
+    }
+
+    #[test]
+    fn system_close_request_quits_when_the_tray_icon_is_missing() {
+        // No notch thread runs in tests, so there is no tray icon.
+        let mut rt = runtime(true);
+        let mut response = CloseResponse::Defer;
+        rt.update(|s, tx| response = handle_close_request(s, tx));
+        assert_eq!(response, CloseResponse::Close);
+    }
 }

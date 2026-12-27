@@ -14,7 +14,7 @@ use tiny_skia::{
     Color, FillRule, FilterQuality, LineCap, LineJoin, Paint, PathBuilder, Pixmap, PixmapPaint,
     Stroke, Transform,
 };
-use windows::core::w;
+use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, ScreenToClient, SelectObject,
@@ -29,15 +29,17 @@ use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-    GetSystemMetrics, IsWindowVisible, KillTimer, LoadCursorW, LoadIconW, PostQuitMessage,
-    RegisterClassW, SetCursor, SetTimer, SetWindowPos, ShowWindow, TranslateMessage,
-    UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW, HTCLIENT, HWND_TOPMOST, IDC_ARROW, IDC_HAND,
-    IDI_APPLICATION, MA_NOACTIVATE, MSG, SM_CXSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_SHOWWINDOW, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_APP, WM_DESTROY, WM_DISPLAYCHANGE,
-    WM_HOTKEY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST,
-    WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+    DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics, IsWindowVisible, KillTimer,
+    LoadCursorW, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
+    SetCursor, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TrackPopupMenu,
+    TranslateMessage, UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW, HTCLIENT, HWND_TOPMOST,
+    IDC_ARROW, IDC_HAND, IDI_APPLICATION, MA_NOACTIVATE, MF_SEPARATOR, MF_STRING, MSG,
+    SM_CXSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE,
+    SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, ULW_ALPHA,
+    WM_APP, WM_DESTROY, WM_DISPLAYCHANGE, WM_HOTKEY, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WM_NULL, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER,
+    WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 const HOTKEY_TOGGLE_ID: i32 = 0xBD01;
@@ -76,6 +78,8 @@ const WAKE: u32 = WM_APP + 18;
 static ACTIVE_KEY: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 static LENS_KEY_ACTIVE: AtomicBool = AtomicBool::new(false);
 static LENS_REV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+/// Whether the tray icon is up. Without it, a window hidden to the tray could not be reopened.
+static TRAY_READY: AtomicBool = AtomicBool::new(false);
 static NOTCH_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
 pub fn release_shortcut() {
@@ -90,6 +94,10 @@ pub fn release_shortcut() {
             );
         }
     }
+}
+
+pub fn tray_ready() -> bool {
+    TRAY_READY.load(Ordering::Acquire)
 }
 
 pub fn wake() {
@@ -112,6 +120,35 @@ pub struct NotchShared {
     pub hub: SteeringHub,
     pub config: Arc<RwLock<AppConfig>>,
     pub open_companion: Arc<AtomicBool>,
+    pub quit: Arc<AtomicBool>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TrayCommand {
+    Open,
+    Quit,
+}
+
+impl TrayCommand {
+    /// Menu item identifier. Windows reports 0 when the menu is dismissed.
+    fn id(self) -> usize {
+        match self {
+            TrayCommand::Open => 1,
+            TrayCommand::Quit => 2,
+        }
+    }
+
+    fn from_id(id: usize) -> Option<Self> {
+        [TrayCommand::Open, TrayCommand::Quit].into_iter().find(|c| c.id() == id)
+    }
+
+    /// Hands the request to the companion, which owns the app window and the exit path.
+    fn signal(self, open_companion: &AtomicBool, quit: &AtomicBool) {
+        match self {
+            TrayCommand::Open => open_companion.store(true, Ordering::SeqCst),
+            TrayCommand::Quit => quit.store(true, Ordering::SeqCst),
+        }
+    }
 }
 
 struct NotchRows<'a> {
@@ -292,7 +329,7 @@ fn run_notch_window(shared: Arc<NotchShared>) -> Result<()> {
         }
 
         let _ = SetWindowPos(hwnd, HWND_TOPMOST, init_x, 0, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
-        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        sync_visibility(hwnd, shared.config.read().hide_notch);
         add_tray_icon(hwnd);
         hwnd
     };
@@ -344,15 +381,51 @@ fn add_tray_icon(hwnd: HWND) {
             .unwrap_or_default(),
             ..Default::default()
         };
-        let tip = "BUA Dive · Click to toggle the mic · Right-click for the app";
+        let tip = "BUA Dive · Click to toggle the mic · Right-click to open or quit";
         for (dst, src) in nid.szTip.iter_mut().zip(tip.encode_utf16()) {
             *dst = src;
         }
-        let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+        TRAY_READY.store(Shell_NotifyIconW(NIM_ADD, &nid).as_bool(), Ordering::Release);
+    }
+}
+
+/// Broadcast by Explorer when the taskbar is recreated, which drops every tray icon.
+fn taskbar_created() -> u32 {
+    static MESSAGE: OnceLock<u32> = OnceLock::new();
+    *MESSAGE.get_or_init(|| unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) })
+}
+
+/// Shows the tray menu at the pointer and waits for a choice. Do not hold the state lock here:
+/// the menu runs its own message loop, which keeps delivering timers to the notch.
+fn pick_tray_command(hwnd: HWND) -> Option<TrayCommand> {
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else {
+            return Some(TrayCommand::Open);
+        };
+        let _ = AppendMenuW(menu, MF_STRING, TrayCommand::Open.id(), w!("Open BUA Dive"));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(menu, MF_STRING, TrayCommand::Quit.id(), w!("Quit BUA Dive"));
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        // Windows only dismisses a tray menu on an outside click if its owner is in the foreground.
+        let _ = SetForegroundWindow(hwnd);
+        let picked = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN,
+            pt.x,
+            pt.y,
+            0,
+            hwnd,
+            None,
+        );
+        let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+        let _ = DestroyMenu(menu);
+        TrayCommand::from_id(picked.0 as usize)
     }
 }
 
 fn remove_tray_icon(hwnd: HWND) {
+    TRAY_READY.store(false, Ordering::Release);
     unsafe {
         let nid = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
@@ -413,8 +486,10 @@ unsafe extern "system" fn notch_wnd_proc(
             if ev == WM_LBUTTONUP {
                 toggle_mic(hwnd);
             } else if ev == WM_RBUTTONUP {
-                if let Some(st) = state_slot().lock().as_ref() {
-                    st.shared.open_companion.store(true, Ordering::SeqCst);
+                if let Some(command) = pick_tray_command(hwnd) {
+                    if let Some(st) = state_slot().lock().as_ref() {
+                        command.signal(&st.shared.open_companion, &st.shared.quit);
+                    }
                 }
             }
             LRESULT(0)
@@ -515,14 +590,32 @@ unsafe extern "system" fn notch_wnd_proc(
             unsafe { PostQuitMessage(0) };
             LRESULT(0)
         }
+        m if m == taskbar_created() => {
+            add_tray_icon(hwnd);
+            LRESULT(0)
+        }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
+}
+
+/// Shows or hides the notch window and returns whether that changed anything. The window itself
+/// stays alive while hidden because it owns the shortcuts, the tray icon and the Esc check.
+fn sync_visibility(hwnd: HWND, hide: bool) -> bool {
+    unsafe {
+        if IsWindowVisible(hwnd).as_bool() != hide {
+            return false;
+        }
+        let _ = ShowWindow(hwnd, if hide { SW_HIDE } else { SW_SHOWNOACTIVATE });
+    }
+    true
 }
 
 fn keep_notch_always_on_top(hwnd: HWND, force_redraw: bool) {
     let screen_w = unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(800);
     let mut needs_redraw = force_redraw;
+    let mut hide = false;
     if let Some(st) = state_slot().lock().as_mut() {
+        hide = st.shared.config.read().hide_notch;
         let dpi_scale = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd) } as f32 / 96.0;
         let clamped = dpi_scale
             .clamp(1.0, 2.5)
@@ -533,11 +626,11 @@ fn keep_notch_always_on_top(hwnd: HWND, force_redraw: bool) {
             needs_redraw = true;
         }
     }
+    needs_redraw |= sync_visibility(hwnd, hide);
+    if hide {
+        return;
+    }
     unsafe {
-        if !IsWindowVisible(hwnd).as_bool() {
-            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            needs_redraw = true;
-        }
         let _ = SetWindowPos(
             hwnd,
             HWND_TOPMOST,
@@ -1059,8 +1152,19 @@ fn flash_strength(since_start: f32, since_last: f32) -> f32 {
 }
 
 fn render_and_present(hwnd: HWND) {
-    let guard = state_slot().lock();
-    let Some(st) = guard.as_ref() else { return };
+    let mut guard = state_slot().lock();
+    let Some(st) = guard.as_mut() else { return };
+    // Presenting would show the window again. The animation tick still runs while hidden,
+    // because it is also what watches for Esc during a task.
+    if st.shared.config.read().hide_notch {
+        st.tracking_mouse = false;
+        st.hovered_row = None;
+        st.hovered_stop = false;
+        st.hovered_hide = false;
+        drop(guard);
+        sync_visibility(hwnd, true);
+        return;
+    }
     let voice = st.shared.voice.ui_state();
     let live = st.shared.harness.status();
     let listening = st.shared.voice.is_listening();
@@ -2346,6 +2450,53 @@ fn validate_shortcuts_without_silent_fallbacks() {
     for invalid in ["", "Alt", "A", "Alt+Shift+X+Y", "Ctrl+Ctrl+K", "Ctrl+F12", "Alt+Unknown"] {
         assert!(parse_hotkey(invalid).is_err());
     }
+}
+
+#[test]
+fn hidden_notch_window_stays_alive_and_can_be_shown_again() {
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            w!("STATIC"),
+            w!("BUADive visibility test"),
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            None,
+            None,
+            None,
+            None,
+        )
+    }
+    .unwrap();
+    let visible = || unsafe { IsWindowVisible(hwnd) }.as_bool();
+
+    assert!(!sync_visibility(hwnd, true), "already hidden at launch");
+    assert!(sync_visibility(hwnd, false));
+    assert!(visible());
+    assert!(!sync_visibility(hwnd, false), "no redraw when nothing changed");
+    assert!(sync_visibility(hwnd, true));
+    assert!(!visible());
+    // The same window still exists, so its shortcuts and tray icon keep working.
+    assert!(sync_visibility(hwnd, false));
+    assert!(visible());
+    unsafe { DestroyWindow(hwnd) }.unwrap();
+}
+
+#[test]
+fn tray_menu_opens_or_quits_and_ignores_dismissal() {
+    let run = |id| {
+        let (open, quit) = (AtomicBool::new(false), AtomicBool::new(false));
+        if let Some(command) = TrayCommand::from_id(id) {
+            command.signal(&open, &quit);
+        }
+        (open.into_inner(), quit.into_inner())
+    };
+    assert_eq!(run(TrayCommand::Open.id()), (true, false));
+    assert_eq!(run(TrayCommand::Quit.id()), (false, true));
+    assert_eq!(run(0), (false, false), "Windows returns 0 when the menu is dismissed");
 }
 
 pub fn preview(path: &str) -> Result<()> {

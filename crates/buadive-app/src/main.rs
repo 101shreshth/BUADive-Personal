@@ -4,6 +4,7 @@ mod package;
 mod art;
 mod install;
 mod companion;
+mod instance;
 mod notch;
 
 use anyhow::Result;
@@ -219,6 +220,9 @@ fn main() -> Result<()> {
 }
 
 fn run_gui(rt: tokio::runtime::Runtime) -> Result<()> {
+    let Some(instance) = instance::claim(&AppConfig::config_path()).map(Arc::new) else {
+        return Ok(());
+    };
     let cfg = Arc::new(RwLock::new(AppConfig::load()));
     let hub = SteeringHub::new();
     let traces = TraceStore::new();
@@ -347,12 +351,14 @@ fn run_gui(rt: tokio::runtime::Runtime) -> Result<()> {
     });
 
     let open_companion = Arc::new(AtomicBool::new(false));
+    let quit = Arc::new(AtomicBool::new(false));
     let notch_shared = Arc::new(notch::NotchShared {
         harness: harness.clone(),
         voice: voice.clone(),
         hub: hub.clone(),
         config: Arc::clone(&cfg),
         open_companion: Arc::clone(&open_companion),
+        quit: Arc::clone(&quit),
     });
     notch::spawn_dynamic_notch(notch_shared)?;
 
@@ -363,12 +369,15 @@ fn run_gui(rt: tokio::runtime::Runtime) -> Result<()> {
         config: cfg,
         runtime: rt.handle().clone(),
         open_companion_signal: open_companion,
+        quit_signal: quit,
+        instance: Arc::clone(&instance),
         new_session_signal,
     });
 
     companion::run_rune_companion(deps);
 
     notch::release_shortcut();
+    instance.release();
     voice.shutdown();
     rt.block_on(providers.shutdown_all());
     let result = updates::finish();
