@@ -92,6 +92,7 @@ pub fn is_tictactoe_window(snap: &UiSnapshot) -> bool {
         return true;
     }
     snap.nodes.iter().any(|n| {
+        let nl = n.name.to_ascii_lowercase();
         (n.role == "doc"
             && n.value.as_deref().is_some_and(|u| {
                 let ul = u.to_ascii_lowercase();
@@ -99,7 +100,9 @@ pub fn is_tictactoe_window(snap: &UiSnapshot) -> bool {
                     || ul.contains("tic%20tac%20toe")
                     || ul.contains("tic-tac-toe")
             }))
-            || n.name.eq_ignore_ascii_case("Restart game")
+            || nl == "restart game"
+            || nl.contains("tic tac toe")
+            || nl.contains("tic-tac-toe")
     })
 }
 
@@ -206,29 +209,36 @@ pub fn best_move(board: [Cell; 9], side: Cell) -> Option<usize> {
 
 #[inline]
 fn is_google_teal(r: u8, g: u8, b: u8) -> bool {
+    // Supports both pure sRGB (#14bdac: 20,189,172) and Windows Display-P3 color-managed
+    // monitors where Google's teal shifts toward (77,190,172).
     g >= 130
         && b >= 115
-        && r <= 70
-        && (g as i32 - r as i32) >= 75
-        && (b as i32 - r as i32) >= 65
+        && r <= 105
+        && (g as i32 - r as i32) >= 55
+        && (b as i32 - r as i32) >= 45
         && (g as i32 - b as i32).abs() <= 45
 }
 
 #[inline]
 fn is_dark_grid_teal(r: u8, g: u8, b: u8) -> bool {
-    is_google_teal(r, g, b) && g <= 173 && b <= 160
+    is_google_teal(r, g, b) && g <= 174 && b <= 162
 }
 
 #[inline]
 fn is_x_charcoal(r: u8, g: u8, b: u8) -> bool {
     let max_c = r.max(g).max(b);
     let min_c = r.min(g).min(b);
-    max_c - min_c <= 26 && min_c >= 40 && max_c <= 130
+    max_c - min_c <= 28 && min_c >= 40 && max_c <= 135
 }
 
 #[inline]
 fn is_o_cream(r: u8, g: u8, b: u8) -> bool {
-    r >= 205 && g >= 195 && b >= 165 && r >= b && (r as i32 - b as i32) <= 55
+    r >= 190
+        && g >= 185
+        && b >= 155
+        && r >= b
+        && (r as i32 - b as i32) <= 65
+        && (g as i32 - r as i32) <= 20
 }
 
 /// Detects Google Search's teal 3x3 Tic-Tac-Toe board and reads all 9 cells directly from
@@ -725,6 +735,9 @@ mod tests {
         assert_eq!(det.board[4], Cell::X);
         assert_eq!(det.board[0], Cell::O);
         assert_eq!(det.board[8], Cell::Empty);
+        assert!(is_google_teal(77, 190, 172)); // Display P3 / Windows color-managed teal
+        assert!(is_dark_grid_teal(79, 165, 152));
+        assert!(is_dark_grid_teal(80, 137, 128));
         assert!(requested("Uh, can you open tic-tac-toe on browser and play it for me?"));
         assert!(!requested("Open tic-tac-toe"));
     }
