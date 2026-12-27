@@ -1052,9 +1052,15 @@ fn extract_node(elem: &IUIAutomationElement, idx: usize, win_rect: &Rect) -> Opt
                 && (name.to_ascii_lowercase().contains("password")
                     || automation_id.to_ascii_lowercase().contains("password")));
         let help = get_cached_string(elem, UIA_HelpTextPropertyId).filter(|s| !s.is_empty());
+        let is_nested_modal_window = ctrl_type == UIA_WindowControlTypeId
+            && !name.is_empty()
+            && rect.height() > 64
+            && !win_rect.is_empty()
+            && (rect.width() < win_rect.width().saturating_sub(48)
+                || rect.height() < win_rect.height().saturating_sub(80));
         let layer = if ctrl_type == UIA_MenuControlTypeId || ctrl_type == UIA_MenuItemControlTypeId {
             Some(UiLayer::Menu)
-        } else if ctrl_type == UIA_WindowControlTypeId && !name.is_empty() {
+        } else if is_nested_modal_window {
             Some(UiLayer::Dialog)
         } else {
             None
