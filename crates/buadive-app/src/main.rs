@@ -104,6 +104,8 @@ enum Commands {
     },
     /// Probe internet reachability & latency to distinguish weak Wi-Fi from slow AI providers
     NetCheck,
+    /// Internal: run the out-of-process Win32 UIA helper bound to a Job Object
+    UiaHelper,
     /// Internal: run the out-of-process Win32 accessible sandbox target window
     SandboxWindow {
         #[arg(long)]
@@ -217,6 +219,7 @@ fn main() -> Result<()> {
             }
             Ok(())
         }),
+        Commands::UiaHelper => rt.block_on(buadive_uia::run_uia_helper_stdio()),
         Commands::SandboxWindow { state_file } => run_sandbox_window_process(Path::new(&state_file)),
         Commands::Mcp => rt.block_on(mcp::run_stdio_server()),
         Commands::Connect { client, dry_run } => connect::run_connect(&client, dry_run),
