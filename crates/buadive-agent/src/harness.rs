@@ -1,18 +1,27 @@
 use crate::agenda::{self, Change, Paused};
+use crate::controller::{self, ControllerDecision, EvidenceNeed};
 use crate::executor::ToolExecutor;
+use crate::gate::{ActionKey, DispatchCheck, ExecutionGate, GateVerdict, WindowBinding};
+use crate::lens_flow::resolve_lens_selection;
+use crate::prepare::SessionPreparer;
 use crate::prompt::SYSTEM_PROMPT;
+use crate::task_record::{SendAuthVerdict, TaskRecord};
+use crate::verify::VerificationTracker;
 use anyhow::Result;
 use buadive_core::{
-    AppConfig, RunTrace, SteerEvent, SteerSource, SteeringHub, TraceEvent, TraceEventKind,
-    TraceStore,
+    diagnose_provider_error, diagnose_slow_turn, AppConfig, FailureDiagnosis, RunTrace,
+    SteerEvent, SteerSource, SteeringHub, TraceEvent, TraceEventKind, TraceStore,
+    VerificationState,
 };
+use buadive_cursor::{emergency_release_all_inputs, DiveLensStore};
 use buadive_providers::{
-    extract_decision, AgentDecision, ChatImage, PlannedStep, ProviderEngine, TurnDelta, TurnRequest,
+    extract_decision, AgentDecision, ChatImage, PlannedStep, ProviderEngine, StreamParseEvent,
+    StreamingActionParser, TurnDelta, TurnRequest,
 };
 use buadive_uia::UiSnapshot;
 use parking_lot::RwLock;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 /// Presentation state is explicit so provider text cannot change the activity indicator.
@@ -47,6 +56,10 @@ pub struct LiveStatus {
     pub output_text: String,
     /// Timestamp when `output_text` was last updated (keeps notch gently open to read responses)
     pub output_updated_at: Option<Instant>,
+    /// Compact network warning badge shown in Notch & Companion when internet is degraded/offline
+    pub network_badge: Option<String>,
+    /// Actionable user-facing network guidance when internet health drops
+    pub network_prompt: Option<String>,
 }
 
 impl LiveStatus {
@@ -105,6 +118,7 @@ pub struct AgentRunOutcome {
     pub steps_taken: usize,
     pending_tasks: Vec<Paused>,
     cancel_epoch: u64,
+    pub task_record: Option<TaskRecord>,
     pub total_ms: u64,
 }
 
@@ -116,6 +130,9 @@ pub struct AgentHarness {
     pub hub: SteeringHub,
     pub live_status: Arc<RwLock<LiveStatus>>,
     pub dom_watch_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
+    pub preparer: SessionPreparer,
+    pub verifier: VerificationTracker,
+    pub lens: DiveLensStore,
 }
 
 impl AgentHarness {
@@ -132,12 +149,41 @@ impl AgentHarness {
             hub,
             live_status: Arc::new(RwLock::new(LiveStatus::default())),
             dom_watch_flag: None,
+            preparer: SessionPreparer::new(),
+            verifier: VerificationTracker::new(),
+            lens: DiveLensStore::new(),
         }
     }
 
     pub fn with_dom_watch_flag(mut self, flag: Arc<std::sync::atomic::AtomicBool>) -> Self {
         self.dom_watch_flag = Some(flag);
         self
+    }
+
+    pub fn with_lens_store(mut self, lens: DiveLensStore) -> Self {
+        self.lens = lens;
+        self
+    }
+
+    /// Concurrently prepares foreground UIA snapshot, network health, and coalesced provider
+    /// readiness on mic activation or filler speech ("Uh, can you...") with zero planning turns.
+    pub async fn prepare_for_activation(&self, cfg: &AppConfig) {
+        let account = cfg.account_id(&cfg.provider);
+        let providers = self.providers.for_account(account);
+        let ctx = self
+            .preparer
+            .prepare_concurrent(
+                &self.executor.uia,
+                &providers,
+                cfg,
+                &self.hub,
+                false,
+                ready_reply,
+            )
+            .await;
+        let mut st = self.live_status.write();
+        st.network_badge = ctx.network.notch_badge();
+        st.network_prompt = ctx.network.user_prompt();
     }
 
     pub fn status(&self) -> LiveStatus {
@@ -234,16 +280,87 @@ impl AgentHarness {
         };
         self.traces.push_event(&run_id, event);
 
-        // Capture initial foreground (or pinned sandbox) UIA DOM (high-signal, pruned!)
+        // Capture initial foreground (or pinned sandbox) UIA DOM (reusing fresh SessionPreparer cache!)
         let mut last_snap: Option<UiSnapshot> = match pinned_hwnd {
-            None if crate::local::early_launch(&input, Some(&self.executor.apps)).is_some() => None,
+            None if crate::local::early_launch(&input, Some(&self.executor.apps)).is_some() => {
+                self.preparer.fresh_snapshot(Duration::from_millis(350))
+            }
             Some(hwnd) => {
                 let _ = self.executor.focus_hwnd(hwnd);
                 tokio::time::sleep(std::time::Duration::from_millis(80)).await;
                 self.executor.uia.snapshot_window(hwnd, 90).await.ok()
             }
-            None => self.executor.uia.snapshot_foreground(90).await.ok(),
+            None => match self.preparer.fresh_snapshot(Duration::from_millis(350)) {
+                Some(cached) => Some(cached),
+                None => self.executor.uia.snapshot_foreground(90).await.ok(),
+            },
         };
+
+        // Structured TaskRecord preserving constraints, target bindings, and pending draft slots!
+        let mut task_record = match resume.and_then(|p| p.task_record.clone()) {
+            Some(mut prev_rec) if resume.is_some_and(|p| p.run_id == run_id) => {
+                if prev_rec.try_fill_pending_draft(&input) {
+                    self.traces.push_event(
+                        &run_id,
+                        TraceEvent::new(
+                            offset,
+                            TraceEventKind::LocalDecision,
+                            "Filled pending draft slot",
+                            prev_rec.status_report(),
+                        ),
+                    );
+                } else {
+                    prev_rec.ingest_utterance(&input);
+                }
+                prev_rec
+            }
+            _ => TaskRecord::from_utterance(&input),
+        };
+        if let Some(onset) = input.speech_onset_ms {
+            self.traces.update_metrics(&run_id, |m| {
+                m.speech_onset_ms = Some(onset);
+                if input.is_final {
+                    m.final_transcript_ms = Some(started.elapsed().as_millis() as u64);
+                } else {
+                    m.first_intent_ms = Some(started.elapsed().as_millis() as u64);
+                }
+            });
+        }
+        let mut exec_gate = ExecutionGate::new();
+        if last_snap.is_some() {
+            exec_gate.note_dom_refreshed();
+        }
+        let mut first_dispatch_recorded = false;
+        let mut first_effect_recorded = false;
+        let mut exec_total_ms = 0u64;
+        let mut verify_total_ms = 0u64;
+        let mut model_calls_count = 0usize;
+        let mut local_actions_count = 0usize;
+        let mut streamed_actions_count = 0usize;
+        let mut screenshot_bytes_total = 0u64;
+        let mut started_before_speech_end = false;
+        let mut verification_state = VerificationState::Executed;
+        let mut active_lens_prompt: Option<String> = None;
+
+        // Resolve any active Dive Lens visual selection (ShowMe / AssistMe / DoIt)
+        if let Some(sel) = self.lens.current() {
+            let resolved = resolve_lens_selection(&self.executor.uia, &sel).await;
+            self.traces.push_event(
+                &run_id,
+                TraceEvent::new(
+                    offset,
+                    TraceEventKind::LensSelection,
+                    format!("Dive Lens ({:?})", sel.mode),
+                    &resolved.prompt_block,
+                ),
+            );
+            active_lens_prompt = Some(resolved.prompt_block);
+            if let Some(crop) = resolved.crop_image {
+                screenshot_bytes_total += crop.base64_data.len() as u64;
+                // Attached cleanly right after pending_images is initialized below
+                let _ = crop;
+            }
+        }
 
         if let Some(ref snap) = last_snap {
             self.record_snapshot_visit(snap);
@@ -260,6 +377,13 @@ impl AgentHarness {
         }
 
         let mut pending_images: Vec<ChatImage> = Vec::new();
+        if let Some(sel) = self.lens.current() {
+            let resolved = resolve_lens_selection(&self.executor.uia, &sel).await;
+            if let Some(crop) = resolved.crop_image {
+                screenshot_bytes_total += crop.base64_data.len() as u64;
+                pending_images.push(crop);
+            }
+        }
         let mut verification_frame = false;
         let mut parse_failures = 0;
         let mut provider_blocked = false;
@@ -368,7 +492,14 @@ impl AgentHarness {
             .map(|p| p.pending_tasks.clone()).unwrap_or_default();
         let mut transition: Option<Change> = None;
         let mut round = 0usize;
-        let mut model_ready = false;
+        let readiness_ttl = Duration::from_secs(cfg.readiness_ttl_secs.max(15));
+        let mut model_ready = providers.is_ready_cached(
+            &cfg.provider,
+            cfg.api(),
+            &cfg.model,
+            cfg.reasoning_effort,
+            readiness_ttl,
+        );
         let mut bot_game: Option<crate::bot::Game> = None;
         let mut progress = Progress::default();
         'planning: loop {
@@ -378,6 +509,11 @@ impl AgentHarness {
                 break;
             }
             if self.hub.is_cancelled() {
+                let cancel_t0 = Instant::now();
+                let _ = emergency_release_all_inputs();
+                exec_gate.on_cancel();
+                let ack_ms = cancel_t0.elapsed().as_millis() as u64;
+                self.traces.update_metrics(&run_id, |m| m.cancel_ack_ms = Some(ack_ms));
                 final_success = false;
                 final_summary = "Cancelled by user.".into();
                 break;
@@ -659,10 +795,111 @@ impl AgentHarness {
             }
 
             if last_action_report.is_empty() && pinned_hwnd.is_none() {
+                // GS1-inspired deterministic controller: handles status queries ("What's left?"),
+                // filler prep, missing-composer targeted UIA escalation, consequential auth checks,
+                // and fast local actions before touching the cloud planner!
+                let ctrl_decision = controller::decide(&input, last_snap.as_ref(), Some(&self.executor.apps));
+                match &ctrl_decision {
+                    ControllerDecision::Stop => {
+                        self.hub.request_cancel();
+                        let _ = emergency_release_all_inputs();
+                        final_summary = "Cancelled by user.".into();
+                        break;
+                    }
+                    ControllerDecision::AnswerStatus => {
+                        final_success = true;
+                        final_summary = task_record.status_report();
+                        self.traces.push_event(
+                            &run_id,
+                            TraceEvent::new(step, TraceEventKind::LocalDecision, "Status report", &final_summary),
+                        );
+                        break;
+                    }
+                    ControllerDecision::Hold { reason } => {
+                        task_record.hold_outgoing_draft();
+                        self.hub.set_paused(true);
+                        self.traces.push_event(
+                            &run_id,
+                            TraceEvent::new(step, TraceEventKind::LocalDecision, "Holding pending actions", reason),
+                        );
+                        final_success = true;
+                        final_summary = format!("Paused and held pending actions. {}", task_record.status_report());
+                        break;
+                    }
+                    ControllerDecision::RequireAuthorization { verb, reason, .. } => {
+                        let live_hwnd = last_snap.as_ref().map_or(0, |s| s.window.hwnd);
+                        let live_entity = last_snap.as_ref().map(|s| s.window.title.as_str());
+                        let auth = task_record.authorize_standalone_send(live_hwnd, live_entity);
+                        self.traces.push_event(
+                            &run_id,
+                            TraceEvent::new(
+                                step,
+                                TraceEventKind::LocalDecision,
+                                format!("Consequential gate: {verb}"),
+                                format!("{reason} Verdict: {auth:?}"),
+                            ),
+                        );
+                        if let SendAuthVerdict::TargetInvalidated { expected, actual } = auth {
+                            final_success = false;
+                            final_summary = format!(
+                                "Stopped before sending: active conversation changed from '{}' to '{}'. Confirm the right chat first.",
+                                expected, actual
+                            );
+                            verification_state = VerificationState::Blocked;
+                            break;
+                        }
+                    }
+                    ControllerDecision::GatherEvidence {
+                        need: EvidenceNeed::TargetedUia { roles, name_hint, reason },
+                        ..
+                    } => {
+                        self.traces.push_event(
+                            &run_id,
+                            TraceEvent::new(step, TraceEventKind::LocalDecision, "Targeted UIA escalation", reason),
+                        );
+                        let hwnd = last_snap.as_ref().map_or(0, |s| s.window.hwnd);
+                        if let Ok(extra_nodes) = self
+                            .executor
+                            .uia
+                            .query_controls(hwnd, roles.clone(), name_hint.clone(), 16)
+                            .await
+                        {
+                            if let Some(ref mut snap) = last_snap {
+                                for n in extra_nodes {
+                                    if !snap.nodes.iter().any(|e| e.rect == n.rect && e.role == n.role) {
+                                        snap.nodes.push(n);
+                                    }
+                                }
+                                exec_gate.note_dom_refreshed();
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+
                 let prefix = pending_launch.filter(|(first, _)| input.extends(first));
                 let has_more = prefix.is_some();
                 let direct = prefix
                     .map(|(_, action)| action)
+                    .or_else(|| {
+                        if !cfg.controller_observation_mode {
+                            match &ctrl_decision {
+                                ControllerDecision::ExecuteLocal {
+                                    tool,
+                                    args,
+                                    has_trailing_clause,
+                                    ..
+                                } => Some(crate::local::LocalLaunch {
+                                    tool,
+                                    args: args.clone(),
+                                    has_trailing_clause: *has_trailing_clause,
+                                }),
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        }
+                    })
                     .or_else(|| crate::local::early_launch(&input, Some(&self.executor.apps)))
                     .or_else(|| {
                         crate::local::point_out(&input.text, last_snap.as_ref()?)
@@ -677,56 +914,125 @@ impl AgentHarness {
                         })
                     });
                 if !model_ready && (direct.is_some() || crate::bot::requested(&input.text)) {
-                    // A local launch can otherwise mutate the desktop before an expired
-                    // subscription or a bad model is detected. Never execute the probe output.
+                    // Scoped ReadinessCache with single-flight coalescing (DIVE2.md §1):
+                    // Reuses verified session readiness in 0ms; when unknown, holds desktop actions
+                    // until the live probe succeeds and diagnoses network vs provider accurately!
                     let check = Instant::now();
                     self.live_status.write().thinking_text = format!("Checking {model_label}…");
-                    let probe = TurnRequest {
-                        model: cfg.model.clone(), effort: cfg.reasoning_effort, new_session: true,
-                        system_prompt: "No tools. Respond only to this connection check.".into(),
-                        prompt: r#"Connection check only. No actions. Return exactly {"done":"READY"}."#.into(), images: vec![],
-                    };
                     let result = tokio::select! {
                         biased;
                         _ = self.hub.cancelled() => {
+                            let _ = emergency_release_all_inputs();
                             providers.cancel_inflight(&cfg.provider).await;
                             final_summary = "Cancelled by user.".into();
                             break;
                         }
-                        result = tokio::time::timeout(std::time::Duration::from_secs(18),
-                            providers.send_turn(&cfg.provider, cfg.api(), &probe, None)) => result,
+                        res = providers.ensure_ready(
+                            &cfg.provider,
+                            cfg.api(),
+                            &cfg.model,
+                            cfg.reasoning_effort,
+                            readiness_ttl,
+                            ready_reply,
+                        ) => res,
                     };
-                    let error = match result {
-                        Ok(Ok(r)) if ready_reply(&r.raw_text) => None,
-                        Ok(Ok(r)) => Some(model_error(&r.raw_text, &model_label)),
-                        Ok(Err(e)) => Some(model_error(&format!("{e:#}"), &model_label)),
-                        Err(_) => {
-                            providers.cancel_inflight(&cfg.provider).await;
-                            Some("Model check timed out. Check your connection or choose a model in Settings.".to_owned())
+                    match result {
+                        Ok((ms, cached)) => {
+                            let check_ms = if cached { ms } else { check.elapsed().as_millis() as u64 };
+                            self.traces.update_metrics(&run_id, |m| {
+                                m.readiness_ms.get_or_insert(check_ms);
+                            });
+                            self.traces.push_event(
+                                &run_id,
+                                TraceEvent::new(
+                                    step,
+                                    TraceEventKind::ReadinessCheck,
+                                    if cached { "Model ready (cached)" } else { "Model ready" },
+                                    &model_label,
+                                )
+                                .with_duration(check_ms),
+                            );
+                            needs_session = true;
+                            model_ready = true;
+                            self.live_status.write().thinking_text.clear();
+                            if !cached && (last_snap.is_some() || !steer_rx.is_empty()) {
+                                if last_snap.is_some() {
+                                    last_snap = self.executor.uia.snapshot_foreground(90).await.ok();
+                                    exec_gate.note_dom_refreshed();
+                                }
+                                round = round.saturating_sub(1);
+                                continue;
+                            }
                         }
-                    };
-                    if let Some(msg) = error {
-                        final_summary = msg;
-                        self.traces.push_event(&run_id, TraceEvent::new(step,TraceEventKind::Error,
-                            "Model unavailable",&final_summary).with_duration(check.elapsed().as_millis() as u64));
-                        break;
-                    }
-                    self.traces.push_event(&run_id, TraceEvent::new(step,TraceEventKind::StatusUpdate,
-                        "Model ready",&model_label).with_duration(check.elapsed().as_millis() as u64));
-                    needs_session = true;
-                    model_ready = true;
-                    self.live_status.write().thinking_text.clear();
-                    // Re-read user steers that arrived during the check before dispatching.
-                    if last_snap.is_some() || !steer_rx.is_empty() {
-                        if last_snap.is_some() { last_snap = self.executor.uia.snapshot_foreground(90).await.ok(); }
-                        round = round.saturating_sub(1);
-                        continue;
+                        Err(raw_err) => {
+                            let net = if cfg.network_health_monitoring {
+                                providers.network_monitor().probe(true).await
+                            } else {
+                                providers.network_monitor().snapshot()
+                            };
+                            let (_diag, msg) = diagnose_provider_error(
+                                &raw_err,
+                                &model_label,
+                                cfg.provider.display_name(),
+                                &net,
+                            );
+                            {
+                                let mut st = self.live_status.write();
+                                st.network_badge = net.notch_badge();
+                                st.network_prompt = net.user_prompt();
+                            }
+                            final_summary = msg;
+                            self.traces.push_event(
+                                &run_id,
+                                TraceEvent::new(
+                                    step,
+                                    TraceEventKind::Error,
+                                    "Model unavailable",
+                                    &final_summary,
+                                )
+                                .with_duration(check.elapsed().as_millis() as u64),
+                            );
+                            break;
+                        }
                     }
                 }
                 if let Some(launch) = direct {
                     let tool = launch.tool;
                     let args = launch.args;
                     let has_trailing = has_more || launch.has_trailing_clause;
+                    let local_rev = exec_gate.next_plan_revision();
+                    let local_key = ActionKey {
+                        run_id: run_id.clone(),
+                        plan_revision: local_rev,
+                        seq: 1,
+                    };
+                    let verdict = exec_gate.check_and_commit(&DispatchCheck {
+                        key: local_key,
+                        action_cancel_generation: cancel_epoch,
+                        current_cancel_generation: self.hub.cancel_epoch(),
+                        action_dom_generation: exec_gate.dom_generation(),
+                        provider_ready: model_ready,
+                        tool,
+                        args: &args,
+                        bound_window: None,
+                        current_window: None,
+                        consequential_authorized: false,
+                    });
+                    if verdict != GateVerdict::Allow {
+                        continue;
+                    }
+                    if !first_dispatch_recorded {
+                        first_dispatch_recorded = true;
+                        if !input.is_final {
+                            started_before_speech_end = true;
+                        }
+                        let d_ms = started.elapsed().as_millis() as u64;
+                        self.traces.update_metrics(&run_id, |m| {
+                            m.first_dispatch_ms = Some(d_ms);
+                            m.started_before_speech_end |= started_before_speech_end;
+                        });
+                    }
+                    local_actions_count += 1;
                     {
                         let mut st = self.live_status.write();
                         st.begin_tool(tool, &args);
@@ -739,6 +1045,13 @@ impl AgentHarness {
                         format!("Local · {tool}"), "").with_tool(tool, args.clone()));
                     match self.executor.execute_observed(tool, &args, last_snap.as_ref(), &cfg, tool == "click" || has_trailing, Some(self.hub.clone())).await {
                         Ok(action) => {
+                            exec_total_ms += action.duration_ms;
+                            if !first_effect_recorded {
+                                first_effect_recorded = true;
+                                let eff_ms = started.elapsed().as_millis() as u64;
+                                self.traces.update_metrics(&run_id, |m| m.first_effect_ms = Some(eff_ms));
+                            }
+                            task_record.record_effect(step, tool, &action.summary, VerificationState::Executed);
                             {
                                 let mut st = self.live_status.write();
                                 st.tool_text = format!("{} ({}ms)", action.summary, action.duration_ms);
@@ -754,9 +1067,11 @@ impl AgentHarness {
                             last_action_report = action.output;
                             if let Some(ref s) = action.new_snapshot {
                                 self.record_snapshot_visit(s);
+                                exec_gate.note_dom_refreshed();
                             }
                             last_snap = action.new_snapshot;
                             if self.hub.is_cancelled() || action.aborted_by_user {
+                                let _ = emergency_release_all_inputs();
                                 final_summary = "Cancelled by user.".into();
                                 break;
                             }
@@ -768,14 +1083,19 @@ impl AgentHarness {
                                         continue 'planning;
                                     }
                                     self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes);
+                                    task_record.ingest_utterance(&input);
                                     redirected = true;
                                 }
                             }
                             if redirected {
-                                if last_snap.is_none() { last_snap = self.executor.uia.snapshot_foreground(90).await.ok(); }
+                                if last_snap.is_none() {
+                                    last_snap = self.executor.uia.snapshot_foreground(90).await.ok();
+                                    if last_snap.is_some() { exec_gate.note_dom_refreshed(); }
+                                }
                                 continue;
                             }
                             final_success = true;
+                            verification_state = VerificationState::Verified;
                             final_summary = std::mem::take(&mut last_action_report);
                             if !pending.is_empty() {
                                 transition = Some(Change::Finished);
@@ -790,6 +1110,7 @@ impl AgentHarness {
                             self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::Error,
                                 "Local action failed", e.to_string()));
                             last_snap = self.executor.uia.snapshot_foreground(90).await.ok();
+                            if last_snap.is_some() { exec_gate.note_dom_refreshed(); }
                         }
                     }
                 }
@@ -1060,6 +1381,13 @@ impl AgentHarness {
             if continuous_mode {
                 turn_prompt.push_str("[CONTINUOUS MODE — RUN FOREVER UNTIL USER SAYS STOP]: Do NOT call done! Keep the conversation/task going continuously. After sending a message or completing a turn, call wait({\"ms\":15000,\"until_change\":true}) so CV passively watches for the next reply/update (0 wasted turns, instant cancel when user says 'stop'), then respond again.\n");
             }
+            let task_block = task_record.to_prompt_block();
+            if !task_block.is_empty() {
+                turn_prompt.push_str(&task_block);
+            }
+            if let Some(lens_block) = active_lens_prompt.take() {
+                turn_prompt.push_str(&lens_block);
+            }
             if !steer_notes.is_empty() {
                 turn_prompt.push_str(&steer_notes.join("\n"));
                 turn_prompt.push('\n');
@@ -1141,25 +1469,64 @@ impl AgentHarness {
             needs_session = false;
             used_provider = true;
             provider_turns_in_session += 1;
+            model_calls_count += 1;
+            let turn_plan_rev = exec_gate.next_plan_revision();
+            let stream_enabled = cfg.streaming_execution
+                && ProviderEngine::capabilities(&cfg.provider).supports_streaming_actions;
             let (delta_tx, mut delta_rx) = mpsc::unbounded_channel::<TurnDelta>();
             let status_arc = Arc::clone(&self.live_status);
+            let traces_stream = self.traces.clone();
+            let run_id_stream = run_id.clone();
+            let stream_started = started;
+            let (stream_act_tx, mut stream_act_rx) = mpsc::unbounded_channel::<buadive_providers::StreamedAction>();
             let stream_watcher = tokio::spawn(async move {
                 let mut json = String::new();
+                let mut parser = StreamingActionParser::new();
+                let mut first_out = false;
+                let mut first_cmd = false;
                 while let Some(d) = delta_rx.recv().await {
                     if let TurnDelta::Text(t) = d {
-                        if json.len() > 4096 { continue; }
-                        json.push_str(&t);
-                        if let Some(plan) = public_plan(&json) {
-                            status_arc.write().thinking_text = plan;
-                            break;
+                        if !first_out && !t.trim().is_empty() {
+                            first_out = true;
+                            let ms = stream_started.elapsed().as_millis() as u64;
+                            traces_stream.update_metrics(&run_id_stream, |m| {
+                                m.first_output_ms.get_or_insert(ms);
+                            });
+                        }
+                        if json.len() <= 4096 {
+                            json.push_str(&t);
+                            if let Some(plan) = public_plan(&json) {
+                                status_arc.write().thinking_text = plan;
+                            }
+                        }
+                        if stream_enabled && !parser.has_failed() {
+                            for ev in parser.push_chunk(&t) {
+                                match ev {
+                                    StreamParseEvent::Thought(th) => {
+                                        status_arc.write().thinking_text = th;
+                                    }
+                                    StreamParseEvent::Action(act) => {
+                                        if !first_cmd {
+                                            first_cmd = true;
+                                            let ms = stream_started.elapsed().as_millis() as u64;
+                                            traces_stream.update_metrics(&run_id_stream, |m| {
+                                                m.first_valid_command_ms.get_or_insert(ms);
+                                            });
+                                        }
+                                        let _ = stream_act_tx.send(act);
+                                    }
+                                    _ => {}
+                                }
+                            }
                         }
                     }
                 }
             });
 
-            // Race model turn against live user-steer interrupt or cancel!
+            // Race model turn against live user-steer interrupt, cancel, and validated streamed actions!
             let turn_started_final = input.is_final;
             let turn_started_words = input.word_count;
+            let turn_is_verify = self.live_status.read().activity == Activity::Verifying;
             let turn_future = providers
                 .send_turn(&cfg.provider, cfg.api(), &req, Some(delta_tx));
             tokio::pin!(turn_future);
@@ -1167,12 +1534,14 @@ impl AgentHarness {
             let mut interrupted_by_steer: Option<SteerEvent> = None;
             let mut restarted_for_steer = false;
             let mut dom_changed_mid_turn = false;
+            let mut streamed_batch_reports: Vec<String> = Vec::new();
             let provider_started = Instant::now();
             let slow_turn = tokio::time::sleep(std::time::Duration::from_secs(6));
             tokio::pin!(slow_turn);
             let mut slow_shown = false;
             let turn_res = loop {
                 if self.hub.is_cancelled() {
+                    let _ = emergency_release_all_inputs();
                     let _ = tokio::time::timeout(
                         std::time::Duration::from_millis(800),
                         providers.cancel_inflight(&cfg.provider),
@@ -1183,6 +1552,7 @@ impl AgentHarness {
                 tokio::select! {
                     biased;
                     _ = self.hub.cancelled() => {
+                        let _ = emergency_release_all_inputs();
                         let _ = tokio::time::timeout(
                             std::time::Duration::from_millis(800),
                             providers.cancel_inflight(&cfg.provider),
@@ -1191,11 +1561,89 @@ impl AgentHarness {
                         break None;
                     }
                     res = &mut turn_future => break Some(res),
+                    Some(s_act) = stream_act_rx.recv(), if stream_enabled && pinned_hwnd.is_none() => {
+                        if s_act.is_consequential
+                            || !matches!(s_act.step.tool.as_str(), "open_url" | "open_app" | "switch_tab")
+                        {
+                            continue;
+                        }
+                        // Safe early streaming dispatch (DIVE2.md §3): executes validated complete
+                        // navigation actions as tokens stream in, deduplicated by (run_id, plan_rev, seq)
+                        // so the final full response NEVER replays them!
+                        let skey = ActionKey {
+                            run_id: run_id.clone(),
+                            plan_revision: turn_plan_rev,
+                            seq: s_act.seq,
+                        };
+                        let verdict = exec_gate.check_and_commit(&DispatchCheck {
+                            key: skey,
+                            action_cancel_generation: cancel_epoch,
+                            current_cancel_generation: self.hub.cancel_epoch(),
+                            action_dom_generation: exec_gate.dom_generation(),
+                            provider_ready: true,
+                            tool: &s_act.step.tool,
+                            args: &s_act.step.args,
+                            bound_window: None,
+                            current_window: None,
+                            consequential_authorized: false,
+                        });
+                        if verdict == GateVerdict::Allow {
+                            streamed_actions_count += 1;
+                            if !first_dispatch_recorded {
+                                first_dispatch_recorded = true;
+                                let d_ms = started.elapsed().as_millis() as u64;
+                                self.traces.update_metrics(&run_id, |m| m.first_dispatch_ms = Some(d_ms));
+                            }
+                            self.traces.push_event(
+                                &run_id,
+                                TraceEvent::new(
+                                    step,
+                                    TraceEventKind::StreamAction,
+                                    format!("Streamed #{} · {}", s_act.seq, s_act.step.tool),
+                                    "",
+                                )
+                                .with_tool(&s_act.step.tool, s_act.step.args.clone()),
+                            );
+                            if let Ok(exec) = self
+                                .executor
+                                .execute_observed(
+                                    &s_act.step.tool,
+                                    &s_act.step.args,
+                                    last_snap.as_ref(),
+                                    &cfg,
+                                    true,
+                                    Some(self.hub.clone()),
+                                )
+                                .await
+                            {
+                                exec_total_ms += exec.duration_ms;
+                                streamed_batch_reports.push(format!("- {}: {}", exec.tool, exec.output));
+                                task_record.record_effect(step, &exec.tool, &exec.summary, VerificationState::Executed);
+                                if let Some(s) = exec.new_snapshot {
+                                    self.record_snapshot_visit(&s);
+                                    exec_gate.note_dom_refreshed();
+                                    last_snap = Some(s);
+                                }
+                            }
+                        }
+                    }
                     _ = &mut slow_turn, if !slow_shown => {
                         slow_shown = true;
+                        let net = if cfg.network_health_monitoring {
+                            providers.network_monitor().probe(false).await
+                        } else {
+                            providers.network_monitor().snapshot()
+                        };
+                        let slow_msg = diagnose_slow_turn(
+                            provider_started.elapsed().as_millis() as u64,
+                            &model_label,
+                            &net,
+                        );
                         let mut status = self.live_status.write();
-                        status.status_text = format!("Waiting for {model_label} · over 6 seconds");
-                        status.thinking_text = status.status_text.clone();
+                        status.network_badge = net.notch_badge();
+                        status.network_prompt = net.user_prompt();
+                        status.status_text = slow_msg.clone();
+                        status.thinking_text = slow_msg;
                     }
                     ev_res = steer_rx.recv() => {
                         if self.hub.is_cancelled() {
@@ -1278,13 +1726,45 @@ impl AgentHarness {
             let resp = match turn_res {
                 Some(Ok(mut r)) => {
                     r.elapsed_ms = provider_started.elapsed().as_millis() as u64;
+                    if turn_is_verify {
+                        verify_total_ms += r.elapsed_ms;
+                    }
+                    // Clear stale network warning once a real provider turn succeeds cleanly
+                    {
+                        let mut st = self.live_status.write();
+                        st.network_badge = None;
+                        st.network_prompt = None;
+                    }
                     r
                 }
                 Some(Err(e)) => {
                     let error = format!("{e:#}");
-                    let limit = provider_limit(&error, cfg.provider.display_name());
-                    provider_blocked = limit.is_some();
-                    let msg = limit.unwrap_or_else(|| model_error(&error, &model_label));
+                    let net = if cfg.network_health_monitoring {
+                        providers.network_monitor().probe(true).await
+                    } else {
+                        providers.network_monitor().snapshot()
+                    };
+                    let (diag, msg) = diagnose_provider_error(
+                        &error,
+                        &model_label,
+                        cfg.provider.display_name(),
+                        &net,
+                    );
+                    if matches!(
+                        diag,
+                        FailureDiagnosis::QuotaExceeded
+                            | FailureDiagnosis::AuthRequired
+                            | FailureDiagnosis::InvalidModel
+                    ) {
+                        providers.invalidate_readiness(&cfg.provider);
+                        model_ready = false;
+                    }
+                    provider_blocked = matches!(diag, FailureDiagnosis::QuotaExceeded);
+                    {
+                        let mut st = self.live_status.write();
+                        st.network_badge = net.notch_badge();
+                        st.network_prompt = net.user_prompt();
+                    }
                     self.traces.push_event(
                         &run_id,
                         TraceEvent::new(step, TraceEventKind::Error, "Provider Error", &msg)
@@ -1313,6 +1793,13 @@ impl AgentHarness {
             let decision = match extract_decision(&resp.raw_text) {
                 Ok(d) => {
                     model_ready = true;
+                    providers.mark_ready(
+                        &cfg.provider,
+                        cfg.api(),
+                        &cfg.model,
+                        cfg.reasoning_effort,
+                        resp.elapsed_ms,
+                    );
                     parse_failures = 0;
                     d
                 }
@@ -1320,6 +1807,8 @@ impl AgentHarness {
                     // ACP can return a quota warning as a successful text completion.
                     if let Some(msg) = provider_limit(&resp.raw_text, cfg.provider.display_name()) {
                         provider_blocked = true;
+                        providers.invalidate_readiness(&cfg.provider);
+                        model_ready = false;
                         self.traces.push_event(&run_id, TraceEvent::new(
                             step, TraceEventKind::Error, "Provider limit", &msg,
                         ).with_duration(resp.elapsed_ms));
@@ -1585,7 +2074,7 @@ impl AgentHarness {
                         );
                     }
 
-                    let mut batch_reports = Vec::new();
+                    let mut batch_reports = streamed_batch_reports;
                     let mut aborted = false;
 
                     // Pre-resolve IDs against the snapshot this batch was planned on so mid-batch
@@ -1670,6 +2159,68 @@ impl AgentHarness {
                     // scroll (<0.1ms), and Blender hotkey (~25ms) saves & restores the user's
                     // physical cursor immediately so the user keeps full independent cursor control!
                     for (idx, mut planned) in batch_steps.into_iter().enumerate() {
+                        // Never replay an action that already executed incrementally during streaming!
+                        let step_seq = (idx + 1) as u64;
+                        let step_key = ActionKey {
+                            run_id: run_id.clone(),
+                            plan_revision: turn_plan_rev,
+                            seq: step_seq,
+                        };
+                        if exec_gate.already_executed(&step_key) {
+                            continue;
+                        }
+                        if planned.tool != "done" {
+                            let cur_win = last_snap.as_ref().map(|s| WindowBinding {
+                                hwnd: s.window.hwnd,
+                                process_name: s.window.process_name.clone(),
+                                title: s.window.title.clone(),
+                            });
+                            let bound_win = task_record
+                                .bound_target
+                                .as_ref()
+                                .filter(|t| t.valid)
+                                .map(|t| t.to_window_binding());
+                            let verdict = exec_gate.check_and_commit(&DispatchCheck {
+                                key: step_key,
+                                action_cancel_generation: cancel_epoch,
+                                current_cancel_generation: self.hub.cancel_epoch(),
+                                action_dom_generation: exec_gate.dom_generation(),
+                                provider_ready: model_ready,
+                                tool: &planned.tool,
+                                args: &planned.args,
+                                bound_window: bound_win.as_ref(),
+                                current_window: cur_win.as_ref(),
+                                consequential_authorized: task_record
+                                    .draft
+                                    .as_ref()
+                                    .map_or(true, |d| !d.held_by_user),
+                            });
+                            match verdict {
+                                GateVerdict::Allow => {}
+                                GateVerdict::RejectStaleGeneration { .. } => {
+                                    aborted = true;
+                                    break;
+                                }
+                                GateVerdict::RejectDuplicate(_) => continue,
+                                GateVerdict::HoldNavigationBarrier { reason }
+                                | GateVerdict::HoldAuthorizationRequired { reason }
+                                | GateVerdict::HoldUncertainDelivery { reason } => {
+                                    recovery_note = reason;
+                                    break;
+                                }
+                                GateVerdict::RejectWindowChanged { expected, actual } => {
+                                    recovery_note = format!(
+                                        "Active window changed from '{}' to '{}'; inspect current screen before acting.",
+                                        expected, actual
+                                    );
+                                    break;
+                                }
+                                GateVerdict::HoldReadinessUnknown => {
+                                    aborted = true;
+                                    break;
+                                }
+                            }
+                        }
                         let mut hard_redirect = false;
                         while let Ok(ev) = steer_rx.try_recv() {
                             if ev.is_user_intent() {
@@ -1920,6 +2471,30 @@ impl AgentHarness {
                         };
                         match exec_res {
                             Ok(exec) => {
+                                exec_total_ms += exec.duration_ms;
+                                if !first_dispatch_recorded {
+                                    first_dispatch_recorded = true;
+                                    let d_ms = started.elapsed().as_millis() as u64;
+                                    self.traces.update_metrics(&run_id, |m| m.first_dispatch_ms = Some(d_ms));
+                                }
+                                if !first_effect_recorded {
+                                    first_effect_recorded = true;
+                                    let e_ms = started.elapsed().as_millis() as u64;
+                                    self.traces.update_metrics(&run_id, |m| m.first_effect_ms = Some(e_ms));
+                                }
+                                task_record.record_effect(
+                                    step,
+                                    &exec.tool,
+                                    &exec.summary,
+                                    VerificationState::Executed,
+                                );
+                                if let Some(ref img) = exec.attached_image {
+                                    screenshot_bytes_total += img.base64_data.len() as u64;
+                                }
+                                if let Some(ref snap) = exec.new_snapshot {
+                                    exec_gate.note_dom_refreshed();
+                                    self.verifier.note_scene_mutated(snap.window.hwnd, exec.duration_ms);
+                                }
                                 if !observe_after {
                                     // Brief 30ms inter-step settle so Chromium/Docs processes focus or hotkeys
                                     // without paying 300-450ms for an unused intermediate UIA DOM scan.
@@ -2063,6 +2638,24 @@ impl AgentHarness {
         }
 
         let total_ms = started.elapsed().as_millis() as u64;
+        if final_success && verification_state == VerificationState::Executed {
+            verification_state = VerificationState::Verified;
+        }
+        let gstats = exec_gate.stats();
+        self.traces.update_metrics(&run_id, |m| {
+            m.execution_ms = Some(exec_total_ms);
+            if verify_total_ms > 0 {
+                m.verification_ms = Some(verify_total_ms);
+            }
+            m.model_calls += model_calls_count;
+            m.local_actions += local_actions_count;
+            m.streamed_actions += streamed_actions_count;
+            m.screenshot_bytes += screenshot_bytes_total;
+            m.stale_rejected += gstats.stale_rejected;
+            m.duplicate_rejected += gstats.duplicate_rejected;
+            m.started_before_speech_end |= started_before_speech_end;
+            m.verification_state = verification_state;
+        });
         self.traces.finish_run(&run_id, final_success, &final_summary);
         {
             let mut st = self.live_status.write();
@@ -2141,6 +2734,7 @@ impl AgentHarness {
             steps_taken,
             cancel_epoch,
             pending_tasks: if self.hub.is_cancelled() { Vec::new() } else { pending },
+            task_record: if self.hub.is_cancelled() { None } else { Some(task_record) },
             total_ms,
         })
     }
