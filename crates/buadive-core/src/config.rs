@@ -673,16 +673,30 @@ impl AppConfig {
                 if cfg.voice.vad_silence_ms <= 512 {
                     cfg.voice.vad_silence_ms = 780;
                 }
-                // Auto-upgrade legacy Nemotron GGUF paths to Moonshine Streaming Medium (higher accuracy, 2x lighter & faster)
+                // Auto-upgrade legacy Nemotron GGUF paths to Cohere 2 Nano (or Moonshine)
                 let model_lower = cfg.voice.stt_model_path.to_ascii_lowercase();
                 if model_lower.contains("nemotron-3.5-asr-streaming") {
-                    if let Some(ms) = find_moonshine_medium() {
+                    if let Some(cohere) = find_cohere_2_nano() {
+                        cfg.voice.stt_model_path = cohere;
+                    } else if let Some(ms) = find_moonshine_medium() {
                         cfg.voice.stt_model_path = ms;
                     } else if model_lower.ends_with("q5_k_m.gguf") {
                         if let Some(q8) = find_handy_q8_nemotron() {
                             cfg.voice.stt_model_path = q8;
                         }
                     }
+                }
+                // Retire deleted OpenCode free model from saved Dive 2 configs so upgrading users
+                // don't immediately hit "model not found" or free-tier limits.
+                if let Some((m, _)) = cfg.default_models.get_mut(&ProviderKind::OpenCode) {
+                    if m.eq_ignore_ascii_case("opencode/glm-5.3-flash-free") {
+                        *m = "default".to_string();
+                    }
+                }
+                if cfg.provider == ProviderKind::OpenCode
+                    && cfg.model.eq_ignore_ascii_case("opencode/glm-5.3-flash-free")
+                {
+                    cfg.model = "default".to_string();
                 }
                 return cfg;
             }
