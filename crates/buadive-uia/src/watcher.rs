@@ -206,6 +206,9 @@ impl UiaEventWatcher {
                     // Coalesce burst of WinEvents over debounce window
                     let deadline = Instant::now() + debounce;
                     while Instant::now() < deadline {
+                        if shutdown_deb.load(Ordering::Relaxed) {
+                            break;
+                        }
                         let rem = deadline.saturating_duration_since(Instant::now());
                         if sig_rx.recv_timeout(rem).is_err() {
                             break;

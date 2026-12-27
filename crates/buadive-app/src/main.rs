@@ -573,9 +573,7 @@ async fn run_cli_task(
     let outcome = harness
         .run_with_events(initial_event, cfg, None, None, &mut events)
         .await?;
-    if let Some(ref w) = watcher {
-        w.set_task_active(false);
-    }
+    drop(watcher);
 
     if let Some(run) = traces.get_run(&outcome.run_id) {
         let md = run.to_markdown();
