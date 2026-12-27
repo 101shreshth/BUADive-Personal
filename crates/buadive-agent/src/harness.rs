@@ -133,6 +133,7 @@ pub struct AgentHarness {
     pub preparer: SessionPreparer,
     pub verifier: VerificationTracker,
     pub lens: DiveLensStore,
+    pub context_sync: Option<Arc<dyn Fn(&str, Vec<String>) + Send + Sync>>,
 }
 
 impl AgentHarness {
@@ -152,6 +153,7 @@ impl AgentHarness {
             preparer: SessionPreparer::new(),
             verifier: VerificationTracker::new(),
             lens: DiveLensStore::new(),
+            context_sync: None,
         }
     }
 
@@ -162,6 +164,14 @@ impl AgentHarness {
 
     pub fn with_lens_store(mut self, lens: DiveLensStore) -> Self {
         self.lens = lens;
+        self
+    }
+
+    pub fn with_context_sync<F>(mut self, f: F) -> Self
+    where
+        F: Fn(&str, Vec<String>) + Send + Sync + 'static,
+    {
+        self.context_sync = Some(Arc::new(f));
         self
     }
 
@@ -184,6 +194,10 @@ impl AgentHarness {
         let mut st = self.live_status.write();
         st.network_badge = ctx.network.notch_badge();
         st.network_prompt = ctx.network.user_prompt();
+        drop(st);
+        if let Some(ref snap) = ctx.snapshot {
+            self.record_snapshot_visit(snap);
+        }
     }
 
     /// Probes internet reachability/RTT and updates (or clears) the live network status badge
@@ -2912,6 +2926,33 @@ impl AgentHarness {
             &snap.window.title,
             &snap.window.process_name,
         );
+        if let Some(ref sync) = self.context_sync {
+            let mut labels = Vec::with_capacity(48);
+            for w in snap.open_windows.iter().take(10) {
+                if !w.title.trim().is_empty() {
+                    labels.push(w.title.clone());
+                }
+                let proc_clean = w
+                    .process_name
+                    .strip_suffix(".exe")
+                    .or_else(|| w.process_name.strip_suffix(".EXE"))
+                    .unwrap_or(&w.process_name);
+                if !proc_clean.is_empty() {
+                    labels.push(proc_clean.to_string());
+                }
+            }
+            for t in snap.browser_tabs.iter().take(12) {
+                if !t.title.trim().is_empty() {
+                    labels.push(t.title.clone());
+                }
+            }
+            for n in snap.nodes.iter().take(24) {
+                if !n.name.trim().is_empty() {
+                    labels.push(n.name.clone());
+                }
+            }
+            sync(&snap.window.title, labels);
+        }
     }
 
     fn apply_steer_event(

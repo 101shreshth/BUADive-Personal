@@ -249,6 +249,10 @@ fn run_gui(rt: tokio::runtime::Runtime) -> Result<()> {
         .map(|a| a.name)
         .collect();
     voice.corrector().set_installed_apps(installed_names);
+    let speech_corrector = voice.corrector().clone();
+    harness = harness.with_context_sync(move |title, labels| {
+        speech_corrector.set_visible_labels(title, labels);
+    });
 
     // Pre-warm active ACP provider + standby configured session in background for 0ms first-turn setup!
     let warm_cfg = cfg.read().clone();
