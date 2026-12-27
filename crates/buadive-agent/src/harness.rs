@@ -1102,7 +1102,9 @@ impl AgentHarness {
                     }
                     self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::ToolCall,
                         format!("Local · {tool}"), "").with_tool(tool, args.clone()));
-                    match self.executor.execute_observed(tool, &args, last_snap.as_ref(), &cfg, tool == "click" || has_trailing, Some(self.hub.clone())).await {
+                    // Standalone local mini-actions (scroll, pause/play, hotkey, direct click with no
+                    // trailing clause) don't need a 400-700ms post-action CV+UIA capture — finish in ~15-35ms!
+                    match self.executor.execute_observed(tool, &args, last_snap.as_ref(), &cfg, has_trailing, Some(self.hub.clone())).await {
                         Ok(action) => {
                             exec_total_ms += action.duration_ms;
                             if !first_effect_recorded {

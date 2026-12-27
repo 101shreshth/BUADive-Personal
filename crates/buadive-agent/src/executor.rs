@@ -663,7 +663,12 @@ impl ToolExecutor {
                 if let Some((cx, cy)) = coords {
                     if cfg.animate_cursor {
                         if let Some(ref animator) = self.cursor {
-                            let ok = animator.glide_to(cx, cy, cfg.cursor_glide_ms, &summary, true);
+                            let glide_ms = if observe_after {
+                                cfg.cursor_glide_ms
+                            } else {
+                                cfg.cursor_glide_ms.min(55)
+                            };
+                            let ok = animator.glide_to(cx, cy, glide_ms, &summary, true);
                             if !ok {
                                 aborted_by_user = true;
                             }
