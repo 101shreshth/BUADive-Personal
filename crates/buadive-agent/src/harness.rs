@@ -433,6 +433,8 @@ impl AgentHarness {
         let mut model_calls_count = 0usize;
         let mut model_executed_actions = 0usize;
         let mut unexecuted_done_rejects = 0usize;
+        let mut missing_visual_checks = 0usize;
+        let mut saw_visual_on_last_turn = false;
         let mut local_actions_count = 0usize;
         let mut streamed_actions_count = 0usize;
         let mut screenshot_bytes_total = 0u64;
@@ -1877,6 +1879,7 @@ impl AgentHarness {
                 &turn_model,
                 turn_effort,
             );
+            saw_visual_on_last_turn = !pending_images.is_empty();
             let req = TurnRequest {
                 system_prompt: if native_form {
                     crate::prompt::CONTROLS.to_string()
@@ -2518,6 +2521,64 @@ impl AgentHarness {
                             ),
                         );
                         continue;
+                    }
+                    // Anti-false-"not on screen" check: before letting the model claim a requested
+                    // document/file/control is missing when it only saw truncated UIA text, grab ONE
+                    // fast ~35ms 360p Set-of-Mark screenshot + deep 160-node UIA scan to verify visually!
+                    if missing_visual_checks == 0
+                        && !saw_visual_on_last_turn
+                        && pinned_hwnd.is_none()
+                        && !self.hub.is_cancelled()
+                        && should_visually_verify_missing_claim(&summary)
+                    {
+                        missing_visual_checks += 1;
+                        if let Ok(deep) = self.executor.uia.snapshot_foreground(160).await {
+                            last_snap = Some(deep);
+                        }
+                        let cands = last_snap
+                            .as_ref()
+                            .map(crate::numbers::build_som_candidates)
+                            .unwrap_or_default();
+                        if let Ok((shot, applied)) = buadive_cursor::capture_screenshot_with_som(
+                            buadive_cursor::ScreenResolution::P360,
+                            buadive_cursor::ScreenshotScope::Window,
+                            &[],
+                            &cands,
+                        ) {
+                            let legend = if !applied.is_empty() {
+                                if let Some(ref s) = last_snap {
+                                    self.executor.numbers.set(s.window.hwnd, applied.clone());
+                                }
+                                format!(" {}", buadive_cursor::format_som_legend(&applied))
+                            } else {
+                                String::new()
+                            };
+                            pending_images.clear();
+                            pending_images.push(ChatImage {
+                                mime_type: shot.mime_type,
+                                base64_data: shot.base64_data,
+                            });
+                            recovery_note = format!(
+                                "[VISUAL CHECK BEFORE CLAIMING MISSING]: You claimed a requested document or control was not on screen without checking the live pixels. Inspect this 360p screenshot ({}x{}, origin=({},{}), orig={}x{}) and the refreshed 160-node DOM{}. If the item IS visible on screen, click/download it now using its UIA id, Set-of-Mark number, or exact coordinates!",
+                                shot.img_width,
+                                shot.img_height,
+                                shot.orig_left,
+                                shot.orig_top,
+                                shot.orig_width,
+                                shot.orig_height,
+                                legend
+                            );
+                            self.traces.push_event(
+                                &run_id,
+                                TraceEvent::new(
+                                    step,
+                                    TraceEventKind::LocalDecision,
+                                    "Visual check before accepting 'not on screen'",
+                                    format!("Attached 360p SoM screenshot ({}KB) + 160-node deep UIA refresh", (shot.size_bytes + 512) / 1024),
+                                ),
+                            );
+                            continue;
+                        }
                     }
                     final_success = !is_clarification_or_incomplete(&summary);
                     final_summary = summary;
@@ -5032,6 +5093,39 @@ fn should_reject_unexecuted_done(goal: &str, summary: &str) -> bool {
         }
     }
     false
+}
+
+/// Detects when the model claims a requested document, link, file, or control is absent
+/// from the screen so we can auto-verify once with a fast 360p SoM screenshot + 160-node DOM.
+fn should_visually_verify_missing_claim(summary: &str) -> bool {
+    let low = summary.to_ascii_lowercase();
+    [
+        "not on the screen",
+        "not on screen",
+        "not visible",
+        "not found",
+        "cannot find",
+        "can't find",
+        "couldn't find",
+        "could not find",
+        "cannot see",
+        "can't see",
+        "don't see",
+        "do not see",
+        "not present",
+        "not shown",
+        "not listed",
+        "no documents",
+        "no files",
+        "no download",
+        "isn't on screen",
+        "aren't on screen",
+        "are not on screen",
+        "isn't visible",
+        "aren't visible",
+    ]
+    .iter()
+    .any(|p| low.contains(p))
 }
 
 fn retry_initial_turn(diag: &FailureDiagnosis, attempts: u8, round: usize, dispatched: usize) -> bool {

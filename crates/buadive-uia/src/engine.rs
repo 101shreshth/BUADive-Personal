@@ -785,9 +785,9 @@ fn capture_window_snapshot(
         let mut item_count = 0usize;
         let mut repeated_btn_names: HashMap<String, usize> = HashMap::new();
         let mut repeated_text_names: HashMap<(String, (i32, i32)), usize> = HashMap::new();
-        let max_list_items = (max_nodes / 5).max(12);
-        let reserve_for_compose = (max_nodes / 5).clamp(12, 18);
-        let reserve_for_controls = (max_nodes / 4).min(24);
+        let max_list_items = (max_nodes / 4).max(16);
+        let reserve_for_compose = (max_nodes / 6).clamp(10, 16);
+        let reserve_for_controls = (max_nodes / 5).min(20);
         let general_cap = max_nodes.saturating_sub(reserve_for_controls + reserve_for_compose);
         let control_cap = max_nodes.saturating_sub(reserve_for_compose);
 
@@ -799,14 +799,16 @@ fn capture_window_snapshot(
                 continue;
             };
             if let Some((node, rect)) = extract_node(&elem, idx, &win_info.rect) {
+                let is_doc_or_dl = is_document_or_download_node(&node);
                 let is_compose_or_primary = node.has_focus
+                    || is_doc_or_dl
                     || matches!(node.role.as_str(), "edit" | "combo" | "doc")
                     || (node.role == "btn" && is_primary_action_name(&node.name));
                 let is_high_priority = is_compose_or_primary
-                    || matches!(node.role.as_str(), "btn" | "chk" | "rad" | "slider");
+                    || matches!(node.role.as_str(), "btn" | "link" | "chk" | "rad" | "slider");
 
-                // Reserve the final slots strictly for focused/compose/Send/Submit controls so a huge
-                // sidebar or conversation history NEVER crowds out the bottom input bar or Send button!
+                // Reserve the final slots for focused/compose/download/primary controls so browser
+                // chrome NEVER crowds out downloadable document links, Download buttons, or composers!
                 if nodes.len() >= control_cap && !is_compose_or_primary {
                     continue;
                 }
@@ -843,12 +845,17 @@ fn capture_window_snapshot(
                     }
                 }
 
-                // Cap repetitive identical chrome buttons ("Snooze thread" x 7, "Settle thread" x 7,
-                // "Action menu" x 8, "Not starred" x 10) so they never exhaust the UIA node budget!
-                if node.role == "btn" && !node.has_focus && !node.name.is_empty() && !is_primary_action_name(&node.name) {
+                // Cap repetitive identical chrome noise buttons ("Snooze thread" x 7, "Action menu" x 8),
+                // while NEVER truncating legitimate multi-row Download / Save / Export / Open buttons!
+                if node.role == "btn" && !node.has_focus && !node.name.is_empty() {
+                    let max_repeat = if is_primary_action_name(&node.name) || is_doc_or_dl {
+                        12
+                    } else {
+                        2
+                    };
                     let count = repeated_btn_names.entry(node.name.clone()).or_insert(0);
                     *count += 1;
-                    if *count > 2 {
+                    if *count > max_repeat {
                         continue;
                     }
                 }
@@ -935,6 +942,39 @@ fn capture_window_snapshot(
         }
     }
 
+    // Guarantee visible document links & Download buttons on heavy web portals (Google Drive,
+    // SharePoint, GitHub Releases, university portals) survive the 2400-element scan cap!
+    if hit_scan_cap && is_browser_process(&win_info.process_name) {
+        if let Ok(cond) = build_roles_condition(automation, &["link", "btn"]) {
+            if let Ok(cands) = unsafe { root.FindAllBuildCache(TreeScope_Subtree, &cond, cache_req) } {
+                let clen = unsafe { cands.Length().unwrap_or(0) }.min(400);
+                let mut rescued = 0usize;
+                for i in 0..clen {
+                    if rescued >= 20 {
+                        break;
+                    }
+                    let Ok(elem) = (unsafe { cands.GetElement(i) }) else {
+                        continue;
+                    };
+                    if let Some((node, rect)) = extract_node(&elem, idx, &win_info.rect) {
+                        if !is_document_or_download_node(&node) {
+                            continue;
+                        }
+                        let dup = nodes.iter().any(|n| {
+                            n.role == node.role && n.rect == node.rect && n.name == node.name
+                        });
+                        if !dup {
+                            element_cache.insert(node.id.clone(), (elem, rect));
+                            nodes.push(node);
+                            idx += 1;
+                            rescued += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let browser_tabs = if is_browser_process(&win_info.process_name) {
         collect_browser_tab_elements_from_root(
             automation,
@@ -969,9 +1009,54 @@ fn is_primary_action_name(name: &str) -> bool {
     [
         "send", "submit", "post", "reply", "comment", "compose", "search", "message", "save",
         "apply", "confirm", "continue", "play", "pause", "like", "share", "new ",
+        "download", "export", "open", "view", "attachment", "file",
     ]
     .iter()
     .any(|kw| low.contains(kw))
+}
+
+/// Identifies visible links, buttons, or list items representing downloadable files or documents
+/// so heavy browser chrome never crowds them out of the UIA snapshot.
+pub(crate) fn is_document_or_download_node(node: &UiNode) -> bool {
+    if !matches!(node.role.as_str(), "link" | "btn" | "item" | "menu") {
+        return false;
+    }
+    let name_low = node.name.trim().to_ascii_lowercase();
+    let val_low = node
+        .value
+        .as_deref()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if name_low.is_empty() && val_low.is_empty() {
+        return false;
+    }
+    const EXTS: &[&str] = &[
+        ".pdf", ".docx", ".doc", ".xlsx", ".xls", ".pptx", ".ppt", ".csv", ".zip", ".tar", ".gz",
+        ".7z", ".rar", ".txt", ".rtf", ".odt", ".epub",
+    ];
+    if EXTS
+        .iter()
+        .any(|ext| name_low.contains(ext) || val_low.contains(ext))
+    {
+        return true;
+    }
+    const DOC_KEYWORDS: &[&str] = &[
+        "download",
+        "export",
+        "attachment",
+        "document",
+        "report",
+        "invoice",
+        "syllabus",
+        "slides",
+        "worksheet",
+        "handbook",
+        "manual",
+        "paper",
+        "chapter",
+    ];
+    DOC_KEYWORDS.iter().any(|kw| name_low.contains(kw))
 }
 
 fn rect_intersects_viewport(rect: &Rect, win: &Rect) -> bool {
@@ -2204,4 +2289,37 @@ pub fn enumerate_visible_windows() -> Vec<WindowInfo> {
         let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut Ctx as isize));
     }
     ctx.list
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn document_links_and_multiple_download_buttons_are_never_dropped_by_budget_rules() {
+        let make_node = |role: &str, name: &str, val: Option<&str>| UiNode {
+            id: "e1".into(),
+            role: role.into(),
+            name: name.into(),
+            value: val.map(|s| s.to_string()),
+            is_enabled: true,
+            ..Default::default()
+        };
+
+        assert!(is_primary_action_name("Download"));
+        assert!(is_primary_action_name("Download PDF"));
+        assert!(is_primary_action_name("Export as DOCX"));
+        assert!(is_document_or_download_node(&make_node(
+            "link",
+            "Q4 Financial Report.pdf",
+            Some("https://example.com/files/q4-report.pdf"),
+        )));
+        assert!(is_document_or_download_node(&make_node(
+            "link",
+            "Lecture 3 Notes",
+            Some("https://portal.edu/dl/lecture3.docx"),
+        )));
+        assert!(is_document_or_download_node(&make_node("btn", "Download", None)));
+        assert!(!is_document_or_download_node(&make_node("btn", "Snooze thread", None)));
+    }
 }
