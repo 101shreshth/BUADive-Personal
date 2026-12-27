@@ -272,12 +272,14 @@ impl Default for VoiceConfig {
         let local_app_data = std::env::var("LOCALAPPDATA")
             .unwrap_or_else(|_| r"C:\Users\alish\AppData\Local".to_string());
         let pack = PathBuf::from(&local_app_data).join(r"BUADive-Computer\voice-0.6");
+        let cohere_pack = pack.join("cohere-transcribe-2.0-nano-Q4_K_M.gguf");
         let moonshine_pack = pack.join("moonshine-streaming-medium-Q8_0.gguf");
         let legacy_model = pack.join("nemotron-3.5-asr-streaming-0.6b-Q5_K_M.gguf");
         let vad = pack.join("silero_vad.onnx");
         let dll = pack.join("transcribe.dll");
         let pack_runtime = dll.is_file() && vad.is_file() && pack.join("onnxruntime.dll").is_file();
-        let installed = pack_runtime && (moonshine_pack.is_file() || legacy_model.is_file());
+        let installed =
+            pack_runtime && (cohere_pack.is_file() || moonshine_pack.is_file() || legacy_model.is_file());
         let candidates = [
             r"C:\AppsNew\LocalJarvis\.venv\Lib\site-packages\transcribe_cpp_native\_native\transcribe.dll".to_string(),
             r"C:\AppsNew\LocalJarvis\.runtime\verify\Lib\site-packages\transcribe_cpp_native\_native\transcribe.dll".to_string(),
@@ -288,14 +290,16 @@ impl Default for VoiceConfig {
             .find(|p| std::path::Path::new(p).is_file())
             .cloned()
             .unwrap_or_else(|| candidates[2].clone());
-        let stt_model_path = if let Some(ms) = find_moonshine_medium() {
+        let stt_model_path = if let Some(cohere) = find_cohere_2_nano() {
+            cohere
+        } else if let Some(ms) = find_moonshine_medium() {
             ms
         } else if let Some(q8) = find_handy_q8_nemotron() {
             q8
         } else if installed && legacy_model.is_file() {
             legacy_model.to_string_lossy().into_owned()
         } else {
-            r"C:\AppsNew\LocalJarvis\models\nemotron-3.5-asr-streaming-0.6b-Q5_K_M.gguf".to_string()
+            cohere_pack.to_string_lossy().into_owned()
         };
         Self {
             enabled: true,
@@ -320,20 +324,30 @@ impl Default for VoiceConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SpeechModel {
     #[default]
+    Cohere2Nano,
     Moonshine,
     GigaAm,
 }
 
 impl SpeechModel {
-    pub const ALL: [Self; 2] = [Self::Moonshine, Self::GigaAm];
+    pub const ALL: [Self; 3] = [Self::Cohere2Nano, Self::Moonshine, Self::GigaAm];
 
     pub fn from_path(path: &str) -> Self {
         let name = path.rsplit(['\\', '/']).next().unwrap_or(path).to_ascii_lowercase();
-        if name.contains("gigaam") { Self::GigaAm } else { Self::Moonshine }
+        if name.contains("cohere") {
+            Self::Cohere2Nano
+        } else if name.contains("gigaam") {
+            Self::GigaAm
+        } else if name.contains("moonshine") {
+            Self::Moonshine
+        } else {
+            Self::Cohere2Nano
+        }
     }
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::Cohere2Nano => "Cohere Transcribe 2 Nano",
             Self::Moonshine => "Moonshine Medium",
             Self::GigaAm => "GigaAM v4",
         }
@@ -341,29 +355,76 @@ impl SpeechModel {
 
     pub fn languages(self) -> &'static str {
         match self {
-            Self::Moonshine => "English",
-            Self::GigaAm => "Russian + English",
+            Self::Cohere2Nano => "Cohere 2 (14 lang)",
+            Self::Moonshine => "Moonshine (EN)",
+            Self::GigaAm => "GigaAM (RU+EN)",
+        }
+    }
+
+    pub fn quant_label(self) -> &'static str {
+        match self {
+            Self::Cohere2Nano => "Q4_K_M",
+            Self::Moonshine | Self::GigaAm => "Q8_0",
         }
     }
 
     pub fn file_name(self) -> &'static str {
         match self {
+            Self::Cohere2Nano => "cohere-transcribe-2.0-nano-Q4_K_M.gguf",
             Self::Moonshine => "moonshine-streaming-medium-Q8_0.gguf",
             Self::GigaAm => "gigaam-v4-e2e-rnnt-Q8_0.gguf",
         }
     }
 
     pub fn installed_path(self) -> Option<String> {
-        if self == Self::Moonshine {
-            return find_moonshine_medium();
+        match self {
+            Self::Cohere2Nano => find_cohere_2_nano(),
+            Self::Moonshine => find_moonshine_medium(),
+            Self::GigaAm => {
+                let base = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("BUADive-Computer");
+                ["models", "voice-0.6"]
+                    .iter()
+                    .map(|dir| base.join(dir).join(self.file_name()))
+                    .find(|p| p.is_file())
+                    .map(|p| p.to_string_lossy().into_owned())
+            }
         }
-        let base = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("BUADive-Computer");
-        ["models", "voice-0.6"]
-            .iter()
-            .map(|dir| base.join(dir).join(self.file_name()))
-            .find(|p| p.is_file())
-            .map(|p| p.to_string_lossy().into_owned())
     }
+}
+
+pub fn find_cohere_2_nano() -> Option<String> {
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        let base = PathBuf::from(local).join("BUADive-Computer");
+        for rel in [
+            r"models\cohere-transcribe-2.0-nano-Q4_K_M.gguf",
+            r"voice-0.6\cohere-transcribe-2.0-nano-Q4_K_M.gguf",
+            r"models\cohere-transcribe-2.0-nano-Q8_0.gguf",
+            r"voice-0.6\cohere-transcribe-2.0-nano-Q8_0.gguf",
+            r"models\cohere-transcribe-2.0-nano-Q5_K_M.gguf",
+            r"models\cohere-transcribe-2.0-nano-Q6_K.gguf",
+        ] {
+            let p = base.join(rel);
+            if p.is_file() {
+                return Some(p.to_string_lossy().into_owned());
+            }
+        }
+    }
+    let profile = std::env::var("USERPROFILE").ok()?;
+    let snapshots = PathBuf::from(profile)
+        .join(r".cache\huggingface\hub\models--handy-computer--cohere-transcribe-2.0-nano-gguf\snapshots");
+    let entries = std::fs::read_dir(snapshots).ok()?;
+    for entry in entries.flatten() {
+        for fname in [
+            "cohere-transcribe-2.0-nano-Q4_K_M.gguf",
+            "cohere-transcribe-2.0-nano-Q8_0.gguf",
+        ] {
+            let candidate = entry.path().join(fname);
+            if candidate.is_file() {
+                return Some(candidate.to_string_lossy().into_owned());
+            }
+        }
+    }
+    None
 }
 
 pub fn find_moonshine_medium() -> Option<String> {
@@ -770,7 +831,10 @@ mod tests {
         for model in SpeechModel::ALL {
             assert_eq!(SpeechModel::from_path(&format!(r"C:\gigaam\models\{}", model.file_name())), model);
         }
-        assert_eq!(SpeechModel::from_path("nemotron-3.5-asr-streaming-0.6b-Q8_0.gguf"), SpeechModel::Moonshine);
+        assert_eq!(
+            SpeechModel::from_path("nemotron-3.5-asr-streaming-0.6b-Q8_0.gguf"),
+            SpeechModel::Cohere2Nano
+        );
     }
 
     #[test]
