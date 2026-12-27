@@ -659,6 +659,7 @@ fn capture_window_snapshot(
             nodes: Vec::new(),
             captured_ms: start.elapsed().as_millis() as u64,
             is_sparse: true,
+            ..Default::default()
         });
     }
 
@@ -672,6 +673,7 @@ fn capture_window_snapshot(
             nodes: Vec::new(),
             captured_ms: start.elapsed().as_millis() as u64,
             is_sparse: true,
+            ..Default::default()
         });
     }
 
@@ -888,6 +890,7 @@ fn capture_window_snapshot(
         nodes,
         captured_ms: start.elapsed().as_millis() as u64,
         is_sparse: interactive_count < 3,
+        ..Default::default()
     })
 }
 
@@ -1048,6 +1051,7 @@ fn extract_node(elem: &IUIAutomationElement, idx: usize, win_rect: &Rect) -> Opt
             has_focus,
             is_enabled,
             runtime_id: Vec::new(),
+            ..Default::default()
         };
         Some((node, rect))
     }

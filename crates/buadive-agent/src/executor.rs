@@ -3304,6 +3304,7 @@ mod tests {
             has_focus: false,
             is_enabled: true,
             runtime_id: Vec::new(),
+            ..Default::default()
         });
         let ann = parse_annotation_args(
             &serde_json::json!({"id": "e18", "color": "green", "label": "setup.exe is here", "arrow": true}),
@@ -3330,6 +3331,7 @@ mod tests {
             has_focus: false,
             is_enabled: true,
             runtime_id: vec![],
+            ..Default::default()
         };
 
         let mut round = UiSnapshot::default();

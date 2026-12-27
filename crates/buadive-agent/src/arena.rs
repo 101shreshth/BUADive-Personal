@@ -242,6 +242,7 @@ fn replay_slow_start_and_comment_draft() -> (ArenaScenarioOutcome, u64) {
         has_focus: false,
         is_enabled: true,
         runtime_id: vec![],
+        ..Default::default()
     });
     let pop_check = verify_youtube_popular(&yt_snap, "Niko Omilana");
     task.record_verification(pop_check.state, &pop_check.evidence);
@@ -291,6 +292,7 @@ fn replay_whatsapp_missing_composer_and_chat_switch() -> (ArenaScenarioOutcome, 
         has_focus: false,
         is_enabled: true,
         runtime_id: vec![],
+        ..Default::default()
     };
 
     // Snapshot #1: chat list starved out the composer (only search bars visible!)

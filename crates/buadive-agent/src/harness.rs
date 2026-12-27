@@ -4209,6 +4209,7 @@ mod tests {
                 has_focus: false,
                 is_enabled: true,
                 runtime_id: Vec::new(),
+                ..Default::default()
             });
         }
         assert!(needs_canvas_vision(&snap, "Draw a circle", 1));
@@ -4234,6 +4235,7 @@ mod tests {
             has_focus: false,
             is_enabled: true,
             runtime_id: Vec::new(),
+            ..Default::default()
         };
         let mut snap = UiSnapshot::default();
         snap.nodes.push(node("Color 1: Black", 1742, 381));
@@ -4382,6 +4384,7 @@ mod tests {
             has_focus: false,
             is_enabled: true,
             runtime_id: vec![],
+            ..Default::default()
         });
         chess.nodes.push(UiNode {
             id: "e20".into(),
@@ -4395,6 +4398,7 @@ mod tests {
             has_focus: false,
             is_enabled: true,
             runtime_id: vec![],
+            ..Default::default()
         });
         let ch = chess_board_hint(&chess).unwrap();
         assert!(ch.contains("a=984"), "ch={ch}");
@@ -4433,6 +4437,7 @@ mod tests {
             has_focus: false,
             is_enabled: true,
             runtime_id: vec![],
+            ..Default::default()
         });
         let eh = excalidraw_canvas_hint(&ex).unwrap();
         assert!(eh.contains("Left slot="), "eh={eh}");
@@ -4475,6 +4480,7 @@ mod tests {
             has_focus: false,
             is_enabled: true,
             runtime_id: vec![],
+            ..Default::default()
         };
         let mut snap = UiSnapshot::default();
         assert!(chess_live_game_state(&snap).contains("No readable move list"));
@@ -4524,6 +4530,7 @@ mod tests {
             has_focus: false,
             is_enabled: true,
             runtime_id: vec![],
+            ..Default::default()
         });
         assert!(!should_reject_premature_chess_done(
             &snap,

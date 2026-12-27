@@ -80,7 +80,96 @@ impl UiAction {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiLayer {
+    Menu,
+    Popover,
+    Sheet,
+    Dialog,
+}
+
+impl UiLayer {
+    pub fn tag(&self) -> &'static str {
+        match self {
+            UiLayer::Menu => "menu",
+            UiLayer::Popover => "popover",
+            UiLayer::Sheet => "sheet",
+            UiLayer::Dialog => "dialog",
+        }
+    }
+}
+
+/// Result of re-verifying a UIA target right before clicking (DIVE3 §3.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TargetVerification {
+    Matched { center: (i32, i32) },
+    StaleTarget { reason: String },
+    ProtectedField { name: String },
+}
+
+/// Checks whether a live element still matches the planned click target.
+/// Catches moving/reordering lists, role changes, disabled/offscreen shifts, and
+/// targets that morphed into a destructive action (e.g. Delete/Send/Pay).
+pub fn verify_live_target(
+    expected_role: &str,
+    expected_name: &str,
+    expected_rect: Rect,
+    live_role: &str,
+    live_name: &str,
+    live_rect: Rect,
+    live_enabled: bool,
+    live_offscreen: bool,
+    is_protected: bool,
+) -> TargetVerification {
+    if is_protected {
+        return TargetVerification::ProtectedField {
+            name: live_name.to_string(),
+        };
+    }
+    if live_offscreen || live_rect.is_empty() {
+        return TargetVerification::StaleTarget {
+            reason: "target moved offscreen".into(),
+        };
+    }
+    if !live_enabled {
+        return TargetVerification::StaleTarget {
+            reason: "target became disabled".into(),
+        };
+    }
+    if !expected_role.is_empty() && !live_role.eq_ignore_ascii_case(expected_role) {
+        return TargetVerification::StaleTarget {
+            reason: format!("target role changed from '{}' to '{}'", expected_role, live_role),
+        };
+    }
+    let exp_n = expected_name.trim();
+    let live_n = live_name.trim();
+    if !exp_n.is_empty() && !live_n.eq_ignore_ascii_case(exp_n) {
+        let low = live_n.to_ascii_lowercase();
+        let destructive = ["delete", "remove", "erase", "format", "send", "pay", "buy", "submit"]
+            .iter()
+            .any(|w| low.contains(w));
+        let suffix = if destructive { " (destructive label!)" } else { "" };
+        return TargetVerification::StaleTarget {
+            reason: format!("target label changed from '{}' to '{}'{}", exp_n, live_n, suffix),
+        };
+    }
+    if !expected_rect.is_empty() {
+        let (ex, ey) = expected_rect.center();
+        let (lx, ly) = live_rect.center();
+        let dist_sq = (ex - lx) as i64 * (ex - lx) as i64 + (ey - ly) as i64 * (ey - ly) as i64;
+        if dist_sq > 64 * 64 {
+            return TargetVerification::StaleTarget {
+                reason: format!("target moved from ({},{}) to ({},{})", ex, ey, lx, ly),
+            };
+        }
+    }
+    TargetVerification::Matched {
+        center: live_rect.center(),
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct UiNode {
     pub id: String,
     pub role: String,
@@ -97,6 +186,21 @@ pub struct UiNode {
     pub has_focus: bool,
     #[serde(default)]
     pub is_enabled: bool,
+    /// Overlay layer (`menu`, `popover`, `sheet`, `dialog`) when element sits above the main view.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer: Option<UiLayer>,
+    /// Accessibility tooltip / help text for disambiguating unnamed icon buttons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub help: Option<String>,
+    /// Nearest named ancestor container for unnamed controls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ancestor: Option<String>,
+    /// Title of enclosing dialog/sheet when applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dialog_title: Option<String>,
+    /// True when the control is a password or protected credential field.
+    #[serde(default)]
+    pub is_protected: bool,
     #[serde(skip)]
     pub runtime_id: Vec<i32>,
 }
@@ -144,6 +248,9 @@ pub struct UiSnapshot {
     pub nodes: Vec<UiNode>,
     pub captured_ms: u64,
     pub is_sparse: bool,
+    /// True when the foreground window matched `[privacy] excluded_apps` and was withheld.
+    #[serde(default)]
+    pub is_excluded_window: bool,
 }
 
 impl UiSnapshot {
@@ -428,9 +535,8 @@ mod tests {
     #[test]
     fn an_exact_unique_name_beats_a_mismatched_id() {
         let button = |id: &str, name: &str| UiNode {
-            id: id.into(), role: "btn".into(), name: name.into(), automation_id: String::new(), value: None,
-            state: None, rect: Rect::default(), actions: vec![UiAction::Invoke], has_focus: false,
-            is_enabled: true, runtime_id: vec![],
+            id: id.into(), role: "btn".into(), name: name.into(),
+            actions: vec![UiAction::Invoke], is_enabled: true, ..Default::default()
         };
         let snap = UiSnapshot {
             nodes: vec![button("e10", "7"), button("e12", "9"), button("e20", "Open"), button("e21", "Open")],
@@ -450,8 +556,7 @@ mod tests {
         let snap = UiSnapshot {
             nodes: vec![UiNode {
                 id: "e1".into(), role: "btn".into(), name: "Desktop - claude - 213x62".into(),
-                automation_id: String::new(), value: None, state: None, rect: Rect::default(),
-                actions: vec![UiAction::Invoke], has_focus: false, is_enabled: true, runtime_id: vec![],
+                actions: vec![UiAction::Invoke], is_enabled: true, ..Default::default()
             }],
             ..Default::default()
         };
@@ -480,13 +585,11 @@ mod tests {
                     role: "btn".into(),
                     name: "Seven".into(),
                     automation_id: "num7Button".into(),
-                    value: None,
-                    state: None,
                     rect: Rect { left: 10, top: 200, right: 80, bottom: 250 },
                     actions: vec![UiAction::Invoke],
-                    has_focus: false,
                     is_enabled: true,
                     runtime_id: vec![1],
+                    ..Default::default()
                 },
                 UiNode {
                     id: "e2".into(),
@@ -494,16 +597,15 @@ mod tests {
                     name: "Display is 0".into(),
                     automation_id: "CalculatorResults".into(),
                     value: Some("0".into()),
-                    state: None,
                     rect: Rect { left: 10, top: 60, right: 300, bottom: 120 },
-                    actions: vec![],
-                    has_focus: false,
                     is_enabled: true,
                     runtime_id: vec![2],
+                    ..Default::default()
                 },
             ],
             captured_ms: 12,
             is_sparse: false,
+            ..Default::default()
         };
 
         let prompt = snap1.to_compact_prompt(50);
@@ -559,6 +661,7 @@ mod tests {
             nodes: vec![],
             captured_ms: 8,
             is_sparse: false,
+            ..Default::default()
         };
         let prompt = snap.to_compact_prompt(50);
         assert!(!prompt.contains("\"BUA Dive\""));
@@ -576,5 +679,30 @@ mod tests {
         assert!(!r1.contains_point(99, 130));
         assert!(r1.intersects(&r2));
         assert!(!r1.intersects(&r3));
+    }
+
+    #[test]
+    fn verify_live_target_catches_reordered_morphed_and_protected_controls() {
+        let r = Rect { left: 100, top: 100, right: 180, bottom: 140 };
+        assert_eq!(
+            verify_live_target("btn", "Save", r, "btn", "Save", r, true, false, false),
+            TargetVerification::Matched { center: (140, 120) }
+        );
+        // Moving/reordering list shifts target far away -> stale_target
+        let shifted = Rect { left: 100, top: 240, right: 180, bottom: 280 };
+        assert!(matches!(
+            verify_live_target("btn", "Save", r, "btn", "Save", shifted, true, false, false),
+            TargetVerification::StaleTarget { .. }
+        ));
+        // Button morphed into Delete -> stale_target with destructive note
+        match verify_live_target("btn", "Archive", r, "btn", "Delete forever", r, true, false, false) {
+            TargetVerification::StaleTarget { reason } => assert!(reason.contains("destructive")),
+            other => panic!("expected StaleTarget, got {:?}", other),
+        }
+        // Password field -> ProtectedField
+        assert!(matches!(
+            verify_live_target("edit", "Password", r, "edit", "Password", r, true, false, true),
+            TargetVerification::ProtectedField { .. }
+        ));
     }
 }
