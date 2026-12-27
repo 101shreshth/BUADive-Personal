@@ -1226,9 +1226,7 @@ fn exec_verify_target(
     expected_rect: Rect,
 ) -> Result<TargetVerification> {
     let Some((elem, _)) = cache.get(id) else {
-        return Ok(TargetVerification::StaleTarget {
-            reason: format!("element '{}' no longer in latest snapshot", id),
-        });
+        return Ok(TargetVerification::NotCached);
     };
     unsafe {
         let Ok(ct) = elem.CurrentControlType() else {

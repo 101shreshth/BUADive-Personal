@@ -106,6 +106,8 @@ pub enum TargetVerification {
     Matched { center: (i32, i32) },
     StaleTarget { reason: String },
     ProtectedField { name: String },
+    /// Element was not bound to a live COM handle (e.g. synthetic replay snapshot).
+    NotCached,
 }
 
 /// Checks whether a live element still matches the planned click target.
