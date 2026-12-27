@@ -46,7 +46,20 @@ pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
         return None;
     }
     let raw = clean(&ev.text);
-    let text = raw.strip_prefix("please ").unwrap_or(&raw);
+    let mut text = raw.as_str();
+    loop {
+        let before = text;
+        for lead in [
+            "please ", "okay ", "ok ", "alright ", "uh ", "um ", "so ", "well ", "no ", "bro ",
+        ] {
+            if let Some(rest) = text.strip_prefix(lead) {
+                text = rest.trim_start_matches([' ', ',']);
+            }
+        }
+        if text == before {
+            break;
+        }
+    }
     let text = text.strip_suffix(" please").unwrap_or(text);
     if matches!(
         text,
@@ -97,6 +110,7 @@ pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
         "cancel this",
         "cancel that",
         "forget that",
+        "forget this",
         "don't do that",
         "do not do that",
         "don't do it",
@@ -105,31 +119,58 @@ pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
         "cancel the current task",
         "never mind",
         "nevermind",
+        "this is good enough",
+        "that's good enough",
+        "thats good enough",
     ] {
         if let Some(tail) = text.strip_prefix(phrase) {
             if !tail.is_empty() && !tail.starts_with([' ', ',', '.']) {
                 continue;
             }
             let rest = tail.trim_start_matches([' ', ',', '.']);
-            if matches!(
-                rest,
-                "" | "task" | "one" | "anymore" | "any more" | "again" | "now"
-            ) {
+            let rest = rest.strip_prefix("and ").unwrap_or(rest).trim();
+            let rest_clean = rest
+                .trim_start_matches("scratches ")
+                .trim_start_matches("scratch ")
+                .trim();
+            let is_filler_tail = rest_clean.is_empty()
+                || rest_clean.split_whitespace().all(|w| {
+                    matches!(
+                        w.trim_matches(|c: char| !c.is_alphanumeric()),
+                        "task"
+                            | "one"
+                            | "anymore"
+                            | "any"
+                            | "more"
+                            | "again"
+                            | "now"
+                            | "and"
+                            | "uh"
+                            | "um"
+                            | "can"
+                            | "could"
+                            | "would"
+                            | "you"
+                            | "please"
+                            | "okay"
+                            | "ok"
+                            | "so"
+                            | "well"
+                            | "bro"
+                    )
+                });
+            if is_filler_tail {
                 return Some(Change::Discard);
             }
-            let rest = rest.strip_prefix("and ").unwrap_or(rest);
-            if !rest.is_empty() && rest != "and" {
-                let mut next = ev.clone();
-                // Keep the user's original casing for paths and text to type.
-                if let Some(index) = ev.text.to_ascii_lowercase().rfind(rest) {
-                    next.text = ev.text[index..].trim().to_owned();
-                } else {
-                    next.text = rest.to_owned();
-                }
-                next.word_count = next.text.split_whitespace().count();
-                return Some(Change::Replace(next));
+            let mut next = ev.clone();
+            // Keep the user's original casing for paths and text to type.
+            if let Some(index) = ev.text.to_ascii_lowercase().rfind(rest_clean) {
+                next.text = ev.text[index..].trim().to_owned();
+            } else {
+                next.text = rest_clean.to_owned();
             }
-            return Some(Change::Discard);
+            next.word_count = next.text.split_whitespace().count();
+            return Some(Change::Replace(next));
         }
     }
     if !active.is_final && active.session == ev.session && active.utterance == ev.utterance {
@@ -300,5 +341,22 @@ mod tests {
             panic!()
         };
         assert_eq!(ev.text, "open Paint");
+
+        // Filler-prefixed discards with dangling filler tails MUST discard cleanly (never stack zombies!)
+        assert!(matches!(
+            route(&first, &voice(2, "Okay okay scratch this uh can you")),
+            Some(Change::Discard)
+        ));
+        assert!(matches!(
+            route(&first, &voice(2, "Okay this is good enough")),
+            Some(Change::Discard)
+        ));
+        let Some(Change::Replace(ev2)) = route(
+            &first,
+            &voice(2, "Okay this is good enough can you open my LinkedIn"),
+        ) else {
+            panic!("expected Replace after good-enough transition")
+        };
+        assert_eq!(ev2.text, "can you open my LinkedIn");
     }
 }

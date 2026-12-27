@@ -101,7 +101,8 @@ fn known_site_url(name: &str) -> Option<&'static str> {
         "gemini" => Some("https://gemini.google.com/"),
         "github" | "git hub" => Some("https://github.com/"),
         "google" => Some("https://www.google.com/"),
-        "excalidraw" | "excaliber draw" | "excalibur draw" => Some("https://excalidraw.com/"),
+        "excalidraw" | "xcalidraw" | "xkly draw" | "x carry draw" | "x-carry draw"
+        | "excaliber draw" | "excalibur draw" => Some("https://excalidraw.com/"),
         "figma" => Some("https://www.figma.com/"),
         "krea" | "krea ai" => Some("https://www.krea.ai/"),
         "reddit" => Some("https://www.reddit.com/"),
@@ -317,6 +318,16 @@ pub fn launch_with_catalog_state(
     if let Some(action) = instant_scroll(&cmd).or_else(|| is_final.then(|| instant_nav_hotkey(&cmd)).flatten()) {
         return Some(action);
     }
+    // Finalized bare well-known site/app utterance (e.g. user says "LinkedIn." or "Excalidraw."
+    // as a quick follow-up correction) — execute locally in <50ms instead of a 10s LLM turn!
+    if is_final && cmd.split_whitespace().count() <= 2 {
+        if let Some(url) = known_site_url(&cmd).filter(|_| cmd != "x" && cmd != "google") {
+            return Some(("switch_tab", json!({"target": cmd, "fallback_url": url})));
+        }
+        if let Some(app) = known_desktop_app(&cmd) {
+            return Some(("open_app", json!({"app": app})));
+        }
+    }
     let name = cmd
         .strip_prefix("open ")
         .or_else(|| cmd.strip_prefix("go to "))
@@ -350,13 +361,17 @@ pub fn launch_with_catalog_state(
         }
         "gmail" | "google mail" => Some(("open_url", json!({"url":"https://mail.google.com/"}))),
         "whatsapp" | "whats app" => Some(("open_url", json!({"url":"https://web.whatsapp.com/"}))),
-        "x" | "twitter" => Some(("open_url", json!({"url":"https://x.com/"}))),
+        // Single-letter "x" on partial speech is frequently the prefix of "xcalidraw" (Excalidraw) —
+        // only fast-launch x.com on finalized speech (or explicit "twitter")!
+        "x" if is_final => Some(("open_url", json!({"url":"https://x.com/"}))),
+        "twitter" => Some(("open_url", json!({"url":"https://x.com/"}))),
         "chatgpt" | "chat gpt" => Some(("open_url", json!({"url":"https://chatgpt.com/"}))),
         "claude" => Some(("open_url", json!({"url":"https://claude.ai/"}))),
         "gemini" => Some(("open_url", json!({"url":"https://gemini.google.com/"}))),
         "github" => Some(("open_url", json!({"url":"https://github.com/"}))),
         "google" => Some(("open_url", json!({"url":"https://www.google.com/"}))),
-        "excalidraw" | "excaliber draw" | "excalibur draw" => {
+        "excalidraw" | "xcalidraw" | "xkly draw" | "x carry draw" | "x-carry draw"
+        | "excaliber draw" | "excalibur draw" => {
             Some(("open_url", json!({"url":"https://excalidraw.com/"})))
         }
         "figma" => Some(("open_url", json!({"url":"https://www.figma.com/"}))),
@@ -1023,5 +1038,16 @@ mod tests {
         assert_eq!(kr_play.tool, "switch_tab");
         assert_eq!(kr_play.args["target"], "krillion");
         assert!(kr_play.has_trailing_clause);
+
+        // Single-letter "go to x" on partial speech must NOT launch x.com (prefix of "xcalidraw"!)
+        assert!(early_launch(&partial("go to x"), None).is_none());
+        let x_final = early_launch(&final_ev("go to x"), None).unwrap();
+        assert_eq!(x_final.args["url"], "https://x.com/");
+        let xcali = early_launch(&final_ev("go to xcalidraw"), None).unwrap();
+        assert_eq!(xcali.args["url"], "https://excalidraw.com/");
+        // Finalized bare well-known site ("LinkedIn.") fast-switches locally in <50ms!
+        let bare_li = early_launch(&final_ev("LinkedIn."), None).unwrap();
+        assert_eq!(bare_li.tool, "switch_tab");
+        assert_eq!(bare_li.args["fallback_url"], "https://www.linkedin.com/");
     }
 }
