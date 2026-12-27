@@ -679,6 +679,38 @@ impl ToolExecutor {
                 if aborted_by_user {
                     output = "Aborted by user override.".into();
                 } else if let Some(node) = matched_node {
+                    if node.is_protected {
+                        return Err(anyhow!(
+                            "Blocked: '{}' is a protected password field",
+                            node.name
+                        ));
+                    }
+                    // DIVE3 §3.1: Re-verify live UIA properties right before clicking so
+                    // moving/reordering lists or morphed destructive labels abort safely.
+                    let mut live_center = node.center();
+                    if let Ok(ver) = self
+                        .uia
+                        .verify_target(&node.id, &node.role, &node.name, node.rect)
+                        .await
+                    {
+                        match ver {
+                            buadive_uia::TargetVerification::Matched { center } => {
+                                live_center = center;
+                            }
+                            buadive_uia::TargetVerification::StaleTarget { reason } => {
+                                return Err(anyhow!(
+                                    "stale_target: {reason}; refresh controls before clicking"
+                                ));
+                            }
+                            buadive_uia::TargetVerification::ProtectedField { name } => {
+                                return Err(anyhow!(
+                                    "Blocked: '{}' is a protected password field",
+                                    name
+                                ));
+                            }
+                            buadive_uia::TargetVerification::NotCached => {}
+                        }
+                    }
                     // Chromium/Dia web apps (WhatsApp Web, Slack, Discord, Gmail) expose stub
                     // LegacyIAccessible.DoDefaultAction on `item`/`group`/`text`/`custom` rows
                     // that report S_OK without firing React onClick — use hardware mouse_click!
@@ -699,14 +731,14 @@ impl ToolExecutor {
                             }
                             _ => {
                                 ensure_foreground_pointer_allowed(cfg.pointer_independent_mode, "click fallback")?;
-                                let (cx, cy) = node.center();
+                                let (cx, cy) = live_center;
                                 mouse_click(window, cx, cy, false, false)?;
                                 output = format!("Sent click to \"{}\" at ({},{})", node.name, cx, cy);
                             }
                         }
                     } else {
                         ensure_foreground_pointer_allowed(cfg.pointer_independent_mode, "pointer click")?;
-                        let (cx, cy) = node.center();
+                        let (cx, cy) = live_center;
                         mouse_click(window, cx, cy, right, double)?;
                         output = format!("Sent click to \"{}\" at ({},{})", node.name, cx, cy);
                     }
@@ -737,6 +769,12 @@ impl ToolExecutor {
 
                 let mut value_set = false;
                 if let Some(node) = matched_node {
+                    if node.is_protected {
+                        return Err(anyhow!(
+                            "Blocked: '{}' is a protected password field; enter credentials manually",
+                            node.name
+                        ));
+                    }
                     let (cx, cy) = node.center();
                     if cfg.animate_cursor {
                         if let Some(ref animator) = self.cursor {
@@ -1349,6 +1387,22 @@ impl ToolExecutor {
                     }
                 }
                 let active_snap = focused_snap.as_ref().or(last_snap);
+                if let Some(snap) = active_snap {
+                    if cfg.is_app_excluded(&snap.window.process_name, &snap.window.title) {
+                        return Err(anyhow!(
+                            "Blocked: '{}' is in privacy excluded_apps; snippet capture refused",
+                            snap.window.process_name
+                        ));
+                    }
+                }
+                if let Ok(fg) = self.uia.foreground_window_info().await {
+                    if cfg.is_app_excluded(&fg.process_name, &fg.title) {
+                        return Err(anyhow!(
+                            "Blocked: '{}' is in privacy excluded_apps; snippet capture refused",
+                            fg.process_name
+                        ));
+                    }
+                }
                 let scope = if let Some(reg) = parse_region_scope(args, active_snap) {
                     reg
                 } else if matches!(crop_mode.as_str(), "canvas" | "content" | "viewport") {
@@ -1528,6 +1582,22 @@ impl ToolExecutor {
                     .unwrap_or(false);
                 let save_path = args.get("save_path").and_then(|v| v.as_str());
                 let resolution = ScreenResolution::from_str_loose(res_str);
+                if let Some(snap) = last_snap {
+                    if cfg.is_app_excluded(&snap.window.process_name, &snap.window.title) {
+                        return Err(anyhow!(
+                            "Blocked: '{}' is in privacy excluded_apps; screenshot refused",
+                            snap.window.process_name
+                        ));
+                    }
+                }
+                if let Ok(fg) = self.uia.foreground_window_info().await {
+                    if cfg.is_app_excluded(&fg.process_name, &fg.title) {
+                        return Err(anyhow!(
+                            "Blocked: '{}' is in privacy excluded_apps; screenshot refused",
+                            fg.process_name
+                        ));
+                    }
+                }
                 let scope = if let Some(reg) = parse_region_scope(args, last_snap) {
                     reg
                 } else if scope_str.eq_ignore_ascii_case("screen") {
