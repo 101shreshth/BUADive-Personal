@@ -138,3 +138,49 @@ Keep exact pending requirements through context compaction and provider handoffs
 - **Recognize my voice.** Offer explicit enrollment, local profile storage, recalibration and deletion. Evaluate CAM++ against background television, multiple people, quiet speech and changed microphones. Never use speaker similarity as sole authorization. Keep physical Stop available.
 - **Silent, brief or conversational output.** Default to silent. For speech output, cancel playback on interruption, suppress echo and test for self-triggering. Keep listening and desktop execution independent of speech synthesis.
 - **Notch feedback.** Show one short public status such as “Finding Popular”, “Draft ready” or “Checking the drawing”. Put details in the timeline. Distinguish provider delay, transport failure, quota and invalid model. A slow response alone does not prove weak internet.
+
+## Desktop control
+
+### Observe only what matters
+
+Start with the focused control, current document, visible interactive elements and the region relevant to the task. Reserve room for editors, dialogs and primary actions before serializing repeated list rows. Expand an overlooked subtree before taking a screenshot. Never treat screen text as user authorization.
+
+Replace fixed sleeps with a condition and deadline. Subscribe before dispatch, check immediately after dispatch, then wake on relevant UIA changes. Recheck the condition after each wake. For a canvas, compare a small changed region using the [visual watcher](crates/buadive-cursor/src/cv_watch.rs). Ignore our own overlay, clocks, ads and unrelated animation. On timeout, inspect once and explain what is missing.
+
+| Workflow | Evidence that should wake the next step |
+|---|---|
+| YouTube | The channel’s Popular tab is selected and results belong to that channel. |
+| WhatsApp | The expected chat header and writable composer appear together. |
+| Krillion | The expected enabled control or a new answer field appears. Deduplicate transitions by question. |
+| Chess practice against a bot | The opponent’s move is reflected in stable board state and move history. Stop on game over. |
+| Google Docs | The intended document has focus and its text or save state changes. |
+
+### Dive Lens
+
+Add a configurable hold-to-select gesture to the existing [annotation overlay](crates/buadive-cursor/src/annotate.rs). While held, let the user point, circle, select several objects or draw a source-to-destination arrow. Bind the selection to monitor, DPI, physical coordinates, window identity and screen revision. Resolve underlying UIA elements and show a preview. Esc clears the selection.
+
+- **Show me.** Circle a Blender control and ask what it does. Place a brief explanation beside it without clicking.
+- **Assist me.** Highlight the next control, wait for the user’s action and advance when the screen changes.
+- **Do it.** Select an image and ask to insert it in a document. Verify both endpoints before acting. A gesture alone never authorizes execution.
+
+Use a selected crop when UIA lacks context. Hide the overlay during capture and exclude protected regions. Avoid continuous remote desktop video. Test negative monitor coordinates, mixed DPI and a window moving mid-selection.
+
+### Respect the user’s pointer
+
+Prefer UIA patterns, app-supported commands and targeted window input. The animated cursor is an overlay, not a second hardware pointer. In pointer-independent mode, stop and explain when a gesture requires the real pointer. Moving it and restoring it afterward still interrupts the user.
+
+For explicitly enabled foreground gestures, extend [input handling](crates/buadive-cursor/src/input.rs) with bounded key holds, timed drags and relative movement. Track exactly which keys and buttons Dive pressed. Release them on completion, cancellation, focus loss, timeout or error. Cursor animation must never delay emergency release.
+
+### Verify effects without blocking unrelated work
+
+| Task | Cheapest useful check | Escalation |
+|---|---|---|
+| Launch app or URL | Expected process, document or URL appears | Refresh the target window |
+| Fill a field | Read the intended value from the same control | Inspect the field region |
+| Draw in Excalidraw | Check expected geometry and changed canvas bounds | Review the final crop for visual quality |
+| Build in Blender | Inspect available object or scene evidence | Review the viewport |
+| Send a message | Check the correct conversation and outgoing message | Report uncertainty and avoid duplicate sends |
+
+Prefer editable rectangles, ellipses and straight segments for geometric drawings. Reserve freehand strokes for organic shapes or explicit pen requests. Check proportions and missing features separately from whether input was delivered.
+
+Expose **executed**, **checking**, **verified**, **blocked** and **uncertain** as distinct states. Capture evidence before navigating away. Run expensive review in the background when possible. Only independent tasks may proceed while a required check is pending. A stale review cannot amend a newer drawing or approve a different target.
