@@ -745,6 +745,35 @@ fn capture_window_snapshot(
                     continue;
                 }
 
+                // Drop completely unnamed non-focused chrome buttons (e.g. YouTube `btn ""`) unless
+                // they carry an automation_id or value!
+                if node.role == "btn"
+                    && !node.has_focus
+                    && node.name.is_empty()
+                    && node.automation_id.is_empty()
+                    && node.value.is_none()
+                {
+                    continue;
+                }
+
+                // Deduplicate co-located duplicate web links/buttons/tabs at the exact same pixel
+                // (e.g. YouTube renders every sidebar link twice at the identical `(x, y)`!).
+                if matches!(node.role.as_str(), "link" | "btn" | "tab" | "menu")
+                    && !node.has_focus
+                    && !node.name.is_empty()
+                {
+                    let (cx, cy) = rect.center();
+                    let is_colocated_dup = nodes.iter().rev().take(8).any(|prev| {
+                        prev.role == node.role
+                            && prev.name == node.name
+                            && (prev.rect.center().0 - cx).abs() <= 8
+                            && (prev.rect.center().1 - cy).abs() <= 8
+                    });
+                    if is_colocated_dup {
+                        continue;
+                    }
+                }
+
                 // Cap repetitive identical chrome buttons ("Snooze thread" x 7, "Settle thread" x 7,
                 // "Action menu" x 8, "Not starred" x 10) so they never exhaust the UIA node budget!
                 if node.role == "btn" && !node.has_focus && !node.name.is_empty() && !is_primary_action_name(&node.name) {
