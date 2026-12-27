@@ -272,6 +272,8 @@ impl RunTrace {
             let m = &self.metrics;
             let mut parts = Vec::new();
             if let Some(v) = m.readiness_ms { parts.push(format!("readiness={}ms", v)); }
+            if let Some(v) = m.first_output_ms { parts.push(format!("first_output={}ms", v)); }
+            if let Some(v) = m.first_valid_command_ms { parts.push(format!("first_cmd={}ms", v)); }
             if let Some(v) = m.first_dispatch_ms { parts.push(format!("first_dispatch={}ms", v)); }
             if let Some(v) = m.first_effect_ms { parts.push(format!("first_effect={}ms", v)); }
             if let Some(v) = m.execution_ms { parts.push(format!("exec={}ms", v)); }
