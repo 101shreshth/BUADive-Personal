@@ -213,8 +213,8 @@ impl WarmByokClient {
             .bearer_auth(key)
             .json(&body)
             .send()
-            .await?
-            .error_for_status()?;
+            .await?;
+        let resp = ensure_success(resp, key).await?;
 
         read_sse_or_json(resp, SseVendor::OpenAi, delta_tx).await
     }
@@ -282,8 +282,8 @@ impl WarmByokClient {
             .header("anthropic-version", "2023-06-01")
             .json(&body)
             .send()
-            .await?
-            .error_for_status()?;
+            .await?;
+        let resp = ensure_success(resp, key).await?;
 
         read_sse_or_json(resp, SseVendor::Anthropic, delta_tx).await
     }
@@ -346,11 +346,100 @@ impl WarmByokClient {
             .header("x-goog-api-key", key)
             .json(&body)
             .send()
-            .await?
-            .error_for_status()?;
+            .await?;
+        let resp = ensure_success(resp, key).await?;
 
         read_sse_or_json(resp, SseVendor::Gemini, delta_tx).await
     }
+}
+
+const MAX_ERROR_BODY_BYTES: usize = 8192;
+const MAX_ERROR_SNIPPET_CHARS: usize = 320;
+
+/// Checks an HTTP response status without discarding the provider's error body,
+/// and redacts the request secret if a gateway ever echoes it back.
+pub(crate) async fn ensure_success(
+    mut resp: reqwest::Response,
+    secret: &str,
+) -> Result<reqwest::Response> {
+    let status = resp.status();
+    if status.is_success() {
+        return Ok(resp);
+    }
+    let mut raw = Vec::new();
+    while raw.len() < MAX_ERROR_BODY_BYTES {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                let take = (MAX_ERROR_BODY_BYTES - raw.len()).min(chunk.len());
+                raw.extend_from_slice(&chunk[..take]);
+                if take < chunk.len() {
+                    break;
+                }
+            }
+            Ok(None) | Err(_) => break,
+        }
+    }
+    let body = String::from_utf8_lossy(&raw);
+    let mut detail = extract_error_detail(&body);
+    if !secret.is_empty() && detail.contains(secret) {
+        detail = detail.replace(secret, "[REDACTED]");
+    }
+    let reason = status.canonical_reason().unwrap_or("Error");
+    if detail.is_empty() {
+        Err(anyhow!("HTTP {} {}", status.as_u16(), reason))
+    } else {
+        Err(anyhow!("HTTP {} {}: {}", status.as_u16(), reason, detail))
+    }
+}
+
+fn extract_error_detail(body: &str) -> String {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+        // Gemini streaming endpoints may wrap errors in a 1-element JSON array: `[{"error": {...}}]`.
+        let root = val
+            .as_array()
+            .and_then(|arr| arr.first())
+            .unwrap_or(&val);
+        if let Some(err_obj) = root.get("error").and_then(|v| v.as_object()) {
+            let mut parts: Vec<String> = Vec::new();
+            for field in ["code", "type", "status", "message"] {
+                if let Some(s) = err_obj.get(field).and_then(|v| v.as_str()) {
+                    let s = s.trim();
+                    if !s.is_empty() && !parts.iter().any(|p| p.eq_ignore_ascii_case(s)) {
+                        parts.push(s.to_string());
+                    }
+                }
+            }
+            if !parts.is_empty() {
+                return truncate_snippet(&parts.join(": "));
+            }
+        }
+        for key in ["error", "message", "detail"] {
+            if let Some(s) = root.get(key).and_then(|v| v.as_str()) {
+                let s = s.trim();
+                if !s.is_empty() {
+                    return truncate_snippet(s);
+                }
+            }
+        }
+    }
+    let collapsed = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+    truncate_snippet(&collapsed)
+}
+
+fn truncate_snippet(s: &str) -> String {
+    let mut out = String::new();
+    for (i, ch) in s.chars().enumerate() {
+        if i >= MAX_ERROR_SNIPPET_CHARS {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
 }
 
 #[derive(Clone, Copy)]
@@ -879,6 +968,94 @@ mod tests {
                 assert_eq!(reply.raw_text, expected, "{kind:?}");
                 assert!(matches!(delta_rx.try_recv(), Ok(TurnDelta::Text(t)) if t == expected));
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn byok_errors_preserve_provider_reason_for_diagnosis_and_redact_keys() {
+        use buadive_core::{diagnose_provider_error, FailureDiagnosis, NetworkSnapshot, NetworkStatus};
+
+        let healthy = NetworkSnapshot {
+            status: NetworkStatus::Healthy { rtt_ms: 25 },
+            ..Default::default()
+        };
+
+        let cases = [
+            (
+                ProviderKind::OpenAiByok,
+                "OpenAI",
+                "429 Too Many Requests",
+                r#"{"error":{"message":"You exceeded your current quota, please check your plan.","type":"insufficient_quota","code":"insufficient_quota"}}"#,
+                "sk-secret-openai",
+                FailureDiagnosis::QuotaExceeded,
+                "quota reached",
+            ),
+            (
+                ProviderKind::AnthropicByok,
+                "Anthropic",
+                "400 Bad Request",
+                r#"{"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API."}}"#,
+                "sk-ant-secret",
+                FailureDiagnosis::QuotaExceeded,
+                "quota reached",
+            ),
+            (
+                ProviderKind::GeminiByok,
+                "Gemini",
+                "400 Bad Request",
+                r#"[{"error":{"code":400,"message":"API key not valid. Please pass a valid API key. (AIza-secret-echo)","status":"INVALID_ARGUMENT"}}]"#,
+                "AIza-secret-echo",
+                FailureDiagnosis::AuthRequired,
+                "Settings",
+            ),
+        ];
+
+        for (kind, provider_name, status_line, body, secret, expected_diag, expected_hint) in cases {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let status_owned = status_line.to_string();
+            let body_owned = body.to_string();
+            let server = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut req_buf = vec![0u8; 4096];
+                let _ = sock.read(&mut req_buf).await.unwrap();
+                let resp = format!(
+                    "HTTP/1.1 {status_owned}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_owned}",
+                    body_owned.len()
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+                let _ = sock.shutdown().await;
+                let _ = sock.read_to_end(&mut Vec::new()).await;
+            });
+
+            let cfg = ByokConfig {
+                openai_api_key: secret.into(),
+                openai_base_url: base.clone(),
+                anthropic_api_key: secret.into(),
+                anthropic_base_url: base.clone(),
+                gemini_api_key: secret.into(),
+                gemini_base_url: base,
+            };
+            let request = TurnRequest {
+                system_prompt: String::new(),
+                prompt: "Go".into(),
+                images: vec![],
+                model: "test-model".into(),
+                effort: ReasoningEffort::Low,
+                new_session: true,
+            };
+
+            let err = WarmByokClient::new()
+                .send_turn(&kind, &cfg, &request, None)
+                .await
+                .unwrap_err();
+            server.await.unwrap();
+
+            let shown = format!("{err:#}");
+            assert!(!shown.contains(secret), "secret leaked for {provider_name}: {shown}");
+            let (diag, msg) = diagnose_provider_error(&shown, "test-model", provider_name, &healthy);
+            assert_eq!(diag, expected_diag, "wrong diagnosis for {provider_name} raw={shown} msg={msg}");
+            assert!(msg.contains(expected_hint), "unexpected msg for {provider_name}: {msg} (raw={shown})");
         }
     }
 }

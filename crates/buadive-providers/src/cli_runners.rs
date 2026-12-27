@@ -325,15 +325,14 @@ pub async fn run_byok_turn(
                 ],
                 "temperature": 0.1
             });
-            let resp: Value = http
+            let key = byok.openai_api_key.trim();
+            let resp = http
                 .post(format!("{}/chat/completions", base))
-                .bearer_auth(byok.openai_api_key.trim())
+                .bearer_auth(key)
                 .json(&body)
                 .send()
-                .await?
-                .error_for_status()?
-                .json()
                 .await?;
+            let resp: Value = crate::byok::ensure_success(resp, key).await?.json().await?;
             resp.pointer("/choices/0/message/content")
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
@@ -370,16 +369,15 @@ pub async fn run_byok_turn(
                 "system": req.system_prompt,
                 "messages": [{ "role": "user", "content": content }]
             });
-            let resp: Value = http
+            let key = byok.anthropic_api_key.trim();
+            let resp = http
                 .post(endpoint)
-                .header("x-api-key", byok.anthropic_api_key.trim())
+                .header("x-api-key", key)
                 .header("anthropic-version", "2023-06-01")
                 .json(&body)
                 .send()
-                .await?
-                .error_for_status()?
-                .json()
                 .await?;
+            let resp: Value = crate::byok::ensure_success(resp, key).await?.json().await?;
             resp.pointer("/content/0/text")
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
@@ -413,16 +411,15 @@ pub async fn run_byok_turn(
                 base,
                 req.model
             );
-            let resp: Value = http
+            let key = byok.gemini_api_key.trim();
+            let resp = http
                 .post(url)
                 // reqwest errors include the URL, so the key must not be part of it.
-                .header("x-goog-api-key", byok.gemini_api_key.trim())
+                .header("x-goog-api-key", key)
                 .json(&body)
                 .send()
-                .await?
-                .error_for_status()?
-                .json()
                 .await?;
+            let resp: Value = crate::byok::ensure_success(resp, key).await?.json().await?;
             resp.pointer("/candidates/0/content/parts/0/text")
                 .and_then(|v| v.as_str())
                 .unwrap_or("")

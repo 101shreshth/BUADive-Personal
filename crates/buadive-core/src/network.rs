@@ -145,8 +145,14 @@ pub fn diagnose_provider_error(
         "not authenticated",
         "401",
         "invalid api key",
+        "invalid_api_key",
+        "api key not valid",
+        "api_key_invalid",
         "api key is empty",
+        "invalid x-api-key",
+        "incorrect api key",
         "authentication failed",
+        "authentication_error",
         "token expired",
     ]
     .iter()
@@ -191,6 +197,10 @@ pub fn diagnose_provider_error(
         "server error (503",
         "server error (502",
         "server error (504",
+        "http 503",
+        "http 502",
+        "http 504",
+        "503 unavailable",
         "503 service unavailable",
         "502 bad gateway",
         "504 gateway timeout",
@@ -253,6 +263,10 @@ pub fn detect_quota_or_rate_limit(raw: &str, provider: &str) -> Option<String> {
         "usage limit reached",
         "hit your usage limit",
         "exceeded your current quota",
+        "credit balance is too low",
+        "insufficient credits",
+        "out of credits",
+        "billing hard limit",
     ]
     .iter()
     .any(|p| lower.contains(p))
@@ -264,6 +278,7 @@ pub fn detect_quota_or_rate_limit(raw: &str, provider: &str) -> Option<String> {
         "rate_limit_exceeded",
         "too many requests",
         "http 429",
+        "resource_exhausted",
     ]
     .iter()
     .any(|p| lower.contains(p))
@@ -495,6 +510,45 @@ mod tests {
         let (kind, msg) = diagnose_provider_error("HTTP 401 unauthorized", "Codex", "Codex", &healthy);
         assert_eq!(kind, FailureDiagnosis::AuthRequired);
         assert!(msg.contains("Settings"));
+
+        // OpenAI 429 insufficient_quota reports quota reached, not generic rate limiting
+        let (kind, msg) = diagnose_provider_error(
+            "HTTP 429 Too Many Requests: insufficient_quota: You exceeded your current quota",
+            "gpt-5-mini",
+            "OpenAI",
+            &healthy,
+        );
+        assert_eq!(kind, FailureDiagnosis::QuotaExceeded);
+        assert!(msg.contains("quota reached"), "{msg}");
+
+        // Anthropic HTTP 400 low credit balance reports quota reached, not invalid model
+        let (kind, msg) = diagnose_provider_error(
+            "HTTP 400 Bad Request: invalid_request_error: Your credit balance is too low to access the Anthropic API.",
+            "claude-sonnet-4-6",
+            "Anthropic",
+            &healthy,
+        );
+        assert_eq!(kind, FailureDiagnosis::QuotaExceeded);
+        assert!(msg.contains("quota reached"), "{msg}");
+
+        // Gemini HTTP 400 invalid API key reports auth required, not invalid model
+        let (kind, msg) = diagnose_provider_error(
+            "HTTP 400 Bad Request: INVALID_ARGUMENT: API key not valid. Please pass a valid API key.",
+            "gemini-2.5-flash",
+            "Gemini",
+            &healthy,
+        );
+        assert_eq!(kind, FailureDiagnosis::AuthRequired);
+        assert!(msg.contains("Settings"), "{msg}");
+
+        // Gateway 503 with custom wording still diagnoses as transport/offline
+        let (kind, _) = diagnose_provider_error(
+            "HTTP 503 Service Unavailable: upstream overloaded",
+            "gpt-5-mini",
+            "OpenAI",
+            &offline,
+        );
+        assert_eq!(kind, FailureDiagnosis::Offline);
     }
 
     #[tokio::test]
