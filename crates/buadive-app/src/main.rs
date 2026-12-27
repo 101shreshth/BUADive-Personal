@@ -127,6 +127,27 @@ enum Commands {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Generate an offline Ed25519 release signing keypair (keep the private key OFF GitHub!)
+    ReleaseKeygen {
+        /// Destination file for the PKCS#8 Ed25519 private key (outside the repo)
+        #[arg(long)]
+        out: String,
+    },
+    /// Sign a built Windows installer offline with your Ed25519 key to produce `BUA-Dive-Setup.exe.sig`
+    SignRelease {
+        /// Path to the offline PKCS#8 Ed25519 private key file
+        #[arg(long)]
+        key: String,
+        /// Exact GitHub release tag (e.g. `v3.0.0`)
+        #[arg(long)]
+        tag: String,
+        /// Path to the built installer (`target/release/BUA-Dive-Setup.exe`)
+        #[arg(long)]
+        file: String,
+        /// Optional output path for the `.sig` file (defaults to `<file>.sig`)
+        #[arg(long)]
+        out: Option<String>,
+    },
     /// Render the Rune UI headlessly to a PNG screenshot for visual inspection
     Snap {
         #[arg(long, default_value = "buadive-ui.png")]
@@ -228,6 +249,23 @@ fn main() -> Result<()> {
         Commands::SandboxWindow { state_file } => run_sandbox_window_process(Path::new(&state_file)),
         Commands::Mcp => rt.block_on(mcp::run_stdio_server()),
         Commands::Connect { client, dry_run } => connect::run_connect(&client, dry_run),
+        Commands::ReleaseKeygen { out } => {
+            let pub_hex = updates::generate_signing_keypair(Path::new(&out))?;
+            println!("Saved offline Ed25519 private key to {out}");
+            println!("Keep that private key OFF GitHub. Embed this public key in builds:");
+            println!("BUADIVE_RELEASE_PUBKEY={pub_hex}");
+            Ok(())
+        }
+        Commands::SignRelease { key, tag, file, out } => {
+            let (sig_path, sha) = updates::sign_release_file(
+                Path::new(&key),
+                &tag,
+                Path::new(&file),
+                out.as_deref().map(Path::new),
+            )?;
+            println!("Signed {} (sha256: {}) -> {}", file, sha, sig_path.display());
+            Ok(())
+        }
         Commands::Snap { out, tab } => {
             if tab == "notch" { return notch::preview(&out); }
             if tab == "annotations" { return buadive_cursor::annotate::preview(&out); }
