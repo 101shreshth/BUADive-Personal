@@ -9,9 +9,12 @@ pub mod executor;
 pub mod gate;
 pub mod harness;
 pub mod lens_flow;
+pub mod numbers;
+pub mod plan_guard;
 pub mod prepare;
 pub mod prompt;
 pub mod sandbox;
+pub mod settle;
 pub mod task_record;
 pub mod verify;
 
