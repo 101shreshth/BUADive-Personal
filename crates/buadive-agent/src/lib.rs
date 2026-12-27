@@ -9,6 +9,7 @@ pub mod gate;
 pub mod harness;
 pub mod prompt;
 pub mod sandbox;
+pub mod task_record;
 
 pub use executor::{ExecutedAction, ToolExecutor};
 pub use harness::{AgentHarness, AgentRunOutcome, LiveStatus, SessionTurn};
