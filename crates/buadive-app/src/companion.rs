@@ -4,8 +4,8 @@ use buadive_agent::{
     TestMode,
 };
 use buadive_core::{
-    moonshine_medium_installed, AppConfig, ProviderKind, ReasoningEffort, RunTrace, SteerEvent,
-    SteeringHub, TraceEventKind,
+    moonshine_medium_installed, AppConfig, NotchMode, ProviderKind, ReasoningEffort, RunTrace,
+    SteerEvent, SteeringHub, TraceEventKind,
 };
 use buadive_providers::{
     discovery::fallback_models, probe_all_providers, test_byok_connection, ModelInfo, ProviderStatus,
@@ -133,6 +133,7 @@ pub struct CompanionState {
     byok_test_status: Option<(bool, String)>,
     network_checking: bool,
     network_summary: Option<String>,
+    cli_startup: Option<String>,
     active_lens_label: Option<String>,
     moonshine_installed: bool,
 
@@ -192,6 +193,7 @@ impl CompanionState {
             byok_test_status: None,
             network_checking: false,
             network_summary: None,
+            cli_startup: deps.harness.providers.startup_status(),
             active_lens_label: None,
             moonshine_installed: moonshine_medium_installed(),
             live_word_steer: true,
@@ -320,6 +322,7 @@ impl CompanionState {
             byok_test_status: None,
             network_checking: false,
             network_summary: Some("Online · 24 ms".into()),
+            cli_startup: None,
             active_lens_label: None,
             moonshine_installed: true,
             live_word_steer: true,
@@ -489,6 +492,7 @@ impl CompanionState {
         self.live_status = deps.harness.status();
         self.voice_ui = deps.voice.ui_state();
         self.runs = deps.harness.traces.runs();
+        self.cli_startup = deps.harness.providers.startup_status();
         self.active_lens_label = deps.harness.lens.current().map(|sel| {
             let win = if sel.window_title.is_empty() {
                 "selected region".to_string()
@@ -1053,6 +1057,18 @@ fn build_custom_titlebar(s: &CompanionState) -> El {
                     .font(inter_style(10.5, 500.0).lh(13.0))
                     .color(text_primary()),
             )
+    } else if let Some(ref cli_boot) = s.cli_startup {
+        row()
+            .px(8.0)
+            .py(2.0)
+            .radius(5.0)
+            .fill(Color::srgb(0x0C2233))
+            .border(1.0, Color::srgb(0x38BDF8))
+            .child(
+                text(format!("First-time startup · {cli_boot}"))
+                    .font(inter_style(10.5, 550.0).lh(13.0))
+                    .color(Color::srgb(0x7DD3FC)),
+            )
     } else {
         el()
     };
@@ -1549,6 +1565,33 @@ fn build_top_composer(s: &CompanionState, k: &Kit) -> El {
         else if !s.voice_ui.partial_transcript.is_empty() { Some(&s.voice_ui.partial_transcript) }
         else { s.toast.as_ref() };
     let mut panel = col().w_full().px(24.).pb(22.).pt(10.).gap(10.);
+    if let Some(ref cli_boot) = s.cli_startup {
+        panel = panel.child(
+            row()
+                .w_full()
+                .px(12.)
+                .py(8.)
+                .gap(8.)
+                .items_center()
+                .fill(Color::srgb(0x0B1E2D))
+                .radius(10.)
+                .border(1., Color::srgb(0x0284C7))
+                .child(
+                    text("CLI STARTUP")
+                        .font(inter_style(10.5, 650.))
+                        .color(Color::srgb(0x38BDF8)),
+                )
+                .child(
+                    text(format!("{cli_boot} First-time CLI boot takes a few seconds — subsequent turns stay warm."))
+                        .grow(1.)
+                        .shrink()
+                        .min_w(0.)
+                        .font(inter_style(12., 450.))
+                        .color(Color::srgb(0xBAE6FD))
+                        .truncate(),
+                ),
+        );
+    }
     if let Some(ref net_msg) = s.live_status.network_prompt {
         let badge = s
             .live_status
@@ -2298,11 +2341,55 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
     );
 
     // Clean Controls card (NO BYOK keys here — BYOK lives in OpenAI / Anthropic / Gemini under Model!)
+    let notch_mode_idx = match s.cfg_snapshot.notch_mode {
+        NotchMode::Compact => 0,
+        NotchMode::Detailed => 1,
+    };
     let toggles_card = section_card(
         "Controls",
         col()
             .w_full()
             .gap(10.0)
+            .child(
+                row()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap(12.0)
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0)
+                            .gap(2.0)
+                            .child(
+                                text("Notch style")
+                                    .font(inter_style(13.0, 500.0).lh(16.0))
+                                    .color(text_primary()),
+                            )
+                            .child(
+                                text("Compact animated pill (Speaking, Thinking, Acting, CLI startup) or Detailed 4-row HUD. Right-click the notch to flip anytime.")
+                                    .font(inter_style(11.5, 400.0).lh(15.0))
+                                    .color(text_dim())
+                                    .wrap(),
+                            ),
+                    )
+                    .child(
+                        SegmentedControl::new(&["Compact", "Detailed"], Some(notch_mode_idx))
+                            .key("seg-notch-mode")
+                            .fit()
+                            .on_pick(|s: &mut CompanionState, idx: usize, _| {
+                                s.cfg_snapshot.notch_mode = if idx == 0 {
+                                    NotchMode::Compact
+                                } else {
+                                    NotchMode::Detailed
+                                };
+                                s.commit_config(true);
+                                crate::notch::wake();
+                            })
+                            .build(k),
+                    ),
+            )
             .child(toggle_row("Live typing", "Start after three words while typing", s.live_word_steer,
                 "sw-3word", |s| s.live_word_steer = !s.live_word_steer, k))
             .child(toggle_row(

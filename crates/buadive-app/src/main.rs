@@ -226,6 +226,7 @@ fn run_gui(rt: tokio::runtime::Runtime) -> Result<()> {
     let apps = AppCatalog::new_indexed();
     let cursor = CursorAnimator::start(hub.clone(), cfg.read().human_override_enabled).ok();
     let providers = ProviderEngine::new();
+    providers.set_startup_notify(|| notch::wake());
     let watcher = UiaEventWatcher::start(
         uia.clone(),
         hub.clone(),

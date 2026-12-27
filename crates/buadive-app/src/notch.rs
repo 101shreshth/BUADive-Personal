@@ -1,6 +1,6 @@
 use anyhow::{anyhow, Result};
 use buadive_agent::{AgentHarness, harness::Activity};
-use buadive_core::{AppConfig, SteeringHub};
+use buadive_core::{AppConfig, NotchMode, SteeringHub};
 use buadive_voice::VoiceEngine;
 use fontdue::Font;
 use buadive_cursor::typography::{inter, advance, draw_text};
@@ -48,6 +48,8 @@ const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 /// Sleek, compact MacBook-Pro–style Dynamic Notch dimensions (logical px, DPI-scaled cleanly).
 const IDLE_W: i32 = 166;
 const IDLE_H: i32 = 26;
+const COMPACT_W: i32 = 316;
+const COMPACT_H: i32 = 36;
 const EXP_W: i32 = 492;
 const EXP_BASE_H: i32 = 114;
 const ROW1_Y0: f32 = 6.0;
@@ -116,6 +118,9 @@ struct NotchRows<'a> {
     tool_history: &'a [String],
     output: &'a str,
     network_badge: Option<&'a str>,
+    cli_startup: Option<&'a str>,
+    speaking: bool,
+    compact: bool,
     running: bool,
     listening: bool,
 }
@@ -448,6 +453,10 @@ unsafe extern "system" fn notch_wnd_proc(
             handle_notch_click(hwnd, x, y);
             LRESULT(0)
         }
+        WM_RBUTTONUP => {
+            toggle_notch_mode(hwnd);
+            LRESULT(0)
+        }
         WM_NCHITTEST => LRESULT(HTCLIENT as isize),
         WM_SETCURSOR => {
             let hand = is_cursor_over_interactive(hwnd);
@@ -574,7 +583,37 @@ fn trigger_dive_lens_point(hwnd: HWND) {
     }
 }
 
-fn stop_icon_bounds(anim_progress: f32) -> (f32, f32, f32, f32) {
+fn toggle_notch_mode(hwnd: HWND) {
+    let mut guard = state_slot().lock();
+    let Some(st) = guard.as_mut() else { return };
+    let next_mode = {
+        let mut cfg = st.shared.config.write();
+        cfg.notch_mode = cfg.notch_mode.toggled();
+        let _ = cfg.save();
+        cfg.notch_mode
+    };
+    if next_mode == NotchMode::Compact {
+        st.expanded_row = None;
+    }
+    st.last_tick = Instant::now();
+    ensure_timer(hwnd, st, true);
+    drop(guard);
+    render_and_present(hwnd);
+}
+
+fn is_effective_compact(st: &NotchWindowState, running: bool, listening: bool, output_fresh: bool, cli_booting: bool) -> bool {
+    let pref_compact = st.shared.config.read().notch_mode == NotchMode::Compact;
+    // Always use the sleek compact pill for passive background CLI cold-starts when idle!
+    pref_compact || (cli_booting && !running && !listening && !output_fresh)
+}
+
+fn stop_icon_bounds(anim_progress: f32, compact: bool) -> (f32, f32, f32, f32) {
+    if compact {
+        let w = IDLE_W as f32 + (COMPACT_W - IDLE_W) as f32 * anim_progress;
+        let cx = w - 20.0;
+        let cy = (IDLE_H as f32 + (COMPACT_H - IDLE_H) as f32 * anim_progress) * 0.5;
+        return (cx - 17.0, cy - 17.0, cx + 17.0, cy + 17.0);
+    }
     let w = IDLE_W as f32 + (EXP_W - IDLE_W) as f32 * anim_progress;
     // Compact 24x24 circular stop icon button on top-right (Row 1), with generous click target
     let cx = w - 22.0;
@@ -602,11 +641,30 @@ fn hit_test_expanded(st: &NotchWindowState, client_x: i32, client_y: i32) -> (bo
     if st.anim_progress < 0.75 {
         return (false, None);
     }
+    let live = st.shared.harness.status();
+    let listening = st.shared.voice.is_listening();
+    let cli_booting = st.shared.harness.providers.startup_status().is_some()
+        || live.activity == Activity::StartingCli;
+    let output_fresh = live.output_updated_at.is_some_and(|at| {
+        st.dismissed_output_at != Some(at)
+            && !live.output_text.trim().is_empty()
+            && at.elapsed() < Duration::from_secs(OUTPUT_HOLD_SECS)
+    });
+    let compact = is_effective_compact(st, live.running, listening, output_fresh, cli_booting);
     let lx = client_x as f32 / st.scale.max(0.5);
     let ly = client_y as f32 / st.scale.max(0.5);
-    let (sx0, sy0, sx1, sy1) = stop_icon_bounds(st.anim_progress);
-    if lx >= sx0 && lx <= sx1 && ly >= sy0 && ly <= sy1 {
-        return (true, None);
+    let show_stop = live.running || listening || output_fresh;
+    if show_stop {
+        let (sx0, sy0, sx1, sy1) = stop_icon_bounds(st.anim_progress, compact);
+        if lx >= sx0 && lx <= sx1 && ly >= sy0 && ly <= sy1 {
+            return (true, None);
+        }
+    }
+    if compact {
+        if lx >= 0.0 && lx <= COMPACT_W as f32 && ly >= 0.0 && ly <= COMPACT_H as f32 {
+            return (false, Some(0));
+        }
+        return (false, None);
     }
     let g = compute_row_geometry(st.expanded_row, st.extra_h);
     if lx < 0. || lx > EXP_W as f32 { return (false, None); }
@@ -682,11 +740,33 @@ fn handle_notch_click(hwnd: HWND, x: i32, y: i32) {
             drop(guard);
             render_and_present(hwnd);
         } else if let Some(row_idx) = over_row {
-            st.expanded_row = if st.expanded_row == Some(row_idx) {
-                None
+            let live = st.shared.harness.status();
+            let listening = st.shared.voice.is_listening();
+            let cli_booting = st.shared.harness.providers.startup_status().is_some()
+                || live.activity == Activity::StartingCli;
+            let output_fresh = live.output_updated_at.is_some_and(|at| {
+                st.dismissed_output_at != Some(at)
+                    && !live.output_text.trim().is_empty()
+                    && at.elapsed() < Duration::from_secs(OUTPUT_HOLD_SECS)
+            });
+            if is_effective_compact(st, live.running, listening, output_fresh, cli_booting) {
+                // Clicking the compact pill opens Detailed mode (right-click switches back anytime)
+                if !live.running && !listening && !output_fresh {
+                    drop(guard);
+                    toggle_mic(hwnd);
+                    return;
+                }
+                let mut cfg = st.shared.config.write();
+                cfg.notch_mode = NotchMode::Detailed;
+                let _ = cfg.save();
+                st.expanded_row = None;
             } else {
-                Some(row_idx)
-            };
+                st.expanded_row = if st.expanded_row == Some(row_idx) {
+                    None
+                } else {
+                    Some(row_idx)
+                };
+            }
             st.last_tick = Instant::now();
             ensure_timer(hwnd, st, true);
             drop(guard);
@@ -763,12 +843,19 @@ fn tick_notch_animation(hwnd: HWND) {
             st.shared.hub.request_cancel();
         }
         let listening = st.shared.voice.is_listening();
+        let cli_startup = st.shared.harness.providers.startup_status();
+        let cli_booting = cli_startup.is_some() || live.activity == Activity::StartingCli;
         let output_fresh = live.output_updated_at.is_some_and(|at| {
             st.dismissed_output_at != Some(at)
                 && !live.output_text.trim().is_empty()
                 && at.elapsed() < Duration::from_secs(OUTPUT_HOLD_SECS)
         });
-        st.expanded = listening || live.running || output_fresh || st.expanded_row.is_some();
+        let compact = is_effective_compact(st, live.running, listening, output_fresh, cli_booting);
+        let speaking = listening
+            && (!voice.partial_transcript.trim().is_empty()
+                || voice.rms_level > 0.014
+                || st.wave.iter().any(|&v| v > 0.18));
+        st.expanded = listening || live.running || output_fresh || cli_booting || st.expanded_row.is_some();
         let target = if st.expanded { 1.0 } else { 0.0 };
 
         // Critically damped spring for width/base expansion
@@ -792,10 +879,13 @@ fn tick_notch_animation(hwnd: HWND) {
             tool_history: &live.tool_history,
             output: &live.output_text,
             network_badge: live.network_badge.as_deref(),
+            cli_startup: cli_startup.as_deref(),
+            speaking,
+            compact,
             running: live.running,
             listening,
         };
-        let target_extra = if st.expanded {
+        let target_extra = if st.expanded && !compact {
             target_extra_height(st.expanded_row, &rows, st.font_reg, st.scale)
         } else {
             0.0
@@ -857,6 +947,19 @@ fn render_and_present(hwnd: HWND) {
     let Some(st) = guard.as_ref() else { return };
     let voice = st.shared.voice.ui_state();
     let live = st.shared.harness.status();
+    let listening = st.shared.voice.is_listening();
+    let cli_startup = st.shared.harness.providers.startup_status();
+    let cli_booting = cli_startup.is_some() || live.activity == Activity::StartingCli;
+    let output_fresh = live.output_updated_at.is_some_and(|at| {
+        st.dismissed_output_at != Some(at)
+            && !live.output_text.trim().is_empty()
+            && at.elapsed() < Duration::from_secs(OUTPUT_HOLD_SECS)
+    });
+    let compact = is_effective_compact(st, live.running, listening, output_fresh, cli_booting);
+    let speaking = listening
+        && (!voice.partial_transcript.trim().is_empty()
+            || voice.rms_level > 0.014
+            || st.wave.iter().any(|&v| v > 0.18));
     let speech = resolve_speech_text(&voice, &live, st.stop_flash_until);
     let rows = NotchRows {
         speech: &speech,
@@ -874,8 +977,11 @@ fn render_and_present(hwnd: HWND) {
         tool_history: &live.tool_history,
         output: &live.output_text,
         network_badge: live.network_badge.as_deref(),
+        cli_startup: cli_startup.as_deref(),
+        speaking,
+        compact,
         running: live.running,
-        listening: st.shared.voice.is_listening(),
+        listening,
     };
     let flashing = st.stop_flash_until.is_some_and(|until| Instant::now() < until);
     if let Some(frame) = paint_notch(
@@ -896,6 +1002,464 @@ fn render_and_present(hwnd: HWND) {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CompactPhase {
+    StartingCli,
+    NetworkAlert,
+    Speaking,
+    Listening,
+    Thinking,
+    Verifying,
+    Acting,
+    Reading,
+    Watching,
+    Done,
+}
+
+fn resolve_compact_phase<'a>(rows: &'a NotchRows<'a>) -> (CompactPhase, &'a str, String) {
+    if let Some(cli) = rows.cli_startup {
+        return (CompactPhase::StartingCli, cli, "First start".into());
+    }
+    if rows.activity == Activity::StartingCli {
+        let lbl = if rows.thinking.contains("agy") {
+            "Starting agy acp…"
+        } else if rows.thinking.contains("Codex") {
+            "Starting Codex CLI…"
+        } else if rows.thinking.contains("Claude") {
+            "Starting Claude CLI…"
+        } else {
+            "Starting CLI…"
+        };
+        return (CompactPhase::StartingCli, lbl, "First start".into());
+    }
+    if let Some(net) = rows.network_badge {
+        return (CompactPhase::NetworkAlert, net, String::new());
+    }
+    if rows.running {
+        return match rows.activity {
+            Activity::Thinking => (CompactPhase::Thinking, "Thinking", String::new()),
+            Activity::Verifying => (CompactPhase::Verifying, "Verifying", String::new()),
+            Activity::Acting => {
+                let sub = rows
+                    .flash
+                    .map(|(lbl, _)| lbl.to_string())
+                    .or_else(|| {
+                        let t = rows.tools.trim().trim_end_matches('…');
+                        (!t.is_empty()).then(|| t.to_string())
+                    })
+                    .unwrap_or_default();
+                (CompactPhase::Acting, "Acting", sub)
+            }
+            Activity::Reading => (CompactPhase::Reading, "Reading", String::new()),
+            Activity::Watching => (CompactPhase::Watching, "Watching", String::new()),
+            Activity::StartingCli => (CompactPhase::StartingCli, "Starting CLI…", "First start".into()),
+            Activity::Idle => (CompactPhase::Thinking, "Working", String::new()),
+        };
+    }
+    if rows.speaking {
+        let sub = if !rows.speech.is_empty() && rows.speech != "Listening…" && rows.speech != "Stopped" {
+            rows.speech.to_string()
+        } else {
+            String::new()
+        };
+        return (CompactPhase::Speaking, "Speaking", sub);
+    }
+    if rows.listening {
+        return (CompactPhase::Listening, "Listening", String::new());
+    }
+    if !rows.output.trim().is_empty() {
+        return (CompactPhase::Done, "Done", rows.output.trim().replace('\n', " "));
+    }
+    (CompactPhase::Listening, "Ready", String::new())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_compact_notch(
+    t: f32,
+    scale: f32,
+    wave: &[f32; 16],
+    rows: &NotchRows<'_>,
+    hovered_stop: bool,
+    stop_flashing: bool,
+    regular: Option<&Font>,
+    bold: Option<&Font>,
+) -> Option<Pixmap> {
+    let lw = IDLE_W as f32 + (COMPACT_W - IDLE_W) as f32 * t;
+    let lh = IDLE_H as f32 + (COMPACT_H - IDLE_H) as f32 * t;
+    let w = (lw * scale).round().max(1.0);
+    let h = (lh * scale).round().max(1.0);
+    let mut frame = Pixmap::new(w as u32, h as u32)?;
+
+    // Pure obsidian MacBook Dynamic Island pill
+    let body = notch_path(w, h, (13.0 + t * 4.5) * scale)?;
+    let mut paint = Paint::default();
+    paint.set_color(Color::BLACK);
+    paint.anti_alias = true;
+    frame.fill_path(&body, &paint, FillRule::Winding, Transform::identity(), None);
+
+    let transform = Transform::from_scale(scale, scale);
+    let cy = lh * 0.5;
+    let (phase, primary_label, sub_label) = resolve_compact_phase(rows);
+    let sec = rows.seconds;
+
+    // Accent hue per state for tasteful bottom shimmer & animated glyph
+    let accent = match phase {
+        CompactPhase::StartingCli => (56u8, 189u8, 248u8),  // luminous cyan-sky boot
+        CompactPhase::NetworkAlert => (245, 158, 11),       // warm amber alert
+        CompactPhase::Speaking => (96, 224, 255),           // crisp ice cyan voice
+        CompactPhase::Listening => (125, 211, 252),         // calm sky pulse
+        CompactPhase::Thinking => (167, 139, 250),          // soft violet neural wave
+        CompactPhase::Verifying => (52, 211, 153),          // mint emerald verify
+        CompactPhase::Acting => (45, 226, 184),             // kinetic emerald-teal
+        CompactPhase::Reading | CompactPhase::Watching => (147, 197, 253), // cool scanner blue
+        CompactPhase::Done => (74, 222, 128),               // soft completion green
+    };
+
+    // Subtle animated light-sweep shimmer along the bottom edge when expanded
+    if t > 0.45 {
+        let edge_alpha = ((t - 0.45) / 0.55).clamp(0.0, 1.0);
+        let speed = match phase {
+            CompactPhase::StartingCli => 0.55,
+            CompactPhase::Acting => 0.85,
+            CompactPhase::Thinking | CompactPhase::Verifying => 0.45,
+            CompactPhase::Speaking => 0.70,
+            _ => 0.30,
+        };
+        let sweep = ((sec * speed) % 1.0) * (lw - 32.0) + 16.0;
+        let glow_w = match phase {
+            CompactPhase::StartingCli | CompactPhase::Acting => 76.0,
+            CompactPhase::Speaking => 92.0,
+            _ => 56.0,
+        };
+        for seg in 0..9 {
+            let u = (seg as f32 - 4.0) / 4.0; // -1..1
+            let falloff = (1.0 - u * u).max(0.0);
+            let sx = sweep + u * (glow_w * 0.5);
+            if sx < 14.0 || sx > lw - 14.0 {
+                continue;
+            }
+            let a = (falloff * falloff * 145.0 * edge_alpha) as u8;
+            if a > 3 {
+                paint.set_color(Color::from_rgba8(accent.0, accent.1, accent.2, a));
+                if let Some(bar) = rounded_rect(sx - 5.0, lh - 2.1, 10.0, 1.7, 0.85) {
+                    frame.fill_path(&bar, &paint, FillRule::Winding, transform, None);
+                }
+            }
+        }
+    }
+
+    // Crisp BUA logo on left, with subtle breathing halo when Speaking / Starting CLI
+    let logo_size = (15.0 + t * 3.0) * scale;
+    let logo_cx = 20.0 + t * 2.0;
+    if t > 0.65 && matches!(phase, CompactPhase::Speaking | CompactPhase::StartingCli) {
+        let pulse = 0.5 + 0.5 * (sec * 4.2).sin();
+        let halo_a = ((28.0 + 36.0 * pulse) * ((t - 0.65) / 0.35)) as u8;
+        paint.set_color(Color::from_rgba8(accent.0, accent.1, accent.2, halo_a));
+        if let Some(ring) = PathBuilder::from_circle(logo_cx, cy, 10.5 + pulse * 1.8) {
+            frame.fill_path(&ring, &paint, FillRule::Winding, transform, None);
+        }
+    }
+    let logo_scale = logo_size / 256.0;
+    frame.draw_pixmap(
+        0,
+        0,
+        bua_logo_pixmap().as_ref(),
+        &PixmapPaint {
+            quality: FilterQuality::Bicubic,
+            ..Default::default()
+        },
+        Transform::from_row(
+            logo_scale,
+            0.0,
+            0.0,
+            logo_scale,
+            logo_cx * scale - logo_size * 0.5,
+            cy * scale - logo_size * 0.5,
+        ),
+        None,
+    );
+
+    if t <= 0.68 {
+        // Idle pill monochrome resting wave while collapsed
+        let bars = 16usize;
+        let wave_x0 = (IDLE_W as f32 * 0.5 - 12.0) * (1.0 - t) + 40.0 * t;
+        for i in 0..bars {
+            let u = i as f32 / (bars - 1) as f32;
+            let a = wave[i];
+            let ease = (u * std::f32::consts::PI).sin();
+            let active_amp = if rows.listening { a } else { a * 0.25 };
+            let height = 2.2 + t * (2.0 + active_amp * 10.5) * ease;
+            let bx = wave_x0 + i as f32 * 2.8;
+            let by = cy - height * 0.5;
+            let level = (101.0 + t * 80.0) as u8;
+            paint.set_color(Color::from_rgba8(level, level, level, 240));
+            if let Some(bar) = rounded_rect(bx, by, 1.5, height, 0.75) {
+                frame.fill_path(&bar, &paint, FillRule::Winding, transform, None);
+            }
+        }
+        return Some(frame);
+    }
+
+    let alpha_f = ((t - 0.68) / 0.32).clamp(0.0, 1.0);
+    let alpha = (alpha_f * 255.0) as u8;
+
+    // Bespoke animated state glyph in x = 38..72
+    let gx0 = 38.0;
+    let gcx = 53.0;
+    match phase {
+        CompactPhase::StartingCli => {
+            // Dual counter-rotating orbital arcs (outer cyan + inner amber)
+            let outer_a = sec * 1.45 * std::f32::consts::TAU;
+            for i in 0..10 {
+                let a = outer_a + i as f32 * (std::f32::consts::TAU / 10.0);
+                let px = gcx + 6.8 * a.cos();
+                let py = cy + 6.8 * a.sin();
+                let dot_a = (((i + 1) as f32 / 10.0).powf(1.4) * 245.0 * alpha_f) as u8;
+                paint.set_color(Color::from_rgba8(56, 189, 248, dot_a));
+                if let Some(dot) = PathBuilder::from_circle(px, py, 1.18) {
+                    frame.fill_path(&dot, &paint, FillRule::Winding, transform, None);
+                }
+            }
+            let inner_a = -sec * 2.1 * std::f32::consts::TAU;
+            for i in 0..6 {
+                let a = inner_a + i as f32 * (std::f32::consts::TAU / 6.0);
+                let px = gcx + 3.4 * a.cos();
+                let py = cy + 3.4 * a.sin();
+                let dot_a = (((i + 1) as f32 / 6.0) * 225.0 * alpha_f) as u8;
+                paint.set_color(Color::from_rgba8(251, 191, 36, dot_a));
+                if let Some(dot) = PathBuilder::from_circle(px, py, 0.92) {
+                    frame.fill_path(&dot, &paint, FillRule::Winding, transform, None);
+                }
+            }
+        }
+        CompactPhase::Speaking => {
+            // 9-bar luminous symmetric harmonic equalizer driven by real mic waveform + fluid motion
+            let n = 9usize;
+            for i in 0..n {
+                let u = i as f32 / (n - 1) as f32;
+                let bell = (u * std::f32::consts::PI).sin().powf(0.85);
+                let sample = wave[(i * 15) / (n - 1)];
+                let ripple = 0.28 + 0.24 * (sec * 7.8 + i as f32 * 0.72).sin().abs();
+                let level = (sample * 1.15).max(ripple).min(1.0);
+                let bh = 3.2 + bell * level * 15.0;
+                let bx = gx0 + 1.0 + i as f32 * 3.2;
+                let by = cy - bh * 0.5;
+                // Soft cyan glow halo
+                paint.set_color(Color::from_rgba8(96, 224, 255, (55.0 * alpha_f) as u8));
+                if let Some(glow) = rounded_rect(bx - 0.7, by - 0.8, 3.2, bh + 1.6, 1.6) {
+                    frame.fill_path(&glow, &paint, FillRule::Winding, transform, None);
+                }
+                // Crisp luminous inner bar (cyan -> ice white at peaks)
+                let mix = (level * bell).clamp(0.0, 1.0);
+                let r = (96.0 + 154.0 * mix) as u8;
+                let g = (224.0 + 30.0 * mix) as u8;
+                paint.set_color(Color::from_rgba8(r, g, 255, alpha));
+                if let Some(bar) = rounded_rect(bx, by, 1.8, bh, 0.9) {
+                    frame.fill_path(&bar, &paint, FillRule::Winding, transform, None);
+                }
+            }
+        }
+        CompactPhase::Listening => {
+            // Breathing cyan sonar ripples around a live mic core
+            for ring_i in 0..2 {
+                let p = (sec * 0.62 + ring_i as f32 * 0.5) % 1.0;
+                let radius = 3.0 + p * 7.5;
+                let ra = ((1.0 - p).powf(1.5) * 160.0 * alpha_f) as u8;
+                paint.set_color(Color::from_rgba8(125, 211, 252, ra));
+                if let Some(c) = PathBuilder::from_circle(gcx, cy, radius) {
+                    frame.fill_path(&c, &paint, FillRule::Winding, transform, None);
+                }
+            }
+            let core_pulse = 2.6 + 0.5 * (sec * 3.4).sin();
+            paint.set_color(Color::from_rgba8(186, 238, 255, alpha));
+            if let Some(core) = PathBuilder::from_circle(gcx, cy, core_pulse) {
+                frame.fill_path(&core, &paint, FillRule::Winding, transform, None);
+            }
+        }
+        CompactPhase::Thinking => {
+            // 3 fluid neural spheres oscillating in a smooth luminous wave
+            let colors = [(129u8, 140u8, 248u8), (167, 139, 250), (96, 165, 250)];
+            for i in 0..3 {
+                let phase_t = sec * 5.2 - i as f32 * 0.85;
+                let ox = gcx - 8.5 + i as f32 * 8.5;
+                let oy = cy + phase_t.sin() * 3.6;
+                let scale_orb = 0.82 + 0.28 * (0.5 + 0.5 * phase_t.cos());
+                let (cr, cg, cb) = colors[i];
+                paint.set_color(Color::from_rgba8(cr, cg, cb, (72.0 * alpha_f) as u8));
+                if let Some(halo) = PathBuilder::from_circle(ox, oy, 4.1 * scale_orb) {
+                    frame.fill_path(&halo, &paint, FillRule::Winding, transform, None);
+                }
+                paint.set_color(Color::from_rgba8(cr, cg, cb, alpha));
+                if let Some(orb) = PathBuilder::from_circle(ox, oy, 2.3 * scale_orb) {
+                    frame.fill_path(&orb, &paint, FillRule::Winding, transform, None);
+                }
+            }
+        }
+        CompactPhase::Verifying => {
+            // Rotating emerald-mint ring with pulsing core
+            let angle = sec * 1.15 * std::f32::consts::TAU;
+            for i in 0..8 {
+                let a = angle + i as f32 * (std::f32::consts::TAU / 8.0);
+                let px = gcx + 6.0 * a.cos();
+                let py = cy + 6.0 * a.sin();
+                let da = ((65 + 23 * i) as f32 * alpha_f) as u8;
+                paint.set_color(Color::from_rgba8(52, 211, 153, da));
+                if let Some(dot) = PathBuilder::from_circle(px, py, 1.15) {
+                    frame.fill_path(&dot, &paint, FillRule::Winding, transform, None);
+                }
+            }
+            let core_a = ((150.0 + 95.0 * (sec * 4.0).sin().abs()) * alpha_f) as u8;
+            paint.set_color(Color::from_rgba8(167, 243, 208, core_a));
+            if let Some(core) = PathBuilder::from_circle(gcx, cy, 2.1) {
+                frame.fill_path(&core, &paint, FillRule::Winding, transform, None);
+            }
+        }
+        CompactPhase::Acting => {
+            // 3 cascading kinetic forward chevrons sweeping left -> right
+            for i in 0..3 {
+                let wave_p = ((sec * 2.6 - i as f32 * 0.24) % 1.0 + 1.0) % 1.0;
+                let intensity = (wave_p * std::f32::consts::PI).sin().powf(1.2);
+                let cx = gx0 + 5.0 + i as f32 * 7.8;
+                let ca = ((65.0 + 190.0 * intensity) * alpha_f) as u8;
+                paint.set_color(Color::from_rgba8(45, 226, 184, ca));
+                let mut pb = PathBuilder::new();
+                pb.move_to(cx - 2.6, cy - 4.8);
+                pb.line_to(cx + 2.4, cy);
+                pb.line_to(cx - 2.6, cy + 4.8);
+                pb.line_to(cx - 0.6, cy + 4.8);
+                pb.line_to(cx + 4.2, cy);
+                pb.line_to(cx - 0.6, cy - 4.8);
+                pb.close();
+                if let Some(chev) = pb.finish() {
+                    frame.fill_path(&chev, &paint, FillRule::Winding, transform, None);
+                }
+            }
+        }
+        CompactPhase::Reading | CompactPhase::Watching => {
+            // Miniature translucent viewport frame with smooth laser scanner beam
+            paint.set_color(Color::from_rgba8(147, 197, 253, (40.0 * alpha_f) as u8));
+            if let Some(vp) = rounded_rect(gx0 + 3.0, cy - 6.0, 24.0, 12.0, 3.5) {
+                frame.fill_path(&vp, &paint, FillRule::Winding, transform, None);
+            }
+            let scan_u = 0.5 + 0.5 * (sec * 3.2).sin();
+            let beam_x = gx0 + 5.5 + scan_u * 17.0;
+            paint.set_color(Color::from_rgba8(147, 197, 253, (85.0 * alpha_f) as u8));
+            if let Some(halo) = rounded_rect(beam_x - 2.2, cy - 5.2, 6.4, 10.4, 2.5) {
+                frame.fill_path(&halo, &paint, FillRule::Winding, transform, None);
+            }
+            paint.set_color(Color::from_rgba8(224, 242, 254, alpha));
+            if let Some(beam) = rounded_rect(beam_x, cy - 4.8, 2.0, 9.6, 1.0) {
+                frame.fill_path(&beam, &paint, FillRule::Winding, transform, None);
+            }
+        }
+        CompactPhase::NetworkAlert => {
+            // 3 pulsing amber signal bars
+            for i in 0..3 {
+                let bh = 4.5 + i as f32 * 3.5;
+                let pulse = 0.45 + 0.55 * (sec * 3.5 - i as f32 * 0.5).sin().abs();
+                paint.set_color(Color::from_rgba8(245, 158, 11, (pulse * 245.0 * alpha_f) as u8));
+                if let Some(bar) = rounded_rect(gx0 + 6.0 + i as f32 * 5.2, cy + 5.5 - bh, 3.2, bh, 1.2) {
+                    frame.fill_path(&bar, &paint, FillRule::Winding, transform, None);
+                }
+            }
+        }
+        CompactPhase::Done => {
+            // Crisp emerald completion dot + subtle glow
+            paint.set_color(Color::from_rgba8(74, 222, 128, (65.0 * alpha_f) as u8));
+            if let Some(halo) = PathBuilder::from_circle(gcx, cy, 6.5) {
+                frame.fill_path(&halo, &paint, FillRule::Winding, transform, None);
+            }
+            paint.set_color(Color::from_rgba8(74, 222, 128, alpha));
+            if let Some(dot) = PathBuilder::from_circle(gcx, cy, 3.6) {
+                frame.fill_path(&dot, &paint, FillRule::Winding, transform, None);
+            }
+        }
+    }
+
+    // Compact Stop button on the right (shown whenever active/listening/replying, omitted on passive CLI boot peek)
+    let show_stop = rows.running || rows.listening || !rows.output.trim().is_empty();
+    let text_right = if show_stop {
+        let stop_cx = lw - 20.0;
+        let stop_cy = cy;
+        if let Some(circle) = PathBuilder::from_circle(stop_cx, stop_cy, 10.0) {
+            let circle_color = if stop_flashing {
+                Color::from_rgba8(239, 68, 68, alpha)
+            } else if hovered_stop {
+                Color::from_rgba8(56, 56, 62, alpha)
+            } else {
+                Color::from_rgba8(32, 32, 36, alpha)
+            };
+            paint.set_color(circle_color);
+            frame.fill_path(&circle, &paint, FillRule::Winding, transform, None);
+        }
+        let sq_color = if stop_flashing {
+            Color::from_rgba8(255, 255, 255, alpha)
+        } else if rows.running || hovered_stop {
+            Color::from_rgba8(248, 113, 113, alpha)
+        } else {
+            Color::from_rgba8(224, 224, 230, alpha)
+        };
+        paint.set_color(sq_color);
+        if let Some(sq) = rounded_rect(stop_cx - 3.3, stop_cy - 3.3, 6.6, 6.6, 1.6) {
+            frame.fill_path(&sq, &paint, FillRule::Winding, transform, None);
+        }
+        lw - 38.0
+    } else {
+        lw - 14.0
+    };
+
+    // Primary bold label + subtle inline detail when room permits
+    let text_x = 76.0;
+    let max_text_w = (text_right - text_x).max(40.0) * scale;
+    let face_bold = bold.or(regular);
+    let face_reg = regular.or(bold);
+    let primary_px = 12.6 * scale;
+    let sub_px = 11.2 * scale;
+    let baseline = ((cy + 4.3) * scale) as i32;
+
+    if let Some(fb) = face_bold {
+        let shown_primary = truncate_head(primary_label, fb, primary_px, max_text_w);
+        let primary_color = if phase == CompactPhase::NetworkAlert {
+            scale_rgb((251, 191, 36), alpha_f)
+        } else {
+            scale_rgb((248, 248, 252), alpha_f)
+        };
+        draw_text(
+            &mut frame,
+            fb,
+            &shown_primary,
+            primary_px,
+            (text_x * scale) as i32,
+            baseline,
+            primary_color,
+        );
+
+        let primary_w = buadive_cursor::typography::measure_text(&shown_primary, primary_px, Some(fb));
+        let rem_w = max_text_w - primary_w - 8.0 * scale;
+        if !sub_label.trim().is_empty() && rem_w > 34.0 * scale {
+            if let Some(fr) = face_reg {
+                let formatted = format!("· {}", sub_label.trim());
+                let shown_sub = if phase == CompactPhase::Speaking {
+                    truncate_tail(&formatted, fr, sub_px, rem_w)
+                } else {
+                    truncate_head(&formatted, fr, sub_px, rem_w)
+                };
+                draw_text(
+                    &mut frame,
+                    fr,
+                    &shown_sub,
+                    sub_px,
+                    (text_x * scale + primary_w + 6.0 * scale) as i32,
+                    baseline,
+                    scale_rgb((154, 160, 174), alpha_f),
+                );
+            }
+        }
+    }
+
+    Some(frame)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_notch(
     t: f32,
@@ -910,6 +1474,18 @@ fn paint_notch(
     regular: Option<&Font>,
     bold: Option<&Font>,
 ) -> Option<Pixmap> {
+    if rows.compact {
+        return paint_compact_notch(
+            t,
+            scale,
+            wave,
+            rows,
+            hovered_stop,
+            stop_flashing,
+            regular,
+            bold,
+        );
+    }
     let lw = IDLE_W as f32 + (EXP_W - IDLE_W) as f32 * t;
     let lh = IDLE_H as f32 + (EXP_BASE_H - IDLE_H) as f32 * t + extra_h * t;
     let w = (lw * scale).round().max(1.0);
@@ -1013,20 +1589,26 @@ fn paint_notch(
     }
 
     // A steady label and a motion signature remain visible even before the first model token.
-    // Surface degraded/offline internet status distinctly when active so users know immediately!
-    let (phase_owned, active_row, is_net_alert) = if let Some(net_badge) = rows.network_badge {
-        (net_badge.to_string(), 1usize, true)
+    // Surface first-time CLI cold-start status and degraded/offline internet distinctly!
+    let (phase_owned, active_row, is_net_alert, is_cli_boot) = if let Some(cli) = rows.cli_startup {
+        (cli.to_string(), 1usize, false, true)
+    } else if rows.activity == Activity::StartingCli {
+        ("Starting CLI…".to_string(), 1usize, false, true)
+    } else if let Some(net_badge) = rows.network_badge {
+        (net_badge.to_string(), 1usize, true, false)
     } else {
         let (p, r) = match rows.activity {
+            Activity::StartingCli => ("Starting CLI…", 1),
             Activity::Thinking => ("Thinking", 1),
             Activity::Verifying => ("Verifying", 1),
             Activity::Reading => ("Reading", 2),
             Activity::Acting => ("Acting", 2),
             Activity::Watching => ("Watching", 2),
+            Activity::Idle if rows.speaking => ("Speaking", 0),
             Activity::Idle if rows.listening => ("Listening", 0),
             Activity::Idle => ("", 0),
         };
-        (p.to_string(), r, false)
+        (p.to_string(), r, false, false)
     };
     let phase = phase_owned.as_str();
     let face = bold.or(regular);
@@ -1035,6 +1617,8 @@ fn paint_notch(
     if !phase.is_empty() {
         let badge_bg = if is_net_alert {
             Color::from_rgba8(245, 158, 11, alpha)
+        } else if is_cli_boot {
+            Color::from_rgba8(56, 189, 248, alpha)
         } else {
             Color::from_rgba8(239, 239, 241, alpha)
         };
@@ -1224,6 +1808,54 @@ fn action_flash_holds_through_a_burst_and_fades_out() {
     assert_eq!(flash_strength(0.5, 0.5), 1.);
     assert_eq!(flash_strength(4., 0.01), 1.);
     assert_eq!(flash_strength(4., 2.), 0.);
+}
+
+#[test]
+fn compact_notch_prioritizes_cli_startup_speaking_and_active_phases() {
+    let base = NotchRows {
+        flash: None,
+        activity: Activity::Idle,
+        clock: "",
+        seconds: 0.25,
+        speech: "",
+        thinking: "",
+        tools: "",
+        tool_history: &[],
+        output: "",
+        network_badge: None,
+        cli_startup: None,
+        speaking: false,
+        compact: true,
+        running: false,
+        listening: true,
+    };
+    let (p, lbl, _) = resolve_compact_phase(&base);
+    assert!(p == CompactPhase::Listening && lbl == "Listening");
+
+    let speaking = NotchRows {
+        speaking: true,
+        speech: "open youtube",
+        ..base
+    };
+    let (p, lbl, sub) = resolve_compact_phase(&speaking);
+    assert!(p == CompactPhase::Speaking && lbl == "Speaking" && sub == "open youtube");
+
+    let cli_boot = NotchRows {
+        cli_startup: Some("Starting agy acp…"),
+        activity: Activity::StartingCli,
+        ..base
+    };
+    let (p, lbl, sub) = resolve_compact_phase(&cli_boot);
+    assert!(p == CompactPhase::StartingCli && lbl == "Starting agy acp…" && sub == "First start");
+
+    let acting = NotchRows {
+        running: true,
+        activity: Activity::Acting,
+        flash: Some(("Clicking Search", 1.0)),
+        ..base
+    };
+    let (p, lbl, sub) = resolve_compact_phase(&acting);
+    assert!(p == CompactPhase::Acting && lbl == "Acting" && sub == "Clicking Search");
 }
 
 fn scale_rgb(rgb: (u8, u8, u8), a: f32) -> (u8, u8, u8) {
@@ -1519,10 +2151,13 @@ pub fn preview(path: &str) -> Result<()> {
         tool_history: &history,
         output: "Drew the house in Paint with a red roof and two windows.",
         network_badge: None,
+        cli_startup: None,
+        speaking: false,
+        compact: false,
         running: false,
         listening: true,
     };
-    // Render compact 4-row preview
+    // Render detailed 4-row preview
     paint_notch(
         1.0,
         0.0,
@@ -1550,6 +2185,85 @@ pub fn preview(path: &str) -> Result<()> {
         paint_notch(1., 0., 1.5, &levels, &sample, None, None, false, false,
             regular, bold).ok_or_else(|| anyhow!("Could not paint activity"))?
             .save_png(format!("{}-{name}.png", path.trim_end_matches(".png")))?;
+    }
+
+    // Render sleek Compact Notch previews for Speaking, Listening, Starting CLI, Thinking, Acting, Watching!
+    let stem = path.trim_end_matches(".png");
+    let compact_samples: [(&str, NotchRows<'_>); 6] = [
+        (
+            "compact-speaking",
+            NotchRows {
+                compact: true,
+                speaking: true,
+                listening: true,
+                running: false,
+                speech: "open youtube and go to mrbeast",
+                output: "",
+                ..rows
+            },
+        ),
+        (
+            "compact-listening",
+            NotchRows {
+                compact: true,
+                speaking: false,
+                listening: true,
+                running: false,
+                speech: "Listening…",
+                output: "",
+                ..rows
+            },
+        ),
+        (
+            "compact-starting-cli",
+            NotchRows {
+                compact: true,
+                activity: Activity::StartingCli,
+                cli_startup: Some("Starting agy acp…"),
+                listening: false,
+                running: false,
+                output: "",
+                ..rows
+            },
+        ),
+        (
+            "compact-thinking",
+            NotchRows {
+                compact: true,
+                activity: Activity::Thinking,
+                running: true,
+                output: "",
+                ..rows
+            },
+        ),
+        (
+            "compact-acting",
+            NotchRows {
+                compact: true,
+                activity: Activity::Acting,
+                running: true,
+                flash: Some(("Clicking Search", 1.0)),
+                tools: "Clicking Search…",
+                output: "",
+                ..rows
+            },
+        ),
+        (
+            "compact-watching",
+            NotchRows {
+                compact: true,
+                activity: Activity::Watching,
+                running: true,
+                tools: "Watching for changes…",
+                output: "",
+                ..rows
+            },
+        ),
+    ];
+    for (suffix, sample) in compact_samples {
+        paint_notch(1.0, 0.0, 1.5, &levels, &sample, None, None, false, false, regular, bold)
+            .ok_or_else(|| anyhow!("Could not paint {suffix}"))?
+            .save_png(format!("{stem}-{suffix}.png"))?;
     }
 
     // Also render expanded Row 4 (Output) preview alongside for visual verification!
