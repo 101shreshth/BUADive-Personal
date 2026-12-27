@@ -2414,7 +2414,50 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                     s.commit_config(true);
                 },
                 k,
-            )),
+            ))
+            .child(
+                row()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap(12.0)
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0)
+                            .gap(2.0)
+                            .child(
+                                text("Unload speech model when idle")
+                                    .font(inter_style(13.0, 500.0).lh(16.0))
+                                    .color(text_primary()),
+                            )
+                            .child(
+                                text("Frees local STT RAM after inactivity and reloads automatically when you press the shortcut.")
+                                    .font(inter_style(11.5, 400.0).lh(15.0))
+                                    .color(text_dim())
+                                    .wrap(),
+                            ),
+                    )
+                    .child({
+                        const IDLE_SECS: [u64; 5] = [0, 60, 300, 900, 1800];
+                        let idle_idx = IDLE_SECS
+                            .iter()
+                            .position(|&v| v == s.cfg_snapshot.voice.idle_unload_secs)
+                            .unwrap_or(2);
+                        SegmentedControl::new(&["Never", "1m", "5m", "15m", "30m"], Some(idle_idx))
+                            .key("seg-voice-idle-unload")
+                            .fit()
+                            .on_pick(|s: &mut CompanionState, idx: usize, _| {
+                                s.cfg_snapshot.voice.idle_unload_secs = IDLE_SECS[idx];
+                                s.commit_config(true);
+                                if let Some(ref deps) = s.deps {
+                                    deps.voice.reload(s.cfg_snapshot.voice.clone());
+                                }
+                            })
+                            .build(k)
+                    }),
+            ),
     );
 
     // Clean Controls card (NO BYOK keys here — BYOK lives in OpenAI / Anthropic / Gemini under Model!)
@@ -2480,12 +2523,36 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
             ))
             .child(toggle_row(
                 "Close to tray",
-                "Closing the window keeps BUA Dive running. Right-click the tray icon to open or quit.",
+                "Closing the window hides it to the system tray while keeping the Dynamic Notch and shortcuts active.",
                 s.cfg_snapshot.close_to_tray,
                 "sw-close-tray",
                 |s: &mut CompanionState| {
                     s.cfg_snapshot.close_to_tray = !s.cfg_snapshot.close_to_tray;
                     s.commit_config(true);
+                },
+                k,
+            ))
+            .child(toggle_row(
+                "Start with Windows",
+                "Launch quietly in the background (notch + tray) when you sign in to Windows.",
+                s.cfg_snapshot.launch_at_startup,
+                "sw-launch-startup",
+                |s: &mut CompanionState| {
+                    let next = !s.cfg_snapshot.launch_at_startup;
+                    match crate::startup::set_launch_at_startup(next) {
+                        Ok(()) => {
+                            s.cfg_snapshot.launch_at_startup = next;
+                            s.commit_config(true);
+                            s.toast = Some(if next {
+                                "Will launch quietly in the background when Windows starts".into()
+                            } else {
+                                "Removed from Windows startup".into()
+                            });
+                        }
+                        Err(e) => {
+                            s.toast = Some(format!("Startup setting failed: {e:#}"));
+                        }
+                    }
                 },
                 k,
             ))

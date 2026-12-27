@@ -127,6 +127,7 @@ pub struct NotchShared {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum TrayCommand {
     Open,
+    ToggleNotch,
     Quit,
 }
 
@@ -136,11 +137,14 @@ impl TrayCommand {
         match self {
             TrayCommand::Open => 1,
             TrayCommand::Quit => 2,
+            TrayCommand::ToggleNotch => 3,
         }
     }
 
     fn from_id(id: usize) -> Option<Self> {
-        [TrayCommand::Open, TrayCommand::Quit].into_iter().find(|c| c.id() == id)
+        [TrayCommand::Open, TrayCommand::ToggleNotch, TrayCommand::Quit]
+            .into_iter()
+            .find(|c| c.id() == id)
     }
 
     /// Hands the request to the companion, which owns the app window and the exit path.
@@ -148,6 +152,7 @@ impl TrayCommand {
         match self {
             TrayCommand::Open => open_companion.store(true, Ordering::SeqCst),
             TrayCommand::Quit => quit.store(true, Ordering::SeqCst),
+            TrayCommand::ToggleNotch => {}
         }
     }
 }
@@ -406,6 +411,12 @@ fn pick_tray_command(hwnd: HWND) -> Option<TrayCommand> {
             return Some(TrayCommand::Open);
         };
         let _ = AppendMenuW(menu, MF_STRING, TrayCommand::Open.id(), w!("Open BUA Dive"));
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            TrayCommand::ToggleNotch.id(),
+            w!("Show / Hide Notch"),
+        );
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, MF_STRING, TrayCommand::Quit.id(), w!("Quit BUA Dive"));
         let mut pt = POINT::default();
@@ -490,7 +501,24 @@ unsafe extern "system" fn notch_wnd_proc(
                 toggle_mic(hwnd);
             } else if ev == WM_RBUTTONUP {
                 if let Some(command) = pick_tray_command(hwnd) {
-                    if let Some(st) = state_slot().lock().as_ref() {
+                    if command == TrayCommand::ToggleNotch {
+                        let hide = {
+                            if let Some(st) = state_slot().lock().as_ref() {
+                                let mut cfg = st.shared.config.write();
+                                cfg.hide_notch = !cfg.hide_notch;
+                                let _ = cfg.save();
+                                Some(cfg.hide_notch)
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(h) = hide {
+                            sync_visibility(hwnd, h);
+                            if !h {
+                                render_and_present(hwnd);
+                            }
+                        }
+                    } else if let Some(st) = state_slot().lock().as_ref() {
                         command.signal(&st.shared.open_companion, &st.shared.quit);
                     }
                 }
@@ -1177,7 +1205,8 @@ fn render_and_present(hwnd: HWND) {
         .shared
         .harness
         .providers
-        .startup_status_for(&active_provider);
+        .startup_status_for(&active_provider)
+        .or_else(|| voice.reloading.then(|| "Loading speech model…".to_string()));
     let cli_booting = cli_startup.is_some() || live.activity == Activity::StartingCli;
     let compact_output_visible = is_compact_output_visible(
         &live.output_text,
