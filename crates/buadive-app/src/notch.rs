@@ -1165,6 +1165,7 @@ fn render_and_present(hwnd: HWND) {
         sync_visibility(hwnd, true);
         return;
     }
+    sync_visibility(hwnd, false);
     let voice = st.shared.voice.ui_state();
     let live = st.shared.harness.status();
     let listening = st.shared.voice.is_listening();
