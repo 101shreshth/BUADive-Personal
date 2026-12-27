@@ -809,7 +809,24 @@ impl CompanionState {
             let _ = buadive_cursor::emergency_release_all_inputs();
             deps.harness.lens.clear();
             deps.hub.request_cancel();
-            self.toast = Some("Stopped active task (mic still listening)".into());
+            deps.voice.stop_listening();
+            crate::notch::wake();
+            self.toast = Some("Stopped execution and muted microphone".into());
+        }
+    }
+
+    fn clear_memory(&mut self) {
+        let store = buadive_core::MemoryStore::new_default();
+        match store.clear_all() {
+            Ok(_) => {
+                if let Some(ref deps) = self.deps {
+                    deps.new_session_signal.store(true, Ordering::SeqCst);
+                }
+                self.toast = Some("Cleared saved memory, scratchpad, session log, and recent tabs".into());
+            }
+            Err(e) => {
+                self.toast = Some(format!("Could not clear memory: {e:#}"));
+            }
         }
     }
 
@@ -1122,6 +1139,30 @@ fn build_custom_titlebar(s: &CompanionState) -> El {
         el()
     };
 
+    let kill_switch = if s.live_status.running || s.voice_ui.listening {
+        row()
+            .key("titlebar-kill-switch")
+            .h(22.0)
+            .px(10.0)
+            .mr(8.0)
+            .gap(5.0)
+            .items_center()
+            .radius(6.0)
+            .fill(text_primary())
+            .hover(Color::srgb(0xD4D4D8))
+            .role("button")
+            .label("Stop execution and mic")
+            .on_press(|s: &mut CompanionState| s.stop_active())
+            .child(icon(&ICON_STOP, 10.5).color(bg_void()))
+            .child(
+                text("Stop")
+                    .font(inter_style(11.0, 650.0).lh(13.0))
+                    .color(bg_void()),
+            )
+    } else {
+        el()
+    };
+
     row()
         .key("custom-titlebar")
         .w_full()
@@ -1147,6 +1188,7 @@ fn build_custom_titlebar(s: &CompanionState) -> El {
                 .child(status_pill)
                 .child(el().grow(1.0)),
         )
+        .child(kill_switch)
         .child(
             win_btn("win-min", &ICON_WIN_MIN, bg_hover(), "Minimize")
                 .on_press(|_: &mut CompanionState, tx: &mut Tx| tx.minimize()),
@@ -1523,22 +1565,41 @@ fn build_sidebar(s: &CompanionState, k: &Kit) -> El {
                         .color(text_dim()),
                 )
                 .child(
-                    el()
-                        .key("new-session-btn")
-                        .px(6.0)
-                        .py(2.0)
-                        .radius(4.0)
-                        .hover(bg_hover())
-                        .on_press(|s: &mut CompanionState| {
-                            if let Some(ref d) = s.deps {
-                                d.new_session_signal.store(true, Ordering::SeqCst);
-                                s.toast = Some("Next command starts a fresh session (memory .md persists)".into());
-                            }
-                        })
+                    row()
+                        .gap(4.0)
+                        .items_center()
                         .child(
-                            text("+ New")
-                                .font(inter_style(10.0, 500.0).lh(12.0))
-                                .color(text_muted()),
+                            el()
+                                .key("clear-memory-sidebar-btn")
+                                .px(6.0)
+                                .py(2.0)
+                                .radius(4.0)
+                                .hover(bg_hover())
+                                .on_press(|s: &mut CompanionState| s.clear_memory())
+                                .child(
+                                    text("Clear")
+                                        .font(inter_style(10.0, 500.0).lh(12.0))
+                                        .color(text_dim()),
+                                ),
+                        )
+                        .child(
+                            el()
+                                .key("new-session-btn")
+                                .px(6.0)
+                                .py(2.0)
+                                .radius(4.0)
+                                .hover(bg_hover())
+                                .on_press(|s: &mut CompanionState| {
+                                    if let Some(ref d) = s.deps {
+                                        d.new_session_signal.store(true, Ordering::SeqCst);
+                                        s.toast = Some("Next command starts a fresh session (memory .md persists)".into());
+                                    }
+                                })
+                                .child(
+                                    text("+ New")
+                                        .font(inter_style(10.0, 500.0).lh(12.0))
+                                        .color(text_muted()),
+                                ),
                         ),
                 ),
         )
@@ -2727,6 +2788,40 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                 },
                 k,
             ))
+            .child(
+                row()
+                    .w_full()
+                    .pt(8.0)
+                    .items_center()
+                    .justify_between()
+                    .gap(12.0)
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0)
+                            .gap(2.0)
+                            .child(
+                                text("Saved memory & history")
+                                    .font(inter_style(13.0, 500.0).lh(16.0))
+                                    .color(text_primary()),
+                            )
+                            .child(
+                                text("Wipe local scratchpad, long-term memory, recent tabs, and session logs, and start a fresh context.")
+                                    .font(inter_style(11.5, 400.0).lh(15.0))
+                                    .color(text_dim())
+                                    .wrap(),
+                            ),
+                    )
+                    .child(
+                        Button::new("Clear memory")
+                            .variant(ButtonVariant::Neutral)
+                            .control_size(ControlSize::Small)
+                            .on_press(|s: &mut CompanionState| s.clear_memory())
+                            .build(k)
+                            .key("btn-clear-memory"),
+                    ),
+            )
             .child(
                 row()
                     .w_full()
