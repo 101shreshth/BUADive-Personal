@@ -1,17 +1,29 @@
 //! Per-user, pinned voice pack. Download to staging and verify before publishing.
 use anyhow::{Context, Result, ensure};
-use buadive_core::VoiceConfig;
+use buadive_core::{SpeechModel, VoiceConfig};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use tokio::io::AsyncWriteExt;
 
-const MODEL: &str = "moonshine-streaming-medium-Q8_0.gguf";
-const FILES: [(&str, &str, u64, &str); 4] = [
+type PinnedFile = (&'static str, &'static str, u64, &'static str);
+const RUNTIME: [PinnedFile; 3] = [
     ("speech.whl", "https://files.pythonhosted.org/packages/c1/f5/ec28c26e2b922bf108620beff7526b222820f6ed9608ab3216de38f7cb8f/transcribe_cpp_native-0.6.0-py3-none-win_amd64.whl", 18283895, "962831b15077339d2b2fbf3a70d8ade163e67941577f5ffbee3797e5a7d20d4f"),
     ("runtime.whl", "https://files.pythonhosted.org/packages/a9/3e/27039badc39a1b01628b6b40b1ff1bf4a886e6dfb2f311c483606b7c86f7/onnxruntime-1.32.0-cp312-cp312-win_amd64.whl", 16698767, "efe7456952c243a05a53d5b8732953625144642c2f3989094277f6217f0c0c40"),
     ("silero_vad.onnx", "https://raw.githubusercontent.com/snakers4/silero-vad/v6.3/src/silero_vad/data/silero_vad.onnx", 2204103, "f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31"),
-    (MODEL, "https://huggingface.co/handy-computer/moonshine-streaming-medium-gguf/resolve/56302cde2ae162d1357a833d91775bcd06e91e1b/moonshine-streaming-medium-Q8_0.gguf", 295793568, "f7c9564249b508f6012927ec4f9e536087da53a7047f858ca9975bea5f75299e"),
 ];
+
+fn model_file(model: SpeechModel) -> PinnedFile {
+    match model {
+        SpeechModel::Moonshine => (model.file_name(), "https://huggingface.co/handy-computer/moonshine-streaming-medium-gguf/resolve/56302cde2ae162d1357a833d91775bcd06e91e1b/moonshine-streaming-medium-Q8_0.gguf", 295793568, "f7c9564249b508f6012927ec4f9e536087da53a7047f858ca9975bea5f75299e"),
+        SpeechModel::GigaAm => (model.file_name(), "https://huggingface.co/handy-computer/gigaam-v4-e2e-rnnt-gguf/resolve/442d9ac7b0e71f6db48ad8021600a51bf48509c8/gigaam-v4-e2e-rnnt-Q8_0.gguf", 255076352, "debd6179b9948beba5c60c0944285e577f732610dd50dee1233884e4b46e3e29"),
+    }
+}
+
+/// Download size in MiB, with or without the speech runtime.
+pub fn download_mb(model: SpeechModel, runtime_ready: bool) -> u64 {
+    let runtime = if runtime_ready { 0 } else { RUNTIME.iter().map(|f| f.2).sum() };
+    (model_file(model).2 + runtime) >> 20
+}
 
 pub fn folder() -> Result<PathBuf> {
     Ok(PathBuf::from(std::env::var_os("LOCALAPPDATA").context("Missing local application folder")?)
@@ -23,21 +35,21 @@ pub fn models_folder() -> Result<PathBuf> {
         .join("BUADive-Computer").join("models"))
 }
 
-pub fn configure(cfg: &mut VoiceConfig, dir: &Path) {
+pub fn configure(cfg: &mut VoiceConfig, dir: &Path, model: SpeechModel) {
     cfg.enabled = true;
     cfg.transcribe_dll_path = dir.join("transcribe.dll").to_string_lossy().into_owned();
-    cfg.stt_model_path = dir.join(MODEL).to_string_lossy().into_owned();
+    cfg.stt_model_path = dir.join(model.file_name()).to_string_lossy().into_owned();
     cfg.vad_model_path = dir.join("silero_vad.onnx").to_string_lossy().into_owned();
 }
 
-/// Fast one-click download of just the pinned Moonshine Streaming Medium Q8_0 GGUF (282 MB)
+/// Fast one-click download of just the pinned speech model
 /// when `transcribe.dll` and Silero VAD are already available on this machine.
-pub async fn download_moonshine_only(mut progress: impl FnMut(u8)) -> Result<PathBuf> {
+pub async fn download_model(model: SpeechModel, mut progress: impl FnMut(u8)) -> Result<PathBuf> {
     let dir = models_folder()?;
     tokio::fs::create_dir_all(&dir).await?;
-    let (_, url, size, hash) = FILES[3];
-    let stage = dir.join(format!("{MODEL}.part"));
-    let dest = dir.join(MODEL);
+    let (name, url, size, hash) = model_file(model);
+    let stage = dir.join(format!("{name}.part"));
+    let dest = dir.join(name);
 
     let client = reqwest::Client::builder()
         .https_only(true)
@@ -51,7 +63,7 @@ pub async fn download_moonshine_only(mut progress: impl FnMut(u8)) -> Result<Pat
     let mut percent = 0u8;
     while let Some(bytes) = response.chunk().await? {
         count += bytes.len() as u64;
-        ensure!(count <= size, "Unexpected size for {MODEL}");
+        ensure!(count <= size, "Unexpected size for {name}");
         digest.update(&bytes);
         file.write_all(&bytes).await?;
         let current = ((count * 100) / size) as u8;
@@ -64,7 +76,7 @@ pub async fn download_moonshine_only(mut progress: impl FnMut(u8)) -> Result<Pat
     drop(file);
     ensure!(
         count == size && format!("{:x}", digest.finalize()) == hash,
-        "Could not verify {MODEL}. Retry the download."
+        "Could not verify {name}. Retry the download."
     );
     tokio::fs::rename(stage, &dest).await?;
     Ok(dest)
@@ -84,15 +96,16 @@ fn unpack(archive: &Path, root: &Path) -> Result<()> {
     Ok(())
 }
 
-pub async fn download(dir: &Path, mut progress: impl FnMut(u8)) -> Result<()> {
+pub async fn download(dir: &Path, model: SpeechModel, mut progress: impl FnMut(u8)) -> Result<()> {
     let client = reqwest::Client::builder().https_only(true)
         .connect_timeout(std::time::Duration::from_secs(15))
         .read_timeout(std::time::Duration::from_secs(45)).build()?;
     tokio::fs::create_dir_all(dir).await?;
-    let total = FILES.iter().map(|f| f.2).sum::<u64>();
+    let files: Vec<PinnedFile> = RUNTIME.into_iter().chain([model_file(model)]).collect();
+    let total = files.iter().map(|f| f.2).sum::<u64>();
     let mut received = 0;
     let mut percent = 0;
-    for (name, url, size, hash) in FILES {
+    for (name, url, size, hash) in files {
         let stage = dir.join(format!("{name}.part"));
         let dest = dir.join(name);
         let mut response = client.get(url).send().await?.error_for_status()?;
@@ -131,14 +144,14 @@ pub async fn download(dir: &Path, mut progress: impl FnMut(u8)) -> Result<()> {
 async fn verify_voice_pack() -> Result<()> {
     let path = std::env::temp_dir().join(format!("buadive-voice-test-{}", std::process::id()));
     std::fs::create_dir(&path)?;
-    download(&path, |p| if p % 10 == 0 { println!("{p}%"); }).await?;
-    check_pack(&path)
+    download(&path, SpeechModel::Moonshine, |p| if p % 10 == 0 { println!("{p}%"); }).await?;
+    check_pack(&path, SpeechModel::Moonshine)
 }
 
 #[cfg(test)]
-fn check_pack(path: &Path) -> Result<()> {
+fn check_pack(path: &Path, model: SpeechModel) -> Result<()> {
     let mut cfg = VoiceConfig::default();
-    configure(&mut cfg, path);
+    configure(&mut cfg, path, model);
     let engine = buadive_voice::TranscribeEngine::load(Path::new(&cfg.transcribe_dll_path),
         Path::new(&cfg.stt_model_path), 2, false)?;
     println!("Loaded transcribe {}", engine.version());
@@ -153,5 +166,19 @@ fn check_pack(path: &Path) -> Result<()> {
 #[ignore = "Requires a local BUA_DIVE_TEST_PACK directory"]
 fn verify_existing_pack() -> Result<()> {
     let path = PathBuf::from(std::env::var("BUA_DIVE_TEST_PACK")?);
-    check_pack(&path)
+    let model = SpeechModel::ALL.into_iter().find(|m| path.join(m.file_name()).is_file())
+        .context("No speech model in BUA_DIVE_TEST_PACK")?;
+    check_pack(&path, model)
+}
+
+#[test]
+fn every_speech_model_has_a_pinned_download() {
+    for model in SpeechModel::ALL {
+        let (name, url, size, hash) = model_file(model);
+        assert!(url.starts_with("https://huggingface.co/") && url.ends_with(name) && !url.contains("/main/"));
+        assert!(size > 100 << 20 && hash.len() == 64);
+        assert_eq!(SpeechModel::from_path(name), model);
+    }
+    assert_eq!(download_mb(SpeechModel::Moonshine, true), 282);
+    assert_eq!(download_mb(SpeechModel::GigaAm, true), 243);
 }

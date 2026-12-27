@@ -1,12 +1,13 @@
 pub mod config;
 pub mod memory;
 pub mod network;
+pub mod russian;
 pub mod steer;
 pub mod trace;
 
 pub use config::{
     find_moonshine_medium, moonshine_medium_installed, AppConfig, ByokConfig, HotkeyConfig,
-    NotchMode, ProviderKind, ReasoningEffort, VoiceConfig, VoiceFeedbackMode,
+    NotchMode, ProviderKind, ReasoningEffort, SpeechModel, VoiceConfig, VoiceFeedbackMode,
 };
 pub use memory::{MemoryHit, MemoryStore, RecentVisit};
 pub use network::{

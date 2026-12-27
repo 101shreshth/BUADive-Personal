@@ -16,6 +16,9 @@ pub struct LocalLaunch {
 }
 
 fn command(goal: &str) -> String {
+    if let Some(english) = buadive_core::russian::command(goal) {
+        return english;
+    }
     let text = goal
         .trim()
         .trim_end_matches(['.', '!', '?'])
@@ -755,7 +758,7 @@ pub fn early_launch(input: &buadive_core::SteerEvent, apps: Option<&AppCatalog>)
     let low = raw.to_ascii_lowercase();
 
     // 1. Trailing conjunction (works even on a paused partial like "Open Calculator and")
-    for suffix in [" and", " then", ","] {
+    for suffix in [" and", " then", " а потом", " и потом", " и", " потом", " затем", ","] {
         if let Some(head) = low.strip_suffix(suffix) {
             let head_raw = &raw[..head.len()];
             if let Some((tool, args)) = launch_with_catalog_state(head_raw.trim_end_matches(','), false, apps) {
@@ -768,7 +771,7 @@ pub fn early_launch(input: &buadive_core::SteerEvent, apps: Option<&AppCatalog>)
         }
     }
     // 2. Multi-clause sentence: "open google docs and type what's up" / "go back to whatsapp and message saim"
-    for sep in [" and ", " then ", ", "] {
+    for sep in [" and ", " then ", " а потом ", " и потом ", " и ", " потом ", " затем ", ", "] {
         if let Some(pos) = low.find(sep) {
             let head_raw = &raw[..pos];
             let tail = &raw[pos + sep.len()..];
@@ -1225,5 +1228,25 @@ mod tests {
         assert_eq!(playback("Play", &yt_snap).unwrap().1["keys"], "media_play_pause");
         assert_eq!(playback("Mute", &yt_snap).unwrap().1["keys"], "volume_mute");
         assert_eq!(playback("Skip forward", &yt_snap).unwrap().1["keys"], "right");
+    }
+
+    #[test]
+    fn russian_commands_use_the_same_local_actions() {
+        let event = |text: &str| buadive_core::SteerEvent::voice_final(text, text.split_whitespace().count());
+        for (text, tool, trailing) in [
+            ("Открой калькулятор.", "open_app", false),
+            ("Открой загрузки.", "open_path", false),
+            ("Прокрути вниз.", "scroll", false),
+            ("Закрой вкладку", "hotkey", false),
+            ("Вернись в YouTube", "switch_tab", false),
+            ("Открой YouTube и найди урок по гитаре.", "open_url", true),
+            ("Открой блокнот, потом напиши привет", "open_app", true),
+        ] {
+            let launch = early_launch(&event(text), None).unwrap_or_else(|| panic!("{text}"));
+            assert_eq!((launch.tool, launch.has_trailing_clause), (tool, trailing), "{text}");
+        }
+        for text in ["Нарисуй дом и дерево", "Открой видео про котов", "Не открывай калькулятор"] {
+            assert!(early_launch(&event(text), None).is_none(), "{text}");
+        }
     }
 }
