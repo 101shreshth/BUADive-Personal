@@ -239,8 +239,14 @@ fn main() -> Result<()> {
                 let uia = UiaEngine::start()?;
                 let apps = AppCatalog::new_indexed();
                 let exec = ToolExecutor::new(uia, None, apps);
+                let harness = AgentHarness::new(
+                    ProviderEngine::new(),
+                    exec,
+                    TraceStore::new(),
+                    SteeringHub::new(),
+                );
                 let cfg = AppConfig::load();
-                let results = rt.block_on(run_sandbox_deterministic_tests(&exec, &cfg));
+                let results = rt.block_on(run_sandbox_deterministic_tests(&harness, &cfg));
                 let mut all_ok = true;
                 for r in &results {
                     println!(
