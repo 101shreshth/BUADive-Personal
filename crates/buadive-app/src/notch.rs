@@ -164,6 +164,7 @@ struct NotchWindowState {
     tracking_mouse: bool,
     dismissed_output_at: Option<Instant>,
     animation_origin: Instant,
+    mic_until: Option<Instant>,
     last_tick: Instant,
     velocity: f32,
     scale: f32,
@@ -215,6 +216,7 @@ pub fn spawn_dynamic_notch(shared: Arc<NotchShared>) -> Result<()> {
         tracking_mouse: false,
         dismissed_output_at: None,
         animation_origin: Instant::now(),
+        mic_until: None,
         last_tick: Instant::now(),
         velocity: 0.0,
         scale: 1.0,
@@ -568,6 +570,7 @@ fn ensure_timer(hwnd: HWND, st: &mut NotchWindowState, run: bool) {
 fn toggle_mic(hwnd: HWND) {
     if let Some(st) = state_slot().lock().as_mut() {
         let on = st.shared.voice.toggle_listening();
+        st.mic_until = Some(Instant::now() + Duration::from_millis(1400));
         if on {
             // DIVE2 §1: Trigger concurrent UIA, readiness, and network preparation on mic activation!
             st.shared.hub.send(buadive_core::SteerEvent::prepare_session(""));
@@ -958,7 +961,8 @@ fn tick_notch_animation(hwnd: HWND) {
             && (!voice.partial_transcript.trim().is_empty()
                 || voice.rms_level > 0.014
                 || st.wave.iter().any(|&v| v > 0.18));
-        st.expanded = listening || live.running || output_active || cli_booting || st.expanded_row.is_some();
+        let mic_feedback = st.mic_until.is_some_and(|end| Instant::now() < end);
+        st.expanded = mic_feedback || listening || live.running || output_active || cli_booting || st.expanded_row.is_some();
         let target = if st.expanded { 1.0 } else { 0.0 };
 
         // Critically damped spring for width/base expansion
@@ -983,7 +987,7 @@ fn tick_notch_animation(hwnd: HWND) {
             output: &live.output_text,
             show_compact_output: compact && compact_output_visible,
             partial: voice.partial_transcript.trim(),
-        network_badge: live.network_badge.as_deref(),
+            network_badge: live.network_badge.as_deref(),
             cli_startup: cli_startup.as_deref(),
             speaking,
             compact,
@@ -1013,7 +1017,7 @@ fn tick_notch_animation(hwnd: HWND) {
             st.velocity = 0.0;
             st.extra_h = target_extra;
             st.extra_vel = 0.0;
-            let keep_ticking = live.running
+            let keep_ticking = mic_feedback || live.running
                 || listening
                 || cli_booting
                 || st.stop_flash_until.is_some_and(|u| Instant::now() < u)
@@ -1204,7 +1208,7 @@ fn resolve_compact_phase<'a>(rows: &'a NotchRows<'a>) -> (CompactPhase, &'a str,
     if !rows.output.trim().is_empty() {
         return (CompactPhase::Done, "Done", rows.output.trim().replace('\n', " "));
     }
-    (CompactPhase::Listening, "Ready", String::new())
+    (CompactPhase::Listening, "Muted", String::new())
 }
 
 /// Smooth ping-pong cycle in `[0.0, 1.0]` driven by `keyframe::ease`.
@@ -1232,6 +1236,29 @@ fn arc_path(cx: f32, cy: f32, r: f32, start_rad: f32, sweep_rad: f32, segments: 
         }
     }
     pb.finish()
+}
+
+fn draw_mic(frame: &mut Pixmap, x: f32, y: f32, scale: f32, alpha: u8, on: bool) {
+    let mut paint = Paint::default();
+    let shade = if on { 222 } else { 155 };
+    paint.set_color(Color::from_rgba8(shade, shade, shade, alpha));
+    let tr = Transform::from_scale(scale, scale);
+    if let Some(body) = rounded_rect(x - 2.3, y - 7., 4.6, 8.5, 2.3) {
+        frame.fill_path(&body, &paint, FillRule::Winding, tr, None);
+    }
+    let mut path = PathBuilder::new();
+    path.move_to(x - 4.7, y - 1.);
+    path.cubic_to(x - 4.7, y + 6., x + 4.7, y + 6., x + 4.7, y - 1.);
+    path.move_to(x, y + 4.3);
+    path.line_to(x, y + 7.);
+    if !on {
+        path.move_to(x - 6., y - 6.);
+        path.line_to(x + 6., y + 6.);
+    }
+    if let Some(p) = path.finish() {
+        let stroke = Stroke { width: 1.45, line_cap: LineCap::Round, ..Stroke::default() };
+        frame.stroke_path(&p, &paint, &stroke, tr, None);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1493,6 +1520,8 @@ fn paint_compact_notch(
     };
 
     // Primary bold monochrome label + subtle inline context (suppressed for Done when output drawer is open)
+    draw_mic(&mut frame, text_right - 8., cy, scale, alpha, rows.listening);
+    let text_right = text_right - 22.;
     let text_x = 74.0;
     let max_text_w = (text_right - text_x).max(40.0) * scale;
     let face_bold = bold.or(regular);
@@ -1792,11 +1821,14 @@ fn paint_notch(
 
     // Row 1: User spoken transcript / active goal (tail-truncated so newest spoken words stay in view)
     if let Some(f) = regular {
-        let text_x = 98.0;
+        draw_mic(&mut frame, 103., g.row_y[0].0 + 14., scale, alpha, rows.listening);
+        let text_x = 116.0;
         let right = if phase.is_empty() { lw - 46. } else { badge_x - 10. };
         let max_w = (right - text_x - 14.).max(30.) * scale;
         let size = 13.0 * scale;
-        let shown = if rows.speech.is_empty() {
+        let shown = if !rows.listening && !rows.running {
+            "Muted".to_string()
+        } else if rows.speech.is_empty() {
             "Listening…".to_string()
         } else {
             truncate_tail(rows.speech, f, size, max_w)
