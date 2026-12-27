@@ -7,7 +7,15 @@ use std::time::{Duration, Instant};
 const DEGRADED_RTT_MS: u64 = 350;
 const SEVERE_JITTER_MS: u64 = 280;
 const PROBE_TIMEOUT_MS: u64 = 1400;
+const FALLBACK_PROBE_TIMEOUT_MS: u64 = 2500;
 const MAX_RTT_HISTORY: usize = 8;
+
+/// Standard HTTPS hostnames used only when raw DNS-over-HTTPS IPs (`1.1.1.1:443`, `8.8.8.8:443`)
+/// are blocked by an ISP, firewall, VPN, or IPv6-only/NAT64 network.
+const DEFAULT_FALLBACK_HOSTS: &[&str] = &[
+    "connectivitycheck.gstatic.com:443",
+    "github.com:443",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -313,6 +321,7 @@ pub fn detect_quota_or_rate_limit(raw: &str, provider: &str) -> Option<String> {
 pub struct NetworkMonitor {
     inner: Arc<RwLock<NetworkSnapshot>>,
     endpoints: Arc<Vec<SocketAddr>>,
+    fallback_hosts: Arc<Vec<String>>,
     min_probe_interval: Duration,
 }
 
@@ -324,16 +333,30 @@ impl Default for NetworkMonitor {
 
 impl NetworkMonitor {
     pub fn new() -> Self {
-        Self::with_endpoints(vec![
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 443),
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 443),
-        ])
+        Self::with_endpoints_and_fallback(
+            vec![
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 443),
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 443),
+            ],
+            DEFAULT_FALLBACK_HOSTS
+                .iter()
+                .map(|host| (*host).to_string())
+                .collect(),
+        )
     }
 
     pub fn with_endpoints(endpoints: Vec<SocketAddr>) -> Self {
+        Self::with_endpoints_and_fallback(endpoints, Vec::new())
+    }
+
+    pub fn with_endpoints_and_fallback(
+        endpoints: Vec<SocketAddr>,
+        fallback_hosts: Vec<String>,
+    ) -> Self {
         Self {
             inner: Arc::new(RwLock::new(NetworkSnapshot::default())),
             endpoints: Arc::new(endpoints),
+            fallback_hosts: Arc::new(fallback_hosts),
             min_probe_interval: Duration::from_secs(4),
         }
     }
@@ -364,18 +387,32 @@ impl NetworkMonitor {
 
         let mut handles = Vec::with_capacity(self.endpoints.len());
         for &addr in self.endpoints.iter() {
-            handles.push(tokio::spawn(async move {
-                let t0 = Instant::now();
-                match tokio::time::timeout(timeout, tokio::net::TcpStream::connect(addr)).await {
-                    Ok(Ok(_stream)) => Some(t0.elapsed().as_millis() as u64),
-                    _ => None,
-                }
-            }));
+            handles.push(tokio::spawn(async move { probe_tcp(addr, timeout).await }));
         }
 
         for h in handles {
             if let Ok(Some(rtt)) = h.await {
                 ok_rtts.push(rtt);
+            }
+        }
+
+        if ok_rtts.is_empty() && !self.fallback_hosts.is_empty() {
+            let fallback_timeout = Duration::from_millis(FALLBACK_PROBE_TIMEOUT_MS);
+            let fallback_total = self.fallback_hosts.len();
+            let mut fallback_handles = Vec::with_capacity(fallback_total);
+            for host in self.fallback_hosts.iter().cloned() {
+                fallback_handles.push(tokio::spawn(async move {
+                    probe_host(host, fallback_timeout).await
+                }));
+            }
+            let mut fallback_rtts = Vec::new();
+            for h in fallback_handles {
+                if let Ok(Some(rtt)) = h.await {
+                    fallback_rtts.push(rtt);
+                }
+            }
+            if !fallback_rtts.is_empty() {
+                return self.apply_probe_outcome(&fallback_rtts, fallback_total);
             }
         }
 
@@ -431,6 +468,70 @@ impl NetworkMonitor {
         }
         guard.clone()
     }
+}
+
+async fn probe_tcp(addr: SocketAddr, timeout: Duration) -> Option<u64> {
+    let t0 = Instant::now();
+    match tokio::time::timeout(timeout, tokio::net::TcpStream::connect(addr)).await {
+        Ok(Ok(_stream)) => Some(t0.elapsed().as_millis() as u64),
+        _ => None,
+    }
+}
+
+/// Resolves `host` and connects to at most one IPv4 and one IPv6 address concurrently so a
+/// broken address family does not starve the working one.
+async fn probe_host(host: String, timeout: Duration) -> Option<u64> {
+    let deadline = Instant::now() + timeout;
+    let resolved = tokio::time::timeout(timeout, tokio::net::lookup_host(host.as_str()))
+        .await
+        .ok()?
+        .ok()?;
+    let mut candidates = Vec::with_capacity(2);
+    let mut has_v4 = false;
+    let mut has_v6 = false;
+    for addr in resolved {
+        match addr {
+            SocketAddr::V4(_) if !has_v4 => {
+                has_v4 = true;
+                candidates.push(addr);
+            }
+            SocketAddr::V6(_) if !has_v6 => {
+                has_v6 = true;
+                candidates.push(addr);
+            }
+            _ => {}
+        }
+        if has_v4 && has_v6 {
+            break;
+        }
+    }
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() || candidates.is_empty() {
+        return None;
+    }
+    if candidates.len() == 1 {
+        return probe_tcp(candidates[0], remaining).await;
+    }
+    let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+    let mut tasks = Vec::with_capacity(candidates.len());
+    for addr in candidates {
+        let tx = tx.clone();
+        tasks.push(tokio::spawn(async move {
+            let _ = tx.send(probe_tcp(addr, remaining).await).await;
+        }));
+    }
+    drop(tx);
+    let mut best = None;
+    while let Some(res) = rx.recv().await {
+        if res.is_some() {
+            best = res;
+            break;
+        }
+    }
+    for task in tasks {
+        task.abort();
+    }
+    best
 }
 
 #[cfg(test)]
@@ -563,5 +664,71 @@ mod tests {
         let snap = mon.probe(true).await;
         let _ = accept.await;
         assert!(snap.is_healthy(), "expected healthy loopback probe, got {:?}", snap.status);
+    }
+
+    #[tokio::test]
+    async fn falls_back_to_hostname_probes_when_raw_ip_endpoints_fail() {
+        // Closed port to simulate blocked raw-IP DoH endpoints (e.g. 1.1.1.1:443 / 8.8.8.8:443)
+        let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+
+        let fallback_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fallback_port = fallback_listener.local_addr().unwrap().port();
+        let accept = tokio::spawn(async move {
+            let _ = fallback_listener.accept().await;
+        });
+
+        let mon = NetworkMonitor::with_endpoints_and_fallback(
+            vec![closed_addr],
+            vec![format!("localhost:{fallback_port}")],
+        );
+        let snap = mon.probe(true).await;
+        let _ = accept.await;
+        assert!(
+            snap.is_healthy(),
+            "expected healthy status via hostname fallback, got {:?}",
+            snap.status
+        );
+        assert!(snap.notch_badge().is_none());
+    }
+
+    #[tokio::test]
+    async fn reports_offline_when_both_primary_and_fallback_probes_fail() {
+        let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+
+        let mon = NetworkMonitor::with_endpoints_and_fallback(
+            vec![closed_addr],
+            vec![closed_addr.to_string()],
+        );
+        let snap = mon.probe(true).await;
+        assert!(snap.is_offline(), "expected offline when all probes fail, got {:?}", snap.status);
+    }
+
+    #[tokio::test]
+    async fn primary_probes_do_not_penalize_health_with_unused_fallback_hosts() {
+        let primary_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let primary_addr = primary_listener.local_addr().unwrap();
+        let accept = tokio::spawn(async move {
+            let _ = primary_listener.accept().await;
+        });
+
+        let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+
+        let mon = NetworkMonitor::with_endpoints_and_fallback(
+            vec![primary_addr],
+            vec![closed_addr.to_string()],
+        );
+        let snap = mon.probe(true).await;
+        let _ = accept.await;
+        assert!(
+            snap.is_healthy(),
+            "expected healthy primary probe without fallback penalty, got {:?}",
+            snap.status
+        );
     }
 }
