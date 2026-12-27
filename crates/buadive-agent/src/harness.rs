@@ -579,6 +579,7 @@ impl AgentHarness {
         );
         let mut bot_game: Option<crate::bot::Game> = None;
         let mut progress = Progress::default();
+        let app_notes = buadive_core::AppNotesStore::load();
         'planning: loop {
             if cfg.model.trim().is_empty() {
                 final_summary = "No model selected. Choose a model in Settings.".into();
@@ -951,7 +952,6 @@ impl AgentHarness {
                                         exec_total_ms += exec.duration_ms;
                                         if let Some(s) = exec.new_snapshot {
                                             self.record_snapshot_visit(&s);
-                                            last_snap = Some(s);
                                         }
                                         final_success = true;
                                         final_summary = exec.summary.clone();
@@ -1712,6 +1712,12 @@ impl AgentHarness {
                 turn_prompt.push_str(&auto_shot_note);
             }
             if let Some(ref snap) = last_snap {
+                if let Some(notes_ctx) =
+                    app_notes.context_for_app(&snap.window.process_name, &snap.window.title)
+                {
+                    turn_prompt.push_str(&notes_ctx);
+                    turn_prompt.push('\n');
+                }
                 turn_prompt.push_str("\nCURRENT SCREEN UIA DOM:\n");
                 turn_prompt.push_str(&snap.to_compact_prompt(90));
             }
@@ -1849,6 +1855,9 @@ impl AgentHarness {
             let mut dom_changed_mid_turn = false;
             let mut streamed_batch_reports: Vec<String> = Vec::new();
             let mut last_streamed_sig: Option<String> = None;
+            let mut stream_guard = crate::plan_guard::WindowPinnedStreamGuard::new(
+                last_snap.as_ref().map_or(0, |s| s.window.hwnd),
+            );
             let provider_started = Instant::now();
             let slow_turn = tokio::time::sleep(std::time::Duration::from_secs(6));
             tokio::pin!(slow_turn);
@@ -1886,6 +1895,7 @@ impl AgentHarness {
                     Some(s_act) = stream_act_rx.recv(), if stream_enabled && pinned_hwnd.is_none() => {
                         if s_act.is_consequential
                             || !matches!(s_act.step.tool.as_str(), "open_url" | "open_app" | "switch_tab" | "list_apps")
+                            || stream_guard.should_hold_stream_step(&s_act.step)
                         {
                             continue;
                         }
@@ -1916,6 +1926,7 @@ impl AgentHarness {
                         });
                         if verdict == GateVerdict::Allow {
                             last_streamed_sig = Some(s_sig);
+                            stream_guard.note_dispatched(&s_act.step);
                             streamed_actions_count += 1;
                             if !first_dispatch_recorded {
                                 first_dispatch_recorded = true;
@@ -1955,6 +1966,7 @@ impl AgentHarness {
                                 if let Some(s) = exec.new_snapshot {
                                     self.record_snapshot_visit(&s);
                                     exec_gate.note_dom_refreshed();
+                                    stream_guard.on_fresh_observation(s.window.hwnd);
                                     last_snap = Some(s);
                                 }
                             }
@@ -2484,6 +2496,18 @@ impl AgentHarness {
                                     && !curr_navigates
                                     && !matches!(next.tool.as_str(), "screenshot" | "snippet")
                                 {
+                                    return false;
+                                }
+                                if !crate::plan_guard::StepExpectation::from_step(&batch_steps[i])
+                                    .is_empty()
+                                {
+                                    return true;
+                                }
+                                if crate::plan_guard::can_quick_click_next(
+                                    &batch_steps[i],
+                                    next,
+                                    pre_batch_snap.as_ref(),
+                                ) {
                                     return false;
                                 }
                                 let next_needs_dom = next.args.get("id").is_some()
@@ -3062,6 +3086,12 @@ impl AgentHarness {
                                 };
                                 if let Some(new_snap) = observed {
                                     self.record_snapshot_visit(&new_snap);
+                                    let post_verdict = crate::plan_guard::verify_step_postcondition(
+                                        &planned,
+                                        last_snap.as_ref(),
+                                        &new_snap,
+                                        idx + 1 == batch_len,
+                                    );
                                     if idx + 1 == batch_len {
                                         if let Some(ref prev) = last_snap {
                                             if let Some(diff) = new_snap.diff_from(prev) {
@@ -3079,6 +3109,22 @@ impl AgentHarness {
                                         }
                                     }
                                     last_snap = Some(new_snap);
+                                    if let crate::plan_guard::PlanStepVerdict::Halt { reason } = post_verdict {
+                                        self.traces.push_event(
+                                            &run_id,
+                                            TraceEvent::new(
+                                                step,
+                                                TraceEventKind::StatusUpdate,
+                                                "Step Postcondition Halt",
+                                                &reason,
+                                            ),
+                                        );
+                                        recovery_note = format!(
+                                            "Halted remaining batch steps after '{}': {}. Inspect the current UI and continue cleanly.",
+                                            planned.tool, reason
+                                        );
+                                        break;
+                                    }
                                 }
                                 if exec.aborted_by_user {
                                     aborted = true;
