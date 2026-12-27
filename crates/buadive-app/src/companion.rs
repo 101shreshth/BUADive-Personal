@@ -3225,6 +3225,41 @@ fn build_byok_config_section(s: &CompanionState, k: &Kit) -> El {
                         .child(url_input),
                 ),
         )
+        .child(if kind == ProviderKind::OpenAiByok {
+            let mut presets = row().w_full().flex_wrap().gap(6.0).items_center();
+            presets = presets.child(field_label("Presets:"));
+            for (label, url) in [
+                ("OpenAI", ""),
+                ("OpenRouter", "https://openrouter.ai/api/v1"),
+                ("Ollama (Local)", "http://127.0.0.1:11434/v1"),
+                ("LM Studio (Local)", "http://127.0.0.1:1234/v1"),
+            ] {
+                let active = s.openai_url_edit.text.trim().eq_ignore_ascii_case(url);
+                let target_url = url.to_string();
+                presets = presets.child(
+                    row()
+                        .key(format!("byok-preset-{label}"))
+                        .px(8.0)
+                        .py(4.0)
+                        .radius(5.0)
+                        .fill(if active { bg_hover() } else { bg_elevated() })
+                        .border(1.0, if active { text_primary().alpha(0.55) } else { border_subtle() })
+                        .hover(bg_hover())
+                        .on_press(move |s: &mut CompanionState| {
+                            s.openai_url_edit = TextEdit::new(&target_url);
+                            s.commit_config(true);
+                        })
+                        .child(
+                            text(label)
+                                .font(inter_style(11.0, if active { 600.0 } else { 400.0 }).lh(14.0))
+                                .color(if active { text_primary() } else { text_muted() }),
+                        ),
+                );
+            }
+            presets
+        } else {
+            row()
+        })
         .child(
             row()
                 .w_full()
