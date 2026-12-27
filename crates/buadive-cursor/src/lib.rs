@@ -37,5 +37,6 @@ pub use screenshot::{
     ScreenshotScope, SnippetResult,
 };
 pub use som::{
-    candidates_to_number_annotations, stamp_set_of_mark_jpeg, SomCandidate, MAX_SOM_BADGES,
+    apply_set_of_mark, candidates_to_number_annotations, format_som_legend, stamp_set_of_mark_jpeg,
+    SomCandidate, MAX_SOM_BADGES,
 };

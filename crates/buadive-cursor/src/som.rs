@@ -4,8 +4,10 @@
 //! guessing pixel coordinates, and exports click-through screen badges for `"Show numbers"`.
 
 use crate::annotate::AnnotationItem;
+use crate::screenshot::ScreenshotResult;
 use crate::typography::{draw_text, inter, measure_text};
 use anyhow::{Context, Result};
+use base64::Engine;
 use image::{ImageBuffer, Rgb};
 use std::io::Cursor;
 use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Stroke, Transform};
@@ -164,6 +166,52 @@ pub fn candidates_to_number_annotations(candidates: &[SomCandidate]) -> Vec<Anno
         .collect()
 }
 
+/// Decodes a `ScreenshotResult`'s base64 JPEG, stamps Set-of-Mark `#1..#48` badges onto it,
+/// updates `shot.base64_data` and `shot.size_bytes` in place, and returns the assigned badges.
+pub fn apply_set_of_mark(
+    shot: &mut ScreenshotResult,
+    candidates: &[SomCandidate],
+    jpeg_quality: u8,
+) -> Result<Vec<SomCandidate>> {
+    if candidates.is_empty() || shot.orig_width <= 0 || shot.orig_height <= 0 {
+        return Ok(Vec::new());
+    }
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(&shot.base64_data)
+        .context("Failed to decode base64 screenshot for Set-of-Mark")?;
+    let (stamped, kept) = stamp_set_of_mark_jpeg(
+        &raw,
+        (shot.orig_left, shot.orig_top),
+        (shot.orig_width as u32, shot.orig_height as u32),
+        candidates,
+        jpeg_quality,
+    )?;
+    if !kept.is_empty() {
+        shot.size_bytes = stamped.len();
+        shot.base64_data = base64::engine::general_purpose::STANDARD.encode(&stamped);
+    }
+    Ok(kept)
+}
+
+/// Formats a compact one-line legend (`#1=e1 "Play", #2=e2 "Share"`) for model prompts.
+pub fn format_som_legend(badges: &[SomCandidate]) -> String {
+    if badges.is_empty() {
+        return String::new();
+    }
+    let items: Vec<String> = badges
+        .iter()
+        .map(|b| {
+            let clean: String = b.name.chars().take(24).collect();
+            if clean.is_empty() {
+                format!("#{}={}({})", b.index, b.element_id, b.role)
+            } else {
+                format!("#{}={} \"{}\"", b.index, b.element_id, clean)
+            }
+        })
+        .collect();
+    format!("SET-OF-MARK BADGES: {}", items.join(", "))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -205,5 +253,23 @@ mod tests {
 
         let anns = candidates_to_number_annotations(&kept);
         assert_eq!(anns.len(), 2);
+
+        let mut shot = ScreenshotResult {
+            mime_type: "image/jpeg".into(),
+            base64_data: base64::engine::general_purpose::STANDARD.encode(&raw_jpeg),
+            resolution: "240p".into(),
+            img_width: 320,
+            img_height: 180,
+            orig_left: 0,
+            orig_top: 0,
+            orig_width: 320,
+            orig_height: 180,
+            size_bytes: raw_jpeg.len(),
+        };
+        let applied = apply_set_of_mark(&mut shot, &cands, 78).unwrap();
+        assert_eq!(applied.len(), 2);
+        let legend = format_som_legend(&applied);
+        assert!(legend.contains("#1=e1 \"Play\""));
+        assert!(legend.contains("#2=e2 \"Share\""));
     }
 }
