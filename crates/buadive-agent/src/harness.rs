@@ -2772,6 +2772,12 @@ impl AgentHarness {
                                     TraceEvent::new(step, TraceEventKind::Error, "Tool Error", &emsg),
                                 );
                                 batch_reports.push(format!("- {} ERROR: {err:#}", planned.tool));
+                                if verify_passes > 0 && last_snap.as_ref().is_some_and(is_canvas_app_snap) {
+                                    // Don't burn a visual verification pass on a coordinate/tool error —
+                                    // retry the polish fix cleanly!
+                                    needs_visual_verify = true;
+                                    verify_passes = verify_passes.saturating_sub(1);
+                                }
                                 break;
                             }
                         }
@@ -3185,8 +3191,10 @@ fn capture_visual_verify_frame(
     )
     .ok()?;
     let kb = (shot.size_bytes + 512) / 1024;
+    let max_x = shot.orig_left + shot.orig_width as i32;
+    let max_y = shot.orig_top + shot.orig_height as i32;
     let note = format!(
-        "[VISUAL VERIFY CHECKPOINT (PASS {}/{}) — 360p FRAME ({}x{}, {}KB)]: Screen origin=({},{}), original size={}x{}. Convert image pixel (ix,iy) to screen coords: x = {} + ix*{}/{}, y = {} + iy*{}/{}.\nClosely inspect this fresh 360p screenshot of what you just created! Check for:\n1) Unfilled white slivers/gaps/seams or leaked bucket fills\n2) Missing details, crooked lines, asymmetry, or awkward placement/proportions\n3) Any unfinished part of the user's request (including 3D camera rotation/angle/framing in Blender)\nIf you spot ANY visible defect, fix ALL defects in ONE clean polish batch now using exact coordinates from this 360p frame. ONLY reply with {{\"done\":\"<verified summary>\"}} once the result visually looks genuinely clean and complete!",
+        "[VISUAL VERIFY CHECKPOINT (PASS {}/{}) — 360p FRAME ({}x{}, {}KB)]: Screen origin=({},{}), original size={}x{}, VALID WINDOW BOUNDS x={}..{}, y={}..{}. Convert image pixel (ix,iy) to screen coords: x = {} + ix*{}/{}, y = {} + iy*{}/{} (MUST stay strictly within x={}..{}, y={}..{}!).\nClosely inspect the ACTUAL pixels in this fresh 360p screenshot! Check for:\n1) Wrong colors, unfilled white regions/window panes, white slivers/seams, or leaked bucket fills\n2) Missing details, crooked lines, occluded shapes behind opaque fills, or wrong labels\n3) Any unfinished part of the user's request (including 3D camera rotation/angle/framing in Blender)\nIf you spot ANY visible defect, fix ALL defects in ONE clean polish batch now using exact coordinates strictly inside x={}..{}, y={}..{}. ONLY reply with {{\"done\":\"<verified summary>\"}} once every requested detail and color visually matches!",
         pass,
         max_passes,
         shot.img_width,
@@ -3197,11 +3205,23 @@ fn capture_visual_verify_frame(
         shot.orig_width,
         shot.orig_height,
         shot.orig_left,
+        max_x,
+        shot.orig_top,
+        max_y,
+        shot.orig_left,
         shot.orig_width,
         shot.img_width.max(1),
         shot.orig_top,
         shot.orig_height,
         shot.img_height.max(1),
+        shot.orig_left,
+        max_x,
+        shot.orig_top,
+        max_y,
+        shot.orig_left,
+        max_x,
+        shot.orig_top,
+        max_y,
     );
     let detail = format!(
         "Captured 360p verify frame ({}x{}, {}KB) — pass {}/{}",
@@ -3648,7 +3668,7 @@ fn excalidraw_canvas_hint(snap: &UiSnapshot) -> Option<String> {
     let right_x = r.left + (w * 74) / 100;
     let label_y = r.top + (h * 72) / 100;
     Some(format!(
-        "EXCALIDRAW: Prefer editable shapes. Use R rectangles, O ellipses and L straight lines with one drag per element. Align shared edges using `[RECENT CANVAS SHAPES]` exact edge midpoints (never eyeball downscaled pixels!). For enclosing circles/boxes around existing shapes, keep background fill transparent OR select the circle border and send it to back (`Ctrl+Shift+[` or right-click -> Send to back) — NEVER claim hidden shapes behind an opaque fill are missing! Use P only for organic curves. Escape to deselect. Inspect the result before claiming completion. CANVAS LAYOUT (doc [{},{}..{},{}]): Paste lands at Center=({cx},{cy}). For side-by-side comparison: Left slot=({left_x},{cy}), Center VS=({cx},{cy}), Right slot=({right_x},{cy}), Below-Left label=({left_x},{label_y}), Below-Right label=({right_x},{label_y}).\n",
+        "EXCALIDRAW: ALWAYS select tools by stable name (`click {{\"name\":\"Ellipse\"}}`, `\"Rectangle\"`, `\"Line\"`, `\"Text\"`, `\"Selection\"`, `\"transparent\"`, `\"Send to back — Ctrl+Shift+[\"` — NEVER numeric IDs that shift when panels open!). Batch clear (`ctrl+a`, `delete`) + ALL shapes & labels in ONE single sweep! Draw enclosing circles/boxes FIRST with `\"transparent\"` fill (or switch to `\"Selection\"`, click its border, and invoke `Send to back`). Connect boxes using `[RECENT CANVAS SHAPES]` exact edge midpoints. Press `escape` or click empty canvas to deselect cleanly. CANVAS LAYOUT (doc [{},{}..{},{}]): Paste lands at Center=({cx},{cy}). For side-by-side comparison: Left slot=({left_x},{cy}), Center VS=({cx},{cy}), Right slot=({right_x},{cy}), Below-Left label=({left_x},{label_y}), Below-Right label=({right_x},{label_y}).\n",
         r.left, r.top, r.right, r.bottom
     ))
 }
