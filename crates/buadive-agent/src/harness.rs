@@ -431,6 +431,8 @@ impl AgentHarness {
         let mut exec_total_ms = 0u64;
         let mut verify_total_ms = 0u64;
         let mut model_calls_count = 0usize;
+        let mut model_executed_actions = 0usize;
+        let mut unexecuted_done_rejects = 0usize;
         let mut local_actions_count = 0usize;
         let mut streamed_actions_count = 0usize;
         let mut screenshot_bytes_total = 0u64;
@@ -2003,6 +2005,9 @@ impl AgentHarness {
                                 .await
                             {
                                 exec_total_ms += exec.duration_ms;
+                                if is_mutating_desktop_tool(&exec.tool) {
+                                    model_executed_actions += 1;
+                                }
                                 if !first_effect_recorded {
                                     first_effect_recorded = true;
                                     let e_ms = started.elapsed().as_millis() as u64;
@@ -2850,6 +2855,18 @@ impl AgentHarness {
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("Completed.")
                                 .to_string();
+                            // Reject hallucinated 0-action `done` on cheap low-reasoning models when
+                            // the user explicitly asked for interactive UI actions (click/scroll/type/
+                            // draw/paste/copy) and the model has executed ZERO desktop actions yet.
+                            if model_executed_actions == 0
+                                && unexecuted_done_rejects == 0
+                                && !self.hub.is_cancelled()
+                                && should_reject_unexecuted_done(&input.text, &final_summary)
+                            {
+                                unexecuted_done_rejects += 1;
+                                recovery_note = "You have NOT executed any UI actions yet (0 clicks/scrolls/edits ran). NEVER claim actions were completed without calling the tools first — emit the actual tool calls for the user's goal now!".into();
+                                break;
+                            }
                             // If a canvas visual review admits an uncolored/unfinished part while we still
                             // have polish budget left, reject premature `done` and finish it cleanly!
                             let admits_unfinished = {
@@ -3037,6 +3054,9 @@ impl AgentHarness {
                         match exec_res {
                             Ok(exec) => {
                                 exec_total_ms += exec.duration_ms;
+                                if is_mutating_desktop_tool(&exec.tool) {
+                                    model_executed_actions += 1;
+                                }
                                 if !first_dispatch_recorded {
                                     first_dispatch_recorded = true;
                                     let d_ms = started.elapsed().as_millis() as u64;
@@ -4810,8 +4830,140 @@ mod tests {
     }
 }
 
+fn is_mutating_desktop_tool(tool: &str) -> bool {
+    !matches!(
+        tool,
+        "done"
+            | "inspect"
+            | "wait"
+            | "list_windows"
+            | "list_files"
+            | "list_apps"
+            | "read_file"
+            | "memory_read"
+            | "memory_search"
+            | "clipboard_read"
+    )
+}
+
+/// Detects when a low-reasoning model claims `done` with 0 executed desktop actions
+/// despite an explicit imperative desktop-action goal (e.g. "scroll down, click Issues",
+/// "draw a house", "type hello and paste screenshot", "calculate 7*8 by clicking buttons").
+fn should_reject_unexecuted_done(goal: &str, summary: &str) -> bool {
+    if is_clarification_or_incomplete(summary) {
+        return false;
+    }
+    let sum_low = summary.to_ascii_lowercase();
+    let truthful_blocker = [
+        "could not",
+        "couldn't",
+        "cannot",
+        "can't",
+        "unable",
+        "blocked",
+        "not found",
+        "not visible",
+        "clarify",
+        "permission",
+        "sign in",
+        "log in",
+        "missing",
+    ];
+    if truthful_blocker.iter().any(|p| sum_low.contains(p)) {
+        return false;
+    }
+    let low = goal.to_ascii_lowercase();
+    let opt_out = [
+        "no desktop action",
+        "no actions needed",
+        "without clicking",
+        "do not click",
+        "don't click",
+        "reply only",
+        "just reply",
+        "just answer",
+        "just tell me",
+        "what is on",
+        "what's on",
+        "what is open",
+    ];
+    if opt_out.iter().any(|p| low.contains(p)) {
+        return false;
+    }
+    const ACTION_VERBS: &[&str] = &[
+        "scroll",
+        "click",
+        "press",
+        "type",
+        "write",
+        "paste",
+        "copy",
+        "draw",
+        "sketch",
+        "fill",
+        "toggle",
+        "select",
+        "drag",
+        "snippet",
+        "screenshot",
+        "annotate",
+        "highlight",
+        "clear",
+        "delete",
+        "submit",
+        "calculate",
+        "multiply",
+        "divide",
+        "subtract",
+    ];
+    let tokens: Vec<&str> = low
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    for (i, &tok) in tokens.iter().enumerate() {
+        if ACTION_VERBS.contains(&tok) {
+            return true;
+        }
+        if tok == "paint" {
+            let prev = i.checked_sub(1).and_then(|j| tokens.get(j).copied()).unwrap_or("");
+            if !matches!(prev, "open" | "launch" | "start" | "close" | "focus" | "ms" | "microsoft" | "in") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn retry_initial_turn(diag: &FailureDiagnosis, attempts: u8, round: usize, dispatched: usize) -> bool {
     matches!(diag, FailureDiagnosis::Offline) && attempts < 3 && round == 1 && dispatched == 0
+}
+
+#[test]
+fn rejects_zero_action_hallucinated_done_for_action_goals() {
+    assert!(should_reject_unexecuted_done(
+        "Open https://github.com/AliSharjeell/BUADive, scroll down 600px, click the Issues tab, then click Code",
+        "Scrolled down and back up, opened Issues, then returned to Code."
+    ));
+    assert!(should_reject_unexecuted_done(
+        "Calculate 7 times 8 by clicking buttons in Calculator",
+        "The result is 56."
+    ));
+    assert!(!should_reject_unexecuted_done(
+        "Reply with a short greeting only, no desktop actions needed",
+        "Hello!"
+    ));
+    assert!(!should_reject_unexecuted_done(
+        "What's on screen right now?",
+        "GitHub is open."
+    ));
+    assert!(!should_reject_unexecuted_done(
+        "Open Paint",
+        "Opened Paint."
+    ));
+    assert!(!should_reject_unexecuted_done(
+        "Click the missing button",
+        "Could not find that button; please clarify."
+    ));
 }
 
 #[test]
