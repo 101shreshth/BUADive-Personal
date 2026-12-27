@@ -193,7 +193,7 @@ impl CompanionState {
             byok_test_status: None,
             network_checking: false,
             network_summary: None,
-            cli_startup: deps.harness.providers.startup_status(),
+            cli_startup: deps.harness.providers.startup_status_for(&cfg.provider),
             active_lens_label: None,
             moonshine_installed: moonshine_medium_installed(),
             live_word_steer: true,
@@ -492,7 +492,10 @@ impl CompanionState {
         self.live_status = deps.harness.status();
         self.voice_ui = deps.voice.ui_state();
         self.runs = deps.harness.traces.runs();
-        self.cli_startup = deps.harness.providers.startup_status();
+        self.cli_startup = deps
+            .harness
+            .providers
+            .startup_status_for(&self.cfg_snapshot.provider);
         self.active_lens_label = deps.harness.lens.current().map(|sel| {
             let win = if sel.window_title.is_empty() {
                 "selected region".to_string()
@@ -851,6 +854,7 @@ impl CompanionState {
                 .for_account(account)
                 .invalidate_readiness(&self.cfg_snapshot.provider);
             *deps.config.write() = self.cfg_snapshot.clone();
+            crate::notch::wake();
         }
         if save_to_disk {
             match self.cfg_snapshot.save() {
@@ -1062,12 +1066,12 @@ fn build_custom_titlebar(s: &CompanionState) -> El {
             .px(8.0)
             .py(2.0)
             .radius(5.0)
-            .fill(Color::srgb(0x0C2233))
-            .border(1.0, Color::srgb(0x38BDF8))
+            .fill(bg_elevated())
+            .border(1.0, border_strong())
             .child(
                 text(format!("First-time startup · {cli_boot}"))
                     .font(inter_style(10.5, 550.0).lh(13.0))
-                    .color(Color::srgb(0x7DD3FC)),
+                    .color(text_primary()),
             )
     } else {
         el()
@@ -1573,13 +1577,13 @@ fn build_top_composer(s: &CompanionState, k: &Kit) -> El {
                 .py(8.)
                 .gap(8.)
                 .items_center()
-                .fill(Color::srgb(0x0B1E2D))
+                .fill(bg_elevated())
                 .radius(10.)
-                .border(1., Color::srgb(0x0284C7))
+                .border(1., border_strong())
                 .child(
                     text("CLI STARTUP")
                         .font(inter_style(10.5, 650.))
-                        .color(Color::srgb(0x38BDF8)),
+                        .color(text_primary()),
                 )
                 .child(
                     text(format!("{cli_boot} First-time CLI boot takes a few seconds — subsequent turns stay warm."))
@@ -1587,7 +1591,7 @@ fn build_top_composer(s: &CompanionState, k: &Kit) -> El {
                         .shrink()
                         .min_w(0.)
                         .font(inter_style(12., 450.))
-                        .color(Color::srgb(0xBAE6FD))
+                        .color(text_muted())
                         .truncate(),
                 ),
         );

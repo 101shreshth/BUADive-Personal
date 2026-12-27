@@ -632,12 +632,20 @@ fn is_effective_compact(st: &NotchWindowState, running: bool, listening: bool, o
 /// Returns whether the agent's latest output should be shown in the compact output drawer.
 /// Stays visible once emitted until the user clicks Hide (or Stop); any newer output automatically
 /// replaces an unhidden one or re-expands the notch height when previously hidden.
+/// Never pops open for user-triggered cancel notices (`"Cancelled by user."`).
 fn is_compact_output_visible(
     output_text: &str,
     output_updated_at: Option<Instant>,
     dismissed_output_at: Option<Instant>,
 ) -> bool {
-    output_updated_at.is_some_and(|at| dismissed_output_at != Some(at) && !output_text.trim().is_empty())
+    let trimmed = output_text.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("Cancelled by user.")
+        || trimmed.eq_ignore_ascii_case("Stopped by user.")
+    {
+        return false;
+    }
+    output_updated_at.is_some_and(|at| dismissed_output_at != Some(at))
 }
 
 fn compact_output_lines(output: &str, font: Option<&Font>, scale: f32) -> Vec<String> {
@@ -707,7 +715,13 @@ fn hit_test_expanded(st: &NotchWindowState, client_x: i32, client_y: i32) -> Not
     }
     let live = st.shared.harness.status();
     let listening = st.shared.voice.is_listening();
-    let cli_booting = st.shared.harness.providers.startup_status().is_some()
+    let active_provider = st.shared.config.read().provider.clone();
+    let cli_booting = st
+        .shared
+        .harness
+        .providers
+        .startup_status_for(&active_provider)
+        .is_some()
         || live.activity == Activity::StartingCli;
     let compact_out = is_compact_output_visible(
         &live.output_text,
@@ -728,8 +742,8 @@ fn hit_test_expanded(st: &NotchWindowState, client_x: i32, client_y: i32) -> Not
     );
     let lx = client_x as f32 / st.scale.max(0.5);
     let ly = client_y as f32 / st.scale.max(0.5);
-    let show_stop = live.running || listening || compact_out || detailed_out;
-    if show_stop {
+    // Only show / hit-test the Stop button while a task is actively running!
+    if live.running {
         let (sx0, sy0, sx1, sy1) = stop_icon_bounds(st.anim_progress, compact);
         if lx >= sx0 && lx <= sx1 && ly >= sy0 && ly <= sy1 {
             return NotchHit::Stop;
@@ -791,24 +805,16 @@ fn handle_notch_click(hwnd: HWND, x: i32, y: i32) {
         match hit_test_expanded(st, x, y) {
             NotchHit::Stop => {
                 let live = st.shared.harness.status();
-                let already_stopping = st.shared.hub.is_cancelled();
                 let _ = buadive_cursor::emergency_release_all_inputs();
                 st.shared.hub.request_cancel();
                 st.shared.harness.lens.clear();
                 st.expanded_row = None;
+                st.hovered_stop = false;
+                st.dismissed_output_at = live.output_updated_at;
                 if live.running {
                     st.shared.harness.set_status_text("Stopping…");
-                    // A second Stop click while cancelling also mutes the mic cleanly
-                    if already_stopping && st.shared.voice.is_listening() {
-                        st.shared.voice.stop_listening();
-                    }
-                } else {
-                    if st.shared.voice.is_listening() {
-                        st.shared.voice.stop_listening();
-                    }
-                    st.dismissed_output_at = live.output_updated_at;
                 }
-                st.stop_flash_until = Some(Instant::now() + Duration::from_millis(280));
+                st.stop_flash_until = Some(Instant::now() + Duration::from_millis(240));
                 st.last_tick = Instant::now();
                 ensure_timer(hwnd, st, true);
                 drop(guard);
@@ -923,7 +929,12 @@ fn tick_notch_animation(hwnd: HWND) {
             st.shared.hub.request_cancel();
         }
         let listening = st.shared.voice.is_listening();
-        let cli_startup = st.shared.harness.providers.startup_status();
+        let active_provider = st.shared.config.read().provider.clone();
+        let cli_startup = st
+            .shared
+            .harness
+            .providers
+            .startup_status_for(&active_provider);
         let cli_booting = cli_startup.is_some() || live.activity == Activity::StartingCli;
         let compact_output_visible = is_compact_output_visible(
             &live.output_text,
@@ -1047,7 +1058,12 @@ fn render_and_present(hwnd: HWND) {
     let voice = st.shared.voice.ui_state();
     let live = st.shared.harness.status();
     let listening = st.shared.voice.is_listening();
-    let cli_startup = st.shared.harness.providers.startup_status();
+    let active_provider = st.shared.config.read().provider.clone();
+    let cli_startup = st
+        .shared
+        .harness
+        .providers
+        .startup_status_for(&active_provider);
     let cli_booting = cli_startup.is_some() || live.activity == Activity::StartingCli;
     let compact_output_visible = is_compact_output_visible(
         &live.output_text,
@@ -1129,26 +1145,24 @@ enum CompactPhase {
 }
 
 fn resolve_compact_phase<'a>(rows: &'a NotchRows<'a>) -> (CompactPhase, &'a str, String) {
-    if let Some(cli) = rows.cli_startup {
-        return (CompactPhase::StartingCli, cli, "First start".into());
-    }
-    if rows.activity == Activity::StartingCli {
-        let lbl = if rows.thinking.contains("agy") {
-            "Starting agy acp…"
-        } else if rows.thinking.contains("Codex") {
-            "Starting Codex CLI…"
-        } else if rows.thinking.contains("Claude") {
-            "Starting Claude CLI…"
-        } else {
-            "Starting CLI…"
-        };
-        return (CompactPhase::StartingCli, lbl, "First start".into());
-    }
-    if let Some(net) = rows.network_badge {
-        return (CompactPhase::NetworkAlert, net, String::new());
-    }
+    // Active execution (Thinking / Acting / Reading / Verifying / Watching) always takes priority
+    // over any background warm-up so the user sees live progress immediately.
     if rows.running {
         return match rows.activity {
+            Activity::StartingCli => {
+                let lbl = rows.cli_startup.unwrap_or_else(|| {
+                    if rows.thinking.contains("agy") {
+                        "Starting agy acp…"
+                    } else if rows.thinking.contains("Codex") {
+                        "Starting Codex CLI…"
+                    } else if rows.thinking.contains("Claude") {
+                        "Starting Claude CLI…"
+                    } else {
+                        "Starting CLI…"
+                    }
+                });
+                (CompactPhase::StartingCli, lbl, "First start".into())
+            }
             Activity::Thinking => (CompactPhase::Thinking, "Thinking", String::new()),
             Activity::Verifying => (CompactPhase::Verifying, "Verifying", String::new()),
             Activity::Acting => {
@@ -1164,7 +1178,6 @@ fn resolve_compact_phase<'a>(rows: &'a NotchRows<'a>) -> (CompactPhase, &'a str,
             }
             Activity::Reading => (CompactPhase::Reading, "Reading", String::new()),
             Activity::Watching => (CompactPhase::Watching, "Watching", String::new()),
-            Activity::StartingCli => (CompactPhase::StartingCli, "Starting CLI…", "First start".into()),
             Activity::Idle => (CompactPhase::Thinking, "Working", String::new()),
         };
     }
@@ -1175,6 +1188,12 @@ fn resolve_compact_phase<'a>(rows: &'a NotchRows<'a>) -> (CompactPhase, &'a str,
             String::new()
         };
         return (CompactPhase::Speaking, "Speaking", sub);
+    }
+    if let Some(cli) = rows.cli_startup {
+        return (CompactPhase::StartingCli, cli, "First start".into());
+    }
+    if let Some(net) = rows.network_badge {
+        return (CompactPhase::NetworkAlert, net, String::new());
     }
     if rows.listening {
         return (CompactPhase::Listening, "Listening", String::new());
@@ -1439,9 +1458,8 @@ fn paint_compact_notch(
         }
     }
 
-    // Compact monochrome Stop button on the right (omitted during passive idle CLI boot peek)
-    let show_stop = rows.running || rows.listening || rows.show_compact_output;
-    let text_right = if show_stop {
+    // Show Stop button ONLY while a task is actively running — disappears immediately on cancel!
+    let text_right = if rows.running {
         let stop_cx = lw - 20.0;
         let stop_cy = cy;
         if let Some(circle) = PathBuilder::from_circle(stop_cx, stop_cy, 10.0) {
@@ -1688,59 +1706,63 @@ fn paint_notch(
         }
     }
 
-    // Compact monochrome Stop Icon ONLY (top-right, Row 1) — NO giant white pill, NO "Stop" label!
-    let stop_cx = lw - 22.0;
-    let stop_cy = ROW1_Y0 + ROW1_H * 0.5;
-    let stop_r = 10.5;
-    if let Some(circle) = PathBuilder::from_circle(stop_cx, stop_cy, stop_r) {
-        let circle_color = if stop_flashing {
-            Color::from_rgba8(240, 240, 244, alpha)
-        } else if hovered_stop {
-            Color::from_rgba8(62, 62, 68, alpha)
+    // Show monochrome Stop button ONLY while a task is actively running — disappears on cancel!
+    if rows.running {
+        let stop_cx = lw - 22.0;
+        let stop_cy = ROW1_Y0 + ROW1_H * 0.5;
+        let stop_r = 10.5;
+        if let Some(circle) = PathBuilder::from_circle(stop_cx, stop_cy, stop_r) {
+            let circle_color = if stop_flashing {
+                Color::from_rgba8(240, 240, 244, alpha)
+            } else if hovered_stop {
+                Color::from_rgba8(62, 62, 68, alpha)
+            } else {
+                Color::from_rgba8(32, 32, 36, alpha)
+            };
+            paint.set_color(circle_color);
+            frame.fill_path(&circle, &paint, FillRule::Winding, transform, None);
+        }
+        let sq_color = if stop_flashing {
+            Color::from_rgba8(16, 16, 18, alpha)
         } else {
-            Color::from_rgba8(32, 32, 36, alpha)
+            Color::from_rgba8(250, 250, 252, alpha)
         };
-        paint.set_color(circle_color);
-        frame.fill_path(&circle, &paint, FillRule::Winding, transform, None);
-    }
-    let sq_color = if stop_flashing {
-        Color::from_rgba8(16, 16, 18, alpha)
-    } else if rows.running || hovered_stop {
-        Color::from_rgba8(250, 250, 252, alpha)
-    } else {
-        Color::from_rgba8(212, 212, 218, alpha)
-    };
-    paint.set_color(sq_color);
-    if let Some(sq) = rounded_rect(stop_cx - 3.6, stop_cy - 3.6, 7.2, 7.2, 1.8) {
-        frame.fill_path(&sq, &paint, FillRule::Winding, transform, None);
+        paint.set_color(sq_color);
+        if let Some(sq) = rounded_rect(stop_cx - 3.6, stop_cy - 3.6, 7.2, 7.2, 1.8) {
+            frame.fill_path(&sq, &paint, FillRule::Winding, transform, None);
+        }
     }
 
     // A steady monochrome label and motion signature remain visible even before the first token.
     // Surface first-time CLI cold-start status and degraded/offline internet distinctly!
-    let (phase_owned, active_row) = if let Some(cli) = rows.cli_startup {
+    let (phase_owned, active_row) = if rows.running {
+        match rows.activity {
+            Activity::StartingCli => (
+                rows.cli_startup.unwrap_or("Starting CLI…").to_string(),
+                1usize,
+            ),
+            Activity::Thinking => ("Thinking".to_string(), 1),
+            Activity::Verifying => ("Verifying".to_string(), 1),
+            Activity::Reading => ("Reading".to_string(), 2),
+            Activity::Acting => ("Acting".to_string(), 2),
+            Activity::Watching => ("Watching".to_string(), 2),
+            Activity::Idle => ("Working".to_string(), 1),
+        }
+    } else if rows.speaking {
+        ("Speaking".to_string(), 0)
+    } else if let Some(cli) = rows.cli_startup {
         (cli.to_string(), 1usize)
-    } else if rows.activity == Activity::StartingCli {
-        ("Starting CLI…".to_string(), 1usize)
     } else if let Some(net_badge) = rows.network_badge {
         (net_badge.to_string(), 1usize)
+    } else if rows.listening {
+        ("Listening".to_string(), 0)
     } else {
-        let (p, r) = match rows.activity {
-            Activity::StartingCli => ("Starting CLI…", 1),
-            Activity::Thinking => ("Thinking", 1),
-            Activity::Verifying => ("Verifying", 1),
-            Activity::Reading => ("Reading", 2),
-            Activity::Acting => ("Acting", 2),
-            Activity::Watching => ("Watching", 2),
-            Activity::Idle if rows.speaking => ("Speaking", 0),
-            Activity::Idle if rows.listening => ("Listening", 0),
-            Activity::Idle => ("", 0),
-        };
-        (p.to_string(), r)
+        (String::new(), 0)
     };
     let phase = phase_owned.as_str();
     let face = bold.or(regular);
     let badge_w = 34. + buadive_cursor::typography::measure_text(phase, 11. * scale, face) / scale;
-    let badge_x = lw - 43. - badge_w;
+    let badge_x = if rows.running { lw - 43. - badge_w } else { lw - 14. - badge_w };
     if !phase.is_empty() {
         paint.set_color(Color::from_rgba8(239, 239, 241, alpha));
         let badge = rounded_rect(badge_x, 9.5, badge_w, 21., 7.)?;
@@ -1995,6 +2017,8 @@ fn compact_output_drawer_expands_hides_and_reappears_on_new_output() {
     assert!(is_compact_output_visible("Opened YouTube and navigated to MrBeast.", Some(t2), Some(t1)));
     // 4. Replacing an unhidden output stays visible immediately
     assert!(is_compact_output_visible("New replacement output.", Some(t2), None));
+    // 5. Cancellation notices never pop open a sticky output drawer
+    assert!(!is_compact_output_visible("Cancelled by user.", Some(t2), None));
 }
 
 fn scale_rgb(rgb: (u8, u8, u8), a: f32) -> (u8, u8, u8) {
