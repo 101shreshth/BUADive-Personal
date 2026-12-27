@@ -158,7 +158,7 @@ cargo test --locked -p buadive-cursor --test overlay -- --ignored
 # Probe all installed BYOS subscription CLIs & discover live models
 .\target\release\buadive.exe providers --discover
 
-# Verify local Nemotron 3.5 streaming STT (`transcribe.dll` ABI + streaming feed)
+# Check the configured speech model (Moonshine Medium Streaming by default) and feed a short audio buffer
 .\target\release\buadive.exe test-stt
 
 # Render headless PNG screenshots of the Rune Companion UI (`timeline`, `models`, `tests`)
