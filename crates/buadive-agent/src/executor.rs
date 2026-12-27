@@ -1705,11 +1705,12 @@ impl ToolExecutor {
             // paints and stabilizes instead of sleeping fixed multi-second delays!
             let cv_report = if let Some(base) = cv_baseline {
                 let (onset_ms, settle_cap_ms, poll_ms) = match tool {
-                    "open_url" | "open_app" | "open_path" => (850, 480, 30),
-                    "window_control" | "focus_window" => (220, 180, 24),
-                    "wait" if wait_until_change => (refresh_budget, 260, 60),
-                    "wait" => (refresh_budget.clamp(250, 1200), refresh_budget, 40),
-                    _ => (110, 240, 24),
+                    "open_url" | "open_app" | "open_path" => (750, 380, 24),
+                    "window_control" | "focus_window" => (180, 140, 20),
+                    "drag" | "draw_strokes" => (60, 100, 18),
+                    "wait" if wait_until_change => (refresh_budget, 240, 50),
+                    "wait" => (refresh_budget.clamp(220, 1000), refresh_budget, 36),
+                    _ => (75, 135, 18),
                 };
                 let hub_for_cv = cancel_hub.clone();
                 tokio::task::spawn_blocking(move || {
