@@ -749,7 +749,23 @@ fn is_cancel_command(text: &str) -> bool {
         .trim()
         .to_ascii_lowercase();
     let clean = buadive_core::russian::command(&clean).unwrap_or(clean);
-    matches!(clean.as_str(), "stop" | "cancel" | "abort" | "stop now" | "cancel that")
+    let mut command = clean.as_str();
+    while let Some(rest) = ["okay ", "ok ", "hey ", "no ", "wait ", "please ", "just "].iter().find_map(|p| command.strip_prefix(p)) {
+        command = rest.trim_start();
+    }
+    let command = command.strip_suffix(" please").unwrap_or(command);
+    matches!(command, "stop" | "cancel" | "abort" | "stop now" | "cancel that" | "stop it" | "stop that" | "stop this"
+        | "stop stop" | "stop stop stop" | "stop drawing" | "stop typing" | "stop clicking" | "cancel it" | "cancel this")
+}
+
+#[test]
+fn natural_stop_phrases_cancel_but_other_uses_of_stop_do_not() {
+    for text in ["Stop.", "Okay, stop.", "No, wait, stop it!", "Stop please", "stop drawing"] {
+        assert!(is_cancel_command(text), "{text}");
+    }
+    for text in ["Stop the music", "Don't stop", "Open the bus stop page", "Okay"] {
+        assert!(!is_cancel_command(text), "{text}");
+    }
 }
 
 fn same_transcript(a: &str, b: &str) -> bool {
