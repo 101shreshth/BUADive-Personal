@@ -377,12 +377,13 @@ async fn read_sse_or_json(
 
     let mut text = String::new();
     let mut thoughts = String::new();
-    let mut buf = String::new();
+    // Keep raw bytes until a line is complete: a chunk can end inside a multi-byte character.
+    let mut buf: Vec<u8> = Vec::new();
 
     while let Some(chunk) = resp.chunk().await? {
-        buf.push_str(&String::from_utf8_lossy(&chunk));
-        while let Some(nl) = buf.find('\n') {
-            let line = buf[..nl].trim().to_string();
+        buf.extend_from_slice(&chunk);
+        while let Some(nl) = buf.iter().position(|&b| b == b'\n') {
+            let line = String::from_utf8_lossy(&buf[..nl]).trim().to_string();
             buf.drain(..=nl);
             let Some(data) = line.strip_prefix("data:").map(str::trim) else {
                 continue;
@@ -398,7 +399,8 @@ async fn read_sse_or_json(
     }
 
     // Drain any final line without trailing newline
-    if let Some(data) = buf.trim().strip_prefix("data:").map(str::trim) {
+    let tail = String::from_utf8_lossy(&buf);
+    if let Some(data) = tail.trim().strip_prefix("data:").map(str::trim) {
         if !data.is_empty() && data != "[DONE]" {
             if let Ok(evt) = serde_json::from_str::<Value>(data) {
                 consume_sse_event(&evt, vendor, &mut text, &mut thoughts, delta_tx);
@@ -740,5 +742,69 @@ mod tests {
         let reqs = srv.await.unwrap();
         assert!(reqs[0].contains("streamGenerateContent?alt=sse"));
         assert!(reqs[0].contains("\"thinkingBudget\":0"));
+    }
+
+    /// Network chunks can end anywhere, including inside a multi-byte UTF-8 character.
+    #[tokio::test]
+    async fn sse_keeps_characters_split_across_network_chunks() {
+        let expected = "café 日本語 🚀";
+        let events = [
+            (ProviderKind::OpenAiByok, json!({"choices": [{"delta": {"content": expected}}]})),
+            (ProviderKind::AnthropicByok, json!({
+                "type": "content_block_delta",
+                "delta": {"type": "text_delta", "text": expected}
+            })),
+            (ProviderKind::GeminiByok, json!({
+                "candidates": [{"content": {"parts": [{"text": expected}]}}]
+            })),
+        ];
+        for (kind, event) in events {
+            // The second form has no trailing newline, so it covers the end-of-stream path.
+            for sse in [format!("data: {event}\n\n"), format!("data: {event}")] {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let base = format!("http://{}", listener.local_addr().unwrap());
+                let server = tokio::spawn(async move {
+                    let (mut sock, _) = listener.accept().await.unwrap();
+                    let mut request = [0u8; 4096];
+                    let _ = sock.read(&mut request).await.unwrap();
+                    let mut resp = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n".to_vec();
+                    // One HTTP chunk per byte splits every multi-byte character.
+                    for byte in sse.bytes() {
+                        resp.extend_from_slice(b"1\r\n");
+                        resp.push(byte);
+                        resp.extend_from_slice(b"\r\n");
+                    }
+                    resp.extend_from_slice(b"0\r\n\r\n");
+                    sock.write_all(&resp).await.unwrap();
+                    let _ = sock.shutdown().await;
+                    // Closing with unread request bytes could reset the connection.
+                    let _ = sock.read_to_end(&mut Vec::new()).await;
+                });
+                let cfg = ByokConfig {
+                    openai_api_key: "test".into(),
+                    openai_base_url: base.clone(),
+                    anthropic_api_key: "test".into(),
+                    anthropic_base_url: base.clone(),
+                    gemini_api_key: "test".into(),
+                    gemini_base_url: base,
+                };
+                let request = TurnRequest {
+                    system_prompt: String::new(),
+                    prompt: "Go".into(),
+                    images: vec![],
+                    model: "test-model".into(),
+                    effort: ReasoningEffort::Low,
+                    new_session: true,
+                };
+                let (delta_tx, mut delta_rx) = mpsc::unbounded_channel();
+                let reply = WarmByokClient::new()
+                    .send_turn(&kind, &cfg, &request, Some(delta_tx))
+                    .await
+                    .unwrap();
+                server.await.unwrap();
+                assert_eq!(reply.raw_text, expected, "{kind:?}");
+                assert!(matches!(delta_rx.try_recv(), Ok(TurnDelta::Text(t)) if t == expected));
+            }
+        }
     }
 }
