@@ -861,14 +861,12 @@ impl ToolExecutor {
             }
 
             "hotkey" | "escape" => {
-                let keys = if tool == "escape" {
-                    "escape"
+                let keys_owned = if tool == "escape" {
+                    "escape".to_string()
                 } else {
-                    args.get("keys")
-                        .or_else(|| args.get("combo"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
+                    extract_hotkey_string(args)
                 };
+                let keys = keys_owned.as_str();
                 let explicit_hover = match (
                     args.get("x").and_then(|v| v.as_i64()),
                     args.get("y").and_then(|v| v.as_i64()),
@@ -2043,6 +2041,22 @@ impl ToolExecutor {
             }
         }
         (direct, memory)
+    }
+}
+
+fn extract_hotkey_string(args: &Value) -> String {
+    let val = args
+        .get("keys")
+        .or_else(|| args.get("key"))
+        .or_else(|| args.get("combo"));
+    match val {
+        Some(Value::String(s)) => s.trim().to_string(),
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
+            .collect::<Vec<_>>()
+            .join("+"),
+        _ => String::new(),
     }
 }
 

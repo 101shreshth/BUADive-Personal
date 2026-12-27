@@ -108,8 +108,8 @@ DRAWING & ARTISTRY STANDARDS (CRITICAL):
 3. EXACT WATERTIGHT 3D PERSPECTIVE (SCREEN COORDS: `y` INCREASES DOWNWARD!):
    - Every back-right 3D depth edge MUST use the SAME depth vector `(dx > 0, dy < 0)` (e.g. `dx=+260, dy=-80`), so going back-right ALWAYS increases `x` and DECREASES `y`! NEVER invert `dy` on the side wall!
    - Share EXACT vertex coordinates between adjacent faces so every face is 100% closed with ZERO gaps/slivers:
-     * Front wall rect: `[x0,y1] -> [x1,y1] -> [x1,y2] -> [x0,y2] -> [x0,y1]`
-     * Front gable peak: `P = [(x0+x1)/2, y0]` (with `y0 < y1`); gable triangle: `[x0,y1] -> P -> [x1,y1] -> [x0,y1]`
+     * Stroke 1 — Front wall rect (ALWAYS draw the horizontal eave `[x0,y1] -> [x1,y1]` separating roof from front wall!): `[x0,y1] -> [x1,y1] -> [x1,y2] -> [x0,y2] -> [x0,y1]`
+     * Stroke 2 — Front gable triangle: `P = [(x0+x1)/2, y0]` (with `y0 < y1`); `[x0,y1] -> P -> [x1,y1] -> [x0,y1]`
      * Back vertices using ONE shared `(dx, dy)` (`dx>0, dy<0`): `P2 = [P.x+dx, P.y+dy]`, `E2 = [x1+dx, y1+dy]`, `B2 = [x1+dx, y2+dy]`
      * Right roof slope: `P -> P2 -> E2 -> [x1,y1] -> P`
      * Right side wall (shares EXACT eave edge `[x1,y1] -> E2`!): `[x1,y1] -> E2 -> B2 -> [x1,y2] -> [x1,y1]`
