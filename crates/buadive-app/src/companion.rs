@@ -1954,7 +1954,10 @@ fn voice_setup(s: &CompanionState, k: &Kit) -> El {
     panel.child(Button::new(&label)
         .variant(ButtonVariant::Contrast).control_size(ControlSize::Large)
         .on_press(|s: &mut CompanionState| s.install_voice()).build(k).key("install-voice"))
-        .child(field_label(&format!("{model} (Q8_0), Silero VAD and Windows speech libraries")))
+        .child(field_label(&format!(
+            "{model} ({}), Silero VAD and Windows speech libraries",
+            s.speech_model.quant_label()
+        )))
 }
 
 fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
@@ -2373,12 +2376,12 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                             .min_w(0.0)
                             .gap(2.0)
                             .child(
-                                text("Speech language")
+                                text("Speech model")
                                     .font(inter_style(13.0, 500.0).lh(16.0))
                                     .color(text_primary()),
                             )
                             .child(
-                                text("English uses Moonshine Medium. Russian + English uses GigaAM v4. Both run on this PC.")
+                                text("Cohere Transcribe 2 Nano (14 languages, recommended — ~2x faster & half the errors of Moonshine), Moonshine Medium (EN), or GigaAM v4 (RU+EN). All run locally.")
                                     .font(inter_style(11.5, 400.0).lh(15.0))
                                     .color(text_dim())
                                     .wrap(),
