@@ -19,12 +19,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_OEM_PLUS, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_SUBTRACT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, BringWindowToTop, GetAncestor, GetCursorPos, GetForegroundWindow,
-    GetSystemMetrics, GetWindowRect, GetWindowThreadProcessId, IsIconic, PostMessageW,
-    SetCursorPos, SetForegroundWindow, SetWindowPos, ShowWindow, WindowFromPoint, ASFW_ANY,
-    GA_ROOT, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
-    SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, WM_CLOSE,
+    AllowSetForegroundWindow, BringWindowToTop, GetAncestor, GetClassNameW, GetCursorPos,
+    GetForegroundWindow, GetSystemMetrics, GetWindowRect, GetWindowThreadProcessId, IsIconic,
+    PostMessageW, SetCursorPos, SetForegroundWindow, SetWindowPos, ShowWindow, WindowFromPoint,
+    ASFW_ANY, GA_ROOT, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, SM_CXVIRTUALSCREEN,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_SHOWWINDOW, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE,
+    WM_CLOSE,
 };
 
 static SYNTHETIC_POINTER_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -234,8 +235,33 @@ fn send_inputs(inputs: &[INPUT]) -> Result<()> {
     Ok(())
 }
 
-/// Resolve a point against the observed application (including same-process Chromium/Win32 popups).
-struct PointerTarget(HWND);
+/// Resolve a point against the observed application (including same-process Chromium/Win32 popups
+/// and Windows shell taskbar/desktop surfaces).
+struct PointerTarget {
+    hwnd: HWND,
+    is_shell_surface: bool,
+}
+
+fn is_windows_shell_surface(root: HWND) -> bool {
+    if root.0.is_null() {
+        return false;
+    }
+    let mut buf = [0u16; 128];
+    let len = unsafe { GetClassNameW(root, &mut buf) };
+    if len <= 0 {
+        return false;
+    }
+    let cls = String::from_utf16_lossy(&buf[..len as usize]);
+    matches!(
+        cls.as_str(),
+        "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "NotifyIconOverflowWindow"
+            | "TopLevelWindowForOverflowXamlIsland"
+            | "Progman"
+            | "WorkerW"
+    )
+}
 
 fn packed(x: i32, y: i32) -> Result<LPARAM> {
     let (x, y) = (i16::try_from(x)?, i16::try_from(y)?);
@@ -257,21 +283,38 @@ fn same_process_hwnd(a: HWND, b: HWND) -> bool {
 
 impl PointerTarget {
     fn at(expected: isize, x: i32, y: i32) -> Result<Self> {
+        Self::at_with_shell(expected, x, y, false)
+    }
+
+    fn at_with_shell(expected: isize, x: i32, y: i32, allow_shell: bool) -> Result<Self> {
         unsafe {
             let hwnd = WindowFromPoint(POINT { x, y });
             if hwnd.0.is_null() {
                 return Err(anyhow!("Point ({x},{y}) is outside any visible window."));
             }
+            let root = GetAncestor(hwnd, GA_ROOT);
+            let shell = is_windows_shell_surface(root);
             if expected != 0 {
-                let root = GetAncestor(hwnd, GA_ROOT);
                 let expected_hwnd = HWND(expected as *mut core::ffi::c_void);
-                if root.0 as isize != expected && !same_process_hwnd(root, expected_hwnd) {
+                if root.0 as isize != expected
+                    && !same_process_hwnd(root, expected_hwnd)
+                    && !(allow_shell && shell)
+                {
+                    let mut r = RECT::default();
+                    let bounds_hint = if GetWindowRect(expected_hwnd, &mut r).is_ok() {
+                        format!(" [{},{}..{},{}]", r.left, r.top, r.right, r.bottom)
+                    } else {
+                        String::new()
+                    };
                     return Err(anyhow!(
-                        "Point is outside the observed window or obscured. Refresh the UI."
+                        "Point ({x},{y}) is outside the observed window{bounds_hint} or obscured. Use coordinates strictly inside the window bounds or refresh the UI."
                     ));
                 }
             }
-            Ok(Self(hwnd))
+            Ok(Self {
+                hwnd,
+                is_shell_surface: shell,
+            })
         }
     }
 
@@ -279,7 +322,7 @@ impl PointerTarget {
     fn client(&self, x: i32, y: i32) -> Result<LPARAM> {
         let mut point = POINT { x, y };
         unsafe {
-            ScreenToClient(self.0, &mut point).ok()?;
+            ScreenToClient(self.hwnd, &mut point).ok()?;
         }
         packed(point.x, point.y)
     }
@@ -287,7 +330,7 @@ impl PointerTarget {
     #[allow(dead_code)]
     fn post(&self, msg: u32, keys: usize, point: LPARAM) -> Result<()> {
         unsafe {
-            PostMessageW(self.0, msg, WPARAM(keys), point)?;
+            PostMessageW(self.hwnd, msg, WPARAM(keys), point)?;
         }
         Ok(())
     }
@@ -303,7 +346,7 @@ pub fn window_tap(window: isize, x: i32, y: i32) -> Result<()> {
     let target = PointerTarget::at(window, x, y)?;
     unsafe {
         if window == 0 || GetForegroundWindow().0 as isize != window
-            || GetAncestor(target.0, GA_ROOT).0 as isize != window
+            || GetAncestor(target.hwnd, GA_ROOT).0 as isize != window
         {
             return Err(anyhow!("Target window changed before tap."));
         }
@@ -400,8 +443,8 @@ fn mouse_abs_input(x: i32, y: i32, extra_flags: windows::Win32::UI::Input::Keybo
 /// When called inside a `BatchCursorScope`, restore is deferred until the batch finishes so
 /// hover-scoped hotkeys (like Blender `X` / `Shift+A`) target the clicked panel reliably.
 pub fn mouse_click(window: isize, x: i32, y: i32, right: bool, double: bool) -> Result<()> {
-    let _target = PointerTarget::at(window, x, y)?;
-    if window != 0 {
+    let target = PointerTarget::at_with_shell(window, x, y, true)?;
+    if window != 0 && !target.is_shell_surface {
         let _ = focus_window_by_hwnd(window);
     }
     let in_batch = BATCH_CURSOR_STATE.lock().is_some();

@@ -167,7 +167,23 @@ impl UiSnapshot {
                 .iter()
                 .filter(|w| !crate::engine::is_self_window(w))
                 .take(8)
-                .map(|w| format!("\"{}\"", truncate_str(&w.title, 34)))
+                .map(|w| {
+                    let proc_short = w
+                        .process_name
+                        .strip_suffix(".exe")
+                        .or_else(|| w.process_name.strip_suffix(".EXE"))
+                        .unwrap_or(&w.process_name);
+                    if !proc_short.is_empty()
+                        && !w
+                            .title
+                            .to_ascii_lowercase()
+                            .contains(&proc_short.to_ascii_lowercase())
+                    {
+                        format!("\"{} ({})\"", truncate_str(&w.title, 30), proc_short)
+                    } else {
+                        format!("\"{}\"", truncate_str(&w.title, 34))
+                    }
+                })
                 .collect();
             if !titles.is_empty() {
                 out.push_str(&format!("OPEN: [{}]\n", titles.join(", ")));
