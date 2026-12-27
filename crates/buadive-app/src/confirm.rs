@@ -70,10 +70,12 @@ unsafe extern "system" fn cbt_confirm_hook(code: i32, wparam: WPARAM, lparam: LP
         let hwnd = HWND(wparam.0 as *mut core::ffi::c_void);
         if !hwnd.0.is_null() {
             set_confirm_dialog_hwnd(hwnd.0 as isize);
-            let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+            unsafe {
+                let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+            }
         }
     }
-    CallNextHookEx(None, code, wparam, lparam)
+    unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
 
 /// Shows an un-bypassable native Windows confirmation dialog on a blocking OS thread.
