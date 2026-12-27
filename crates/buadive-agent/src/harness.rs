@@ -137,6 +137,8 @@ pub struct AgentHarness {
     pub verifier: VerificationTracker,
     pub lens: DiveLensStore,
     pub context_sync: Option<Arc<dyn Fn(&str, Vec<String>) + Send + Sync>>,
+    /// Optional native confirmation hook for consequential actions (e.g. un-bypassable Win32 Confirm dialog).
+    pub confirm_handler: Option<Arc<dyn Fn(&str, &str, &str) -> bool + Send + Sync>>,
 }
 
 impl AgentHarness {
@@ -157,7 +159,16 @@ impl AgentHarness {
             verifier: VerificationTracker::new(),
             lens: DiveLensStore::new(),
             context_sync: None,
+            confirm_handler: None,
         }
+    }
+
+    pub fn with_confirm_handler<F>(mut self, f: F) -> Self
+    where
+        F: Fn(&str, &str, &str) -> bool + Send + Sync + 'static,
+    {
+        self.confirm_handler = Some(Arc::new(f));
+        self
     }
 
     pub fn with_dom_watch_flag(mut self, flag: Arc<std::sync::atomic::AtomicBool>) -> Self {
@@ -1877,6 +1888,11 @@ impl AgentHarness {
             let planned_for = input.clone();
             let mut plan_revised = false;
             let turn_is_verify = self.live_status.read().activity == Activity::Verifying;
+            // DIVE3 §3.4: Speculatively score the top pressable UIA candidate while the planner streams
+            // so matching non-risky clicks clear the gate with 0ms extra analysis.
+            let first_press_prefetch = last_snap
+                .as_ref()
+                .and_then(|s| crate::plan_guard::guess_first_press(&input.text, s));
             let turn_future = providers
                 .send_turn(&cfg.provider, cfg.api(), &req, Some(delta_tx));
             tokio::pin!(turn_future);
@@ -2600,7 +2616,64 @@ impl AgentHarness {
                                     .map_or(true, |d| !d.held_by_user),
                             });
                             match verdict {
-                                GateVerdict::Allow => {}
+                                GateVerdict::Allow => {
+                                    if idx == 0 && planned.tool == "click" {
+                                        if let Some(ref pf) = first_press_prefetch {
+                                            let id_hit = planned.args.get("id").and_then(|v| v.as_str()) == Some(pf.element_id.as_str());
+                                            let name_hit = planned.args.get("name").and_then(|v| v.as_str())
+                                                .is_some_and(|n| n.eq_ignore_ascii_case(&pf.name));
+                                            if (id_hit || name_hit) && !pf.is_consequential && !pf.is_protected {
+                                                self.traces.push_event(
+                                                    &run_id,
+                                                    TraceEvent::new(
+                                                        step,
+                                                        TraceEventKind::LocalDecision,
+                                                        "Speculative first_press hit (0ms gate)",
+                                                        format!("Matched prefetched safe target {} \"{}\"", pf.element_id, pf.name),
+                                                    ),
+                                                );
+                                            }
+                                        }
+                                    }
+                                    if cfg.confirm_dialog_enabled
+                                        && pinned_hwnd.is_none()
+                                        && buadive_providers::is_consequential_step(&planned.tool, &planned.args)
+                                    {
+                                        if let Some(ref handler) = self.confirm_handler {
+                                            let h = Arc::clone(handler);
+                                            let action_lbl = crate::executor::action_caption(&planned.tool, &planned.args);
+                                            let win_title = last_snap
+                                                .as_ref()
+                                                .map(|s| s.window.title.clone())
+                                                .unwrap_or_default();
+                                            let detail = planned.args.to_string();
+                                            let approved = tokio::task::spawn_blocking(move || {
+                                                h(&action_lbl, &win_title, &detail)
+                                            })
+                                            .await
+                                            .unwrap_or(false);
+                                            if !approved {
+                                                verification_state = VerificationState::Blocked;
+                                                final_success = false;
+                                                final_summary = format!(
+                                                    "Blocked consequential action '{}' — denied in Confirm dialog.",
+                                                    planned.tool
+                                                );
+                                                self.traces.push_event(
+                                                    &run_id,
+                                                    TraceEvent::new(
+                                                        step,
+                                                        TraceEventKind::LocalDecision,
+                                                        "Confirm dialog denied",
+                                                        &final_summary,
+                                                    ),
+                                                );
+                                                aborted = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
                                 GateVerdict::RejectStaleGeneration { .. } => {
                                     aborted = true;
                                     break;
