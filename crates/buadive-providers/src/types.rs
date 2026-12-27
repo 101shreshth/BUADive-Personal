@@ -65,3 +65,44 @@ pub struct TurnResponse {
     pub thoughts: String,
     pub elapsed_ms: u64,
 }
+
+/// Capabilities advertised by a provider transport (DIVE2.md §3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderCapabilities {
+    /// Whether this provider reliably streams ordered text/action tokens incrementally.
+    pub supports_streaming_actions: bool,
+    /// Whether this provider can run background sidecar compaction without interrupting the main turn.
+    pub supports_sidecar_compaction: bool,
+    /// Whether the provider keeps a warm persistent process/HTTP pool across turns.
+    pub supports_persistent_session: bool,
+}
+
+impl ProviderCapabilities {
+    pub fn for_kind(kind: &ProviderKind) -> Self {
+        match kind {
+            ProviderKind::Antigravity
+            | ProviderKind::Cursor
+            | ProviderKind::Kiro
+            | ProviderKind::OpenCode => Self {
+                supports_streaming_actions: true,
+                supports_sidecar_compaction: true,
+                supports_persistent_session: true,
+            },
+            ProviderKind::Codex | ProviderKind::Claude => Self {
+                supports_streaming_actions: true,
+                supports_sidecar_compaction: false,
+                supports_persistent_session: true,
+            },
+            ProviderKind::OpenAiByok | ProviderKind::AnthropicByok | ProviderKind::GeminiByok => Self {
+                supports_streaming_actions: true,
+                supports_sidecar_compaction: true,
+                supports_persistent_session: true,
+            },
+            ProviderKind::Grok | ProviderKind::Pi => Self {
+                supports_streaming_actions: false,
+                supports_sidecar_compaction: false,
+                supports_persistent_session: false,
+            },
+        }
+    }
+}

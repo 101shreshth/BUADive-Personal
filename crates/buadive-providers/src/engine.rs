@@ -3,11 +3,13 @@ use crate::byok::WarmByokClient;
 use crate::claude_stream::WarmClaudeClient;
 use crate::cli_runners::{run_cli_turn_with_opts, CliTurnOptions};
 use crate::codex_app::WarmCodexClient;
-use crate::types::{TurnDelta, TurnRequest, TurnResponse};
+use crate::readiness::{ReadinessCache, ReadinessKey};
+use crate::types::{ProviderCapabilities, TurnDelta, TurnRequest, TurnResponse};
 use anyhow::Result;
-use buadive_core::{ByokConfig, ProviderKind, ReasoningEffort};
+use buadive_core::{ByokConfig, NetworkMonitor, ProviderKind, ReasoningEffort};
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, Mutex, Notify};
 
 /// Unified multi-subscription BYOS + BYOK provider engine with persistent warm sessions across
@@ -22,6 +24,9 @@ pub struct ProviderEngine {
     warm_byok: Arc<WarmByokClient>,
     grok_sessions: Arc<Mutex<HashMap<Option<uuid::Uuid>, String>>>,
     cli_cancel: Arc<Notify>,
+    readiness: ReadinessCache,
+    conn_generations: Arc<parking_lot::Mutex<HashMap<(ProviderKind, Option<uuid::Uuid>), u64>>>,
+    network: NetworkMonitor,
 }
 
 impl Default for ProviderEngine {
@@ -34,6 +39,9 @@ impl Default for ProviderEngine {
             warm_byok: Arc::new(WarmByokClient::new()),
             grok_sessions: Arc::new(Mutex::new(HashMap::new())),
             cli_cancel: Arc::new(Notify::new()),
+            readiness: ReadinessCache::new(),
+            conn_generations: Arc::new(parking_lot::Mutex::new(HashMap::new())),
+            network: NetworkMonitor::new(),
         }
     }
 }
@@ -48,10 +56,138 @@ impl ProviderEngine {
             warm_byok: self.warm_byok.clone(),
             grok_sessions: self.grok_sessions.clone(),
             cli_cancel: self.cli_cancel.clone(),
+            readiness: self.readiness.clone(),
+            conn_generations: self.conn_generations.clone(),
+            network: self.network.clone(),
         }
     }
 
+    pub fn capabilities(kind: &ProviderKind) -> ProviderCapabilities {
+        ProviderCapabilities::for_kind(kind)
+    }
+
+    pub fn network_monitor(&self) -> &NetworkMonitor {
+        &self.network
+    }
+
+    pub fn connection_generation(&self, kind: &ProviderKind) -> u64 {
+        *self
+            .conn_generations
+            .lock()
+            .get(&(kind.clone(), self.account))
+            .unwrap_or(&0)
+    }
+
+    fn bump_connection_generation(&self, kind: &ProviderKind) -> u64 {
+        let mut guard = self.conn_generations.lock();
+        let entry = guard.entry((kind.clone(), self.account)).or_insert(0);
+        *entry = entry.saturating_add(1);
+        *entry
+    }
+
+    pub fn readiness_key(
+        &self,
+        kind: &ProviderKind,
+        byok: &ByokConfig,
+        model: &str,
+        effort: ReasoningEffort,
+    ) -> ReadinessKey {
+        ReadinessKey::build(
+            kind.clone(),
+            self.account,
+            byok,
+            model,
+            effort,
+            self.connection_generation(kind),
+        )
+    }
+
+    pub fn is_ready_cached(
+        &self,
+        kind: &ProviderKind,
+        byok: &ByokConfig,
+        model: &str,
+        effort: ReasoningEffort,
+        ttl: Duration,
+    ) -> bool {
+        let key = self.readiness_key(kind, byok, model, effort);
+        self.readiness.fresh_ready(&key, ttl).is_some()
+    }
+
+    pub fn mark_ready(
+        &self,
+        kind: &ProviderKind,
+        byok: &ByokConfig,
+        model: &str,
+        effort: ReasoningEffort,
+        latency_ms: u64,
+    ) {
+        let key = self.readiness_key(kind, byok, model, effort);
+        self.readiness.mark_ready(key, latency_ms);
+    }
+
+    pub fn invalidate_readiness(&self, kind: &ProviderKind) {
+        self.readiness.invalidate_account(kind, self.account);
+    }
+
+    /// Coalesced scoped readiness verification: reuses a fresh acknowledgement from the same
+    /// session/model/endpoint/generation, coalesces concurrent checks, and holds desktop actions
+    /// when readiness is unknown or fails.
+    pub async fn ensure_ready<F>(
+        &self,
+        kind: &ProviderKind,
+        byok: &ByokConfig,
+        model: &str,
+        effort: ReasoningEffort,
+        ttl: Duration,
+        validate_reply: F,
+    ) -> Result<(u64, bool), String>
+    where
+        F: Fn(&str) -> bool + Send + Sync,
+    {
+        if model.trim().is_empty() {
+            return Err("No model selected. Choose a model in Settings.".into());
+        }
+        let key = self.readiness_key(kind, byok, model, effort);
+        let engine = self.clone();
+        let kind_owned = kind.clone();
+        let byok_owned = byok.clone();
+        let model_owned = model.to_string();
+        self.readiness
+            .check_coalesced(key, ttl, || async move {
+                let started = Instant::now();
+                let probe = TurnRequest {
+                    model: model_owned.clone(),
+                    effort,
+                    new_session: true,
+                    system_prompt: "No tools. Respond only to this connection check.".into(),
+                    prompt: r#"Connection check only. No actions. Return exactly {"done":"READY"}."#
+                        .into(),
+                    images: vec![],
+                };
+                match tokio::time::timeout(
+                    Duration::from_secs(18),
+                    engine.send_turn(&kind_owned, &byok_owned, &probe, None),
+                )
+                .await
+                {
+                    Ok(Ok(resp)) if validate_reply(&resp.raw_text) => {
+                        Ok(started.elapsed().as_millis() as u64)
+                    }
+                    Ok(Ok(resp)) => Err(resp.raw_text),
+                    Ok(Err(e)) => Err(format!("{e:#}")),
+                    Err(_) => {
+                        engine.cancel_inflight(&kind_owned).await;
+                        Err("Model check timed out.".into())
+                    }
+                }
+            })
+            .await
+    }
+
     pub async fn disconnect(&self, kind: &ProviderKind) {
+        self.bump_connection_generation(kind);
+        self.invalidate_readiness(kind);
         if kind.is_byok() {
             self.warm_byok.reset_session(kind).await;
             return;
