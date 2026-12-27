@@ -38,6 +38,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 const HOTKEY_TOGGLE_ID: i32 = 0xBD01;
+const HOTKEY_LENS_ID: i32 = 0xBD03;
 const TIMER_ANIM_ID: usize = 1;
 const TIMER_KEEPALIVE_ID: usize = 2;
 const TRAY_ICON_ID: u32 = 0xBD02;
@@ -64,6 +65,8 @@ const RELEASE_HOTKEY: u32 = WM_APP + 20;
 const REBIND: u32 = WM_APP + 19;
 const WAKE: u32 = WM_APP + 18;
 static ACTIVE_KEY: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+static LENS_KEY_ACTIVE: AtomicBool = AtomicBool::new(false);
+static LENS_REV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 static NOTCH_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
 pub fn release_shortcut() {
@@ -241,7 +244,10 @@ fn run_notch_window(shared: Arc<NotchShared>) -> Result<()> {
             return Err(anyhow!("CreateWindowExW for Dynamic Notch returned null"));
         }
 
-        let hotkey_str = shared.config.read().hotkeys.toggle_notch.clone();
+        let (hotkey_str, lens_hotkey_str) = {
+            let c = shared.config.read();
+            (c.hotkeys.toggle_notch.clone(), c.hotkeys.dive_lens.clone())
+        };
         if let Ok((mods, vk)) = parse_hotkey(&hotkey_str) {
             if RegisterHotKey(hwnd, HOTKEY_TOGGLE_ID, mods | MOD_NOREPEAT, vk).is_ok() {
                 ACTIVE_KEY.store(HOTKEY_TOGGLE_ID, Ordering::Release);
@@ -249,6 +255,13 @@ fn run_notch_window(shared: Arc<NotchShared>) -> Result<()> {
                 tracing::warn!(
                     "Shortcut {hotkey_str} unavailable. Click the notch or change it in Controls."
                 );
+            }
+        }
+        if let Ok((mods, vk)) = parse_hotkey(&lens_hotkey_str) {
+            if RegisterHotKey(hwnd, HOTKEY_LENS_ID, mods | MOD_NOREPEAT, vk).is_ok() {
+                LENS_KEY_ACTIVE.store(true, Ordering::Release);
+            } else {
+                tracing::debug!("Dive Lens shortcut {lens_hotkey_str} unavailable.");
             }
         }
 
@@ -281,6 +294,9 @@ fn run_notch_window(shared: Arc<NotchShared>) -> Result<()> {
         let _ = KillTimer(hwnd, TIMER_KEEPALIVE_ID);
         remove_tray_icon(hwnd);
         let _ = UnregisterHotKey(hwnd, ACTIVE_KEY.swap(0, Ordering::AcqRel));
+        if LENS_KEY_ACTIVE.swap(false, Ordering::AcqRel) {
+            let _ = UnregisterHotKey(hwnd, HOTKEY_LENS_ID);
+        }
         let _ = DestroyWindow(hwnd);
     }
     Ok(())
@@ -334,6 +350,9 @@ unsafe extern "system" fn notch_wnd_proc(
             if old != 0 {
                 let _ = unsafe { UnregisterHotKey(hwnd, old) };
             }
+            if LENS_KEY_ACTIVE.swap(false, Ordering::AcqRel) {
+                let _ = unsafe { UnregisterHotKey(hwnd, HOTKEY_LENS_ID) };
+            }
             remove_tray_icon(hwnd);
             LRESULT(0)
         }
@@ -355,8 +374,11 @@ unsafe extern "system" fn notch_wnd_proc(
             LRESULT(1)
         }
         WM_HOTKEY => {
-            if wparam.0 as i32 == ACTIVE_KEY.load(Ordering::Acquire) {
+            let id = wparam.0 as i32;
+            if id == ACTIVE_KEY.load(Ordering::Acquire) {
                 toggle_mic(hwnd);
+            } else if id == HOTKEY_LENS_ID {
+                trigger_dive_lens_point(hwnd);
             }
             LRESULT(0)
         }
@@ -519,6 +541,33 @@ fn toggle_mic(hwnd: HWND) {
             st.shared.hub.send(buadive_core::SteerEvent::prepare_session(""));
         } else {
             st.expanded_row = None;
+        }
+        st.last_tick = Instant::now();
+        ensure_timer(hwnd, st, true);
+    }
+}
+
+fn trigger_dive_lens_point(hwnd: HWND) {
+    let mut pt = POINT::default();
+    if unsafe { GetCursorPos(&mut pt) }.is_err() {
+        return;
+    }
+    if let Some(st) = state_slot().lock().as_mut() {
+        let rev = LENS_REV.fetch_add(1, Ordering::Relaxed);
+        let sel = st.shared.harness.lens.append_gesture(
+            buadive_cursor::LensGesture::Point { x: pt.x, y: pt.y },
+            buadive_cursor::LensMode::ShowMe,
+            rev,
+        );
+        let _ = sel.show_preview();
+        st.shared
+            .harness
+            .set_status_text("Dive Lens pinned · ask or act (Esc to clear)");
+        st.shared
+            .hub
+            .send(buadive_core::SteerEvent::prepare_session(""));
+        if !st.shared.voice.is_listening() && st.shared.voice.ui_state().ready {
+            st.shared.voice.start_listening();
         }
         st.last_tick = Instant::now();
         ensure_timer(hwnd, st, true);
