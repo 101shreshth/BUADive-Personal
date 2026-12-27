@@ -50,7 +50,19 @@ pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
     loop {
         let before = text;
         for lead in [
-            "please ", "okay ", "ok ", "alright ", "uh ", "um ", "so ", "well ", "no ", "bro ",
+            "please ",
+            "okay ",
+            "ok ",
+            "alright ",
+            "uh ",
+            "um ",
+            "so ",
+            "well ",
+            "no ",
+            "bro ",
+            "actually ",
+            "actually, ",
+            "wait, ",
         ] {
             if let Some(rest) = text.strip_prefix(lead) {
                 text = rest.trim_start_matches([' ', ',']);
@@ -168,6 +180,31 @@ pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
                 next.text = ev.text[index..].trim().to_owned();
             } else {
                 next.text = rest_clean.to_owned();
+            }
+            next.word_count = next.text.split_whitespace().count();
+            return Some(Change::Replace(next));
+        }
+    }
+    // Mid-sentence self-reversal during streaming speech, e.g.
+    // "Open Notepad and actually scratch that, open Calculator and compute 25 * 4"
+    for marker in [
+        " scratch that",
+        " never mind",
+        " nevermind",
+        " forget that",
+        " cancel that",
+    ] {
+        if let Some(pos) = text.rfind(marker) {
+            let tail = text[pos + marker.len()..].trim_start_matches([' ', ',', '.']);
+            let tail = tail.strip_prefix("and ").unwrap_or(tail).trim();
+            if tail.is_empty() {
+                return Some(Change::Discard);
+            }
+            let mut next = ev.clone();
+            if let Some(index) = ev.text.to_ascii_lowercase().rfind(tail) {
+                next.text = ev.text[index..].trim().to_owned();
+            } else {
+                next.text = tail.to_owned();
             }
             next.word_count = next.text.split_whitespace().count();
             return Some(Change::Replace(next));

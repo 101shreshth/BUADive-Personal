@@ -29,6 +29,8 @@ use tokio::sync::mpsc;
 pub enum Activity {
     #[default]
     Idle,
+    /// Local subscription CLI (e.g. `agy acp`, `codex app-server`, `claude`) is booting for the first time.
+    StartingCli,
     Reading,
     Thinking,
     Acting,
@@ -570,7 +572,12 @@ impl AgentHarness {
                 let mut restore = None;
                 match change {
                     Change::Stop => {
+                        let cancel_t0 = Instant::now();
+                        let _ = emergency_release_all_inputs();
+                        exec_gate.on_cancel();
                         self.hub.request_cancel();
+                        let ack_ms = cancel_t0.elapsed().as_millis() as u64;
+                        self.traces.update_metrics(&run_id, |m| m.cancel_ack_ms = Some(ack_ms));
                         final_summary = "Cancelled by user.".into();
                         break;
                     }
@@ -959,12 +966,33 @@ impl AgentHarness {
                     // Reuses verified session readiness in 0ms; when unknown, holds desktop actions
                     // until the live probe succeeds and diagnoses network vs provider accurately!
                     let check = Instant::now();
-                    self.live_status.write().thinking_text = format!("Checking {model_label}…");
+                    let cli_cold = !providers.is_cli_warm(&cfg.provider).await;
+                    let cli_boot_label = cli_cold
+                        .then(|| ProviderEngine::cli_startup_label(&cfg.provider))
+                        .flatten();
+                    {
+                        let mut st = self.live_status.write();
+                        if let Some(lbl) = cli_boot_label {
+                            st.activity = Activity::StartingCli;
+                            st.status_text = lbl.to_string();
+                            st.thinking_text = format!("First-time CLI startup · {lbl}");
+                        } else {
+                            st.thinking_text = format!("Checking {model_label}…");
+                        }
+                    }
                     let result = tokio::select! {
                         biased;
                         _ = self.hub.cancelled() => {
+                            let cancel_t0 = Instant::now();
                             let _ = emergency_release_all_inputs();
-                            providers.cancel_inflight(&cfg.provider).await;
+                            exec_gate.on_cancel();
+                            let bg_p = providers.clone();
+                            let bg_k = cfg.provider.clone();
+                            tokio::spawn(async move {
+                                bg_p.cancel_inflight(&bg_k).await;
+                            });
+                            let ack_ms = cancel_t0.elapsed().as_millis() as u64;
+                            self.traces.update_metrics(&run_id, |m| m.cancel_ack_ms = Some(ack_ms));
                             final_summary = "Cancelled by user.".into();
                             break;
                         }
@@ -988,8 +1016,18 @@ impl AgentHarness {
                                 TraceEvent::new(
                                     step,
                                     TraceEventKind::ReadinessCheck,
-                                    if cached { "Model ready (cached)" } else { "Model ready" },
-                                    &model_label,
+                                    if cached {
+                                        "Model ready (cached)"
+                                    } else if cli_boot_label.is_some() {
+                                        "CLI cold start & model ready"
+                                    } else {
+                                        "Model ready"
+                                    },
+                                    if let Some(lbl) = cli_boot_label {
+                                        format!("{model_label} ({lbl} finished in {check_ms}ms)")
+                                    } else {
+                                        model_label.clone()
+                                    },
                                 )
                                 .with_duration(check_ms),
                             );
@@ -1104,7 +1142,59 @@ impl AgentHarness {
                         format!("Local · {tool}"), "").with_tool(tool, args.clone()));
                     // Standalone local mini-actions (scroll, pause/play, hotkey, direct click with no
                     // trailing clause) don't need a 400-700ms post-action CV+UIA capture — finish in ~15-35ms!
-                    match self.executor.execute_observed(tool, &args, last_snap.as_ref(), &cfg, has_trailing, Some(self.hub.clone())).await {
+                    // Race against live Stop or mid-action hard interruption (Discard/Replace/Interrupt)
+                    // so interrupting even a 1.2s browser/app launch responds in <5ms!
+                    let mut local_steered_in_flight = false;
+                    let local_res = {
+                        let local_exec_fut = self.executor.execute_observed(
+                            tool,
+                            &args,
+                            last_snap.as_ref(),
+                            &cfg,
+                            has_trailing,
+                            Some(self.hub.clone()),
+                        );
+                        tokio::pin!(local_exec_fut);
+                        loop {
+                            tokio::select! {
+                                biased;
+                                _ = self.hub.cancelled() => {
+                                    let cancel_t0 = Instant::now();
+                                    let _ = emergency_release_all_inputs();
+                                    exec_gate.on_cancel();
+                                    let ack_ms = cancel_t0.elapsed().as_millis() as u64;
+                                    self.traces.update_metrics(&run_id, |m| m.cancel_ack_ms = Some(ack_ms));
+                                    final_summary = "Cancelled by user.".into();
+                                    break None;
+                                }
+                                Some(ev) = next_user_intent(steer_rx) => {
+                                    if let Some(change) = agenda::route(&input, &ev) {
+                                        let _ = emergency_release_all_inputs();
+                                        transition = Some(change);
+                                        continue 'planning;
+                                    }
+                                    if is_explicit_correction(&ev.text) {
+                                        let _ = emergency_release_all_inputs();
+                                        self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes);
+                                        task_record.ingest_utterance(&input);
+                                        recovery_note = format!(
+                                            "User redirected mid-action to: \"{}\". Act immediately on this updated goal.",
+                                            input.text
+                                        );
+                                        continue 'planning;
+                                    }
+                                    self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes);
+                                    task_record.ingest_utterance(&input);
+                                    local_steered_in_flight = true;
+                                }
+                                res = &mut local_exec_fut => break Some(res),
+                            }
+                        }
+                    };
+                    let Some(local_res) = local_res else {
+                        break;
+                    };
+                    match local_res {
                         Ok(action) => {
                             exec_total_ms += action.duration_ms;
                             if !first_effect_recorded {
@@ -1136,7 +1226,7 @@ impl AgentHarness {
                                 final_summary = "Cancelled by user.".into();
                                 break;
                             }
-                            let mut redirected = has_trailing;
+                            let mut redirected = has_trailing || local_steered_in_flight;
                             while let Ok(ev) = steer_rx.try_recv() {
                                 if ev.is_user_intent() {
                                     if let Some(change) = agenda::route(&input, &ev) {
@@ -1471,21 +1561,33 @@ impl AgentHarness {
             }
             turn_prompt.push_str("\nReply with ONE JSON object for the next action (or {\"done\":\"<verified summary>\"} only after the action actually succeeded):");
 
+            let cli_cold_turn = !providers.is_cli_warm(&cfg.provider).await;
+            let cli_boot_turn_label = cli_cold_turn
+                .then(|| ProviderEngine::cli_startup_label(&cfg.provider))
+                .flatten();
             {
                 let mut st = self.live_status.write();
                 // A canvas preview gives the planner context. Only a post-action check is verification.
                 st.activity = if std::mem::take(&mut verification_frame) {
                     Activity::Verifying
+                } else if cli_boot_turn_label.is_some() {
+                    Activity::StartingCli
                 } else {
                     Activity::Thinking
                 };
                 st.action_flash = None;
                 st.thinking_text = if st.activity == Activity::Verifying {
                     "Checking the result against your request…".into()
+                } else if let Some(lbl) = cli_boot_turn_label {
+                    format!("First-time CLI startup · {lbl}")
                 } else {
                     format!("Planning the next step with {model_label}…")
                 };
-                st.status_text = format!("Step {step} · {:?}", st.activity);
+                st.status_text = if let Some(lbl) = cli_boot_turn_label {
+                    lbl.to_string()
+                } else {
+                    format!("Step {step} · {:?}", st.activity)
+                };
             }
 
             let paint_plan = matches!(cfg.provider, buadive_core::ProviderKind::Codex)
@@ -1537,6 +1639,9 @@ impl AgentHarness {
                 let mut first_out = false;
                 let mut first_cmd = false;
                 while let Some(d) = delta_rx.recv().await {
+                    if status_arc.read().activity == Activity::StartingCli {
+                        status_arc.write().activity = Activity::Thinking;
+                    }
                     if let TurnDelta::Text(t) = d {
                         if !first_out && !t.trim().is_empty() {
                             first_out = true;
@@ -1594,23 +1699,31 @@ impl AgentHarness {
             let mut slow_shown = false;
             let turn_res = loop {
                 if self.hub.is_cancelled() {
+                    let cancel_t0 = Instant::now();
                     let _ = emergency_release_all_inputs();
-                    let _ = tokio::time::timeout(
-                        std::time::Duration::from_millis(800),
-                        providers.cancel_inflight(&cfg.provider),
-                    )
-                    .await;
+                    exec_gate.on_cancel();
+                    let bg_p = providers.clone();
+                    let bg_k = cfg.provider.clone();
+                    tokio::spawn(async move {
+                        bg_p.cancel_inflight(&bg_k).await;
+                    });
+                    let ack_ms = cancel_t0.elapsed().as_millis() as u64;
+                    self.traces.update_metrics(&run_id, |m| m.cancel_ack_ms = Some(ack_ms));
                     break None;
                 }
                 tokio::select! {
                     biased;
                     _ = self.hub.cancelled() => {
+                        let cancel_t0 = Instant::now();
                         let _ = emergency_release_all_inputs();
-                        let _ = tokio::time::timeout(
-                            std::time::Duration::from_millis(800),
-                            providers.cancel_inflight(&cfg.provider),
-                        )
-                        .await;
+                        exec_gate.on_cancel();
+                        let bg_p = providers.clone();
+                        let bg_k = cfg.provider.clone();
+                        tokio::spawn(async move {
+                            bg_p.cancel_inflight(&bg_k).await;
+                        });
+                        let ack_ms = cancel_t0.elapsed().as_millis() as u64;
+                        self.traces.update_metrics(&run_id, |m| m.cancel_ack_ms = Some(ack_ms));
                         break None;
                     }
                     res = &mut turn_future => break Some(res),
@@ -2546,31 +2659,66 @@ impl AgentHarness {
                             }
                         }
                         let observe_after = step_needs_observe[idx];
-                        let exec_res = tokio::select! {
-                            biased;
-                            _ = self.hub.cancelled() => {
-                                aborted = true;
-                                final_summary = "Cancelled by user.".into();
-                                break;
-                            }
-                            Some(ev) = next_user_intent(steer_rx), if matches!(planned.tool.as_str(), "wait" | "watch_dom") => {
-                                transition = agenda::route(&input, &ev);
-                                if transition.is_none() {
-                                    self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes);
-                                    if let Some(ref flag) = self.dom_watch_flag {
-                                        flag.store(cfg.dom_event_steering, std::sync::atomic::Ordering::SeqCst);
-                                    }
-                                }
-                                continue 'planning;
-                            }
-                            r = self.executor.execute_observed(
+                        let is_watch_tool = matches!(planned.tool.as_str(), "wait" | "watch_dom");
+                        let exec_res = {
+                            let exec_fut = self.executor.execute_observed(
                                 &planned.tool,
                                 &planned.args,
                                 last_snap.as_ref(),
                                 &cfg,
                                 observe_after,
                                 Some(self.hub.clone()),
-                            ) => r,
+                            );
+                            tokio::pin!(exec_fut);
+                            loop {
+                                tokio::select! {
+                                    biased;
+                                    _ = self.hub.cancelled() => {
+                                        let cancel_t0 = Instant::now();
+                                        let _ = emergency_release_all_inputs();
+                                        exec_gate.on_cancel();
+                                        let ack_ms = cancel_t0.elapsed().as_millis() as u64;
+                                        self.traces.update_metrics(&run_id, |m| m.cancel_ack_ms = Some(ack_ms));
+                                        aborted = true;
+                                        final_summary = "Cancelled by user.".into();
+                                        break None;
+                                    }
+                                    Some(ev) = next_user_intent(steer_rx) => {
+                                        if is_watch_tool {
+                                            transition = agenda::route(&input, &ev);
+                                            if transition.is_none() {
+                                                self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes);
+                                                if let Some(ref flag) = self.dom_watch_flag {
+                                                    flag.store(cfg.dom_event_steering, std::sync::atomic::Ordering::SeqCst);
+                                                }
+                                            }
+                                            continue 'planning;
+                                        }
+                                        if let Some(change) = agenda::route(&input, &ev) {
+                                            let _ = emergency_release_all_inputs();
+                                            transition = Some(change);
+                                            continue 'planning;
+                                        }
+                                        if is_explicit_correction(&ev.text) {
+                                            let _ = emergency_release_all_inputs();
+                                            self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes);
+                                            recovery_note = format!(
+                                                "User redirected mid-action to: \"{}\". Act immediately on this updated goal.",
+                                                input.text
+                                            );
+                                            continue 'planning;
+                                        }
+                                        // Additive mid-sentence continuation while an action runs: record it
+                                        // without dropping the in-flight tool, then stop after this step if needed.
+                                        self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes);
+                                        interrupted_by_steer = Some(input.clone());
+                                    }
+                                    r = &mut exec_fut => break Some(r),
+                                }
+                            }
+                        };
+                        let Some(exec_res) = exec_res else {
+                            break;
                         };
                         match exec_res {
                             Ok(exec) => {
