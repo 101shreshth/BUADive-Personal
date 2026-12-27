@@ -409,13 +409,14 @@ pub async fn run_byok_turn(
                 "generationConfig": { "temperature": 0.1 }
             });
             let url = format!(
-                "{}/v1beta/models/{}:generateContent?key={}",
+                "{}/v1beta/models/{}:generateContent",
                 base,
-                req.model,
-                byok.gemini_api_key.trim()
+                req.model
             );
             let resp: Value = http
                 .post(url)
+                // reqwest errors include the URL, so the key must not be part of it.
+                .header("x-goog-api-key", byok.gemini_api_key.trim())
                 .json(&body)
                 .send()
                 .await?
@@ -543,9 +544,11 @@ pub async fn test_byok_connection(
             } else {
                 byok.gemini_base_url.trim_end_matches('/')
             };
-            let url = format!("{}/v1beta/models?key={}", base, key);
+            let url = format!("{}/v1beta/models", base);
             let resp = http
                 .get(&url)
+                // reqwest errors include the URL, so the key must not be part of it.
+                .header("x-goog-api-key", key)
                 .send()
                 .await
                 .with_context(|| format!("Failed to reach {}/v1beta/models", base))?;
