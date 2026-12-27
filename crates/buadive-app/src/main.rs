@@ -286,16 +286,18 @@ fn run_gui(rt: tokio::runtime::Runtime) -> Result<()> {
         tokio::time::sleep(Duration::from_secs(2)).await;
         let mut last_badge: Option<String> = None;
         loop {
+            let mut interval = 30;
             let snapshot_cfg = net_cfg.read().clone();
             if snapshot_cfg.network_health_monitoring {
                 let snap = net_harness.refresh_network_status(&snapshot_cfg, false).await;
+                if snap.is_offline() { interval = 5; }
                 let badge = snap.notch_badge();
                 if badge != last_badge {
                     last_badge = badge;
                     notch::wake();
                 }
             }
-            tokio::time::sleep(Duration::from_secs(30)).await;
+            tokio::time::sleep(Duration::from_secs(interval)).await;
         }
     });
 
