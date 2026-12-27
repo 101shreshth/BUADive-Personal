@@ -1126,22 +1126,23 @@ fn paint_compact_notch(
             _ => 0.30,
         };
         let sweep = ((sec * speed) % 1.0) * (lw - 32.0) + 16.0;
-        let glow_w = match phase {
+        let glow_w: f32 = match phase {
             CompactPhase::StartingCli | CompactPhase::Acting => 76.0,
             CompactPhase::Speaking => 92.0,
             _ => 56.0,
         };
-        for seg in 0..9 {
-            let u = (seg as f32 - 4.0) / 4.0; // -1..1
+        let seg_w = (glow_w / 6.5_f32).max(14.0);
+        for seg in 0..11 {
+            let u = (seg as f32 - 5.0) / 5.0; // -1..1
             let falloff = (1.0 - u * u).max(0.0);
             let sx = sweep + u * (glow_w * 0.5);
             if sx < 14.0 || sx > lw - 14.0 {
                 continue;
             }
-            let a = (falloff * falloff * 145.0 * edge_alpha) as u8;
+            let a = (falloff * falloff * 125.0 * edge_alpha) as u8;
             if a > 3 {
                 paint.set_color(Color::from_rgba8(accent.0, accent.1, accent.2, a));
-                if let Some(bar) = rounded_rect(sx - 5.0, lh - 2.1, 10.0, 1.7, 0.85) {
+                if let Some(bar) = rounded_rect(sx - seg_w * 0.5, lh - 2.1, seg_w, 1.7, 0.85) {
                     frame.fill_path(&bar, &paint, FillRule::Winding, transform, None);
                 }
             }
@@ -1438,12 +1439,15 @@ fn paint_compact_notch(
         let rem_w = max_text_w - primary_w - 8.0 * scale;
         if !sub_label.trim().is_empty() && rem_w > 34.0 * scale {
             if let Some(fr) = face_reg {
-                let formatted = format!("· {}", sub_label.trim());
-                let shown_sub = if phase == CompactPhase::Speaking {
-                    truncate_tail(&formatted, fr, sub_px, rem_w)
+                let dot_prefix = "· ";
+                let dot_w = buadive_cursor::typography::measure_text(dot_prefix, sub_px, Some(fr));
+                let body_max = (rem_w - dot_w).max(20.0 * scale);
+                let shown_body = if phase == CompactPhase::Speaking {
+                    truncate_tail(sub_label.trim(), fr, sub_px, body_max)
                 } else {
-                    truncate_head(&formatted, fr, sub_px, rem_w)
+                    truncate_head(sub_label.trim(), fr, sub_px, body_max)
                 };
+                let shown_sub = format!("{dot_prefix}{shown_body}");
                 draw_text(
                     &mut frame,
                     fr,
