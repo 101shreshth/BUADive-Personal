@@ -6,6 +6,7 @@ pub mod input;
 pub mod lens;
 pub mod overlay;
 pub mod screenshot;
+pub mod som;
 pub mod typography;
 
 pub use annotate::{clear_screen_annotations, show_screen_annotations, AnnotationItem};
@@ -34,4 +35,7 @@ pub use overlay::{CursorAnimator, CursorState};
 pub use screenshot::{
     capture_screenshot, capture_snippet, capture_snippet_sized, ScreenResolution, ScreenshotResult,
     ScreenshotScope, SnippetResult,
+};
+pub use som::{
+    candidates_to_number_annotations, stamp_set_of_mark_jpeg, SomCandidate, MAX_SOM_BADGES,
 };
