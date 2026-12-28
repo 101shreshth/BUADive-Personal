@@ -386,7 +386,10 @@ impl WarmCodexClient {
         system_prompt: &str,
     ) -> Result<()> {
         let clean_model = normalize_codex_model(model);
-        if let Some(ref existing) = *self.standby_thread.lock().await {
+        // A first turn arriving during thread/start must join that preparation
+        // instead of opening a second thread and connection.
+        let mut standby = self.standby_thread.lock().await;
+        if let Some(ref existing) = *standby {
             if existing.model == clean_model
                 && existing.effort == effort
                 && existing.system_prompt == system_prompt
@@ -395,7 +398,7 @@ impl WarmCodexClient {
             }
         }
         let tid = self.create_thread(&clean_model, system_prompt).await?;
-        *self.standby_thread.lock().await = Some(StandbyThread {
+        *standby = Some(StandbyThread {
             thread_id: tid,
             model: clean_model,
             effort,
