@@ -4127,7 +4127,17 @@ pub fn render_headless_snap(out_path: &str, tab: ActiveTab, screen: &str) -> any
             state.setup_page = Some(2);
             for p in &mut state.providers {p.installed = false; p.signed_in = None;}
         }
-        "home" => state.runs.clear(),
+        "home" => {
+            state.runs.clear();
+            state.live_status.running = false;
+            state.voice_ui.listening = false;
+            state.voice_ui.partial_transcript.clear();
+        }
+        "listening" => {
+            state.runs.clear();
+            state.live_status.running = false;
+            state.voice_ui.listening = true;
+        }
         "details" => state.details = true,
         "providers" => { state.tab = ActiveTab::Models; state.settings_page = 3; }
         #[cfg(target_os = "linux")]
