@@ -140,6 +140,7 @@ pub async fn download(dir: &Path, model: SpeechModel, mut progress: impl FnMut(u
         .connect_timeout(std::time::Duration::from_secs(15))
         .read_timeout(std::time::Duration::from_secs(45)).build()?;
     tokio::fs::create_dir_all(dir).await?;
+    #[cfg(target_os = "linux")]
     ensure!(
         !RUNTIME.is_empty(),
         "This CPU needs a locally built speech runtime"

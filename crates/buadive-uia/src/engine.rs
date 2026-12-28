@@ -727,7 +727,11 @@ pub fn is_browser_process(process_name: &str) -> bool {
         ]
         .contains(&p.as_str());
     }
-    ["dia", "chrome", "chromium", "msedge", "arc", "brave", "firefox", "opera", "vivaldi", "zen"]
+    #[cfg(target_os = "linux")]
+    if p.contains("chromium") {
+        return true;
+    }
+    ["dia", "chrome", "msedge", "arc", "brave", "firefox", "opera", "vivaldi", "zen"]
         .iter()
         .any(|k| p.contains(k))
 }

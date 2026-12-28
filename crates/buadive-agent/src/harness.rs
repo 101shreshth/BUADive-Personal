@@ -84,6 +84,7 @@ impl LiveStatus {
             "inspect" | "screenshot" | "snippet" => Activity::Reading,
             _ => Activity::Acting,
         };
+        #[cfg(target_os = "linux")]
         if tool == "inspect" {
             self.action_flash = None;
             self.tool_text.clear();
@@ -679,6 +680,7 @@ impl AgentHarness {
         let mut transition: Option<Change> = None;
         let mut round = 0usize;
         let mut offline_attempts = 0u8;
+        let linux_independent = cfg!(target_os = "linux") && cfg.pointer_independent_mode;
         let readiness_ttl = Duration::from_secs(cfg.readiness_ttl_secs.max(15));
         let mut model_ready = providers.is_ready_cached(
             &cfg.provider,
@@ -1775,7 +1777,7 @@ impl AgentHarness {
             // Near-instant local Google Tic-Tac-Toe player (0 LLM calls per move, ~2s full game!)
             if input.is_final
                 && pinned_hwnd.is_none()
-                && !cfg.pointer_independent_mode
+                && !linux_independent
                 && crate::tictactoe::requested(&input.text)
                 && last_snap
                     .as_ref()
@@ -1835,7 +1837,7 @@ impl AgentHarness {
             }
 
             // Route verified computer games before screenshot capture or provider startup.
-            if input.is_final && pinned_hwnd.is_none() && !cfg.pointer_independent_mode && crate::bot::requested(&input.text) {
+            if input.is_final && pinned_hwnd.is_none() && !linux_independent && crate::bot::requested(&input.text) {
                 if bot_game.is_none() {
                     // The normal 90-node budget reserves 40 slots for inputs and controls,
                     // which can silently drop the newest moves even when Resign is visible.
@@ -2078,7 +2080,7 @@ impl AgentHarness {
                 turn_prompt.push_str(&tag);
                 turn_prompt.push('\n');
             }
-            if cfg.pointer_independent_mode {
+            if linux_independent {
                 turn_prompt.push_str("Use accessibility controls and keyboard shortcuts. The agent cursor cannot move the physical pointer. Avoid dragging, drawing and hover gestures.\n");
             }
             if let Some(packet) = handoff_packet.take() {
@@ -5620,8 +5622,11 @@ mod tests {
         assert_eq!(live.activity, super::Activity::Watching);
         assert_eq!(live.output_clock, clock);
         assert_eq!(live.output_text, "Opened");
-        live.begin_tool("inspect", &serde_json::Value::Null);
-        assert!(live.tool_text.is_empty() && live.action_flash.is_none());
+        #[cfg(target_os = "linux")]
+        {
+            live.begin_tool("inspect", &serde_json::Value::Null);
+            assert!(live.tool_text.is_empty() && live.action_flash.is_none());
+        }
         live.begin_tool("screenshot", &serde_json::Value::Null);
         assert_eq!(live.activity, super::Activity::Reading);
     }
