@@ -1753,21 +1753,7 @@ fn truncate_tail(text: &str, f: &Font, size: f32, max_w: f32) -> String {
 }
 
 fn truncate_head(text: &str, f: &Font, size: f32, max_w: f32) -> String {
-    let ellipsis_w = advance(f.metrics('…', size).advance_width, size);
-    let mut width = 0.0;
-    let mut cut = None;
-    for (idx, ch) in text.char_indices() {
-        let cw = advance(f.metrics(ch, size).advance_width, size);
-        if width + cw + ellipsis_w > max_w {
-            cut = Some(idx);
-            break;
-        }
-        width += cw;
-    }
-    match cut {
-        None => text.to_string(),
-        Some(idx) => format!("{}…", text[..idx].trim_end()),
-    }
+    buadive_cursor::typography::fit(text, size, Some(f), max_w)
 }
 
 fn wrap_text_lines(
@@ -1777,12 +1763,7 @@ fn wrap_text_lines(
     max_w: f32,
     max_lines: usize,
 ) -> Vec<String> {
-    let measure = |s: &str| -> f32 {
-        match font {
-            Some(f) => s.chars().map(|c| advance(f.metrics(c, size).advance_width, size)).sum(),
-            None => s.chars().count() as f32 * (size * 0.55),
-        }
-    };
+    let measure = |s: &str| buadive_cursor::typography::measure_text(s, size, font);
     let mut out: Vec<String> = Vec::new();
     for para in text.lines() {
         let words: Vec<&str> = para.split_whitespace().collect();

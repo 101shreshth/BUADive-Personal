@@ -154,7 +154,9 @@ impl IncrementalWordSteerer {
         // Strip leading conversational filler before checking control phrases so a partial
         // never spawns a zombie discard fragment onto the task stack.
         let lower = trimmed.to_ascii_lowercase().replace('’', "'");
-        let lower = buadive_core::russian::interpret(&lower).unwrap_or(lower);
+        let lower = buadive_core::russian::interpret(&lower)
+            .or_else(|| buadive_core::arabic::interpret(&lower))
+            .unwrap_or(lower);
         let mut command = lower.as_str();
         loop {
             let before = command;
@@ -276,7 +278,10 @@ fn has_actionable_starter(words: &[String]) -> bool {
     if meaningful.is_empty() {
         return false;
     }
-    if meaningful.len() == 1 && buadive_core::russian::is_bare_verb(&meaningful[0]) {
+    if meaningful.len() == 1
+        && (buadive_core::russian::is_bare_verb(&meaningful[0])
+            || buadive_core::arabic::is_bare_verb(&meaningful[0]))
+    {
         return false;
     }
     if meaningful.len() == 1
@@ -341,7 +346,9 @@ pub fn classify_speech_signal(raw: &str) -> SteerSignal {
         .trim_end_matches(['.', '!', '?', ','])
         .to_ascii_lowercase()
         .replace('’', "'");
-    let clean = buadive_core::russian::interpret(&clean).unwrap_or(clean);
+    let clean = buadive_core::russian::interpret(&clean)
+        .or_else(|| buadive_core::arabic::interpret(&clean))
+        .unwrap_or(clean);
     let text = clean.strip_prefix("please ").unwrap_or(&clean).trim();
 
     if matches!(
@@ -386,7 +393,10 @@ pub fn classify_speech_signal(raw: &str) -> SteerSignal {
         return SteerSignal::PrepareSession;
     }
 
-    if is_complete_two_word_local(text) && !buadive_core::russian::may_continue(raw) {
+    if is_complete_two_word_local(text)
+        && !buadive_core::russian::may_continue(raw)
+        && !buadive_core::arabic::may_continue(raw)
+    {
         return SteerSignal::DirectLocal;
     }
 
@@ -442,7 +452,9 @@ pub(crate) fn has_actionable_content(words: &[String]) -> bool {
 }
 
 fn is_filler_word(clean: &str) -> bool {
-    buadive_core::russian::is_filler(clean) || matches!(
+    buadive_core::russian::is_filler(clean)
+        || buadive_core::arabic::is_filler(clean)
+        || matches!(
         clean,
         "uh" | "um"
             | "erm"
@@ -728,6 +740,26 @@ mod tests {
         s.on_partial("open the browser ", true);
         assert_eq!(s.on_final("open the browser"), SteerDecision::None);
         assert!(matches!(s.on_final("open the browser"), SteerDecision::Finalize { is_initial: true, .. }));
+    }
+
+    #[test]
+    fn arabic_speech_follows_the_same_policy() {
+        for (text, signal) in [
+            ("توقف.", SteerSignal::Stop),
+            ("انتظر، ليس هذا", SteerSignal::Hold),
+            ("وبعدين افتح WhatsApp", SteerSignal::AppendDependency),
+            ("بينما يتحمل افتح Spotify", SteerSignal::ParallelPrep),
+            ("يعني ممكن", SteerSignal::PrepareSession),
+            ("افتح", SteerSignal::PrepareSession),
+            ("افتح الحاسبة.", SteerSignal::DirectLocal),
+            ("انزل لتحت.", SteerSignal::DirectLocal),
+            ("افتح الإعدادات.", SteerSignal::Speech),
+            ("ارسم بيت", SteerSignal::Speech),
+        ] {
+            assert_eq!(classify_speech_signal(text), signal, "{text}");
+        }
+        let mut s = IncrementalWordSteerer::new(3);
+        assert_eq!(s.on_partial("انسى المهمة السابقة، ", false), SteerDecision::None);
     }
 
     #[test]

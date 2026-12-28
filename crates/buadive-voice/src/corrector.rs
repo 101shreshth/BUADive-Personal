@@ -108,6 +108,9 @@ impl ContextSpeechCorrector {
             || ["пароль", "пин-код", "код подтверждения", "секретный код"]
                 .iter()
                 .any(|kw| original.to_lowercase().contains(kw))
+            || ["كلمة السر", "كلمه السر", "كلمة المرور", "كلمه المرور", "رمز التحقق", "الرقم السري"]
+                .iter()
+                .any(|kw| buadive_core::arabic::normalize(&original).contains(kw))
         {
             return CorrectionOutcome {
                 raw_transcript: original.clone(),
@@ -280,6 +283,13 @@ fn protected_payload_start(s: &str) -> usize {
         "ответь ",
         "Скажи ",
         "скажи ",
+        "اكتب ",
+        "أكتب ",
+        "قل ",
+        "ارسل ",
+        "أرسل ",
+        "علق ",
+        "رد ",
     ] {
         if let Some(pos) = find_word_boundary_marker(&low, marker) {
             earliest = earliest.min(pos + marker.len());
@@ -484,6 +494,20 @@ mod tests {
         let c3 = corr.correct("Enter my password x cali draw");
         assert!(!c3.was_modified());
         assert_eq!(c3.corrected, c3.raw_transcript);
+    }
+
+    #[test]
+    fn arabic_word_forms_and_dictation_stay_verbatim() {
+        let corr = ContextSpeechCorrector::new();
+        for text in [
+            "اكتب x cali draw",
+            "أكتب مرحباً بك",
+            "أدخل كلمة السر x cali draw",
+            "رمز التحقق x cali draw",
+        ] {
+            assert_eq!(corr.correct(text).corrected, text);
+        }
+        assert_eq!(corr.correct("افتح x cali draw").corrected, "افتح Excalidraw");
     }
 
     #[test]
