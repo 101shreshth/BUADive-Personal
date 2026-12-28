@@ -72,15 +72,109 @@ pub(crate) fn unfinished_request(s: &str) -> bool {
         .iter().any(|tail| text == *tail || text.ends_with(&format!(" {tail}")))
 }
 
-/// A finished sentence that changes the work already planned, such as "make it red" or "but don't
-/// send it". Steps planned before it are out of date. Added clauses such as "and use blue" are not,
-/// and neither is the rest of the sentence the plan was made from.
+fn norm_words(s: &str) -> Vec<String> {
+    s.split_whitespace()
+        .map(|w| {
+            w.trim_matches(|c: char| matches!(c, '.' | ',' | '!' | '?' | ';' | ':' | '"' | '“' | '”'))
+                .replace('’', "'")
+                .to_ascii_lowercase()
+        })
+        .filter(|w| !w.is_empty())
+        .collect()
+}
+
+/// Rejects out-of-order or stale revisions within the same utterance so late network/decoder
+/// updates can never overwrite a newer hypothesis or revive invalidated work (D4.1 §3).
+pub(crate) fn is_stale_revision(active: &SteerEvent, incoming: &SteerEvent) -> bool {
+    let same_utterance = active.session.is_some()
+        && active.session == incoming.session
+        && active.utterance.is_some()
+        && active.utterance == incoming.utterance;
+    if !same_utterance {
+        return false;
+    }
+    if incoming.revision > 0 && active.revision > 0 && incoming.revision < active.revision {
+        return true;
+    }
+    if active.is_final && !incoming.is_final {
+        return true;
+    }
+    false
+}
+
+/// True when a newly appended suffix changes the destination entity of the trailing prefix word
+/// (e.g. `"Open YouTube"` -> `"Open YouTube Studio"` / `"Open YouTube Music"`, or `"Open Google"`
+/// -> `"Open Google Docs"`) or appends a negation/reversal (`"don't"`, `"instead"`, `"no,"`).
+fn suffix_changes_target_or_negates(prev_words: &[String], added_suffix: &[String]) -> bool {
+    if added_suffix.is_empty() {
+        return false;
+    }
+    let first = added_suffix[0].as_str();
+    if let Some(last_prev) = prev_words.last().map(String::as_str) {
+        let compound_shift = matches!(
+            (last_prev, first),
+            ("youtube", "music" | "studio" | "tv" | "kids" | "shorts")
+                | ("google", "docs" | "doc" | "sheets" | "slides" | "drive" | "maps" | "calendar" | "meet" | "mail")
+                | ("github", "copilot" | "desktop" | "gist" | "issues" | "pulls")
+                | ("apple", "music" | "tv" | "maps")
+        );
+        if compound_shift {
+            return true;
+        }
+    }
+    let suffix_joined = added_suffix.join(" ");
+    [
+        "no ",
+        "not ",
+        "don't ",
+        "do not ",
+        "instead",
+        "scratch that",
+        "never mind",
+        "nevermind",
+        "actually ",
+        "wait no",
+    ]
+    .iter()
+    .any(|m| {
+        suffix_joined == m.trim()
+            || suffix_joined.starts_with(m)
+            || suffix_joined.contains(&format!(" {m}"))
+    })
+}
+
+/// A revision that changes the work already planned — either a same-utterance target replacement /
+/// shortened hypothesis / target-changing suffix (e.g. `"Go to X."` -> `"Go to Excalidraw."` or
+/// `"Open YouTube"` -> `"Open YouTube Studio"`), or a follow-up sentence like `"make it red"` or
+/// `"but don't send it"`. Pure additive clauses (`"and use blue"`, `"...and show my channels."`)
+/// and unchanged end-of-utterance confirmations preserve valid in-flight work.
 pub(crate) fn revises_plan(planned_for: &SteerEvent, ev: &SteerEvent) -> bool {
+    if !ev.is_user_intent()
+        || !ev.text_changed
+        || ev.signal == buadive_core::SteerSignal::UtteranceEnd
+        || is_stale_revision(planned_for, ev)
+    {
+        return false;
+    }
     let same_utterance = ev.session.is_some()
         && ev.session == planned_for.session
         && ev.utterance.is_some()
         && ev.utterance == planned_for.utterance;
-    if !ev.is_user_intent() || !ev.is_final || same_utterance {
+    if same_utterance {
+        let prev = norm_words(&planned_for.text);
+        let next = norm_words(&ev.text);
+        if prev.is_empty() || next.is_empty() || prev == next {
+            return false;
+        }
+        let is_prefix_extension = next.len() >= prev.len()
+            && prev.iter().zip(next.iter()).all(|(a, b)| a == b);
+        if !is_prefix_extension {
+            // Equal-length target replacement, shortened hypothesis, or earlier token changed!
+            return true;
+        }
+        return suffix_changes_target_or_negates(&prev, &next[prev.len()..]);
+    }
+    if !ev.is_final {
         return false;
     }
     let raw = clean(&ev.text);
@@ -100,7 +194,11 @@ pub(crate) fn revises_plan(planned_for: &SteerEvent, ev: &SteerEvent) -> bool {
 }
 
 pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
-    if !ev.is_user_intent() {
+    if !ev.is_user_intent()
+        || !ev.text_changed
+        || ev.signal == buadive_core::SteerSignal::UtteranceEnd
+        || is_stale_revision(active, ev)
+    {
         return None;
     }
     let raw = clean(&ev.text);
