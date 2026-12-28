@@ -784,9 +784,51 @@ fn repeat_vision_crops_only_small_changes_in_the_same_window() {
 }
 
 pub(crate) fn checked_value(state: &str) -> Option<bool> {
-    match state.trim().to_ascii_lowercase().as_str() {
-        "checked" | "pressed" | "selected" | "on" => Some(true),
-        "unchecked" | "unpressed" | "unselected" | "off" => Some(false),
-        _ => None,
+    let mut explicit = None;
+    let mut selected = None;
+    for raw in state.split(',') {
+        let token = raw.trim().to_ascii_lowercase();
+        match token.as_str() {
+            "indeterminate" | "mixed" => return None,
+            "checked" | "pressed" | "on" => {
+                if explicit == Some(false) {
+                    return None;
+                }
+                explicit = Some(true);
+            }
+            "unchecked" | "unpressed" | "off" => {
+                if explicit == Some(true) {
+                    return None;
+                }
+                explicit = Some(false);
+            }
+            "selected" => {
+                if selected == Some(false) {
+                    return None;
+                }
+                selected = Some(true);
+            }
+            "unselected" => {
+                if selected == Some(true) {
+                    return None;
+                }
+                selected = Some(false);
+            }
+            _ => {}
+        }
     }
+    explicit.or(selected)
+}
+
+#[test]
+fn checked_value_parses_multi_token_uia_states() {
+    assert_eq!(checked_value("checked"), Some(true));
+    assert_eq!(checked_value("checked,selected"), Some(true));
+    assert_eq!(checked_value("unchecked,collapsed"), Some(false));
+    assert_eq!(checked_value("unchecked,selected"), Some(false));
+    assert_eq!(checked_value("disabled, checked"), Some(true));
+    assert_eq!(checked_value("selected"), Some(true));
+    assert_eq!(checked_value("disabled"), None);
+    assert_eq!(checked_value("indeterminate"), None);
+    assert_eq!(checked_value("checked,unchecked"), None);
 }

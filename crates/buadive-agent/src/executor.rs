@@ -920,7 +920,7 @@ impl ToolExecutor {
                     return Err(anyhow!("Cannot verify current toggle state. Refresh before changing it."));
                 }
                 summary = format!("Toggling \"{}\"", short_label(&node.name, 20));
-                if cfg.animate_cursor {
+                if !already_set && cfg.animate_cursor {
                     if let Some(ref animator) = self.cursor {
                         let (cx, cy) = node.center();
                         if !animator.glide_to(cx, cy, cfg.cursor_glide_ms, &summary, true) {
@@ -944,7 +944,7 @@ impl ToolExecutor {
                         }
                     }
                 }
-                need_dom_refresh = !aborted_by_user;
+                need_dom_refresh = !aborted_by_user && !already_set;
                 settle_ms = 24;
             }
 

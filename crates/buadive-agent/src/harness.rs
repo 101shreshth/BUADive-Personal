@@ -1580,20 +1580,17 @@ impl AgentHarness {
                     match local_res {
                         Ok(mut action) => {
                             track_scroll(&mut task_record, &mut action, last_snap.as_ref(), &args, exec_gate.dom_generation());
-                            if let (Some(wanted), Some(name)) = (args["expect_checked"].as_bool(), args["name"].as_str()) {
-                                if tool == "toggle" {
-                                    let check = |snap: &UiSnapshot| crate::verify::verify_delayed_toggle(
-                                        snap, name, wanted, action.duration_ms, 900);
-                                    if action.new_snapshot.as_ref().is_some_and(|s| check(s).state == VerificationState::Checking) {
-                                        full_uia_count += 1;
-                                        action.new_snapshot = tokio::select! {
-                                            _ = self.hub.cancelled() => continue 'planning,
-                                            snap = self.executor.uia.snapshot_foreground(90) => snap.ok(),
-                                        };
-                                    }
-                                    action.observed_effect = action.new_snapshot.as_ref().is_some_and(|s|
-                                        check(s).state == VerificationState::Verified);
-                                }
+                            if !self
+                                .settle_delayed_toggle(
+                                    &mut action,
+                                    last_snap.as_ref(),
+                                    &args,
+                                    local_started,
+                                    &mut full_uia_count,
+                                )
+                                .await
+                            {
+                                continue 'planning;
                             }
                             observation.note(&action, &args);
                             exec_total_ms += action.duration_ms;
@@ -3865,6 +3862,21 @@ impl AgentHarness {
                             Ok(mut exec) => {
                                 track_scroll(&mut task_record, &mut exec, last_snap.as_ref(), &planned.args,
                                     exec_gate.dom_generation());
+                                if !self
+                                    .settle_delayed_toggle(
+                                        &mut exec,
+                                        last_snap.as_ref(),
+                                        &planned.args,
+                                        action_started,
+                                        &mut full_uia_count,
+                                    )
+                                    .await
+                                {
+                                    let _ = emergency_release_all_inputs();
+                                    aborted = true;
+                                    final_summary = "Cancelled by user.".into();
+                                    break;
+                                }
                                 observation.note(&exec, &planned.args);
                                 exec_total_ms += exec.duration_ms;
                                 observation_wait_ms += exec.observation_ms;
@@ -4391,6 +4403,60 @@ impl AgentHarness {
                 }
             }
             sync(&snap.window.title, labels);
+        }
+    }
+
+    async fn settle_delayed_toggle(
+        &self,
+        action: &mut crate::executor::ExecutedAction,
+        fallback_snap: Option<&UiSnapshot>,
+        args: &serde_json::Value,
+        action_started: Instant,
+        full_uia_count: &mut usize,
+    ) -> bool {
+        if action.tool != "toggle" {
+            return true;
+        }
+        let (Some(wanted), Some(name)) = (args["expect_checked"].as_bool(), args["name"].as_str()) else {
+            return true;
+        };
+        const SETTLE_BUDGET_MS: u64 = 900;
+        loop {
+            let elapsed_ms = action_started.elapsed().as_millis() as u64;
+            let snap = action.new_snapshot.as_ref().or(fallback_snap);
+            let check = match snap {
+                Some(s) => crate::verify::verify_delayed_toggle(s, name, wanted, elapsed_ms, SETTLE_BUDGET_MS),
+                None => crate::verify::VerificationCheck::uncertain(
+                    "Toggle state is unavailable. Do not re-click.",
+                ),
+            };
+            match check.state {
+                VerificationState::Verified => {
+                    action.observed_effect = true;
+                    return true;
+                }
+                VerificationState::Checking if elapsed_ms < SETTLE_BUDGET_MS => {
+                    let wait_ms = (SETTLE_BUDGET_MS - elapsed_ms).min(150);
+                    tokio::select! {
+                        biased;
+                        _ = self.hub.cancelled() => return false,
+                        _ = tokio::time::sleep(Duration::from_millis(wait_ms)) => {}
+                    }
+                    *full_uia_count += 1;
+                    let next_snap = tokio::select! {
+                        biased;
+                        _ = self.hub.cancelled() => return false,
+                        snap = self.executor.uia.snapshot_foreground(90) => snap.ok(),
+                    };
+                    if next_snap.is_some() {
+                        action.new_snapshot = next_snap;
+                    }
+                }
+                _ => {
+                    action.observed_effect = false;
+                    return true;
+                }
+            }
         }
     }
 
