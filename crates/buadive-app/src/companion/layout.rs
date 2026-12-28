@@ -1,8 +1,7 @@
-//! Window metrics are in logical points. Only the empty timeline uses the ribbon.
-//! Its pixel buffer is shared across sizes and the spring changes paint, not layout.
+//! Responsive companion layout in logical points.
 use super::*;
 
-const SIDEBAR: f32 = 224.;
+pub(super) const SIDEBAR: f32 = 240.;
 const BAR: f32 = 46.;
 
 #[derive(Clone, Copy)]
@@ -25,16 +24,7 @@ impl Layout {
         }
     }
 
-    fn ribbon_width(self) -> f32 {
-        // Reserve room for the composer, headline, shortcut and margins.
-        let reserved = if self.stack { 244. } else { 208. };
-        ((self.width - 44.) * 0.88)
-            .min((self.height - reserved) * 3.5)
-            .clamp(0., 460.)
-    }
-
-    pub fn home(self, s: &CompanionState, motion: bool) -> El {
-        let width = self.ribbon_width();
+    pub fn home(self, s: &CompanionState, motion: bool, composer: El) -> El {
         let mut pane = col()
             .key("home")
             .grow(1.)
@@ -43,42 +33,25 @@ impl Layout {
             .min_w(0.)
             .w_full()
             .center()
-            .gap(10.)
+            .gap(12.)
             .clip_rounded(0.);
-        if width >= 100. {
-            let wave = crate::art::light(width, 1.).key("home-ribbon");
-            let wave = if motion {
-                // Use the existing microphone snapshot. No frame timer or image rebuild.
-                let level = if s.voice_ui.listening {
-                    level(&s.voice_ui)
-                } else {
-                    0.
-                };
-                wave.scale(1. + 0.075 * level)
-                    .scale_motion(rune::Spring::new(0.18, 0.))
-                    .hover_scale(1.022)
-            } else {
-                wave
-            };
-            pane = pane.child(wave);
-        }
         let small = self.width < 430.;
         if self.height >= if self.stack { 188. } else { 146. } {
             pane = pane.child(
-                text("What can I do for you?")
+                text(if s.voice_ui.listening { "Listening…" } else { "What can I do for you?" })
                     .key("home-heading")
-                    .font(inter_style(if small { 20. } else { 25. }, 560.))
+                    .font(inter_style(if small { 23. } else { 31. }, 560.))
                     .color(text_primary())
                     .truncate(),
             );
-            if self.height > 240. {
+            if self.height > 275. {
                 let shortcut = &s.cfg_snapshot.hotkeys.toggle_notch;
                 let tip = if s.voice_ui.listening {
-                    "Listening…".to_owned()
+                    "Speak naturally or type below".to_owned()
                 } else if small {
                     format!("{shortcut} to speak")
                 } else {
-                    format!("Type below or press {shortcut} to speak.")
+                    format!("Type a task or press {} to speak", shortcut.replace('+', " + "))
                 };
                 let mut hint = row().key("home-hint").h(19.).gap(7.).items_center();
                 if s.voice_ui.listening {
@@ -109,14 +82,15 @@ impl Layout {
                     }
                     hint = hint.child(meter);
                 }
-                pane = pane.child(hint.child(field_label(&tip).truncate()));
+                pane = pane.child(hint.child(text(tip).font(inter_style(14., 430.).lh(19.)).color(text_muted()).truncate()));
             }
         }
-        pane
+        pane.child(composer.max_w(736.))
     }
 }
 
 // Quantization suppresses background noise and unnecessary visual updates.
+#[cfg(target_os = "linux")]
 pub fn level(voice: &VoiceUiState) -> f32 {
     let peak = voice
         .waveform
@@ -168,6 +142,7 @@ pub fn navigation(s: &CompanionState) -> El {
             )
             .on_press(|s: &mut CompanionState| {
                 s.menu_open = false;
+                s.fresh_session = false;
                 s.tab = ActiveTab::Timeline;
             }),
         )
@@ -202,16 +177,11 @@ pub fn navigation(s: &CompanionState) -> El {
 mod tests {
     use super::*;
     #[test]
-    fn ribbon_keeps_padding_through_a_live_resize() {
-        for w in 300..=1600 {
-            for h in [220., 350., 540., 1136.] {
-                let l = Layout::new((w as f32, h));
-                assert!(l.ribbon_width() * 1.10 + 32. <= l.width);
-                assert!(l.ribbon_width() / 3.5 <= (l.height - 208.).max(0.) + 0.01);
-            }
-        }
-        assert!(Layout::new((633., 1136.)).compact);
-        assert!(Layout::new((390., 600.)).stack);
-        assert!(!Layout::new((1140., 720.)).compact);
+    fn navigation_and_fields_adapt_to_window_size() {
+        assert!(Layout::new((799., 720.)).compact);
+        assert!(!Layout::new((800., 720.)).compact);
+        assert!(Layout::new((900., 399.)).compact);
+        assert!(Layout::new((499., 720.)).stack);
+        assert!(!Layout::new((500., 720.)).stack);
     }
 }
