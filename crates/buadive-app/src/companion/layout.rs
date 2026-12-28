@@ -1,5 +1,4 @@
-//! Window metrics are in logical points. Only the empty timeline uses the ribbon.
-//! Its pixel buffer is shared across sizes and the spring changes paint, not layout.
+//! Responsive companion layout in logical points.
 use super::*;
 
 pub(super) const SIDEBAR: f32 = 240.;
@@ -25,16 +24,7 @@ impl Layout {
         }
     }
 
-    fn ribbon_width(self) -> f32 {
-        // Reserve room for the composer, headline, shortcut and margins.
-        let reserved = if self.stack { 244. } else { 208. };
-        ((self.width - 44.) * 0.88)
-            .min((self.height - reserved) * 3.5)
-            .clamp(0., 460.)
-    }
-
     pub fn home(self, s: &CompanionState, motion: bool, composer: El) -> El {
-        let width = self.ribbon_width();
         let mut pane = col()
             .key("home")
             .grow(1.)
@@ -45,23 +35,6 @@ impl Layout {
             .center()
             .gap(12.)
             .clip_rounded(0.);
-        if width >= 100. {
-            let wave = crate::art::light(width, 1.).key("home-ribbon");
-            let wave = if motion {
-                // Use the existing microphone snapshot. No frame timer or image rebuild.
-                let level = if s.voice_ui.listening {
-                    level(&s.voice_ui)
-                } else {
-                    0.
-                };
-                wave.scale(1. + 0.075 * level)
-                    .scale_motion(rune::Spring::new(0.18, 0.))
-                    .hover_scale(1.022)
-            } else {
-                wave
-            };
-            pane = pane.child(wave);
-        }
         let small = self.width < 430.;
         if self.height >= if self.stack { 188. } else { 146. } {
             pane = pane.child(
@@ -203,16 +176,11 @@ pub fn navigation(s: &CompanionState) -> El {
 mod tests {
     use super::*;
     #[test]
-    fn ribbon_keeps_padding_through_a_live_resize() {
-        for w in 300..=1600 {
-            for h in [220., 350., 540., 1136.] {
-                let l = Layout::new((w as f32, h));
-                assert!(l.ribbon_width() * 1.10 + 32. <= l.width);
-                assert!(l.ribbon_width() / 3.5 <= (l.height - 208.).max(0.) + 0.01);
-            }
-        }
-        assert!(Layout::new((633., 1136.)).compact);
-        assert!(Layout::new((390., 600.)).stack);
-        assert!(!Layout::new((1140., 720.)).compact);
+    fn navigation_and_fields_adapt_to_window_size() {
+        assert!(Layout::new((799., 720.)).compact);
+        assert!(!Layout::new((800., 720.)).compact);
+        assert!(Layout::new((900., 399.)).compact);
+        assert!(Layout::new((499., 720.)).stack);
+        assert!(!Layout::new((500., 720.)).stack);
     }
 }
