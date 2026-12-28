@@ -1195,7 +1195,7 @@ fn welcome(s: &CompanionState, page: usize, k: &Kit, window: (f32, f32)) -> El {
             let fade = ((t - 0.84) / 0.52).clamp(0., 1.);
             center = center.child(crate::art::light(content_width.min(600.), light))
                 .child(crate::art::signature(write))
-                .child(text("Bua Dive").font(inter_style(if small { 42. } else { 54. }, 610.).lh(62.)).color(text_primary()).opacity(fade))
+                .child(text("BUA Dive").font(inter_style(if small { 42. } else { 54. }, 610.).lh(62.)).color(text_primary()).opacity(fade))
                 .child(note("Speak or type a task. You can step in at any time.").opacity(fade))
                 .child(el().h(16.))
                 .child(next("Get started", "intro-go", 1));
@@ -1235,7 +1235,7 @@ fn welcome(s: &CompanionState, page: usize, k: &Kit, window: (f32, f32)) -> El {
                 .child(row().w_full().flex_wrap().gap(12.).center()
                     .child(Button::new("Choose model").variant(ButtonVariant::Neutral).control_size(ControlSize::Large)
                         .on_press(|s: &mut CompanionState| s.finish_setup(true)).build(k).key("choose-model"))
-                    .child(Button::new("Open Bua Dive").variant(ButtonVariant::Contrast).control_size(ControlSize::Large)
+                    .child(Button::new("Open BUA Dive").variant(ButtonVariant::Contrast).control_size(ControlSize::Large)
                         .on_press(|s: &mut CompanionState| s.finish_setup(false)).build(k).key("finish")));
         }
     }
@@ -1490,7 +1490,7 @@ fn build_sidebar(s: &CompanionState, k: &Kit, blurred: bool) -> El {
     let brand = row().key("sidebar-brand").w_full().h(72.).px(20.).gap(11.)
         .window_drag().items_center()
         .child(crate::art::sidebar_mark(34.))
-        .child(text("Bua Dive").font(inter_style(18., 620.).lh(24.)).color(text_primary()));
+        .child(text("BUA Dive").font(inter_style(18., 620.).lh(24.)).color(text_primary()));
 
     let model = row().key("sidebar-model").w_full().h(56.).px(10.).gap(11.)
         .items_center().radius(10.).hover(bg_hover()).role("button").label("Change model")
@@ -2150,11 +2150,11 @@ fn build_models_pane(s: &CompanionState, k: &Kit, stack: bool) -> El {
                 section_card("App updates", col().w_full().gap(16.)
                     .child(row().w_full().items_center().gap(12.)
                         .child(crate::art::sidebar_mark(30.))
-                        .child(text("Bua Dive").font(inter_style(16., 560.)).color(text_primary()))
+                        .child(text("BUA Dive").font(inter_style(16., 560.)).color(text_primary()))
                         .child(pill_badge(concat!("Version ", env!("CARGO_PKG_VERSION")), text_muted())))
                     .child(field_label(if s.checking { "Checking GitHub…" } else { &s.update_status }))
                     .child(field_label(if ready && busy { "Finish your task and turn off the microphone to restart." }
-                        else { "Bua Dive checks every six hours and installs updates when you quit." }))
+                        else { "BUA Dive checks every six hours and installs updates when you quit." }))
                     .child(row().child(Button::new(if ready { "Install and restart" } else { "Check now" })
                         .disabled(s.checking || (ready && busy)).variant(ButtonVariant::Contrast)
                         .on_press(|s: &mut CompanionState| if crate::updates::ready() {s.restart_for_update()} else {s.check_updates()})
@@ -2663,7 +2663,7 @@ fn voice_settings(s: &CompanionState, k: &Kit, stack: bool, overlays: &mut Vec<E
     let voice_card = voice_card.child(toggle_row(
         "Filter side conversations with Jev",
         &format!(
-            "When the intended listener is unclear, Bua Dive sends the final transcript to TypeSafe. Usage charges may apply. {}",
+            "When the intended listener is unclear, BUA Dive sends the final transcript to TypeSafe. Usage charges may apply. {}",
             if s.deps.is_some() && buadive_providers::jev::is_configured() {
                 "Manage the key under Providers."
             } else {
