@@ -48,6 +48,243 @@ impl VerificationCheck {
     }
 }
 
+/// Strict D4.4 evidence ladder ordered from cheapest local check to full-scene fallback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum EvidenceLevel {
+    LocalState = 0,
+    TargetedSubtree = 1,
+    LocalTargetRegionCv = 2,
+    DirtyCrop = 3,
+    FullScene = 4,
+}
+
+/// Expected post-action effect declared before dispatch (D4.4 §1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExpectedEffect {
+    NewDocument { hint: String },
+    ToggleState { target_name: String, expect_checked: bool },
+    PanelRowsChanged { direction: String },
+    DraftTextPresent { editor_id: String, expected_text: String },
+    MetricValueVisible { range_hint: String, metric_hint: String },
+    ControlTransition { description: String },
+}
+
+impl ExpectedEffect {
+    pub fn label(&self) -> String {
+        match self {
+            Self::NewDocument { hint } => format!("document '{hint}'"),
+            Self::ToggleState {
+                target_name,
+                expect_checked,
+            } => format!(
+                "toggle '{target_name}' {}",
+                if *expect_checked { "checked" } else { "unchecked" }
+            ),
+            Self::PanelRowsChanged { direction } => format!("panel rows shifted {direction}"),
+            Self::DraftTextPresent { editor_id, .. } => format!("draft text in {editor_id}"),
+            Self::MetricValueVisible {
+                range_hint,
+                metric_hint,
+            } => format!("{range_hint} {metric_hint} visible"),
+            Self::ControlTransition { description } => description.clone(),
+        }
+    }
+}
+
+/// FlashCUA-inspired elapsed-time observation tag stamped onto UIA diffs and visual frames (D4.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActionObservationTag {
+    pub action_id: u64,
+    pub tool: String,
+    pub target: String,
+    pub dt_ms: u64,
+    pub expected: String,
+    pub state: VerificationState,
+}
+
+impl ActionObservationTag {
+    pub fn format_prompt_tag(&self) -> String {
+        let target_part = if self.target.trim().is_empty() {
+            String::new()
+        } else {
+            format!(" \"{}\"", self.target.trim())
+        };
+        let exp_part = if self.expected.trim().is_empty() {
+            String::new()
+        } else {
+            format!(" expected=\"{}\"", self.expected.trim())
+        };
+        format!(
+            "[OBS action=#{} {}{} dt={}ms state={}{}]",
+            self.action_id,
+            self.tool,
+            target_part,
+            self.dt_ms,
+            self.state.label(),
+            exp_part
+        )
+    }
+}
+
+/// Verifies a toggle control with elapsed-time awareness (D4.4 §2):
+/// - If already checked/unchecked as expected -> `Verified`.
+/// - If unchanged while `dt_ms < settle_budget_ms` (e.g. a 90ms unchanged frame on a 600ms
+///   heart/like animation) -> `Checking` (pending, DO NOT auto-reclick!).
+/// - Once `dt_ms >= settle_budget_ms` with still no state change -> `Uncertain`.
+pub fn verify_delayed_toggle(
+    snap: &UiSnapshot,
+    target_name: &str,
+    expect_checked: bool,
+    dt_ms: u64,
+    settle_budget_ms: u64,
+) -> VerificationCheck {
+    let want = target_name.trim().to_ascii_lowercase();
+    let Some(node) = snap.nodes.iter().find(|n| {
+        matches!(n.role.as_str(), "chk" | "btn" | "rad")
+            && n.name.trim().to_ascii_lowercase().contains(&want)
+    }) else {
+        return if dt_ms < settle_budget_ms {
+            VerificationCheck::checking(format!(
+                "Toggle '{target_name}' still transitioning (dt={dt_ms}ms); pending, do not re-click."
+            ))
+        } else {
+            VerificationCheck::uncertain(format!(
+                "Toggle '{target_name}' not visible after {dt_ms}ms."
+            ))
+        };
+    };
+    let st = node.state.as_deref().unwrap_or("").to_ascii_lowercase();
+    let is_checked = st.contains("checked") && !st.contains("unchecked")
+        || st.contains("pressed")
+        || st.contains("selected");
+    if is_checked == expect_checked {
+        VerificationCheck::verified(format!(
+            "Toggle '{}' confirmed {} at dt={}ms.",
+            node.name,
+            if expect_checked { "checked" } else { "unchecked" },
+            dt_ms
+        ))
+    } else if dt_ms < settle_budget_ms {
+        VerificationCheck::checking(format!(
+            "Toggle '{}' unchanged at dt={}ms (within {}ms animation budget) — pending, do NOT re-click.",
+            node.name, dt_ms, settle_budget_ms
+        ))
+    } else {
+        VerificationCheck::uncertain(format!(
+            "Toggle '{}' still not {} after dt={}ms.",
+            node.name,
+            if expect_checked { "checked" } else { "unchecked" },
+            dt_ms
+        ))
+    }
+}
+
+/// Reads BOTH the selected date/filter range (e.g. `"Lifetime"`) and the corresponding numeric
+/// analytics metric from UIA in one local pass so no extra screenshot or confirmation turn is needed (D4.4 §4).
+pub fn verify_analytics_metric_present(
+    snap: &UiSnapshot,
+    range_hint: &str,
+    metric_label: &str,
+) -> VerificationCheck {
+    let range_q = range_hint.trim().to_ascii_lowercase();
+    let metric_q = metric_label.trim().to_ascii_lowercase();
+
+    let range_selected = range_q.is_empty()
+        || snap.nodes.iter().any(|n| {
+            let nl = n.name.to_ascii_lowercase();
+            let vl = n.value.as_deref().unwrap_or("").to_ascii_lowercase();
+            let matches_range = nl.contains(&range_q) || vl.contains(&range_q);
+            let active_state = matches!(n.role.as_str(), "combo" | "btn" | "tab" | "text" | "item")
+                && (n.state.as_deref().is_none_or(|s| {
+                    let sl = s.to_ascii_lowercase();
+                    sl.contains("selected") || sl.contains("checked") || sl.is_empty()
+                }));
+            matches_range && active_state
+        });
+    if !range_selected {
+        return VerificationCheck::checking(format!(
+            "Date range '{range_hint}' is not confirmed selected yet."
+        ));
+    }
+
+    let metric_hit = snap.nodes.iter().find_map(|n| {
+        let combined = format!("{} {}", n.name, n.value.as_deref().unwrap_or(""));
+        let low = combined.to_ascii_lowercase();
+        let has_digit = combined.chars().any(|c| c.is_ascii_digit());
+        if has_digit && (metric_q.is_empty() || low.contains(&metric_q)) {
+            Some(combined.trim().to_string())
+        } else {
+            None
+        }
+    });
+
+    match metric_hit {
+        Some(val) => VerificationCheck::verified(format!(
+            "Verified '{range_hint}' range with metric '{val}' directly from UIA (0 screenshots)."
+        )),
+        None => VerificationCheck::checking(format!(
+            "Range '{range_hint}' active, but numeric value for '{metric_label}' is not visible yet."
+        )),
+    }
+}
+
+/// Selects the cheapest next verification tier along the D4.4 evidence ladder.
+pub fn select_evidence_level(
+    local_state_answered: bool,
+    targeted_uia_available: bool,
+    local_cv_region_available: bool,
+    dirty_crop_available: bool,
+    widespread_or_new_document: bool,
+) -> EvidenceLevel {
+    if local_state_answered {
+        EvidenceLevel::LocalState
+    } else if targeted_uia_available {
+        EvidenceLevel::TargetedSubtree
+    } else if local_cv_region_available {
+        EvidenceLevel::LocalTargetRegionCv
+    } else if dirty_crop_available && !widespread_or_new_document {
+        EvidenceLevel::DirtyCrop
+    } else {
+        EvidenceLevel::FullScene
+    }
+}
+
+/// Prevents sending the exact same image twice in one unchanged context and rejects reusing
+/// cached crops across different provider/user accounts (D4.4 §5).
+#[derive(Debug, Default, Clone)]
+pub struct ImageDeduplicator {
+    last_account_scope: String,
+    last_context_hash: u64,
+    last_image_hash: u64,
+}
+
+impl ImageDeduplicator {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns `true` if this image should be delivered to the provider, or `false` if the exact
+    /// same image was already sent for the same account & unchanged DOM context.
+    pub fn should_send(&mut self, account_scope: &str, context_hash: u64, image_hash: u64) -> bool {
+        if self.last_image_hash != 0
+            && self.last_account_scope == account_scope
+            && self.last_context_hash == context_hash
+            && self.last_image_hash == image_hash
+        {
+            return false;
+        }
+        self.last_account_scope = account_scope.to_string();
+        self.last_context_hash = context_hash;
+        self.last_image_hash = image_hash;
+        true
+    }
+
+    /// True only when a previously cached crop belongs to the exact active `account_scope`.
+    pub fn can_reuse_crop_for_account(&self, crop_account_scope: &str, active_account_scope: &str) -> bool {
+        !crop_account_scope.is_empty() && crop_account_scope == active_account_scope
+    }
+}
+
 /// Panel-scoped scroll verification outcome (D4.3 §3):
 /// Strictly inspects visible rows inside `panel_rect` while ignoring background feeds or videos!
 #[derive(Debug, Clone, PartialEq, Eq)]
