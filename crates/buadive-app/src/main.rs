@@ -494,6 +494,7 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
                     }
                     continue;
                 }
+                Ok(ev) if ev.signal == SteerSignal::UtteranceEnd || !ev.text_changed => continue,
                 Ok(ev) if ev.is_user_intent() => ev,
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 _ => continue,

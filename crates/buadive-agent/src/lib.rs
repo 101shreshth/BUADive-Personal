@@ -3,9 +3,13 @@ mod bot;
 mod search;
 mod agenda;
 mod local;
+#[cfg(test)]
+mod dive4_tests;
 pub mod arena;
 pub mod controller;
+pub mod draft_stream;
 pub mod executor;
+pub mod fixture;
 pub mod gate;
 pub mod harness;
 pub mod lens_flow;

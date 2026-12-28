@@ -540,6 +540,24 @@ pub struct ProviderAccount {
     pub api: ByokConfig,
 }
 
+/// Opt-in Dive 4 Phase D4.6 experimental optimizations — ALL default OFF until paired
+/// measurements beat D4.5 without regressions.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Dive4ExperimentsConfig {
+    /// Opt-in compact RIL action dialect (`«click!e12>scroll!down,4»`); JSON remains default.
+    #[serde(default)]
+    pub compact_ril_dialect: bool,
+    /// Opt-in guarded streaming draft text into verified local scratch editors only.
+    #[serde(default)]
+    pub streaming_draft_text: bool,
+    /// Opt-in watermarked visual history downscaling / omission on replacement sessions.
+    #[serde(default)]
+    pub visual_history_compaction: bool,
+    /// Shadow-mode rollout logging without duplicate provider calls or inputs.
+    #[serde(default)]
+    pub shadow_routing_mode: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     #[serde(default)]
@@ -598,6 +616,9 @@ pub struct AppConfig {
     /// Show a native un-bypassable Windows Confirm dialog before consequential actions
     #[serde(default = "default_true")]
     pub confirm_dialog_enabled: bool,
+    /// Opt-in Dive 4 Phase D4.6 experiments (all default OFF)
+    #[serde(default)]
+    pub dive4_experiments: Dive4ExperimentsConfig,
     pub hotkeys: HotkeyConfig,
     pub voice: VoiceConfig,
     pub byok: ByokConfig,
@@ -631,6 +652,7 @@ impl Default for AppConfig {
             set_of_mark_enabled: true,
             stuck_escalation_model: String::new(),
             confirm_dialog_enabled: true,
+            dive4_experiments: Dive4ExperimentsConfig::default(),
             hotkeys: HotkeyConfig::default(),
             voice: VoiceConfig::default(),
             byok: ByokConfig::default(),

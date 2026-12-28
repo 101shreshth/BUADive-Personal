@@ -89,6 +89,17 @@ pub fn decide(
     snap: Option<&UiSnapshot>,
     apps: Option<&AppCatalog>,
 ) -> ControllerDecision {
+    decide_with_context(input, snap, apps, None)
+}
+
+/// Context-aware D4.3 controller decision that also honors a recently verified scroll panel
+/// (for contextual `"More down."`) and unique menu links (for `"Click my profile."`).
+pub fn decide_with_context(
+    input: &SteerEvent,
+    snap: Option<&UiSnapshot>,
+    apps: Option<&AppCatalog>,
+    active_scroll: Option<&crate::task_record::VerifiedScrollTarget>,
+) -> ControllerDecision {
     if input.signal == SteerSignal::Stop {
         return ControllerDecision::Stop;
     }
@@ -141,7 +152,18 @@ pub fn decide(
         };
     }
 
-    // 3. Unambiguous deterministic launches, location callouts, and playback toggles
+    // 3. Contextual verified-panel scroll ("More down." in same verified panel & document)
+    if let Some(sc) = crate::local::contextual_scroll_followup(&input.text, active_scroll) {
+        return ControllerDecision::ExecuteLocal {
+            tool: sc.tool,
+            args: sc.args,
+            has_trailing_clause: sc.has_trailing_clause,
+            confidence: 0.96,
+            candidates: vec![],
+        };
+    }
+
+    // 3b. Unambiguous deterministic launches, unique open-menu links, location callouts, and playback toggles
     if let Some(launch) = crate::local::early_launch(input, apps) {
         if !is_consequential_step(launch.tool, &launch.args) {
             return ControllerDecision::ExecuteLocal {
@@ -154,6 +176,19 @@ pub fn decide(
         }
     }
     if let Some(s) = snap {
+        if !input.is_final && crate::local::competing_menu_scopes(&input.text, s) {
+            return ControllerDecision::WaitForSpeech { reason: "Multiple navigation scopes match this partial.".into() };
+        }
+        if let Some(menu_hit) = input.is_final.then(|| crate::local::latest_video_insights(&input.text, s)).flatten()
+            .or_else(|| crate::local::click_unique_menu_link(&input.text, s)) {
+            return ControllerDecision::ExecuteLocal {
+                tool: menu_hit.tool,
+                args: menu_hit.args,
+                has_trailing_clause: false,
+                confidence: 0.95,
+                candidates: vec![],
+            };
+        }
         if let Some(loc) = crate::local::point_out(&input.text, s) {
             return ControllerDecision::ExecuteLocal {
                 tool: loc.tool,
@@ -162,6 +197,20 @@ pub fn decide(
                 confidence: 0.93,
                 candidates: vec![],
             };
+        }
+        if input.is_final {
+            if let Some(query) = crate::local::location_query(&input.text) {
+                if query.len() >= 4 {
+                    return ControllerDecision::GatherEvidence {
+                        need: EvidenceNeed::TargetedUia {
+                            roles: vec!["text".into(), "link".into(), "btn".into(), "group".into()],
+                            name_hint: Some(query),
+                            reason: "Locate the requested label before asking for an image.".into(),
+                        },
+                        candidates: vec![],
+                    };
+                }
+            }
         }
         if let Some((tool, args)) = crate::local::playback(&input.text, s) {
             return ControllerDecision::ExecuteLocal {
@@ -198,7 +247,13 @@ pub fn decide(
         // 4c. Direct toggle ("toggle <target>" / "check <target>" / "uncheck <target>")
         if let Some(target) = extract_direct_toggle_target(cmd) {
             let ranked = rank_candidates(s, CandidateIntent::Toggle, &target);
-            return interpret_toggle_ranking(&target, ranked);
+            let mut decision = interpret_toggle_ranking(&target, ranked);
+            if let ControllerDecision::ExecuteLocal { args, .. } = &mut decision {
+                if cmd.starts_with("check ") || cmd.starts_with("uncheck ") {
+                    args["expect_checked"] = json!(cmd.starts_with("check "));
+                }
+            }
+            return decision;
         }
     }
 
@@ -669,6 +724,71 @@ fn extract_direct_toggle_target(cmd: &str) -> Option<String> {
     (!clean.is_empty()).then(|| clean.to_string())
 }
 
+/// Disambiguates two editors with identical labels (e.g. LinkedIn main `"Add a comment…"`
+/// vs nested reply `"Add a comment…"`) using parent comment text / mention anchor proximity,
+/// horizontal nesting indentation, and focus (D4.3 §4).
+pub fn resolve_nested_reply_editor<'a>(
+    snap: &'a UiSnapshot,
+    parent_hint: Option<&str>,
+    mention_hint: Option<&str>,
+) -> Option<&'a UiNode> {
+    let editors: Vec<&UiNode> = snap
+        .nodes
+        .iter()
+        .filter(|n| n.is_enabled && !n.is_protected && !n.rect.is_empty() && matches!(n.role.as_str(), "edit" | "combo"))
+        .filter(|n| {
+            let low = n.name.to_ascii_lowercase();
+            !low.contains("search") && !low.contains("address") && !low.contains("url")
+        })
+        .collect();
+    if editors.is_empty() {
+        return None;
+    }
+    let anchor_y: Option<i32> = snap
+        .nodes
+        .iter()
+        .filter(|n| !n.rect.is_empty() && !matches!(n.role.as_str(), "edit" | "combo"))
+        .find_map(|n| {
+            let low = n.name.to_ascii_lowercase();
+            let hit_parent = parent_hint
+                .map(|p| p.trim().to_ascii_lowercase())
+                .filter(|p| !p.is_empty())
+                .is_some_and(|p| low.contains(&p));
+            let hit_mention = mention_hint
+                .map(|m| m.trim().to_ascii_lowercase())
+                .filter(|m| !m.is_empty())
+                .is_some_and(|m| low.contains(&m));
+            let hit_reply_banner = low.contains("replying to");
+            (hit_parent || hit_mention || hit_reply_banner).then_some(n.rect.bottom)
+        });
+    let min_left = editors.iter().map(|e| e.rect.left).min().unwrap_or(0);
+
+    let mut best: Option<(&UiNode, i32)> = None;
+    for ed in editors {
+        let mut score = 0i32;
+        if ed.has_focus {
+            score += 40;
+        }
+        if ed.rect.left > min_left + 16 {
+            // Nested reply editor is indented right of the main comment box!
+            score += 35;
+        }
+        if let Some(ay) = anchor_y {
+            let dy = ed.rect.top - ay;
+            if (0..=160).contains(&dy) {
+                score += 80 - (dy / 4);
+            } else if dy < 0 {
+                // Editor strictly ABOVE the target parent comment is the main composer, not the reply!
+                score -= 50;
+            }
+        }
+        if best.is_none_or(|(_, bs)| score > bs) {
+            best = Some((ed, score));
+        }
+    }
+    best.filter(|(_, s)| *s > 0).map(|(n, _)| n)
+}
+
 fn contains_word_phrase(haystack: &str, needle: &str) -> bool {
     haystack.match_indices(needle).any(|(i, _)| {
         let is_w = |c: char| c.is_alphanumeric() || c == '_';
@@ -807,4 +927,37 @@ mod tests {
             ControllerDecision::AnswerStatus
         );
     }
+}
+
+/// Bind a reply draft only when the active reply banner uniquely anchors an editor.
+/// Never turn an ambiguous typed request into a send or erase an existing draft.
+pub(crate) fn bind_reply_draft(
+    goal: &str, snap: &UiSnapshot, args: &mut Value,
+) -> Result<(), &'static str> {
+    let lower = goal.to_lowercase();
+    if !args.is_object() { return Err("Missing draft parameters."); }
+    if !lower.split_whitespace().any(|w| matches!(w, "reply" | "respond" | "replying")) {
+        return Ok(());
+    }
+    let editors = snap.nodes.iter().filter(|n| n.role == "edit" && n.is_enabled && !n.rect.is_empty()
+        && ["comment", "reply"].iter().any(|s| n.name.to_ascii_lowercase().contains(s)));
+    if editors.clone().count() < 2 { return Ok(()); }
+    let mut banners = snap.nodes.iter().filter(|n| n.name.to_ascii_lowercase().starts_with("replying to ")
+        && !n.rect.is_empty() && n.role != "edit");
+    let missing = "Cannot verify a unique nested reply editor. Refresh the reply thread before typing.";
+    let banner = banners.next().ok_or(missing)?;
+    let target = resolve_nested_reply_editor(snap, None, None).ok_or(missing)?;
+    let mut nearby = editors.filter(|n| (0..=160).contains(&(n.rect.top - banner.rect.bottom)));
+    if banners.next().is_some() || nearby.next().is_none_or(|n| n.id != target.id) || nearby.next().is_some()
+        || target.is_protected || target.id.is_empty()
+        || args["press_enter"].as_bool().unwrap_or(false)
+        || (args["clear"].as_bool().unwrap_or(false) && target.value.as_deref().is_none_or(|v| !v.is_empty()))
+    { return Err(missing); }
+    if lower.split_whitespace().filter(|w| w.starts_with('@'))
+        .any(|w| !banner.name.to_lowercase().contains(w.trim_end_matches([',','.','?']))) {
+        return Err(missing);
+    }
+    args["id"] = json!(target.id);
+    args["name"] = json!(target.name);
+    Ok(())
 }

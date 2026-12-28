@@ -69,6 +69,10 @@ pub enum GateVerdict {
         expected: u64,
         got: u64,
     },
+    RejectStaleIntentGeneration {
+        expected: u64,
+        got: u64,
+    },
     RejectDuplicate(ActionKey),
     HoldReadinessUnknown,
     HoldNavigationBarrier {
@@ -140,6 +144,24 @@ impl ExecutionGate {
     pub fn on_cancel(&mut self) {
         self.nav_dirty = false;
         self.plan_revision += 1;
+    }
+
+    /// Secondary monotonic fence checked right before native dispatch AND after any blocking lookup
+    /// so queued or late provider tokens from a superseded intent generation can NEVER act (D4.1 §4).
+    pub fn check_intent_generation(
+        &mut self,
+        action_intent_generation: u64,
+        current_intent_generation: u64,
+    ) -> GateVerdict {
+        if action_intent_generation != current_intent_generation {
+            self.stats.stale_rejected += 1;
+            GateVerdict::RejectStaleIntentGeneration {
+                expected: current_intent_generation,
+                got: action_intent_generation,
+            }
+        } else {
+            GateVerdict::Allow
+        }
     }
 
     /// Checks whether an action with `(run_id, plan_revision, seq)` was already dispatched

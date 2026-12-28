@@ -18,9 +18,25 @@ pub fn next_session() -> u64 {
 pub struct IncrementalWordSteerer {
     stride: usize,
     last_steered_words: Vec<String>,
+    prev_hypothesis_words: Vec<String>,
+    stable_prefix_words: Vec<String>,
     has_started: bool,
     revision: u64,
     prepared_emitted: bool,
+}
+
+/// Complete final utterance result carrying the strictly monotonic revision allocated
+/// *before* the steerer resets for the next utterance (D4.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FinalizedSpeech {
+    pub full: String,
+    pub delta: Option<String>,
+    pub word_count: usize,
+    pub is_initial: bool,
+    pub revision: u64,
+    /// False when final transcript matches the last emitted partial verbatim; callers
+    /// still emit an explicit `UtteranceEnd` event without scheduling duplicate work.
+    pub text_changed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,6 +75,8 @@ impl IncrementalWordSteerer {
         Self {
             stride: stride.max(1),
             last_steered_words: Vec::new(),
+            prev_hypothesis_words: Vec::new(),
+            stable_prefix_words: Vec::new(),
             has_started: false,
             revision: 0,
             prepared_emitted: false,
@@ -67,6 +85,8 @@ impl IncrementalWordSteerer {
 
     pub fn reset(&mut self) {
         self.last_steered_words.clear();
+        self.prev_hypothesis_words.clear();
+        self.stable_prefix_words.clear();
         self.has_started = false;
         self.revision = 0;
         self.prepared_emitted = false;
@@ -78,6 +98,19 @@ impl IncrementalWordSteerer {
 
     pub fn has_started(&self) -> bool {
         self.has_started
+    }
+
+    /// Stable normalized prefix shared across successive hypotheses of this utterance.
+    pub fn stable_prefix(&self) -> String {
+        self.stable_prefix_words.join(" ")
+    }
+
+    /// Active provisional tail following `stable_prefix`.
+    pub fn provisional_tail(&self) -> String {
+        if self.last_steered_words.len() <= self.stable_prefix_words.len() {
+            return String::new();
+        }
+        self.last_steered_words[self.stable_prefix_words.len()..].join(" ")
     }
 
     /// Adaptive Dive 2 steering policy (DIVE2.md §Voice):
@@ -114,23 +147,25 @@ impl IncrementalWordSteerer {
             SteerSignal::DirectLocal if !self.has_started => {
                 let has_boundary = raw_text.ends_with(char::is_whitespace)
                     || raw_text.ends_with(['.', '!', '?', ',']);
-                if has_boundary {
-                    let words: Vec<String> = trimmed.split_whitespace().map(|s| s.to_string()).collect();
-                    if words.len() >= 2 && words.len() < self.stride {
-                        self.last_steered_words = words.clone();
-                        self.has_started = true;
-                        self.revision += 1;
-                        let full = words.join(" ");
-                        return (
-                            SteerDecision::EmitPartial {
-                                full: full.clone(),
-                                delta: full,
-                                word_count: words.len(),
-                                is_initial: true,
-                            },
-                            SteerSignal::DirectLocal,
-                        );
-                    }
+                let words: Vec<String> = trimmed.split_whitespace().map(|s| s.to_string()).collect();
+                let agreed_twice = !words.is_empty()
+                    && normalized_tokens_eq(&words, &self.prev_hypothesis_words);
+                if (has_boundary || agreed_twice) && words.len() >= 2 && words.len() < self.stride {
+                    self.prev_hypothesis_words = words.clone();
+                    self.stable_prefix_words = words.clone();
+                    self.last_steered_words = words.clone();
+                    self.has_started = true;
+                    self.revision += 1;
+                    let full = words.join(" ");
+                    return (
+                        SteerDecision::EmitPartial {
+                            full: full.clone(),
+                            delta: full,
+                            word_count: words.len(),
+                            is_initial: true,
+                        },
+                        SteerSignal::DirectLocal,
+                    );
                 }
             }
             _ => {}
@@ -169,8 +204,22 @@ impl IncrementalWordSteerer {
                 break;
             }
         }
-        if ["scratch ", "cancel ", "forget ", "drop ", "skip ", "don't ", "do not ",
-            "never mind", "nevermind", "stop "].iter().any(|p| command.starts_with(p)) {
+        if !self.has_started
+            && [
+                "scratch ",
+                "cancel ",
+                "forget ",
+                "drop ",
+                "skip ",
+                "don't ",
+                "do not ",
+                "never mind",
+                "nevermind",
+                "stop ",
+            ]
+            .iter()
+            .any(|p| command.starts_with(p))
+        {
             return SteerDecision::None;
         }
         // "Hide the notch" is for the app, not the agent. Wait until it is clear which one is meant.
@@ -179,10 +228,19 @@ impl IncrementalWordSteerer {
         }
         let all_words: Vec<String> = trimmed.split_whitespace().map(|s| s.to_string()).collect();
 
+        // Update longest common stable prefix across successive raw hypotheses.
+        let agreed_len = common_normalized_prefix_len(&self.prev_hypothesis_words, &all_words);
+        self.stable_prefix_words = all_words[..agreed_len].to_vec();
+        let prev_hyp_eq = normalized_tokens_eq(&self.prev_hypothesis_words, &all_words);
+        self.prev_hypothesis_words = all_words.clone();
+
         // Exclude the trailing potentially-incomplete token when typing without trailing space
         // OR when streaming subword ASR partials (e.g. "Open Google Do" -> wait until "Docs" completes!).
-        let hold_trailing = !raw_text.ends_with(char::is_whitespace)
-            && !raw_text.ends_with(['.', '!', '?', ',']);
+        // If two successive hypotheses agreed verbatim on the full token list, treat the final
+        // token as closed too (D4.1 §2).
+        let has_boundary = raw_text.ends_with(char::is_whitespace)
+            || raw_text.ends_with(['.', '!', '?', ',']);
+        let hold_trailing = !has_boundary && (require_word_boundary || !prev_hyp_eq);
         let complete_words: &[String] = if hold_trailing {
             if all_words.len() <= 1 {
                 return SteerDecision::None;
@@ -193,6 +251,31 @@ impl IncrementalWordSteerer {
         };
 
         let prev_len = self.last_steered_words.len();
+
+        // D4.1 §1: Compare normalized tokens BEFORE the stride check!
+        // Any equal-length target replacement ("Go to X." -> "Go to Excalidraw."),
+        // changed qualifier/negation, or shortened hypothesis emits a revision IMMEDIATELY!
+        if self.has_started && !complete_words.is_empty() {
+            let lcp = common_normalized_prefix_len(&self.last_steered_words, complete_words);
+            let diverged = lcp < prev_len;
+            let exact_same = lcp == prev_len && complete_words.len() == prev_len;
+            if exact_same {
+                return SteerDecision::None;
+            }
+            if diverged {
+                let delta = complete_words[lcp..].join(" ");
+                let full = complete_words.join(" ");
+                let wc = complete_words.len();
+                self.last_steered_words = complete_words.to_vec();
+                return SteerDecision::EmitPartial {
+                    full,
+                    delta,
+                    word_count: wc,
+                    is_initial: false,
+                };
+            }
+        }
+
         if complete_words.len() < prev_len + self.stride {
             return SteerDecision::None;
         }
@@ -227,40 +310,77 @@ impl IncrementalWordSteerer {
         }
     }
 
-    /// Finalize the utterance on VAD end-of-speech or Enter press.
-    pub fn on_final(&mut self, raw_text: &str) -> SteerDecision {
+    /// Allocates the strictly monotonic final revision BEFORE resetting the steerer (D4.1 §3).
+    /// Always returns `Some(FinalizedSpeech)` for non-empty utterances — even when final text
+    /// matches the last partial verbatim (`text_changed: false`) — so callers emit one explicit
+    /// end-of-utterance event without scheduling duplicate actions.
+    pub fn finalize_utterance(&mut self, raw_text: &str) -> Option<FinalizedSpeech> {
         let trimmed = raw_text.trim();
         if trimmed.is_empty() {
             self.reset();
-            return SteerDecision::None;
+            return None;
         }
         let words: Vec<String> = trimmed.split_whitespace().map(|s| s.to_string()).collect();
         let prev_len = self.last_steered_words.len();
-        // A confirmed partial is already in flight (or may even be complete).
-        // Only ASR adds punctuation. Preserve case and symbols in typed commands.
-        if words == self.last_steered_words {
-            self.reset();
-            return SteerDecision::None;
-        }
-        let delta = if words.len() > prev_len {
-            Some(words[prev_len..].join(" "))
-        } else if words != self.last_steered_words {
-            Some(words.join(" "))
-        } else {
-            None
-        };
+        let exact_match = words == self.last_steered_words
+            || (self.has_started && normalized_tokens_eq(&words, &self.last_steered_words));
+        let final_rev = self.revision + 1;
         let is_initial = !self.has_started;
         let full = words.join(" ");
         let word_count = words.len();
+        let delta = if exact_match {
+            None
+        } else if words.len() > prev_len
+            && common_normalized_prefix_len(&self.last_steered_words, &words) == prev_len
+        {
+            Some(words[prev_len..].join(" "))
+        } else {
+            Some(full.clone())
+        };
         self.reset();
-
-        SteerDecision::Finalize {
+        Some(FinalizedSpeech {
             full,
             delta,
             word_count,
             is_initial,
+            revision: final_rev,
+            text_changed: !exact_match,
+        })
+    }
+
+    /// Finalize the utterance on VAD end-of-speech or Enter press.
+    pub fn on_final(&mut self, raw_text: &str) -> SteerDecision {
+        let Some(fin) = self.finalize_utterance(raw_text) else {
+            return SteerDecision::None;
+        };
+        if !fin.text_changed {
+            return SteerDecision::None;
+        }
+        SteerDecision::Finalize {
+            full: fin.full,
+            delta: fin.delta,
+            word_count: fin.word_count,
+            is_initial: fin.is_initial,
         }
     }
+}
+
+fn norm_token(w: &str) -> String {
+    w.trim()
+        .trim_matches(|c: char| matches!(c, '.' | ',' | '!' | '?' | ';' | ':' | '"' | '“' | '”'))
+        .replace('’', "'")
+        .to_ascii_lowercase()
+}
+
+fn common_normalized_prefix_len(a: &[String], b: &[String]) -> usize {
+    a.iter()
+        .zip(b.iter())
+        .take_while(|(x, y)| norm_token(x) == norm_token(y))
+        .count()
+}
+
+fn normalized_tokens_eq(a: &[String], b: &[String]) -> bool {
+    a.len() == b.len() && common_normalized_prefix_len(a, b) == a.len()
 }
 
 /// Initial partial starter check: in addition to skipping filler words, also waits 1 more word
@@ -905,5 +1025,53 @@ mod tests {
                 "should ignore side talk: {side}"
             );
         }
+    }
+
+    #[test]
+    fn d41_emits_equal_length_and_shortened_replacements_and_monotonic_final_revision() {
+        let mut s = IncrementalWordSteerer::new(3);
+        let (d1, _) = s.on_partial_adaptive("Go to X.", false);
+        assert!(matches!(d1, SteerDecision::EmitPartial { ref full, .. } if full == "Go to X."));
+        assert_eq!(s.revision(), 1);
+
+        // Equal-length target replacement emits immediately with strictly higher revision!
+        let (d2, _) = s.on_partial_adaptive("Go to Excalidraw.", false);
+        assert!(matches!(d2, SteerDecision::EmitPartial { ref full, .. } if full == "Go to Excalidraw."));
+        assert_eq!(s.revision(), 2);
+
+        // Shortened hypothesis also emits immediately!
+        let (d3, _) = s.on_partial_adaptive("Open Docs.", false);
+        assert!(matches!(d3, SteerDecision::EmitPartial { ref full, .. } if full == "Open Docs."));
+        assert_eq!(s.revision(), 3);
+
+        // Unchanged final still allocates revision 4 BEFORE resetting, with text_changed = false!
+        let fin_same = s.finalize_utterance("Open Docs.").unwrap();
+        assert_eq!(fin_same.revision, 4);
+        assert!(!fin_same.text_changed);
+        assert_eq!(s.revision(), 0); // reset happened AFTER revision allocation
+
+        // Changed final after multiple partials allocates strictly higher revision too!
+        let mut s2 = IncrementalWordSteerer::new(3);
+        let _ = s2.on_partial_adaptive("Open YouTube and show", false);
+        let _ = s2.on_partial_adaptive("Open YouTube and show my channels", false);
+        let rev_before_final = s2.revision();
+        assert!(rev_before_final >= 1);
+        let fin_chg = s2
+            .finalize_utterance("Open YouTube and show my channels list")
+            .unwrap();
+        assert_eq!(fin_chg.revision, rev_before_final + 1);
+        assert!(fin_chg.text_changed);
+    }
+
+    #[test]
+    fn d41_agreement_across_hypotheses_releases_short_local_scroll_without_punctuation() {
+        let mut s = IncrementalWordSteerer::new(3);
+        // First time without trailing space/punct: waits one frame to confirm closed clause
+        let (d1, _) = s.on_partial_adaptive("Scroll down", false);
+        assert_eq!(d1, SteerDecision::None);
+        // Second identical hypothesis confirms agreement -> dispatches early!
+        let (d2, sig2) = s.on_partial_adaptive("Scroll down", false);
+        assert_eq!(sig2, SteerSignal::DirectLocal);
+        assert!(matches!(d2, SteerDecision::EmitPartial { ref full, .. } if full == "Scroll down"));
     }
 }

@@ -300,6 +300,74 @@ pub fn can_quick_click_next(
     true
 }
 
+/// Semantic target-aware gate for early streaming execution (D4.5 §2).
+/// Combines provider-level tool reversibility with live UIA target semantics:
+/// - Allows read-only discovery, reversible navigation (`open_url`, `open_app`, `switch_tab`,
+///   `focus_window`), reversible `scroll`, and explicitly bound non-protected navigation clicks
+///   on safe `tab`/`link`/`menu` controls.
+/// - Strictly holds raw `(x, y)` clicks, unknown IDs, toggles, typing, account/auth controls
+///   (`sign out`, `log out`, `switch account`), downloads, and all consequential actions.
+pub fn is_safe_early_stream_action(step: &PlannedStep, snap: Option<&UiSnapshot>) -> bool {
+    if is_consequential_step(&step.tool, &step.args) {
+        return false;
+    }
+    if buadive_providers::is_reversible_early_stream_tool(&step.tool, &step.args) {
+        return true;
+    }
+    if step.tool == "click" {
+        if step.args.get("double").and_then(|v| v.as_bool()).unwrap_or(false)
+            || step.args.get("right").and_then(|v| v.as_bool()).unwrap_or(false)
+        {
+            return false;
+        }
+        let id = step.args.get("id").and_then(|v| v.as_str());
+        let name = step.args.get("name").and_then(|v| v.as_str());
+        if id.is_none() && name.is_none() {
+            // Raw coordinate click is NEVER safe for early speculative streaming!
+            return false;
+        }
+        if is_download_or_popup_trigger(step, snap) {
+            return false;
+        }
+        let Some(s) = snap else {
+            return false;
+        };
+        let Some(node) = s.find_node(id, name) else {
+            return false;
+        };
+        if !node.is_enabled || node.is_protected {
+            return false;
+        }
+        if !matches!(node.role.as_str(), "tab" | "link" | "menu") {
+            return false;
+        }
+        let low = node.name.trim().to_ascii_lowercase();
+        const HELD_ACCOUNT_OR_COMMIT: &[&str] = &[
+            "sign out",
+            "log out",
+            "logout",
+            "sign in",
+            "switch account",
+            "delete",
+            "remove",
+            "send",
+            "post",
+            "publish",
+            "submit",
+            "confirm",
+            "buy",
+            "pay",
+            "checkout",
+            "disconnect",
+        ];
+        if HELD_ACCOUNT_OR_COMMIT.iter().any(|kw| low.contains(kw)) {
+            return false;
+        }
+        return true;
+    }
+    false
+}
+
 /// True when `step` can open, close, or switch the foreground window.
 pub fn step_can_change_window(step: &PlannedStep) -> bool {
     match step.tool.as_str() {

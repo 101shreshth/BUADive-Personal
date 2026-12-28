@@ -481,11 +481,17 @@ pub fn launch_with_catalog_state(
 }
 
 /// Instant <20ms local fast-path for unambiguous scroll voice/text commands.
-fn instant_scroll(cmd: &str) -> Option<(&'static str, Value)> {
-    let normalized = cmd
-        .strip_prefix("keep ")
-        .unwrap_or(cmd)
-        .trim();
+pub(crate) fn is_scroll_command(text: &str) -> bool {
+    let cmd = command(text);
+    matches!(instant_scroll(&cmd), Some(("scroll", _)))
+        || matches!(cmd.as_str(), "more down" | "more up" | "further down" | "further up")
+}
+
+fn instant_scroll(original: &str) -> Option<(&'static str, Value)> {
+    // A corrective "no" only qualifies a positive wheel command. Never strip negation generally.
+    let cmd = original.strip_prefix("no, ").or_else(|| original.strip_prefix("no "))
+        .filter(|s| s.starts_with("scroll ")).unwrap_or(original);
+    let normalized = cmd.strip_prefix("keep ").unwrap_or(cmd).trim();
     match normalized {
         "page down" | "go down a page" => return Some(("hotkey", json!({"keys": "pagedown"}))),
         "page up" | "go up a page" => return Some(("hotkey", json!({"keys": "pageup"}))),
@@ -498,6 +504,11 @@ fn instant_scroll(cmd: &str) -> Option<(&'static str, Value)> {
         _ => {}
     }
     let rest = normalized.strip_prefix("scroll ")?.trim();
+    for noun in [" this list", " the list", " this menu", " this dropdown", " this panel", " the panel"] {
+        if let Some(dir @ ("up" | "down")) = rest.strip_suffix(noun) {
+            return Some(("scroll", json!({"direction":dir, "amount":7, "require_panel":true})));
+        }
+    }
     let (dir, amount) = match rest {
         "down" | "down more" | "more down" | "further down" | "more" => ("down", 7),
         "down a bit" | "down a little" | "down slightly" | "slightly down" | "a bit down" | "a little down" => ("down", 4),
@@ -842,7 +853,7 @@ pub fn early_launch(input: &buadive_core::SteerEvent, apps: Option<&AppCatalog>)
 /// Location questions point to an existing control or text. Preserve filenames and punctuation.
 pub(crate) fn location_query(goal: &str) -> Option<String> {
     let cmd = command(goal);
-    let mut q = ["show me where ", "show where ", "where exactly is ", "where is ",
+    let mut q = ["point where ", "point out where ", "show me where ", "show where ", "where exactly is ", "where is ",
         "where's ", "where’s ", "where can i find ", "where does it say ", "point out ",
         "point to ", "highlight ", "locate ", "find on screen "]
         .iter().find_map(|prefix| cmd.strip_prefix(prefix))?.trim();
@@ -850,11 +861,11 @@ pub(crate) fn location_query(goal: &str) -> Option<String> {
         " written", " located", " shown", " is", " appears"] {
         q = q.strip_suffix(suffix).unwrap_or(q).trim();
     }
-    for prefix in ["is ", "it says ", "it reads ", "i can find ", "the ", "file named ",
+    for prefix in ["is ", "it says ", "it reads ", "i can find ", "i can see ", "the ", "number of ", "file named ",
         "file called ", "file ", "words ", "word ", "phrase ", "text "] {
         q = q.strip_prefix(prefix).unwrap_or(q).trim();
     }
-    for suffix in [" file", " button", " link"] {
+    for suffix in [" on this repo", " on this repository", " file", " button", " link"] {
         q = q.strip_suffix(suffix).unwrap_or(q).trim();
     }
     let q = q.trim_matches(['"', '\'', '“', '”', '‘', '’']).trim();
@@ -871,6 +882,8 @@ fn contains_phrase(text: &str, q: &str) -> bool {
 
 pub(crate) fn point_out(goal: &str, snap: &UiSnapshot) -> Option<LocalLaunch> {
     let q = location_query(goal)?;
+    let repo_stars = q == "stars" && snap.nodes.iter().any(|n| n.role == "doc"
+        && n.value.as_deref().is_some_and(|v| v.starts_with("https://github.com/")));
     let mut best = 0;
     let mut hit = None;
     for node in &snap.nodes {
@@ -878,6 +891,10 @@ pub(crate) fn point_out(goal: &str, snap: &UiSnapshot) -> Option<LocalLaunch> {
             continue;
         }
         let mut score = 0;
+        if repo_stars && node.role == "btn" && ["star ", "unstar "].iter()
+            .any(|p| node.name.to_ascii_lowercase().starts_with(p)) && node.name.contains('/') {
+            score = 3;
+        }
         for field in [node.name.as_str(), node.value.as_deref().unwrap_or("")] {
             let text = field.trim().to_lowercase();
             if text == q {
@@ -905,6 +922,188 @@ pub(crate) fn point_out(goal: &str, snap: &UiSnapshot) -> Option<LocalLaunch> {
         args: json!({"id": node.id, "label": label, "arrow": false}),
         has_trailing_clause: false,
     })
+}
+
+/// Contextual `"more down"` / `"more up"` / `"a bit more"` fast-path (D4.3 §1):
+/// ONLY fires when a recently verified scroll panel exists in the same document & window!
+/// Outside that context, returns `None` so ambiguous phrases never scroll randomly.
+pub(crate) fn contextual_scroll_followup(
+    goal: &str,
+    verified: Option<&crate::task_record::VerifiedScrollTarget>,
+) -> Option<LocalLaunch> {
+    let target = verified?;
+    let cmd = command(goal);
+    let (dir, amount) = match cmd.as_str() {
+        "more down" | "down more" | "further down" | "keep going down" | "keep scrolling down" => {
+            ("down", 6)
+        }
+        "a bit more down" | "a little more down" | "slightly more down" => ("down", 4),
+        "more up" | "up more" | "further up" | "keep going up" | "keep scrolling up" => ("up", 6),
+        "a bit more up" | "a little more up" | "slightly more up" => ("up", 4),
+        "more" | "scroll more" | "keep scrolling" | "a bit more" => {
+            (target.last_direction.as_str(), 5)
+        }
+        _ => return None,
+    };
+    Some(LocalLaunch {
+        tool: "scroll",
+        args: json!({
+            "direction": dir,
+            "amount": amount,
+            "x": target.point_x,
+            "y": target.point_y,
+            "require_panel": true
+        }),
+        has_trailing_clause: false,
+    })
+}
+
+/// Resolves a unique, enabled, safe menu link locally (D4.3 §2) — e.g. `"Click my profile."`
+/// or `"My profile"` or `"Open my profile"` matching `"Your profile"` inside an open menu
+/// with ZERO planner calls! Never matches consequential controls (`Sign out`, `Delete`, `Send`).
+pub(crate) fn competing_menu_scopes(goal: &str, snap: &UiSnapshot) -> bool {
+    let has_competing = |candidate: &str| {
+        let Some(hit) = click_unique_menu_link(candidate, snap) else { return false };
+        let label = hit.args["name"].as_str().unwrap_or("").to_lowercase();
+        !label.is_empty() && snap.nodes.iter().any(|n| {
+            n.is_enabled && !n.rect.is_empty() && matches!(n.role.as_str(), "link" | "btn" | "menu" | "tab")
+                && !n.name.eq_ignore_ascii_case(&label)
+                && contains_phrase(&n.name.to_lowercase(), &label)
+        })
+    };
+    if has_competing(goal) {
+        return true;
+    }
+    // Hold mid-sentence scope qualifiers (e.g. "Can you click insights for this latest?")
+    // locally until the utterance finalizes instead of starting a planner turn mid-phrase.
+    let cmd = command(goal);
+    for sep in [" for ", " on ", " of ", " in ", " under "] {
+        if let Some((prefix, tail)) = cmd.split_once(sep) {
+            if !tail.trim().is_empty() && has_competing(prefix) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub(crate) fn navigation_reached(goal: &str, snap: &UiSnapshot) -> bool {
+    let Some(url) = snap.nodes.iter().find(|n| n.role == "doc").and_then(|n| n.value.as_deref()) else {
+        return false;
+    };
+    let cmd = command(goal);
+    let path = url.split(['?', '#']).next().unwrap_or("").trim_end_matches('/');
+    if matches!(cmd.as_str(), "open youtube" | "go to youtube") {
+        return matches!(path, "https://www.youtube.com" | "https://youtube.com");
+    }
+    if matches!(cmd.as_str(), "go to my profile" | "click my profile" | "open my profile") {
+        // Confirm profile layout as well as the single-component URL. Never infer
+        // the current user's identity from a repository owner for dispatch.
+        return path.strip_prefix("https://github.com/").is_some_and(|s| !s.is_empty() && !s.contains('/'))
+            && snap.nodes.iter().any(|n| n.name.eq_ignore_ascii_case("Edit profile")
+                || n.name.eq_ignore_ascii_case("Drag to reorder"));
+    }
+    latest_video_goal(&cmd) && path.starts_with("https://studio.youtube.com/video/")
+        && path.contains("/analytics")
+}
+
+fn latest_video_goal(cmd: &str) -> bool {
+    let Some(target) = cmd.strip_prefix("click ").or_else(|| cmd.strip_prefix("open "))
+        .or_else(|| cmd.strip_prefix("go to ")) else { return false };
+    matches!(target, "insights for this latest performing video" | "insights for this latest video"
+        | "insights for the latest video" | "insights for my latest video" | "latest video insights"
+        | "insights for this latest performance video" | "insights for the latest performing video")
+}
+
+pub(crate) fn latest_video_insights(goal: &str, snap: &UiSnapshot) -> Option<LocalLaunch> {
+    let cmd = command(goal);
+    if !latest_video_goal(&cmd) { return None; }
+    let header = snap.nodes.iter().position(|n| n.name.eq_ignore_ascii_case("Latest video performance"))?;
+    let mut links = snap.nodes.iter().enumerate().filter(|(_, n)| {
+        n.role == "link" && n.name.eq_ignore_ascii_case("Go to video insights") && n.is_enabled
+            && !n.is_protected && !n.rect.is_empty()
+            && n.value.as_deref().is_some_and(|v| v.starts_with("https://studio.youtube.com/video/") && v.contains("/analytics/"))
+    });
+    let (pos, link) = links.next()?;
+    if links.next().is_some() || pos <= header || pos - header > 20 { return None; }
+    Some(LocalLaunch { tool: "click", args: json!({"id":link.id,"name":link.name}), has_trailing_clause: false })
+}
+
+pub(crate) fn click_unique_menu_link(goal: &str, snap: &UiSnapshot) -> Option<LocalLaunch> {
+    let cmd = command(goal);
+    let raw = cmd
+        .strip_prefix("click on ")
+        .or_else(|| cmd.strip_prefix("click the "))
+        .or_else(|| cmd.strip_prefix("click "))
+        .or_else(|| cmd.strip_prefix("open the "))
+        .or_else(|| cmd.strip_prefix("open "))
+        .or_else(|| cmd.strip_prefix("go to the "))
+        .or_else(|| cmd.strip_prefix("go to "))
+        .or_else(|| cmd.strip_prefix("show me "))
+        .or_else(|| cmd.strip_prefix("show "))
+        .unwrap_or(&cmd)
+        .trim();
+    if raw.len() < 4 || raw.contains(" and ") || raw.contains(" then ") {
+        return None;
+    }
+    let clean_target = raw
+        .strip_suffix(" link")
+        .or_else(|| raw.strip_suffix(" page"))
+        .or_else(|| raw.strip_suffix(" menu"))
+        .unwrap_or(raw)
+        .trim();
+    let alt_your = clean_target
+        .strip_prefix("my ")
+        .map(|rest| format!("your {rest}"));
+    let alt_bare = clean_target
+        .strip_prefix("my ")
+        .or_else(|| clean_target.strip_prefix("your "))
+        .map(str::to_string);
+
+    let matches_label = |label: &str| -> bool {
+        let l = label.trim().to_ascii_lowercase();
+        if l.is_empty() {
+            return false;
+        }
+        if l == clean_target {
+            return true;
+        }
+        if alt_your.as_deref() == Some(l.as_str()) {
+            return true;
+        }
+        if let Some(ref bare) = alt_bare {
+            if bare.len() >= 5 && (l == *bare || l == format!("your {bare}") || l == format!("my {bare}")) {
+                return true;
+            }
+        }
+        false
+    };
+
+    // First look strictly inside open menu overlays (`UiLayer::Menu`)!
+    let menu_hits: Vec<&buadive_uia::UiNode> = snap
+        .nodes
+        .iter()
+        .filter(|n| {
+            matches!(n.layer, Some(buadive_uia::UiLayer::Menu))
+                && matches!(n.role.as_str(), "link" | "menu" | "item" | "btn")
+                && n.is_enabled
+                && !n.is_protected
+                && !n.rect.is_empty()
+                && matches_label(&n.name)
+        })
+        .collect();
+    if menu_hits.len() == 1 {
+        let node = menu_hits[0];
+        let args = json!({"id": node.id, "name": node.name});
+        if !buadive_providers::is_consequential_step("click", &args) {
+            return Some(LocalLaunch {
+                tool: "click",
+                args,
+                has_trailing_clause: false,
+            });
+        }
+    }
+    None
 }
 
 /// Zero-LLM local click when a finalized spoken/typed command directly names a unique
@@ -1413,4 +1612,36 @@ mod tests {
         assert_eq!(early_launch(&final_ev("play tic-tac-toe for me"), None).unwrap().args["url"],
             "https://www.google.com/search?q=tic+tac+toe");
     }
+}
+
+#[test]
+fn corrections_only_strip_no_before_an_exact_wheel_request() {
+    assert!(instant_scroll("no scroll up").is_some());
+    assert!(instant_scroll("no, scroll down").is_some());
+    assert!(instant_scroll("no, go to top").is_none());
+    assert!(instant_scroll("no, do not scroll down").is_none());
+    assert_eq!(instant_scroll("scroll down this list").unwrap().1["require_panel"], true);
+}
+
+#[test]
+fn locate_real_spoken_metrics_without_clicking_them() {
+    use buadive_uia::{UiNode, Rect};
+    let q = "Uh, can you show me where I can see the number of contributions in the last year?";
+    assert_eq!(location_query(q).as_deref(), Some("contributions in the last year"));
+    let mut snap = UiSnapshot::default();
+    snap.nodes.push(UiNode {role:"doc".into(),value:Some("https://github.com/example/project".into()),..Default::default()});
+    snap.nodes.push(UiNode {role:"btn".into(),name:"Unstar example/project".into(),id:"e63".into(),
+        rect:Rect{left:0,top:0,right:100,bottom:25}, ..Default::default()});
+    let hit = point_out("Uh, can you point where I can see the number of stars on this repo?", &snap).unwrap();
+    assert_eq!((hit.tool,hit.args["id"].as_str()),("annotate_screen",Some("e63")));
+}
+
+#[test]
+fn navigation_retirement_does_not_discard_trailing_work() {
+    let snap = UiSnapshot { nodes:vec![buadive_uia::UiNode {
+        role:"doc".into(), value:Some("https://www.youtube.com/".into()), ..Default::default()
+    }],..Default::default() };
+    assert!(navigation_reached("Uh, can you open YouTube?", &snap));
+    assert!(!navigation_reached("Open YouTube and play a video", &snap));
+    assert!(!navigation_reached("Open YouTube Studio", &snap));
 }

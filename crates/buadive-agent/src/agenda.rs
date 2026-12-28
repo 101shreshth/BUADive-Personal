@@ -68,20 +68,275 @@ pub(crate) fn unfinished_request(s: &str) -> bool {
         return true;
     }
     let text = clean(s);
-    ["draw a", "draw an", "draw the", "paint a", "sketch a", "open the",
+    ["draw a", "draw an", "draw the", "draw me a", "draw me an", "draw me the",
+        "sketch me a", "paint me a", "make me a", "create me a", "paint a", "sketch a", "open the",
      "find the", "search for", "show me where", "make a", "create a", "like a"]
         .iter().any(|tail| text == *tail || text.ends_with(&format!(" {tail}")))
 }
 
-/// A finished sentence that changes the work already planned, such as "make it red" or "but don't
-/// send it". Steps planned before it are out of date. Added clauses such as "and use blue" are not,
-/// and neither is the rest of the sentence the plan was made from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SpeechRouteKind {
+    Acknowledgment,
+    Extension,
+    Refinement,
+    Replacement,
+    ExplicitDetour,
+    Hold,
+    Stop,
+}
+
+/// Returns true for standalone courtesy / acknowledgment phrases (`"Thank you."`, `"Thanks!"`,
+/// `"Nice"`, `"Awesome"`, `"Good job"`, `"Perfect"`, `"Appreciate it"`) that must NOT interrupt
+/// an active task (e.g. drawing a house) or get appended to its goal. Dictation commands like
+/// `"Draft a reply saying thank you"` return `false` because they carry an action verb & payload.
+pub(crate) fn is_standalone_acknowledgment(raw_text: &str) -> bool {
+    let raw = clean(raw_text);
+    let english = buadive_core::russian::interpret(&raw);
+    let mut text = english.as_deref().unwrap_or(&raw).trim();
+    loop {
+        let before = text;
+        for lead in ["okay ", "ok ", "alright ", "oh ", "ah ", "hey ", "yo ", "bro "] {
+            if let Some(rest) = text.strip_prefix(lead) {
+                text = rest.trim_start_matches([' ', ',']);
+            }
+        }
+        if text == before {
+            break;
+        }
+    }
+    let text = text.trim_end_matches([' ', '.', '!', '?', ',']);
+    matches!(
+        text,
+        "thank you"
+            | "thanks"
+            | "thank you so much"
+            | "thanks a lot"
+            | "thanks so much"
+            | "thank you very much"
+            | "many thanks"
+            | "appreciate it"
+            | "i appreciate it"
+            | "cheers"
+            | "nice"
+            | "very nice"
+            | "awesome"
+            | "great"
+            | "great job"
+            | "good job"
+            | "well done"
+            | "perfect"
+            | "cool"
+            | "sounds good"
+            | "got it"
+            | "спасибо"
+            | "большое спасибо"
+            | "отлично"
+            | "круто"
+            | "молодец"
+    )
+}
+
+/// True when `incoming` repeats the same pending action/target already in flight
+/// (e.g. `"my profile"`, `"click my profile"`, `"go to my profile"`, `"open my profile"`
+/// repeated while the profile navigation is still unresolved) so it refines in place
+/// instead of pausing and stacking duplicate tasks.
+pub(crate) fn is_same_pending_intent(active_text: &str, incoming_text: &str) -> bool {
+    let extract_core = |s: &str| -> Vec<String> {
+        let words = norm_words(s);
+        words
+            .into_iter()
+            .filter(|w| {
+                !matches!(
+                    w.as_str(),
+                    "uh" | "um"
+                        | "okay"
+                        | "ok"
+                        | "please"
+                        | "can"
+                        | "could"
+                        | "would"
+                        | "you"
+                        | "just"
+                        | "now"
+                        | "open"
+                        | "click"
+                        | "go"
+                        | "to"
+                        | "on"
+                        | "the"
+                        | "my"
+                        | "a"
+                        | "an"
+                        | "show"
+                        | "me"
+                        | "see"
+                        | "view"
+                        | "visit"
+                )
+            })
+            .collect()
+    };
+    let a = extract_core(active_text);
+    let b = extract_core(incoming_text);
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if b.iter().any(|w| matches!(w.as_str(), "scroll" | "down" | "up" | "left" | "right")) {
+        return false;
+    }
+    a == b || (b.len() <= 2 && b.iter().all(|w| a.contains(w)))
+}
+
+/// Classifies an incoming user utterance against the active utterance into the D4.2 route kinds.
+#[allow(dead_code)]
+pub(crate) fn classify_route(active: &SteerEvent, ev: &SteerEvent) -> SpeechRouteKind {
+    if ev.signal == buadive_core::SteerSignal::Stop {
+        return SpeechRouteKind::Stop;
+    }
+    if ev.signal == buadive_core::SteerSignal::Hold {
+        return SpeechRouteKind::Hold;
+    }
+    if is_standalone_acknowledgment(&ev.text) {
+        return SpeechRouteKind::Acknowledgment;
+    }
+    match route(active, ev) {
+        Some(Change::Stop) => SpeechRouteKind::Stop,
+        Some(Change::Replace(_) | Change::Discard | Change::DropPrevious | Change::DropOriginal) => {
+            SpeechRouteKind::Replacement
+        }
+        Some(Change::Interrupt(_)) => SpeechRouteKind::ExplicitDetour,
+        Some(Change::Finished) | None => {
+            if ev.extends(active) {
+                SpeechRouteKind::Extension
+            } else {
+                SpeechRouteKind::Refinement
+            }
+        }
+    }
+}
+
+/// True when a task goal involves a destructive or irreversible mutation (e.g. delete/remove)
+/// that must NEVER be silently restored from a paused task stack after an unrelated navigation.
+pub(crate) fn is_destructive_goal(goal: &str) -> bool {
+    let low = clean(goal);
+    [
+        "delete ",
+        "delete",
+        "remove ",
+        "erase ",
+        "trash ",
+        "clear all",
+        "permanently delete",
+        "drop table",
+        "uninstall ",
+    ]
+    .iter()
+    .any(|kw| low == *kw || low.starts_with(kw) || low.contains(&format!(" {kw}")))
+}
+
+fn norm_words(s: &str) -> Vec<String> {
+    s.split_whitespace()
+        .map(|w| {
+            w.trim_matches(|c: char| matches!(c, '.' | ',' | '!' | '?' | ';' | ':' | '"' | '“' | '”'))
+                .replace('’', "'")
+                .to_ascii_lowercase()
+        })
+        .filter(|w| !w.is_empty())
+        .collect()
+}
+
+/// Rejects out-of-order or stale revisions within the same utterance so late network/decoder
+/// updates can never overwrite a newer hypothesis or revive invalidated work (D4.1 §3).
+pub(crate) fn is_stale_revision(active: &SteerEvent, incoming: &SteerEvent) -> bool {
+    let same_utterance = active.session.is_some()
+        && active.session == incoming.session
+        && active.utterance.is_some()
+        && active.utterance == incoming.utterance;
+    if !same_utterance {
+        return false;
+    }
+    if incoming.revision > 0 && active.revision > 0 && incoming.revision < active.revision {
+        return true;
+    }
+    if active.is_final && !incoming.is_final {
+        return true;
+    }
+    false
+}
+
+/// True when a newly appended suffix changes the destination entity of the trailing prefix word
+/// (e.g. `"Open YouTube"` -> `"Open YouTube Studio"` / `"Open YouTube Music"`, or `"Open Google"`
+/// -> `"Open Google Docs"`) or appends a negation/reversal (`"don't"`, `"instead"`, `"no,"`).
+fn suffix_changes_target_or_negates(prev_words: &[String], added_suffix: &[String]) -> bool {
+    if added_suffix.is_empty() {
+        return false;
+    }
+    let first = added_suffix[0].as_str();
+    if let Some(last_prev) = prev_words.last().map(String::as_str) {
+        let compound_shift = matches!(
+            (last_prev, first),
+            ("youtube", "music" | "studio" | "tv" | "kids" | "shorts")
+                | ("google", "docs" | "doc" | "sheets" | "slides" | "drive" | "maps" | "calendar" | "meet" | "mail")
+                | ("github", "copilot" | "desktop" | "gist" | "issues" | "pulls")
+                | ("apple", "music" | "tv" | "maps")
+        );
+        if compound_shift {
+            return true;
+        }
+    }
+    let suffix_joined = added_suffix.join(" ");
+    [
+        "no ",
+        "not ",
+        "don't ",
+        "do not ",
+        "instead",
+        "scratch that",
+        "never mind",
+        "nevermind",
+        "actually ",
+        "wait no",
+    ]
+    .iter()
+    .any(|m| {
+        suffix_joined == m.trim()
+            || suffix_joined.starts_with(m)
+            || suffix_joined.contains(&format!(" {m}"))
+    })
+}
+
+/// A revision that changes the work already planned — either a same-utterance target replacement /
+/// shortened hypothesis / target-changing suffix (e.g. `"Go to X."` -> `"Go to Excalidraw."` or
+/// `"Open YouTube"` -> `"Open YouTube Studio"`), or a follow-up sentence like `"make it red"` or
+/// `"but don't send it"`. Pure additive clauses (`"and use blue"`, `"...and show my channels."`)
+/// and unchanged end-of-utterance confirmations preserve valid in-flight work.
 pub(crate) fn revises_plan(planned_for: &SteerEvent, ev: &SteerEvent) -> bool {
+    if !ev.is_user_intent()
+        || !ev.text_changed
+        || ev.signal == buadive_core::SteerSignal::UtteranceEnd
+        || is_stale_revision(planned_for, ev)
+    {
+        return false;
+    }
     let same_utterance = ev.session.is_some()
         && ev.session == planned_for.session
         && ev.utterance.is_some()
         && ev.utterance == planned_for.utterance;
-    if !ev.is_user_intent() || !ev.is_final || same_utterance {
+    if same_utterance {
+        let prev = norm_words(&planned_for.text);
+        let next = norm_words(&ev.text);
+        if prev.is_empty() || next.is_empty() || prev == next {
+            return false;
+        }
+        let is_prefix_extension = next.len() >= prev.len()
+            && prev.iter().zip(next.iter()).all(|(a, b)| a == b);
+        if !is_prefix_extension {
+            // Equal-length target replacement, shortened hypothesis, or earlier token changed!
+            return true;
+        }
+        return suffix_changes_target_or_negates(&prev, &next[prev.len()..]);
+    }
+    if !ev.is_final {
         return false;
     }
     let raw = clean(&ev.text);
@@ -101,7 +356,12 @@ pub(crate) fn revises_plan(planned_for: &SteerEvent, ev: &SteerEvent) -> bool {
 }
 
 pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
-    if !ev.is_user_intent() {
+    if !ev.is_user_intent()
+        || !ev.text_changed
+        || ev.signal == buadive_core::SteerSignal::UtteranceEnd
+        || is_stale_revision(active, ev)
+        || is_standalone_acknowledgment(&ev.text)
+    {
         return None;
     }
     let raw = clean(&ev.text);
@@ -276,7 +536,17 @@ pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
     if !active.is_final && active.session == ev.session && active.utterance == ev.utterance {
         return None;
     }
-    if text == clean(&active.text) || raw == clean(&active.text) {
+    // A second utterance requests another wheel action. Its final is still the same occurrence.
+    if active.session.is_some() && active.session == ev.session && active.utterance.is_some()
+        && ev.utterance > active.utterance && crate::local::is_scroll_command(&active.text)
+        && crate::local::is_scroll_command(&ev.text)
+    {
+        return Some(Change::Replace(ev.clone()));
+    }
+    if text == clean(&active.text)
+        || raw == clean(&active.text)
+        || is_same_pending_intent(&active.text, &ev.text)
+    {
         return None;
     }
     if text.ends_with(" instead")
@@ -464,6 +734,8 @@ mod tests {
         assert!(route(&voice(1,"Can you draw a"), &voice(2,"car like a")).is_none());
         assert!(route(&voice(2,"Can you draw a car like a"), &voice(3,"Lamborghini")).is_none());
         assert!(!unfinished_request("Draw a Lamborghini"));
+        assert!(route(&voice(1, "Draw me a..."), &voice(2, "Two-story house.")).is_none());
+        assert!(!unfinished_request("Draw me a two-story house."));
     }
 
     #[test]
@@ -553,4 +825,16 @@ mod tests {
         .in_utterance(4);
         assert!(route(&active_after_rev, &next_part).is_none());
     }
+}
+
+#[test]
+fn second_scroll_replaces_a_planning_turn_but_not_its_own_partial() {
+    use buadive_core::SteerEvent;
+    let first = SteerEvent::voice_final("Scroll down.", 2).in_session(1).in_utterance(1);
+    let second = SteerEvent::voice_partial("Scroll down.", "Scroll down.", 2).in_session(1).in_utterance(2);
+    assert!(matches!(route(&first, &second), Some(Change::Replace(_))));
+    let end = SteerEvent::voice_final("Scroll down.", 2).in_session(1).in_utterance(2);
+    assert!(route(&second, &end).is_none());
+    assert!(crate::local::is_scroll_command("No, scroll down."));
+    assert!(!crate::local::is_scroll_command("No, don't scroll down."));
 }

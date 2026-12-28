@@ -30,6 +30,8 @@ pub enum SteerSignal {
     DirectLocal,
     AppendDependency,
     ParallelPrep,
+    /// Explicit end-of-utterance notification emitted even when final text equals the last partial.
+    UtteranceEnd,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,6 +45,10 @@ pub enum SteerSource {
     SystemRecovery,
 }
 
+fn default_true_bool() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SteerEvent {
     pub source: SteerSource,
@@ -54,6 +60,14 @@ pub struct SteerEvent {
     /// Monotonic revision counter within an utterance (replaces only `provisional_tail`).
     #[serde(default)]
     pub revision: u64,
+    /// Separate monotonic generation that advances ONLY when existing work becomes invalid
+    /// (target replacement, cancellation, or reversal). Simple additive extensions retain it.
+    #[serde(default)]
+    pub intent_generation: u64,
+    /// Whether this event's transcript text changed relative to the previous emitted event
+    /// in the same utterance (false on unchanged final end-of-utterance confirmations).
+    #[serde(default = "default_true_bool")]
+    pub text_changed: bool,
     /// Full cumulative user utterance (for voice/text) or concise DOM diff summary
     pub text: String,
     /// Earlier finalized/committed clause prefix preserved intact across revisions.
@@ -73,6 +87,12 @@ pub struct SteerEvent {
     pub signal: SteerSignal,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speech_onset_ms: Option<u64>,
+    /// Monotonic 16 kHz PCM sample offset from session start when this event was emitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_sample_offset: Option<u64>,
+    /// Monotonic timestamp (ms since session start) of the last voiced audio frame in this utterance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_voiced_ms: Option<u64>,
     pub timestamp: DateTime<Utc>,
 }
 
@@ -84,6 +104,8 @@ impl SteerEvent {
             session: None,
             utterance: None,
             revision: 1,
+            intent_generation: 0,
+            text_changed: true,
             source: SteerSource::VoicePartial,
             text,
             stable_prefix: String::new(),
@@ -94,6 +116,8 @@ impl SteerEvent {
             is_final: false,
             signal: SteerSignal::Speech,
             speech_onset_ms: None,
+            audio_sample_offset: None,
+            last_voiced_ms: None,
             timestamp: Utc::now(),
         }
     }
@@ -105,6 +129,8 @@ impl SteerEvent {
             session: None,
             utterance: None,
             revision: 1,
+            intent_generation: 0,
+            text_changed: true,
             source: SteerSource::VoiceFinal,
             text,
             stable_prefix,
@@ -115,6 +141,36 @@ impl SteerEvent {
             is_final: true,
             signal: SteerSignal::Speech,
             speech_onset_ms: None,
+            audio_sample_offset: None,
+            last_voiced_ms: None,
+            timestamp: Utc::now(),
+        }
+    }
+
+    /// Explicit end-of-utterance confirmation emitted even when final text equals the last partial.
+    /// Marks `is_final = true` and `text_changed = false` so pending-speech states wake immediately
+    /// without replaying or restarting already-running work.
+    pub fn utterance_end(full: impl Into<String>, words: usize, revision: u64) -> Self {
+        let text = full.into();
+        let stable_prefix = text.clone();
+        Self {
+            session: None,
+            utterance: None,
+            revision,
+            intent_generation: 0,
+            text_changed: false,
+            source: SteerSource::VoiceFinal,
+            text,
+            stable_prefix,
+            provisional_tail: String::new(),
+            raw_transcript: None,
+            delta: None,
+            word_count: words,
+            is_final: true,
+            signal: SteerSignal::UtteranceEnd,
+            speech_onset_ms: None,
+            audio_sample_offset: None,
+            last_voiced_ms: None,
             timestamp: Utc::now(),
         }
     }
@@ -126,6 +182,8 @@ impl SteerEvent {
             session: None,
             utterance: None,
             revision: 1,
+            intent_generation: 0,
+            text_changed: true,
             source: SteerSource::TextPartial,
             text,
             stable_prefix: String::new(),
@@ -136,6 +194,8 @@ impl SteerEvent {
             is_final: false,
             signal: SteerSignal::Speech,
             speech_onset_ms: None,
+            audio_sample_offset: None,
+            last_voiced_ms: None,
             timestamp: Utc::now(),
         }
     }
@@ -147,6 +207,8 @@ impl SteerEvent {
             session: None,
             utterance: None,
             revision: 1,
+            intent_generation: 0,
+            text_changed: true,
             source: SteerSource::TextFinal,
             text,
             stable_prefix,
@@ -157,6 +219,8 @@ impl SteerEvent {
             is_final: true,
             signal: SteerSignal::Speech,
             speech_onset_ms: None,
+            audio_sample_offset: None,
+            last_voiced_ms: None,
             timestamp: Utc::now(),
         }
     }
@@ -168,6 +232,8 @@ impl SteerEvent {
             session: None,
             utterance: None,
             revision: 0,
+            intent_generation: 0,
+            text_changed: true,
             source: SteerSource::DomChange,
             text,
             stable_prefix: String::new(),
@@ -178,6 +244,8 @@ impl SteerEvent {
             is_final: false,
             signal: SteerSignal::Speech,
             speech_onset_ms: None,
+            audio_sample_offset: None,
+            last_voiced_ms: None,
             timestamp: Utc::now(),
         }
     }
@@ -189,6 +257,8 @@ impl SteerEvent {
             session: None,
             utterance: None,
             revision: 0,
+            intent_generation: 0,
+            text_changed: true,
             source: SteerSource::SystemRecovery,
             text: raw_s.clone(),
             stable_prefix: String::new(),
@@ -199,12 +269,34 @@ impl SteerEvent {
             is_final: false,
             signal: SteerSignal::PrepareSession,
             speech_onset_ms: None,
+            audio_sample_offset: None,
+            last_voiced_ms: None,
             timestamp: Utc::now(),
         }
     }
 
     pub fn with_revision(mut self, revision: u64) -> Self {
         self.revision = revision;
+        self
+    }
+
+    pub fn with_intent_generation(mut self, generation: u64) -> Self {
+        self.intent_generation = generation;
+        self
+    }
+
+    pub fn with_text_changed(mut self, changed: bool) -> Self {
+        self.text_changed = changed;
+        self
+    }
+
+    pub fn with_audio_sample_offset(mut self, offset: u64) -> Self {
+        self.audio_sample_offset = Some(offset);
+        self
+    }
+
+    pub fn with_last_voiced_ms(mut self, ms: u64) -> Self {
+        self.last_voiced_ms = Some(ms);
         self
     }
 
@@ -312,6 +404,7 @@ pub struct SteeringHub {
     app_tx: broadcast::Sender<AppCommand>,
     cancel_flag: Arc<AtomicBool>,
     cancel_epoch: Arc<AtomicU64>,
+    intent_generation: Arc<AtomicU64>,
     cancel_notify: Arc<Notify>,
     paused_flag: Arc<AtomicBool>,
 }
@@ -331,6 +424,7 @@ impl SteeringHub {
             app_tx,
             cancel_flag: Arc::new(AtomicBool::new(false)),
             cancel_epoch: Arc::new(AtomicU64::new(0)),
+            intent_generation: Arc::new(AtomicU64::new(0)),
             cancel_notify: Arc::new(Notify::new()),
             paused_flag: Arc::new(AtomicBool::new(false)),
         }
@@ -363,8 +457,19 @@ impl SteeringHub {
         self.cancel_epoch.load(Ordering::SeqCst)
     }
 
+    /// Monotonic intent generation that advances whenever existing planned work becomes
+    /// obsolete (Stop, target replacement, explicit reversal). Publish BEFORE awaiting provider cancel!
+    pub fn intent_generation(&self) -> u64 {
+        self.intent_generation.load(Ordering::SeqCst)
+    }
+
+    pub fn bump_intent_generation(&self) -> u64 {
+        self.intent_generation.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
     pub fn request_cancel(&self) {
         self.cancel_epoch.fetch_add(1, Ordering::SeqCst);
+        self.intent_generation.fetch_add(1, Ordering::SeqCst);
         self.cancel_flag.store(true, Ordering::SeqCst);
         // ALWAYS wake all async waiters and broadcast receivers — even on repeated Stop clicks!
         self.cancel_notify.notify_waiters();
@@ -461,4 +566,26 @@ fn provisional_revision_replaces_tail_without_erasing_stable_prefix() {
     assert_eq!(ev.text, "Open YouTube. find Niko Omilana's most popular video");
     assert!(ControlPriority::EmergencyStop < ControlPriority::CorrectionOrHold);
     assert!(ControlPriority::DesktopExecution < ControlPriority::VisualCapture);
+}
+
+#[test]
+fn intent_generation_advances_on_cancel_and_utterance_end_preserves_unchanged_flag() {
+    let hub = SteeringHub::new();
+    let g0 = hub.intent_generation();
+    let g1 = hub.bump_intent_generation();
+    assert_eq!(g1, g0 + 1);
+    hub.request_cancel();
+    assert!(hub.intent_generation() > g1);
+
+    let end = SteerEvent::utterance_end("Scroll down.", 2, 3)
+        .in_session(7)
+        .in_utterance(11)
+        .with_audio_sample_offset(24_000)
+        .with_last_voiced_ms(1450);
+    assert!(end.is_final);
+    assert!(!end.text_changed);
+    assert_eq!(end.signal, SteerSignal::UtteranceEnd);
+    assert_eq!(end.revision, 3);
+    assert_eq!(end.audio_sample_offset, Some(24_000));
+    assert_eq!(end.last_voiced_ms, Some(1450));
 }

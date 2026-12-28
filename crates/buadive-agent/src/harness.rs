@@ -9,9 +9,9 @@ use crate::task_record::{SendAuthVerdict, TaskRecord};
 use crate::verify::VerificationTracker;
 use anyhow::Result;
 use buadive_core::{
-    diagnose_provider_error, diagnose_slow_turn, AppConfig, FailureDiagnosis, RunTrace,
-    SteerEvent, SteerSource, SteeringHub, TraceEvent, TraceEventKind, TraceStore,
-    VerificationState,
+    diagnose_provider_error, diagnose_slow_turn, fnv1a_64, AppConfig, AttemptOutcome, AttemptSpan,
+    CorrelationIds, FailureDiagnosis, ImageSourceKind, ImageTelemetry, RunTrace, SteerEvent,
+    SteerSource, SteeringHub, TraceEvent, TraceEventKind, TraceStore, VerificationState,
 };
 use buadive_cursor::{emergency_release_all_inputs, DiveLensStore};
 use buadive_providers::{
@@ -108,6 +108,16 @@ pub struct CompactedMemory {
     pub covered_turns: usize,
     pub covered_actions: usize,
     pub elapsed_ms: u64,
+    /// Monotonic intent generation active when this background compaction snapshot was taken (D4.6).
+    /// Any handoff whose watermark predates a later user correction is rejected cleanly!
+    pub watermark_intent_generation: u64,
+}
+
+impl CompactedMemory {
+    /// Returns true only when this compaction summary has not been invalidated by a newer correction.
+    pub fn is_fresh_for_generation(&self, current_intent_generation: u64) -> bool {
+        self.watermark_intent_generation >= current_intent_generation
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -305,11 +315,15 @@ impl AgentHarness {
             status.action_flash = None;
             status.output_updated_at = None;
         }
-        // RAII guard guarantees `live_status.running` ALWAYS resets to `false` on ANY early return,
-        // error, cancel, or unwind — the Notch Stop button and runner can NEVER get stuck!
+        // RAII guard guarantees `live_status.running` ALWAYS resets to `false` and any open
+        // D4.0 attempt span is closed explicitly as `Incomplete` on ANY early return, error,
+        // cancel, or unwind — the Notch Stop button and trace span can NEVER get stuck!
         struct RunActiveGuard {
             live_status: Arc<RwLock<LiveStatus>>,
             dom_watch_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
+            traces: TraceStore,
+            run_id: Arc<RwLock<Option<String>>>,
+            started: Instant,
         }
         impl Drop for RunActiveGuard {
             fn drop(&mut self) {
@@ -321,11 +335,23 @@ impl AgentHarness {
                 if let Some(ref flag) = self.dom_watch_flag {
                     flag.store(false, std::sync::atomic::Ordering::SeqCst);
                 }
+                if let Some(ref id) = *self.run_id.read() {
+                    self.traces.close_open_attempts(
+                        id,
+                        AttemptOutcome::Incomplete,
+                        self.started.elapsed().as_millis() as u64,
+                        "run exited with open attempt span",
+                    );
+                }
             }
         }
+        let guard_run_id: Arc<RwLock<Option<String>>> = Arc::new(RwLock::new(None));
         let _run_guard = RunActiveGuard {
             live_status: Arc::clone(&self.live_status),
             dom_watch_flag: self.dom_watch_flag.clone(),
+            traces: self.traces.clone(),
+            run_id: Arc::clone(&guard_run_id),
+            started,
         };
         if let Some(ref flag) = self.dom_watch_flag {
             flag.store(cfg.dom_event_steering, std::sync::atomic::Ordering::SeqCst);
@@ -340,6 +366,31 @@ impl AgentHarness {
         }).unwrap_or_else(|| (self.traces.start_run(RunTrace::new(
             &input.text, cfg.provider.id(), &cfg.model, cfg.reasoning_effort.as_str(),
         )), 0));
+        *guard_run_id.write() = Some(run_id.clone());
+        let attempt_id = self.traces.start_attempt(
+            &run_id,
+            CorrelationIds {
+                session_id: input.session,
+                utterance_id: input.utterance,
+                transcript_revision: Some(input.revision),
+                intent_generation: Some(self.hub.intent_generation()),
+                ..Default::default()
+            },
+        );
+        self.traces.update_attempt(&run_id, attempt_id, |s| {
+            if let Some(onset) = input.speech_onset_ms {
+                AttemptSpan::record_earliest(&mut s.audio_cue_ms, onset);
+            }
+            if let Some(lv) = input.last_voiced_ms {
+                s.last_voiced_ms = Some(lv);
+            }
+            if input.is_final {
+                AttemptSpan::record_earliest(&mut s.final_received_ms, started.elapsed().as_millis() as u64);
+            } else {
+                AttemptSpan::record_earliest(&mut s.partial_emitted_ms, started.elapsed().as_millis() as u64);
+                AttemptSpan::record_earliest(&mut s.usable_intent_ms, started.elapsed().as_millis() as u64);
+            }
+        });
 
         {
             let mut st = self.live_status.write();
@@ -445,11 +496,25 @@ impl AgentHarness {
         let mut saw_visual_on_last_turn: bool;
         let mut local_actions_count = 0usize;
         let mut streamed_actions_count = 0usize;
-        let mut screenshot_bytes_total = 0u64;
         let mut started_before_speech_end = false;
         let mut verification_state = VerificationState::Executed;
+        let mut full_uia_count = 0usize;
+        let mut targeted_uia_count = 0usize;
+        let mut local_cv_checks = 0usize;
+        let mut observation_wait_ms = 0u64;
+        let mut observation = LastObservation::default();
+        let mut image_dedup = crate::verify::ImageDeduplicator::new();
+        let account_scope_key = format!(
+            "{}:{:?}",
+            cfg.provider.id(),
+            cfg.account_id(&cfg.provider)
+        );
         let mut active_lens_prompt: Option<String> = None;
         let mut pending_images: Vec<ChatImage> = Vec::new();
+        let mut view_baseline = ViewBaseline::default();
+        if last_snap.is_some() {
+            full_uia_count += 1;
+        }
 
         // Resolve any active Dive Lens visual selection ONCE (ShowMe / AssistMe / DoIt)
         if let Some(sel) = self.lens.current() {
@@ -465,7 +530,22 @@ impl AgentHarness {
             );
             active_lens_prompt = Some(resolved.prompt_block);
             if let Some(crop) = resolved.crop_image {
-                screenshot_bytes_total += crop.base64_data.len() as u64;
+                let encoded = crop.base64_data.len() as u64;
+                self.traces.record_image_telemetry(
+                    &run_id,
+                    ImageTelemetry {
+                        source: ImageSourceKind::LensCrop,
+                        step: offset,
+                        width: 0,
+                        height: 0,
+                        encoded_bytes: encoded,
+                        request_bytes: None,
+                        hash_fnv64: fnv1a_64(crop.base64_data.as_bytes()),
+                        encode_ms: 0,
+                        provider_delivered: false,
+                        monotonic_ms: Some(started.elapsed().as_millis() as u64),
+                    },
+                );
                 pending_images.push(crop);
             }
         }
@@ -488,6 +568,7 @@ impl AgentHarness {
         let mut provider_blocked = false;
         let mut reminded_renderer = false;
         let mut last_action_report = String::new();
+        let mut retargeted_scroll = None;
         let mut last_tool_sig = String::new();
         let mut repeat_count = 0usize;
         let mut recovery_note = String::new();
@@ -650,6 +731,7 @@ impl AgentHarness {
                         continue;
                     }
                     Change::Discard | Change::Finished => {
+                        let finished = matches!(change, Change::Finished);
                         if final_success {
                             prior_history.push(SessionTurn { goal: input.text.clone(), summary: final_summary.clone() });
                             total_history_turns += 1;
@@ -659,34 +741,70 @@ impl AgentHarness {
                         } else {
                             log("Discarded current task", &input.text);
                         }
-                        let Some(old) = pending.pop() else {
-                            final_summary = "Discarded the current task.".into();
+                        let mut next_restore = None;
+                        while let Some(old) = pending.pop() {
+                            if last_snap
+                                .as_ref()
+                                .is_some_and(|s| crate::local::navigation_reached(&old.input.text, s))
+                            {
+                                log("Retired completed paused navigation", &old.input.text);
+                                continue;
+                            }
+                            next_restore = Some(old);
+                            break;
+                        }
+                        let Some(old) = next_restore else {
+                            if finished {
+                                self.traces.push_event(
+                                    &run_id,
+                                    TraceEvent::new(step, TraceEventKind::RunCompleted, "Done", &final_summary),
+                                );
+                            } else {
+                                final_summary = "Discarded the current task.".into();
+                            }
                             break;
                         };
                         restore = Some(old);
                     }
                     Change::Interrupt(next) => {
-                        log("Paused task", &input.text);
-                        pending.push(Paused {
-                            input: input.clone(),
-                            prefix: std::mem::take(&mut committed_prefix),
-                            actions: std::mem::take(&mut recent_actions),
-                            last_result: std::mem::take(&mut last_action_report),
-                            window: last_snap.as_ref().map(|s| s.window.clone()),
-                            verify: needs_visual_verify, passes: verify_passes, round,
-                        });
-                        // Keep at most 2 paused tasks so stale 4-minute-old goals never resurface
-                        if pending.len() > 2 {
-                            pending.remove(0);
+                        // D4.2: Never stash a destructive/delete instruction onto the paused stack
+                        // so an unrelated navigation can never silently resurrect a delete later!
+                        if last_snap.as_ref().is_some_and(|s| crate::local::navigation_reached(&input.text, s)) {
+                            log("Retired completed navigation", &input.text);
+                        } else if agenda::is_destructive_goal(&input.text) {
+                            log("Dropped destructive goal before detour (never auto-resumed)", &input.text);
+                        } else {
+                            log("Paused task", &input.text);
+                            pending.push(Paused {
+                                input: input.clone(),
+                                prefix: std::mem::take(&mut committed_prefix),
+                                actions: std::mem::take(&mut recent_actions),
+                                last_result: std::mem::take(&mut last_action_report),
+                                window: last_snap.as_ref().map(|s| s.window.clone()),
+                                verify: needs_visual_verify, passes: verify_passes, round,
+                            });
+                            // Keep at most 2 paused tasks so stale 4-minute-old goals never resurface
+                            if pending.len() > 2 {
+                                pending.remove(0);
+                            }
                         }
+                        // Switching to an explicit detour invalidates inherited edit/send bindings!
+                        task_record.reset_for_unrelated_task(&next);
                         input = next;
                     }
                     Change::Replace(next) => {
                         log("Replaced task", &input.text);
+                        if crate::local::is_scroll_command(&input.text) && crate::local::is_scroll_command(&next.text) {
+                            task_record.ingest_utterance(&next);
+                        } else {
+                            task_record.reset_for_unrelated_task(&next);
+                        }
                         input = next;
                     }
                 }
                 pending_images.clear();
+                observation.latest = None;
+                view_baseline.clear();
                 verification_frame = false;
                 parse_failures = 0;
                 reminded_renderer = false;
@@ -754,6 +872,9 @@ impl AgentHarness {
                         _ = self.hub.cancelled() => None,
                         snap = self.executor.uia.snapshot_window(hwnd, 90) => snap.ok(),
                     },
+                    None if crate::local::is_scroll_command(&input.text)
+                        && last_snap.as_ref().is_some_and(|s| buadive_cursor::foreground_window_rect()
+                            .is_some_and(|w| w.0 == s.window.hwnd)) => last_snap.take(),
                     None if last_action_report.is_empty() && crate::local::early_launch(&input, Some(&self.executor.apps)).is_some() => None,
                     None => tokio::select! {
                         biased;
@@ -816,6 +937,7 @@ impl AgentHarness {
                     let bg_model = cfg.model.clone();
                     let snap_turns = total_history_turns;
                     let snap_actions = total_actions_count;
+                    let snap_intent_gen = self.hub.intent_generation();
                     tokio::spawn(async move {
                         let t0 = Instant::now();
                         if let Ok(Some(summary)) = bg_providers
@@ -835,6 +957,7 @@ impl AgentHarness {
                                     covered_turns: snap_turns,
                                     covered_actions: snap_actions,
                                     elapsed_ms: t0.elapsed().as_millis() as u64,
+                                    watermark_intent_generation: snap_intent_gen,
                                 });
                             }
                         }
@@ -850,20 +973,36 @@ impl AgentHarness {
                 provider_turns_in_session = 0;
                 precompact_launched = false;
                 if let Some(ready) = precompact_slot.write().take() {
-                    let detail = format!(
-                        "Swapped pre-compacted summary (0ms main-loop stall · background {}ms · covered {} turns, {} actions)",
-                        ready.elapsed_ms, ready.covered_turns, ready.covered_actions
-                    );
-                    self.traces.push_event(
-                        &run_id,
-                        TraceEvent::new(
-                            step,
-                            TraceEventKind::ContextHandoff,
-                            "Pre-compacted context swapped (0ms stall)",
-                            detail,
-                        ),
-                    );
-                    compacted_memory = Some(ready);
+                    if ready.is_fresh_for_generation(self.hub.intent_generation()) {
+                        let detail = format!(
+                            "Swapped pre-compacted summary (0ms main-loop stall · background {}ms · covered {} turns, {} actions)",
+                            ready.elapsed_ms, ready.covered_turns, ready.covered_actions
+                        );
+                        self.traces.push_event(
+                            &run_id,
+                            TraceEvent::new(
+                                step,
+                                TraceEventKind::ContextHandoff,
+                                "Pre-compacted context swapped (0ms stall)",
+                                detail,
+                            ),
+                        );
+                        compacted_memory = Some(ready);
+                    } else {
+                        self.traces.push_event(
+                            &run_id,
+                            TraceEvent::new(
+                                step,
+                                TraceEventKind::StatusUpdate,
+                                "Rejected stale compaction watermark",
+                                format!(
+                                    "Discarded background compaction from intent gen {} (current gen {})",
+                                    ready.watermark_intent_generation,
+                                    self.hub.intent_generation()
+                                ),
+                            ),
+                        );
+                    }
                 }
             }
 
@@ -880,7 +1019,11 @@ impl AgentHarness {
                 if ev.source == SteerSource::DomChange {
                     dom_steers.push(ev);
                 } else {
+                    if agenda::is_stale_revision(&input, &ev) {
+                        continue;
+                    }
                     if let Some(change) = agenda::route(&input, &ev) {
+                        self.hub.bump_intent_generation();
                         transition = Some(change);
                         continue 'planning;
                     }
@@ -890,7 +1033,9 @@ impl AgentHarness {
             // Wait locally for a missing object instead of sending an incomplete drawing
             // prompt and burning model turns inspecting an unchanged window.
             while matches!(input.source, SteerSource::VoiceFinal | SteerSource::VoicePartial)
-                && agenda::unfinished_request(&input.text) {
+                && (agenda::unfinished_request(&input.text)
+                    || (!input.is_final && last_snap.as_ref().is_some_and(|s|
+                        crate::local::competing_menu_scopes(&input.text, s)))) {
                 self.live_status.write().activity = Activity::Watching;
                 tokio::select! {
                     biased;
@@ -902,7 +1047,14 @@ impl AgentHarness {
                         }
                         self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes);
                     }
-                    _ = tokio::time::sleep(std::time::Duration::from_millis(3000)) => break,
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(3000)) => {
+                        if !input.is_final && last_snap.as_ref().is_some_and(|s|
+                            crate::local::competing_menu_scopes(&input.text, s)) {
+                            final_summary = "Which of the matching controls should I open?".into();
+                            break 'planning;
+                        }
+                        break;
+                    },
                 }
             }
             let dom_len = dom_steers.len();
@@ -1013,9 +1165,28 @@ impl AgentHarness {
                 }
 
                 // GS1-inspired deterministic controller: handles status queries ("What's left?"),
+                // contextual verified-panel "more down", unique open-menu links ("my profile"),
                 // filler prep, missing-composer targeted UIA escalation, consequential auth checks,
                 // and fast local actions before touching the cloud planner!
-                let ctrl_decision = controller::decide(&input, last_snap.as_ref(), Some(&self.executor.apps));
+                let live_hwnd = last_snap.as_ref().map_or(0, |s| s.window.hwnd);
+                let live_doc_url = last_snap.as_ref().and_then(|s| {
+                    s.nodes
+                        .iter()
+                        .find(|n| n.role == "doc")
+                        .and_then(|n| n.value.as_deref())
+                });
+                let active_scroll = task_record.active_scroll_target(
+                    live_hwnd,
+                    live_doc_url,
+                    panel_clock_ms(),
+                    30_000,
+                );
+                let ctrl_decision = controller::decide_with_context(
+                    &input,
+                    last_snap.as_ref(),
+                    Some(&self.executor.apps),
+                    active_scroll,
+                );
                 match &ctrl_decision {
                     ControllerDecision::Stop => {
                         self.hub.request_cancel();
@@ -1075,6 +1246,7 @@ impl AgentHarness {
                             TraceEvent::new(step, TraceEventKind::LocalDecision, "Targeted UIA escalation", reason),
                         );
                         let hwnd = last_snap.as_ref().map_or(0, |s| s.window.hwnd);
+                        targeted_uia_count += 1;
                         if let Ok(extra_nodes) = self
                             .executor
                             .uia
@@ -1094,7 +1266,8 @@ impl AgentHarness {
                     _ => {}
                 }
 
-                let prefix = pending_launch.filter(|(first, _)| input.extends(first));
+                let prefix = pending_launch.filter(|(first, _)| input.extends(first)
+                    && !agenda::revises_plan(first, &input));
                 let has_more = prefix.is_some();
                 let direct = prefix
                     .map(|(_, action)| action)
@@ -1189,6 +1362,11 @@ impl AgentHarness {
                             let check_ms = if cached { ms } else { check.elapsed().as_millis() as u64 };
                             self.traces.update_metrics(&run_id, |m| {
                                 m.readiness_ms.get_or_insert(check_ms);
+                                m.readiness_cached.get_or_insert(cached);
+                            });
+                            self.traces.update_attempt(&run_id, attempt_id, |s| {
+                                s.readiness_cached.get_or_insert(cached);
+                                AttemptSpan::record_earliest(&mut s.readiness_ms, check_ms);
                             });
                             self.traces.push_event(
                                 &run_id,
@@ -1292,14 +1470,51 @@ impl AgentHarness {
                 }
                 if let Some(launch) = direct {
                     let tool = launch.tool;
-                    let args = launch.args;
+                    let mut args = launch.args;
+                    if tool == "type_text" {
+                        if let Some(snap) = &last_snap {
+                            if let Err(reason) = controller::bind_reply_draft(&input.text, snap, &mut args) {
+                                final_summary = reason.into();
+                                verification_state = VerificationState::Blocked;
+                                break 'planning;
+                            }
+                        }
+                    }
                     let has_trailing = has_more || launch.has_trailing_clause;
+                    let verify_navigation = tool == "click" && args["name"] == "Go to video insights";
+                    // Resolve the wheel surface before committing a dispatch. On an interrupted
+                    // menu task a 110ms miss used to discard the popup and scroll the page.
+                    if tool == "scroll" && last_snap.is_none() {
+                        full_uia_count += 1;
+                        last_snap = tokio::select! {
+                            biased;
+                            _ = self.hub.cancelled() => continue 'planning,
+                            res = tokio::time::timeout(Duration::from_millis(800),
+                                self.executor.uia.snapshot_foreground(90)) => res.ok().and_then(Result::ok),
+                        };
+                        if last_snap.is_some() { exec_gate.note_dom_refreshed(); }
+                        if !steer_rx.is_empty() && last_snap.is_some() {
+                            round = round.saturating_sub(1);
+                            continue 'planning;
+                        }
+                        if last_snap.is_none() {
+                            final_summary = "Could not locate the active scroll surface. No wheel input sent.".into();
+                            verification_state = VerificationState::Blocked;
+                            break;
+                        }
+                    }
+                    let local_intent_gen = self.hub.intent_generation();
                     let local_rev = exec_gate.next_plan_revision();
                     let local_key = ActionKey {
                         run_id: run_id.clone(),
                         plan_revision: local_rev,
                         seq: 1,
                     };
+                    if exec_gate.check_intent_generation(local_intent_gen, self.hub.intent_generation())
+                        != GateVerdict::Allow
+                    {
+                        continue;
+                    }
                     let verdict = exec_gate.check_and_commit(&DispatchCheck {
                         key: local_key,
                         action_cancel_generation: cancel_epoch,
@@ -1322,8 +1537,12 @@ impl AgentHarness {
                         }
                         let d_ms = started.elapsed().as_millis() as u64;
                         self.traces.update_metrics(&run_id, |m| {
-                            m.first_dispatch_ms = Some(d_ms);
+                            m.first_dispatch_ms.get_or_insert(d_ms);
                             m.started_before_speech_end |= started_before_speech_end;
+                        });
+                        self.traces.update_attempt(&run_id, attempt_id, |s| {
+                            AttemptSpan::record_earliest(&mut s.gate_decision_ms, d_ms);
+                            AttemptSpan::record_earliest(&mut s.native_input_ms, d_ms);
                         });
                     }
                     local_actions_count += 1;
@@ -1337,30 +1556,19 @@ impl AgentHarness {
                     }
                     self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::ToolCall,
                         format!("Local · {tool}"), "").with_tool(tool, args.clone()));
-                    // For local `scroll`, attempt a strictly bounded (110ms) foreground UIA snapshot
-                    // if we don't have one yet so `resolve_scroll_target_point` hits open popups/dropdowns
-                    // (e.g. YouTube Accounts menu) without ever stalling instant scroll latency!
-                    if tool == "scroll" && last_snap.is_none() && pinned_hwnd.is_none() {
-                        last_snap = tokio::time::timeout(
-                            std::time::Duration::from_millis(110),
-                            self.executor.uia.snapshot_foreground(60),
-                        )
-                        .await
-                        .ok()
-                        .and_then(|r| r.ok());
-                    }
                     // Standalone local mini-actions (scroll, pause/play, hotkey, direct click with no
                     // trailing clause) don't need a 400-700ms post-action CV+UIA capture — finish in ~15-35ms!
                     // Race against live Stop or mid-action hard interruption (Discard/Replace/Interrupt)
                     // so interrupting even a 1.2s browser/app launch responds in <5ms!
                     let mut local_steered_in_flight = false;
+                    let local_started = Instant::now();
                     let local_res = {
                         let local_exec_fut = self.executor.execute_observed(
                             tool,
                             &args,
                             last_snap.as_ref(),
                             &cfg,
-                            has_trailing,
+                            has_trailing || tool == "scroll" || verify_navigation || tool == "toggle",
                             Some(self.hub.clone()),
                         );
                         tokio::pin!(local_exec_fut);
@@ -1404,12 +1612,34 @@ impl AgentHarness {
                         break;
                     };
                     match local_res {
-                        Ok(action) => {
+                        Ok(mut action) => {
+                            track_scroll(&mut task_record, &mut action, last_snap.as_ref(), &args, exec_gate.dom_generation());
+                            if !self
+                                .settle_delayed_toggle(
+                                    &mut action,
+                                    last_snap.as_ref(),
+                                    &args,
+                                    local_started,
+                                    &mut full_uia_count,
+                                )
+                                .await
+                            {
+                                continue 'planning;
+                            }
+                            observation.note(&action, &args);
                             exec_total_ms += action.duration_ms;
-                            if !first_effect_recorded {
+                            observation_wait_ms += action.observation_ms;
+                            full_uia_count += action.uia_full_snapshots;
+                            if action.cv_checked {
+                                local_cv_checks += 1;
+                            }
+                            if action.observed_effect && !first_effect_recorded {
                                 first_effect_recorded = true;
                                 let eff_ms = started.elapsed().as_millis() as u64;
-                                self.traces.update_metrics(&run_id, |m| m.first_effect_ms = Some(eff_ms));
+                                self.traces.update_metrics(&run_id, |m| { m.first_effect_ms.get_or_insert(eff_ms); });
+                                self.traces.update_attempt(&run_id, attempt_id, |s| {
+                                    AttemptSpan::record_earliest(&mut s.first_effect_ms, eff_ms);
+                                });
                             }
                             task_record.record_effect(step, tool, &action.summary, VerificationState::Executed);
                             {
@@ -1424,6 +1654,9 @@ impl AgentHarness {
                             recent_actions.push(format!("{}: {}", action.summary, action.output.chars().take(120).collect::<String>()));
                             total_actions_count += 1;
                             if recent_actions.len() > 10 { recent_actions.remove(0); }
+                            let retry_panel = tool == "scroll" && !action.observed_effect
+                                && should_retarget_scroll(last_snap.as_ref(), action.new_snapshot.as_ref(),
+                                    action.scroll_point, action.scroll_panel_rect);
                             last_action_report = action.output;
                             if let Some(ref s) = action.new_snapshot {
                                 self.record_snapshot_visit(s);
@@ -1435,7 +1668,58 @@ impl AgentHarness {
                                 final_summary = "Cancelled by user.".into();
                                 break;
                             }
-                            let mut redirected = has_trailing || local_steered_in_flight;
+                            if tool == "toggle" && args["expect_checked"].is_boolean() && !action.observed_effect {
+                                verification_state = VerificationState::Uncertain;
+                                final_summary = "Could not confirm the requested toggle state. No second click was sent.".into();
+                                break;
+                            }
+                            let verified_scroll = tool == "scroll" && action.observed_effect;
+                            let occurrence = (input.session, input.utterance);
+                            if retry_panel && !local_steered_in_flight && crate::local::is_scroll_command(&input.text)
+                                && retargeted_scroll != Some(occurrence) && !args["require_panel"].as_bool().unwrap_or(false)
+                            {
+                                // Start a normal gated attempt against the new tree. Drain corrections
+                                // before committing it and never replay the old coordinates.
+                                retargeted_scroll = Some(occurrence);
+                                self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::LocalDecision,
+                                    "Retarget scroll", "The active popup excludes the original point. Trying its live rows once."));
+                                last_action_report.clear();
+                                continue 'planning;
+                            }
+                            if verify_navigation && !last_snap.as_ref()
+                                .is_some_and(|s| crate::local::navigation_reached(&input.text, s)) {
+                                // The invocation can return before the browser updates its document.
+                                // Re-read once without replaying the stale button.
+                                full_uia_count += 1;
+                                last_snap = tokio::select! {
+                                    _ = self.hub.cancelled() => continue 'planning,
+                                    snap = self.executor.uia.snapshot_foreground(90) => snap.ok(),
+                                };
+                                exec_gate.note_dom_refreshed();
+                                if !last_snap.as_ref().is_some_and(|s| crate::local::navigation_reached(&input.text,s)) {
+                                    recovery_note = "Video link invoked. Verify the new document before any further click.".into();
+                                    continue 'planning;
+                                }
+                            }
+                            // Motion has already happened. Wait for the rest of this utterance
+                            // locally rather than asking the planner to perform it again.
+                            if verified_scroll && !input.is_final && !local_steered_in_flight {
+                                match await_pending_speech_or_cancel(steer_rx, &self.hub, Duration::from_millis(1600)).await {
+                                    PendingSpeechWake::Cancelled => continue 'planning,
+                                    PendingSpeechWake::Event(ev) => {
+                                        if let Some(change) = agenda::route(&input, &ev) {
+                                            transition = Some(change);
+                                            continue 'planning;
+                                        }
+                                        self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes);
+                                        task_record.ingest_utterance(&input);
+                                    }
+                                    PendingSpeechWake::LostStream => {}
+                                }
+                            }
+                            let mut redirected = if verified_scroll {
+                                !crate::local::is_scroll_command(&input.text)
+                            } else { has_trailing || local_steered_in_flight || tool == "scroll" };
                             while let Ok(ev) = steer_rx.try_recv() {
                                 if ev.is_user_intent() {
                                     if let Some(change) = agenda::route(&input, &ev) {
@@ -1455,7 +1739,8 @@ impl AgentHarness {
                                 continue;
                             }
                             final_success = true;
-                            verification_state = VerificationState::Verified;
+                            verification_state = if action.observed_effect { VerificationState::Verified }
+                                else { VerificationState::Executed };
                             // Opening, switching and highlighting are visible.
                             final_quiet = true;
                             final_summary = std::mem::take(&mut last_action_report);
@@ -1470,7 +1755,7 @@ impl AgentHarness {
                         Err(e) => {
                             self.live_status.write().action_flash = None;
                             self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::Error,
-                                "Local action failed", e.to_string()));
+                                "Local action failed", e.to_string()).with_duration(local_started.elapsed().as_millis() as u64));
                             last_snap = self.executor.uia.snapshot_foreground(90).await.ok();
                             if last_snap.is_some() { exec_gate.note_dom_refreshed(); }
                         }
@@ -1650,9 +1935,25 @@ impl AgentHarness {
                     c.hide();
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(120)).await;
-                if let Some((img, note, detail)) =
+                if let Some((img, w, h, enc_ms, note, detail)) =
                     capture_visual_verify_frame(verify_passes, MAX_VISUAL_VERIFY_PASSES)
                 {
+                    let encoded = img.base64_data.len() as u64;
+                    self.traces.record_image_telemetry(
+                        &run_id,
+                        ImageTelemetry {
+                            source: ImageSourceKind::AutoVisualVerify,
+                            step,
+                            width: w,
+                            height: h,
+                            encoded_bytes: encoded,
+                            request_bytes: None,
+                            hash_fnv64: fnv1a_64(img.base64_data.as_bytes()),
+                            encode_ms: enc_ms,
+                            provider_delivered: false,
+                            monotonic_ms: Some(started.elapsed().as_millis() as u64),
+                        },
+                    );
                     verification_frame = true;
                     auto_shot_note = format!("{}\n", note);
                     pending_images.push(img);
@@ -1697,7 +1998,9 @@ impl AgentHarness {
                         } else {
                             buadive_cursor::ScreenshotScope::Window
                         };
+                        let cap_t0 = Instant::now();
                         if let Ok(shot) = buadive_cursor::capture_screenshot(res, scope, &[]) {
+                            let enc_ms = cap_t0.elapsed().as_millis() as u64;
                             if is_paint_draw {
                                 paper = shot.blank_paper();
                             }
@@ -1717,6 +2020,22 @@ impl AgentHarness {
                                 shot.orig_top,
                                 shot.orig_height,
                                 shot.img_height.max(1),
+                            );
+                            let encoded = shot.base64_data.len() as u64;
+                            self.traces.record_image_telemetry(
+                                &run_id,
+                                ImageTelemetry {
+                                    source: ImageSourceKind::AutoCanvasFrame,
+                                    step,
+                                    width: shot.img_width,
+                                    height: shot.img_height,
+                                    encoded_bytes: encoded,
+                                    request_bytes: None,
+                                    hash_fnv64: fnv1a_64(shot.base64_data.as_bytes()),
+                                    encode_ms: enc_ms,
+                                    provider_delivered: false,
+                                    monotonic_ms: Some(started.elapsed().as_millis() as u64),
+                                },
                             );
                             pending_images.push(ChatImage {
                                 mime_type: shot.mime_type,
@@ -1749,6 +2068,10 @@ impl AgentHarness {
 
             // Build compact prompt for this step
             let mut turn_prompt = String::with_capacity(2048);
+            if let Some(tag) = observation.for_prompt() {
+                turn_prompt.push_str(&tag);
+                turn_prompt.push('\n');
+            }
             if let Some(packet) = handoff_packet.take() {
                 turn_prompt.push_str(&packet);
                 turn_prompt.push('\n');
@@ -1778,7 +2101,9 @@ impl AgentHarness {
                 // by a task transition or cross-turn continuation!
                 if needs_session {
                     if let Some(ready) = precompact_slot.write().take() {
-                        compacted_memory = Some(ready);
+                        if ready.is_fresh_for_generation(self.hub.intent_generation()) {
+                            compacted_memory = Some(ready);
+                        }
                     }
                 }
                 let session_mem = format_session_memory_block(
@@ -1910,7 +2235,30 @@ impl AgentHarness {
                 &turn_model,
                 turn_effort,
             );
-            saw_visual_on_last_turn = !pending_images.is_empty();
+            // Only a successful, persistent turn can supply a previous frame.
+            let persistent = matches!(cfg.provider, buadive_core::ProviderKind::Antigravity | buadive_core::ProviderKind::Codex);
+            let reset_visual_session = needs_session || is_escalated_turn || !persistent;
+            if reset_visual_session {
+                image_dedup = crate::verify::ImageDeduplicator::new();
+            }
+            let mut next_images = image_dedup.clone();
+            let requested_view = view_baseline.take_for_turn(reset_visual_session);
+            let context = last_snap.as_ref().map_or(0, |snap| {
+                let url = snap.nodes.iter().find(|n| n.role == "doc").and_then(|n| n.value.as_deref());
+                fnv1a_64(format!("{}|{}|{:?}|{}|{}",snap.window.hwnd,snap.window.title,url,
+                    snap.nodes.len(),input.text).as_bytes())
+            });
+            let requested = pending_images.len();
+            pending_images.retain(|img| {
+                let hash = fnv1a_64(img.base64_data.as_bytes());
+                if !next_images.should_send(&account_scope_key, context, hash) { return false; }
+                self.traces.update_metrics(&run_id, |m| m.mark_image_requested(hash));
+                true
+            });
+            if requested > pending_images.len() {
+                turn_prompt.push_str("\nAn identical frame was omitted. Reuse the previous image in this context.\n");
+            }
+            saw_visual_on_last_turn = requested > 0;
             let req = TurnRequest {
                 system_prompt: if native_form {
                     crate::prompt::controls_prompt().to_string()
@@ -1933,6 +2281,10 @@ impl AgentHarness {
             used_provider = true;
             provider_turns_in_session += 1;
             model_calls_count += 1;
+            let planner_req_ms = started.elapsed().as_millis() as u64;
+            self.traces.update_attempt(&run_id, attempt_id, |s| {
+                AttemptSpan::record_earliest(&mut s.planner_request_ms, planner_req_ms);
+            });
             let turn_plan_rev = exec_gate.next_plan_revision();
             let stream_enabled = cfg.streaming_execution
                 && ProviderEngine::capabilities(&cfg.provider).supports_streaming_actions;
@@ -1941,6 +2293,7 @@ impl AgentHarness {
             let traces_stream = self.traces.clone();
             let run_id_stream = run_id.clone();
             let stream_started = started;
+            let stream_attempt_id = attempt_id;
             status_arc.write().draft_text.clear();
             // Only stream answers that will not be held back for more speech or a game still in play.
             let stream_answer = cfg.shows_answers_on_screen() && input.is_final && !continuous_mode
@@ -1962,6 +2315,9 @@ impl AgentHarness {
                             let ms = stream_started.elapsed().as_millis() as u64;
                             traces_stream.update_metrics(&run_id_stream, |m| {
                                 m.first_output_ms.get_or_insert(ms);
+                            });
+                            traces_stream.update_attempt(&run_id_stream, stream_attempt_id, |s| {
+                                AttemptSpan::record_earliest(&mut s.first_token_ms, ms);
                             });
                         }
                         if stream_answer && answer.len() <= 16_384 {
@@ -1989,6 +2345,9 @@ impl AgentHarness {
                                             traces_stream.update_metrics(&run_id_stream, |m| {
                                                 m.first_valid_command_ms.get_or_insert(ms);
                                             });
+                                            traces_stream.update_attempt(&run_id_stream, stream_attempt_id, |s| {
+                                                AttemptSpan::record_earliest(&mut s.first_complete_action_ms, ms);
+                                            });
                                         }
                                         let _ = stream_act_tx.send(act);
                                     }
@@ -2004,6 +2363,7 @@ impl AgentHarness {
             let turn_started_final = input.is_final;
             let turn_started_words = input.word_count;
             let planned_for = input.clone();
+            let turn_intent_gen = self.hub.intent_generation();
             let mut plan_revised = false;
             let turn_is_verify = self.live_status.read().activity == Activity::Verifying;
             // DIVE3 §3.4: Speculatively score the top pressable UIA candidate while the planner streams
@@ -2020,6 +2380,8 @@ impl AgentHarness {
             let mut dom_changed_mid_turn = false;
             let mut streamed_batch_reports: Vec<String> = Vec::new();
             let mut last_streamed_sig: Option<String> = None;
+            const MAX_STREAMED_CHAIN: usize = 4;
+            let mut streamed_in_turn = 0usize;
             let mut stream_guard = crate::plan_guard::WindowPinnedStreamGuard::new(
                 last_snap.as_ref().map_or(0, |s| s.window.hwnd),
             );
@@ -2059,7 +2421,11 @@ impl AgentHarness {
                     res = &mut turn_future => break Some(res),
                     Some(s_act) = stream_act_rx.recv(), if stream_enabled && pinned_hwnd.is_none() => {
                         if s_act.is_consequential
-                            || !matches!(s_act.step.tool.as_str(), "open_url" | "open_app" | "switch_tab" | "list_apps")
+                            || streamed_in_turn >= MAX_STREAMED_CHAIN
+                            || !crate::plan_guard::is_safe_early_stream_action(
+                                &s_act.step,
+                                last_snap.as_ref(),
+                            )
                             || stream_guard.should_hold_stream_step(&s_act.step)
                         {
                             continue;
@@ -2077,6 +2443,15 @@ impl AgentHarness {
                             plan_revision: turn_plan_rev,
                             seq: s_act.seq,
                         };
+                        // D4.1 §4: Re-check intent generation right before streamed native dispatch!
+                        if plan_revised
+                            || exec_gate.check_intent_generation(
+                                turn_intent_gen,
+                                self.hub.intent_generation(),
+                            ) != GateVerdict::Allow
+                        {
+                            continue;
+                        }
                         let verdict = exec_gate.check_and_commit(&DispatchCheck {
                             key: skey,
                             action_cancel_generation: cancel_epoch,
@@ -2091,12 +2466,17 @@ impl AgentHarness {
                         });
                         if verdict == GateVerdict::Allow {
                             last_streamed_sig = Some(s_sig);
+                            streamed_in_turn += 1;
                             stream_guard.note_dispatched(&s_act.step);
                             streamed_actions_count += 1;
                             if !first_dispatch_recorded {
                                 first_dispatch_recorded = true;
                                 let d_ms = started.elapsed().as_millis() as u64;
-                                self.traces.update_metrics(&run_id, |m| m.first_dispatch_ms = Some(d_ms));
+                                self.traces.update_metrics(&run_id, |m| { m.first_dispatch_ms.get_or_insert(d_ms); });
+                                self.traces.update_attempt(&run_id, attempt_id, |s| {
+                                    AttemptSpan::record_earliest(&mut s.gate_decision_ms, d_ms);
+                                    AttemptSpan::record_earliest(&mut s.native_input_ms, d_ms);
+                                });
                             }
                             self.traces.push_event(
                                 &run_id,
@@ -2108,7 +2488,8 @@ impl AgentHarness {
                                 )
                                 .with_tool(&s_act.step.tool, s_act.step.args.clone()),
                             );
-                            if let Ok(exec) = self
+                            let stream_started = Instant::now();
+                            let streamed = self
                                 .executor
                                 .execute_observed(
                                     &s_act.step.tool,
@@ -2118,16 +2499,33 @@ impl AgentHarness {
                                     true,
                                     Some(self.hub.clone()),
                                 )
-                                .await
-                            {
+                                .await;
+                            if let Ok(mut exec) = streamed {
+                                track_scroll(&mut task_record, &mut exec, last_snap.as_ref(), &s_act.step.args,
+                                    exec_gate.dom_generation());
+                                self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::ToolResult,
+                                    format!("Stream · {}", exec.summary), &exec.output).with_duration(exec.duration_ms));
+                                total_actions_count += 1;
+                                observation.note(&exec, &s_act.step.args);
+                                progress.observe(&s_act.step, exec.observed_effect);
                                 exec_total_ms += exec.duration_ms;
+                                observation_wait_ms += exec.observation_ms;
+                                full_uia_count += exec.uia_full_snapshots;
+                                if exec.cv_checked {
+                                    local_cv_checks += 1;
+                                }
                                 if is_mutating_desktop_tool(&exec.tool) {
+                                    verification_state = if exec.observed_effect { VerificationState::Verified }
+                                        else { VerificationState::Executed };
                                     model_executed_actions += 1;
                                 }
-                                if !first_effect_recorded {
+                                if exec.observed_effect && !first_effect_recorded {
                                     first_effect_recorded = true;
                                     let e_ms = started.elapsed().as_millis() as u64;
-                                    self.traces.update_metrics(&run_id, |m| m.first_effect_ms = Some(e_ms));
+                                    self.traces.update_metrics(&run_id, |m| { m.first_effect_ms.get_or_insert(e_ms); });
+                                    self.traces.update_attempt(&run_id, attempt_id, |s| {
+                                        AttemptSpan::record_earliest(&mut s.first_effect_ms, e_ms);
+                                    });
                                 }
                                 streamed_batch_reports.push(format!("- {}: {}", exec.tool, exec.output));
                                 task_record.record_effect(step, &exec.tool, &exec.summary, VerificationState::Executed);
@@ -2135,8 +2533,16 @@ impl AgentHarness {
                                     self.record_snapshot_visit(&s);
                                     exec_gate.note_dom_refreshed();
                                     stream_guard.on_fresh_observation(s.window.hwnd);
+                                    let url = s.nodes.iter().find(|n| n.role == "doc").and_then(|n| n.value.as_deref());
+                                    task_record.observe_live_context(s.window.hwnd, None, url, Some(&s.window.title), None);
                                     last_snap = Some(s);
                                 }
+                            } else if let Err(err) = streamed {
+                                self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::Error,
+                                    "Stream action failed", err.to_string())
+                                    .with_duration(stream_started.elapsed().as_millis() as u64));
+                                streamed_batch_reports.push(format!("- {} failed: {err}. Refresh before retrying.", s_act.step.tool));
+                                plan_revised = true;
                             }
                         }
                     }
@@ -2169,15 +2575,39 @@ impl AgentHarness {
                         }
                         if let Ok(ev) = ev_res {
                             if ev.is_user_intent() {
+                                if agenda::is_stale_revision(&input, &ev) {
+                                    continue;
+                                }
+                                // D4.2: Standalone courtesy phrases ("Thank you.", "Nice") never
+                                // interrupt, append to the goal, or restart an active planner turn
+                                // unless an open draft slot is explicitly awaiting dictated text!
+                                if agenda::is_standalone_acknowledgment(&ev.text)
+                                    && !task_record.draft.as_ref().is_some_and(|d| d.awaiting_body)
+                                {
+                                    continue;
+                                }
+                                // Repeating the same pending intent (e.g. "my profile" 4 times while
+                                // the link is still pending) reuses the active in-flight turn!
+                                if agenda::is_same_pending_intent(&input.text, &ev.text)
+                                    && ev.utterance != input.utterance
+                                {
+                                    continue;
+                                }
                                 let correction = is_explicit_correction(&ev.text);
                                 let same_session = ev.session.is_some() && ev.session == input.session;
                                 if let Some(change) = agenda::route(&input, &ev) {
+                                    // D4.1 §4: Publish latest intent generation BEFORE awaiting provider cancel!
+                                    self.hub.bump_intent_generation();
                                     transition = Some(change);
                                     let _ = tokio::time::timeout(std::time::Duration::from_millis(800),
                                         providers.cancel_inflight(&cfg.provider)).await;
                                     break None;
                                 }
-                                plan_revised |= agenda::revises_plan(&planned_for, &ev);
+                                let revised_now = agenda::revises_plan(&planned_for, &ev);
+                                if revised_now || correction {
+                                    self.hub.bump_intent_generation();
+                                }
+                                plan_revised |= revised_now;
                                 self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes);
                                 interrupted_by_steer = Some(input.clone());
                                 // Streamed actions already ran, so keep this turn and its reports.
@@ -2190,11 +2620,16 @@ impl AgentHarness {
                                 // (e.g. "But can you open LinkedIn" / "Cool so can you go to chess.com")
                                 // before Turn 1 has executed anything, preempt the slow LLM call immediately!
                                 let preempt_for_local = last_action_report.is_empty()
-                                    && pinned_hwnd.is_none()
-                                    && crate::local::early_launch(&input, Some(&self.executor.apps)).is_some();
-                                if correction || restart_for_revision || obsolete_tiny_partial || preempt_for_local || (!ev.extends(&input) && !same_session) {
-                                    // Explicit reversal/correction, local fast-path preemption, or tiny <6w
-                                    // partial superseded by full utterance: cancel obsolete turn immediately!
+                                    && streamed_batch_reports.is_empty() && pinned_hwnd.is_none()
+                                    && (crate::local::early_launch(&input, Some(&self.executor.apps)).is_some()
+                                        || (input.is_final
+                                            && (crate::local::location_query(&input.text).is_some()
+                                                || last_snap.as_ref().is_some_and(|s| {
+                                                    crate::local::latest_video_insights(&input.text, s).is_some()
+                                                }))));
+                                if correction || restart_for_revision || obsolete_tiny_partial || preempt_for_local || (!ev.extends(&input) && !same_session && ev.text_changed) {
+                                    // Publish generation before awaiting cancel so queued streamed actions fail!
+                                    self.hub.bump_intent_generation();
                                     let _ = tokio::time::timeout(
                                         std::time::Duration::from_millis(800),
                                         providers.cancel_inflight(&cfg.provider),
@@ -2241,6 +2676,8 @@ impl AgentHarness {
 
             let resp = match turn_res {
                 Some(Ok(mut r)) => {
+                    image_dedup = next_images;
+                    view_baseline.commit_delivered(requested_view);
                     r.elapsed_ms = provider_started.elapsed().as_millis() as u64;
                     if turn_is_verify {
                         verify_total_ms += r.elapsed_ms;
@@ -2361,9 +2798,19 @@ impl AgentHarness {
                         )
                         .with_duration(resp.elapsed_ms),
                     );
-                    recovery_note =
-                        "Your last response was not valid JSON. Reply ONLY with {\"tool\":\"...\",\"args\":{...}} or {\"done\":\"...\"}."
-                            .into();
+                    if !streamed_batch_reports.is_empty() {
+                        // D4.5 §3: Preserve already-executed streamed steps on parse failure
+                        // and recover ONLY for unexecuted remainder from fresh state!
+                        last_action_report = streamed_batch_reports.join("\n");
+                        recovery_note = format!(
+                            "Your last streamed response became malformed after {} safe step(s) already ran. Do NOT repeat them; continue from the current screen with ONE valid JSON object.",
+                            streamed_batch_reports.len()
+                        );
+                    } else {
+                        recovery_note =
+                            "Your last response was not valid JSON. Reply ONLY with {\"tool\":\"...\",\"args\":{...}} or {\"done\":\"...\"}."
+                                .into();
+                    }
                     continue;
                 }
             };
@@ -2432,33 +2879,64 @@ impl AgentHarness {
                         );
                         continue;
                     }
-                    // If the user is STILL mid-sentence (!is_final), wait briefly for the rest of
-                    // their sentence before concluding so mid-sentence execution never cuts off!
+                    // D4.2: Replace the fixed 900ms partial-completion sleep with an event-driven
+                    // pending-speech wait woken immediately by new text, UtteranceEnd, Stop, or a
+                    // bounded lost-stream timeout (marking lost streams explicitly as Incomplete!).
                     if !input.is_final {
-                        if let Ok(Ok(ev)) = tokio::time::timeout(
-                            std::time::Duration::from_millis(900),
-                            steer_rx.recv(),
+                        match await_pending_speech_or_cancel(
+                            steer_rx,
+                            &self.hub,
+                            std::time::Duration::from_millis(1500),
                         )
                         .await
                         {
-                            if ev.is_user_intent() {
-                                if let Some(change) = agenda::route(&input, &ev) {
-                                    transition = Some(change);
-                                    continue 'planning;
+                            PendingSpeechWake::Cancelled => {
+                                final_summary = "Cancelled by user.".into();
+                                break;
+                            }
+                            PendingSpeechWake::Event(ev) => {
+                                if !agenda::is_stale_revision(&input, &ev) {
+                                    if let Some(change) = agenda::route(&input, &ev) {
+                                        self.hub.bump_intent_generation();
+                                        transition = Some(change);
+                                        continue 'planning;
+                                    }
+                                    let was_unchanged_end = !ev.text_changed
+                                        || ev.signal == buadive_core::SteerSignal::UtteranceEnd;
+                                    self.apply_steer_event(
+                                        &run_id,
+                                        step,
+                                        &ev,
+                                        &mut input,
+                                        &mut committed_prefix,
+                                        &mut steer_notes,
+                                    );
+                                    if !was_unchanged_end {
+                                        recovery_note = format!(
+                                            "User finished speaking: \"{}\". Continue fulfilling the full goal.",
+                                            input.text
+                                        );
+                                        continue;
+                                    }
                                 }
-                                self.apply_steer_event(
+                            }
+                            PendingSpeechWake::LostStream => {
+                                self.traces.finish_attempt(
                                     &run_id,
-                                    step,
-                                    &ev,
-                                    &mut input,
-                                    &mut committed_prefix,
-                                    &mut steer_notes,
+                                    attempt_id,
+                                    AttemptOutcome::Incomplete,
+                                    started.elapsed().as_millis() as u64,
+                                    Some("speech stream ended without final transcript".into()),
                                 );
-                                recovery_note = format!(
-                                    "User finished speaking: \"{}\". Continue fulfilling the full goal.",
-                                    input.text
+                                self.traces.push_event(
+                                    &run_id,
+                                    TraceEvent::new(
+                                        step,
+                                        TraceEventKind::StatusUpdate,
+                                        "Lost speech stream",
+                                        "Marked pending partial speech as incomplete after timeout.",
+                                    ),
                                 );
-                                continue;
                             }
                         }
                     }
@@ -2521,9 +2999,25 @@ impl AgentHarness {
                             c.hide();
                         }
                         tokio::time::sleep(std::time::Duration::from_millis(120)).await;
-                        if let Some((img, note, detail)) =
+                        if let Some((img, w, h, enc_ms, note, detail)) =
                             capture_visual_verify_frame(verify_passes, MAX_VISUAL_VERIFY_PASSES)
                         {
+                            let encoded = img.base64_data.len() as u64;
+                            self.traces.record_image_telemetry(
+                                &run_id,
+                                ImageTelemetry {
+                                    source: ImageSourceKind::AutoVisualVerify,
+                                    step,
+                                    width: w,
+                                    height: h,
+                                    encoded_bytes: encoded,
+                                    request_bytes: None,
+                                    hash_fnv64: fnv1a_64(img.base64_data.as_bytes()),
+                                    encode_ms: enc_ms,
+                                    provider_delivered: false,
+                                    monotonic_ms: Some(started.elapsed().as_millis() as u64),
+                                },
+                            );
                             pending_images.clear();
                             pending_images.push(img);
                             verification_frame = true;
@@ -2582,12 +3076,14 @@ impl AgentHarness {
                             .as_ref()
                             .map(crate::numbers::build_som_candidates)
                             .unwrap_or_default();
+                        let cap_t0 = Instant::now();
                         if let Ok((shot, applied)) = buadive_cursor::capture_screenshot_with_som(
                             buadive_cursor::ScreenResolution::P360,
                             buadive_cursor::ScreenshotScope::Window,
                             &[],
                             &cands,
                         ) {
+                            let enc_ms = cap_t0.elapsed().as_millis() as u64;
                             let legend = if !applied.is_empty() {
                                 if let Some(ref s) = last_snap {
                                     self.executor.numbers.set(s.window.hwnd, applied.clone());
@@ -2596,6 +3092,22 @@ impl AgentHarness {
                             } else {
                                 String::new()
                             };
+                            let encoded = shot.base64_data.len() as u64;
+                            self.traces.record_image_telemetry(
+                                &run_id,
+                                ImageTelemetry {
+                                    source: ImageSourceKind::MissingVisualCheck,
+                                    step,
+                                    width: shot.img_width,
+                                    height: shot.img_height,
+                                    encoded_bytes: encoded,
+                                    request_bytes: None,
+                                    hash_fnv64: fnv1a_64(shot.base64_data.as_bytes()),
+                                    encode_ms: enc_ms,
+                                    provider_delivered: false,
+                                    monotonic_ms: Some(started.elapsed().as_millis() as u64),
+                                },
+                            );
                             pending_images.clear();
                             pending_images.push(ChatImage {
                                 mime_type: shot.mime_type,
@@ -2650,13 +3162,36 @@ impl AgentHarness {
                 AgentDecision::Steps { thought, steps } if steps.is_empty() => {
                     self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::StatusUpdate,
                         "No action yet", thought.unwrap_or_default()).with_duration(resp.elapsed_ms));
-                    if !input.is_final
-                        && let Ok(Some(ev)) = tokio::time::timeout(
-                            std::time::Duration::from_millis(900), next_user_intent(steer_rx)).await
-                    {
-                        transition = agenda::route(&input, &ev);
-                        if transition.is_none() {
-                            self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes);
+                    if !input.is_final {
+                        match await_pending_speech_or_cancel(
+                            steer_rx,
+                            &self.hub,
+                            std::time::Duration::from_millis(1500),
+                        )
+                        .await
+                        {
+                            PendingSpeechWake::Cancelled => {
+                                final_summary = "Cancelled by user.".into();
+                                break;
+                            }
+                            PendingSpeechWake::Event(ev) => {
+                                if !agenda::is_stale_revision(&input, &ev) {
+                                    transition = agenda::route(&input, &ev);
+                                    if transition.is_none() {
+                                        self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes);
+                                    }
+                                }
+                            }
+                            PendingSpeechWake::LostStream => {
+                                input.is_final = true;
+                                self.traces.finish_attempt(
+                                    &run_id,
+                                    attempt_id,
+                                    AttemptOutcome::Incomplete,
+                                    started.elapsed().as_millis() as u64,
+                                    Some("speech stream timed out on empty plan".into()),
+                                );
+                            }
                         }
                     }
                     if input.is_final {
@@ -2834,21 +3369,32 @@ impl AgentHarness {
                                 .as_ref()
                                 .filter(|t| t.valid)
                                 .map(|t| t.to_window_binding());
-                            let verdict = exec_gate.check_and_commit(&DispatchCheck {
-                                key: step_key,
-                                action_cancel_generation: cancel_epoch,
-                                current_cancel_generation: self.hub.cancel_epoch(),
-                                action_dom_generation: exec_gate.dom_generation(),
-                                provider_ready: model_ready,
-                                tool: &planned.tool,
-                                args: &planned.args,
-                                bound_window: bound_win.as_ref(),
-                                current_window: cur_win.as_ref(),
-                                consequential_authorized: task_record
-                                    .draft
-                                    .as_ref()
-                                    .map_or(true, |d| !d.held_by_user),
-                            });
+                            let verdict = if exec_gate.check_intent_generation(
+                                turn_intent_gen,
+                                self.hub.intent_generation(),
+                            ) != GateVerdict::Allow
+                            {
+                                GateVerdict::RejectStaleIntentGeneration {
+                                    expected: self.hub.intent_generation(),
+                                    got: turn_intent_gen,
+                                }
+                            } else {
+                                exec_gate.check_and_commit(&DispatchCheck {
+                                    key: step_key,
+                                    action_cancel_generation: cancel_epoch,
+                                    current_cancel_generation: self.hub.cancel_epoch(),
+                                    action_dom_generation: exec_gate.dom_generation(),
+                                    provider_ready: model_ready,
+                                    tool: &planned.tool,
+                                    args: &planned.args,
+                                    bound_window: bound_win.as_ref(),
+                                    current_window: cur_win.as_ref(),
+                                    consequential_authorized: task_record
+                                        .draft
+                                        .as_ref()
+                                        .map_or(true, |d| !d.held_by_user),
+                                })
+                            };
                             match verdict {
                                 GateVerdict::Allow => {
                                     if idx == 0 && planned.tool == "click" {
@@ -2908,7 +3454,8 @@ impl AgentHarness {
                                         }
                                     }
                                 }
-                                GateVerdict::RejectStaleGeneration { .. } => {
+                                GateVerdict::RejectStaleGeneration { .. }
+                                | GateVerdict::RejectStaleIntentGeneration { .. } => {
                                     aborted = true;
                                     break;
                                 }
@@ -2935,14 +3482,38 @@ impl AgentHarness {
                         let mut hard_redirect = false;
                         while let Ok(ev) = steer_rx.try_recv() {
                             if ev.is_user_intent() {
+                                if agenda::is_stale_revision(&input, &ev) {
+                                    continue;
+                                }
+                                // D4.2: Standalone courtesy phrases ("Thank you.", "Nice") never
+                                // interrupt, append to the goal, or restart an active planner turn
+                                // unless an open draft slot is explicitly awaiting dictated text!
+                                if agenda::is_standalone_acknowledgment(&ev.text)
+                                    && !task_record.draft.as_ref().is_some_and(|d| d.awaiting_body)
+                                {
+                                    continue;
+                                }
+                                // Repeating the same pending intent (e.g. "my profile" 4 times while
+                                // the link is still pending) reuses the active in-flight turn!
+                                if agenda::is_same_pending_intent(&input.text, &ev.text)
+                                    && ev.utterance != input.utterance
+                                {
+                                    continue;
+                                }
                                 if is_explicit_correction(&ev.text) {
                                     hard_redirect = true;
+                                    self.hub.bump_intent_generation();
                                 }
                                 if let Some(change) = agenda::route(&input, &ev) {
+                                    self.hub.bump_intent_generation();
                                     transition = Some(change);
                                     continue 'planning;
                                 }
-                                plan_revised |= agenda::revises_plan(&planned_for, &ev);
+                                let revised_now = agenda::revises_plan(&planned_for, &ev);
+                                if revised_now {
+                                    self.hub.bump_intent_generation();
+                                }
+                                plan_revised |= revised_now;
                                 self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes);
                                 interrupted_by_steer = Some(input.clone());
                             }
@@ -3051,10 +3622,26 @@ impl AgentHarness {
                                     c.hide();
                                 }
                                 tokio::time::sleep(std::time::Duration::from_millis(120)).await;
-                                if let Some((img, note, detail)) = capture_visual_verify_frame(
+                                if let Some((img, w, h, enc_ms, note, detail)) = capture_visual_verify_frame(
                                     verify_passes,
                                     MAX_VISUAL_VERIFY_PASSES,
                                 ) {
+                                    let encoded = img.base64_data.len() as u64;
+                                    self.traces.record_image_telemetry(
+                                        &run_id,
+                                        ImageTelemetry {
+                                            source: ImageSourceKind::AutoVisualVerify,
+                                            step,
+                                            width: w,
+                                            height: h,
+                                            encoded_bytes: encoded,
+                                            request_bytes: None,
+                                            hash_fnv64: fnv1a_64(img.base64_data.as_bytes()),
+                                            encode_ms: enc_ms,
+                                            provider_delivered: false,
+                                            monotonic_ms: Some(started.elapsed().as_millis() as u64),
+                                        },
+                                    );
                                     pending_images.clear();
                                     pending_images.push(img);
                                     verification_frame = true;
@@ -3190,6 +3777,43 @@ impl AgentHarness {
                             repeat_count = 0;
                         }
 
+                        if planned.tool == "type_text" {
+                            if let Some(snap) = &last_snap {
+                                if let Err(reason) = controller::bind_reply_draft(&input.text, snap, &mut planned.args) {
+                                    final_summary = reason.into();
+                                    verification_state = VerificationState::Blocked;
+                                    break 'planning;
+                                }
+                            }
+                        }
+                        // Only compress repeat observation requests in a persistent session.
+                        // Never substitute a user capture, saved file, marked region or canvas review.
+                        let mut dirty_crop = false;
+                        let mut view = None;
+                        if planned.tool == "screenshot" && persistent && !needs_session
+                            && !in_static_canvas && pending_images.is_empty()
+                            && crate::verify::can_crop_recheck(&planned.args, &input.text)
+                        {
+                            if let Some(snap) = last_snap.as_ref().filter(|s|
+                                !cfg.is_app_excluded(&s.window.process_name, &s.window.title)
+                                && buadive_cursor::foreground_window_rect().is_some_and(|w| w.0 == s.window.hwnd))
+                            {
+                                let url = snap.nodes.iter().find(|n| n.role == "doc").and_then(|n| n.value.as_deref());
+                                let key = format!("{account_scope_key}|{}|{:?}|{}", snap.window.title, url, input.text);
+                                if let Ok(frame) = buadive_cursor::cv_watch::capture_cv_frame(Some(snap.window.hwnd)) {
+                                    if let Some((x,y,w,height)) = view_baseline.delivered()
+                                        .filter(|(k,_)| k == &key)
+                                        .and_then(|(_,old)| crate::verify::recheck_region(old, &frame))
+                                    {
+                                        planned.args["region"] = serde_json::json!([x,y,w,height]);
+                                        planned.args["scope"] = serde_json::json!("change crop");
+                                        dirty_crop = true;
+                                    } else {
+                                        view = Some((key,frame));
+                                    }
+                                }
+                            }
+                        }
                         self.set_status_text(format!("Step {} · {}", step, planned.tool));
                         {
                             let mut st = self.live_status.write();
@@ -3218,8 +3842,19 @@ impl AgentHarness {
                                 }
                             }
                         }
+                        // Record first_dispatch_ms JUST BEFORE native execution starts (D4.0)!
+                        if !first_dispatch_recorded {
+                            first_dispatch_recorded = true;
+                            let d_ms = started.elapsed().as_millis() as u64;
+                            self.traces.update_metrics(&run_id, |m| { m.first_dispatch_ms.get_or_insert(d_ms); });
+                            self.traces.update_attempt(&run_id, attempt_id, |s| {
+                                AttemptSpan::record_earliest(&mut s.gate_decision_ms, d_ms);
+                                AttemptSpan::record_earliest(&mut s.native_input_ms, d_ms);
+                            });
+                        }
                         let observe_after = step_needs_observe[idx];
                         let is_watch_tool = matches!(planned.tool.as_str(), "wait" | "watch_dom");
+                        let action_started = Instant::now();
                         let exec_res = {
                             let exec_fut = self.executor.execute_observed(
                                 &planned.tool,
@@ -3282,20 +3917,43 @@ impl AgentHarness {
                             break;
                         };
                         match exec_res {
-                            Ok(exec) => {
+                            Ok(mut exec) => {
+                                track_scroll(&mut task_record, &mut exec, last_snap.as_ref(), &planned.args,
+                                    exec_gate.dom_generation());
+                                if !self
+                                    .settle_delayed_toggle(
+                                        &mut exec,
+                                        last_snap.as_ref(),
+                                        &planned.args,
+                                        action_started,
+                                        &mut full_uia_count,
+                                    )
+                                    .await
+                                {
+                                    let _ = emergency_release_all_inputs();
+                                    aborted = true;
+                                    final_summary = "Cancelled by user.".into();
+                                    break;
+                                }
+                                observation.note(&exec, &planned.args);
                                 exec_total_ms += exec.duration_ms;
+                                observation_wait_ms += exec.observation_ms;
+                                full_uia_count += exec.uia_full_snapshots;
+                                if exec.cv_checked {
+                                    local_cv_checks += 1;
+                                }
                                 if is_mutating_desktop_tool(&exec.tool) {
+                                    verification_state = if exec.observed_effect { VerificationState::Verified }
+                                        else { VerificationState::Executed };
                                     model_executed_actions += 1;
                                 }
-                                if !first_dispatch_recorded {
-                                    first_dispatch_recorded = true;
-                                    let d_ms = started.elapsed().as_millis() as u64;
-                                    self.traces.update_metrics(&run_id, |m| m.first_dispatch_ms = Some(d_ms));
-                                }
-                                if !first_effect_recorded {
+                                if exec.observed_effect && !first_effect_recorded {
                                     first_effect_recorded = true;
                                     let e_ms = started.elapsed().as_millis() as u64;
-                                    self.traces.update_metrics(&run_id, |m| m.first_effect_ms = Some(e_ms));
+                                    self.traces.update_metrics(&run_id, |m| { m.first_effect_ms.get_or_insert(e_ms); });
+                                    self.traces.update_attempt(&run_id, attempt_id, |s| {
+                                        AttemptSpan::record_earliest(&mut s.first_effect_ms, e_ms);
+                                    });
                                 }
                                 task_record.record_effect(
                                     step,
@@ -3368,16 +4026,56 @@ impl AgentHarness {
                                     }
                                 }
                                 if let Some(ref img) = exec.attached_image {
-                                    screenshot_bytes_total += img.base64_data.len() as u64;
+                                    view_baseline.queue(view);
+                                    let img_hash = fnv1a_64(img.base64_data.as_bytes());
+                                    let (w, h, enc_ms, enc_bytes, src_kind) = match &exec.image_meta {
+                                        Some(meta) => (
+                                            meta.width,
+                                            meta.height,
+                                            meta.encode_ms,
+                                            meta.encoded_bytes,
+                                            if dirty_crop {
+                                                ImageSourceKind::DirtyCrop
+                                            } else if meta.is_snippet {
+                                                ImageSourceKind::Snippet
+                                            } else {
+                                                ImageSourceKind::ExplicitScreenshot
+                                            },
+                                        ),
+                                        None => (
+                                            0,
+                                            0,
+                                            0,
+                                            img.base64_data.len() as u64,
+                                            ImageSourceKind::ExplicitScreenshot,
+                                        ),
+                                    };
+                                    self.traces.record_image_telemetry(
+                                        &run_id,
+                                        ImageTelemetry {
+                                            source: src_kind,
+                                            step,
+                                            width: w,
+                                            height: h,
+                                            encoded_bytes: enc_bytes,
+                                            request_bytes: None,
+                                            hash_fnv64: img_hash,
+                                            encode_ms: enc_ms,
+                                            provider_delivered: false,
+                                            monotonic_ms: Some(started.elapsed().as_millis() as u64),
+                                        },
+                                    );
                                 }
                                 if let Some(ref snap) = exec.new_snapshot {
                                     exec_gate.note_dom_refreshed();
                                     self.verifier.note_scene_mutated(snap.window.hwnd, exec.duration_ms);
                                 }
-                                if !observe_after {
-                                    // Brief 30ms inter-step settle so Chromium/Docs processes focus or hotkeys
-                                    // without paying 300-450ms for an unused intermediate UIA DOM scan.
-                                    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                                if !observe_after && needs_input_settle(in_static_canvas, &exec.tool) {
+                                    // Retain focus/shortcut barriers, skip them after completed pointer strokes.
+                                    tokio::select! {
+                                        _ = self.hub.cancelled() => { let _ = emergency_release_all_inputs(); }
+                                        _ = tokio::time::sleep(Duration::from_millis(30)) => {}
+                                    }
                                 }
                                 {
                                     let mut st = self.live_status.write();
@@ -3401,7 +4099,7 @@ impl AgentHarness {
                                 );
                                 let changed = exec.new_snapshot.as_ref().zip(last_snap.as_ref())
                                     .is_some_and(|(new, old)| new.diff_from(old).is_some());
-                                progress.observe(&planned, changed);
+                                progress.observe(&planned, if exec.tool == "scroll" { exec.observed_effect } else { changed });
                                 if changed {
                                     escalation.record_progress();
                                 }
@@ -3479,6 +4177,21 @@ impl AgentHarness {
                                 };
                                 if let Some(new_snap) = observed {
                                     self.record_snapshot_visit(&new_snap);
+                                    // D4.2: Observe live browser URL/tab/window so switching tabs or
+                                    // sites inside the same browser HWND immediately invalidates
+                                    // inherited draft/edit/send bindings!
+                                    let live_doc_url = new_snap
+                                        .nodes
+                                        .iter()
+                                        .find(|n| n.role == "doc")
+                                        .and_then(|n| n.value.as_deref());
+                                    task_record.observe_live_context(
+                                        new_snap.window.hwnd,
+                                        None,
+                                        live_doc_url,
+                                        Some(new_snap.window.title.as_str()),
+                                        None,
+                                    );
                                     let post_verdict = crate::plan_guard::verify_step_postcondition(
                                         &planned,
                                         last_snap.as_ref(),
@@ -3531,7 +4244,8 @@ impl AgentHarness {
                                 let emsg = format!("Error in {}: {err:#}", planned.tool);
                                 self.traces.push_event(
                                     &run_id,
-                                    TraceEvent::new(step, TraceEventKind::Error, "Tool Error", &emsg),
+                                    TraceEvent::new(step, TraceEventKind::Error, "Tool Error", &emsg)
+                                        .with_duration(action_started.elapsed().as_millis() as u64),
                                 );
                                 batch_reports.push(format!("- {} ERROR: {err:#}", planned.tool));
                                 if verify_passes > 0 && last_snap.as_ref().is_some_and(is_canvas_app_snap) {
@@ -3571,19 +4285,44 @@ impl AgentHarness {
         }
 
         let total_ms = started.elapsed().as_millis() as u64;
-        if final_success && verification_state == VerificationState::Executed {
+        // D4.4 §1: NEVER blindly promote Executed -> Verified merely from a model summary!
+        // Only mark Verified when an actual observed effect confirmed the mutation (or when
+        // no mutating desktop action occurred, e.g. read-only answers / list_apps).
+        if final_success
+            && verification_state == VerificationState::Executed
+            && model_executed_actions == 0 && local_actions_count == 0
+        {
             verification_state = VerificationState::Verified;
         }
+        let attempt_outcome = if self.hub.is_cancelled() {
+            AttemptOutcome::Cancelled
+        } else if verification_state == VerificationState::Blocked {
+            AttemptOutcome::Blocked
+        } else if final_success {
+            AttemptOutcome::Completed
+        } else {
+            AttemptOutcome::Failed
+        };
+        self.traces.finish_attempt(
+            &run_id,
+            attempt_id,
+            attempt_outcome,
+            total_ms,
+            Some(final_summary.clone()),
+        );
         let gstats = exec_gate.stats();
         self.traces.update_metrics(&run_id, |m| {
-            m.execution_ms = Some(exec_total_ms);
+            m.execution_ms = Some(m.execution_ms.unwrap_or(0).saturating_add(exec_total_ms));
             if verify_total_ms > 0 {
-                m.verification_ms = Some(verify_total_ms);
+                m.verification_ms = Some(m.verification_ms.unwrap_or(0).saturating_add(verify_total_ms));
             }
             m.model_calls += model_calls_count;
             m.local_actions += local_actions_count;
             m.streamed_actions += streamed_actions_count;
-            m.screenshot_bytes += screenshot_bytes_total;
+            m.full_uia_count += full_uia_count;
+            m.targeted_uia_count += targeted_uia_count;
+            m.local_cv_checks += local_cv_checks;
+            m.observation_wait_ms += observation_wait_ms;
             m.stale_rejected += gstats.stale_rejected;
             m.duplicate_rejected += gstats.duplicate_rejected;
             m.started_before_speech_end |= started_before_speech_end;
@@ -3638,7 +4377,9 @@ impl AgentHarness {
         // Promote any background pre-compaction that completed before the run ended so the NEXT
         // utterance in this continuous session inherits it immediately!
         if let Some(ready) = precompact_slot.write().take() {
-            compacted_memory = Some(ready);
+            if ready.is_fresh_for_generation(self.hub.intent_generation()) {
+                compacted_memory = Some(ready);
+            }
         }
 
         let mut history = prior_history;
@@ -3729,6 +4470,60 @@ impl AgentHarness {
         }
     }
 
+    async fn settle_delayed_toggle(
+        &self,
+        action: &mut crate::executor::ExecutedAction,
+        fallback_snap: Option<&UiSnapshot>,
+        args: &serde_json::Value,
+        action_started: Instant,
+        full_uia_count: &mut usize,
+    ) -> bool {
+        if action.tool != "toggle" {
+            return true;
+        }
+        let (Some(wanted), Some(name)) = (args["expect_checked"].as_bool(), args["name"].as_str()) else {
+            return true;
+        };
+        const SETTLE_BUDGET_MS: u64 = 900;
+        loop {
+            let elapsed_ms = action_started.elapsed().as_millis() as u64;
+            let snap = action.new_snapshot.as_ref().or(fallback_snap);
+            let check = match snap {
+                Some(s) => crate::verify::verify_delayed_toggle(s, name, wanted, elapsed_ms, SETTLE_BUDGET_MS),
+                None => crate::verify::VerificationCheck::uncertain(
+                    "Toggle state is unavailable. Do not re-click.",
+                ),
+            };
+            match check.state {
+                VerificationState::Verified => {
+                    action.observed_effect = true;
+                    return true;
+                }
+                VerificationState::Checking if elapsed_ms < SETTLE_BUDGET_MS => {
+                    let wait_ms = (SETTLE_BUDGET_MS - elapsed_ms).min(150);
+                    tokio::select! {
+                        biased;
+                        _ = self.hub.cancelled() => return false,
+                        _ = tokio::time::sleep(Duration::from_millis(wait_ms)) => {}
+                    }
+                    *full_uia_count += 1;
+                    let next_snap = tokio::select! {
+                        biased;
+                        _ = self.hub.cancelled() => return false,
+                        snap = self.executor.uia.snapshot_foreground(90) => snap.ok(),
+                    };
+                    if next_snap.is_some() {
+                        action.new_snapshot = next_snap;
+                    }
+                }
+                _ => {
+                    action.observed_effect = false;
+                    return true;
+                }
+            }
+        }
+    }
+
     fn apply_steer_event(
         &self,
         run_id: &str,
@@ -3743,6 +4538,17 @@ impl AgentHarness {
             | SteerSource::VoiceFinal
             | SteerSource::TextPartial
             | SteerSource::TextFinal => {
+                // D4.1 §3: Unchanged UtteranceEnd marks speech final without duplicating goal/notes!
+                if !ev.text_changed || ev.signal == buadive_core::SteerSignal::UtteranceEnd {
+                    input.is_final = true;
+                    input.revision = ev.revision.max(input.revision);
+                    return;
+                }
+                // D4.2: Never append standalone courtesy acknowledgments ("Thank you.", "Nice")
+                // to an active goal!
+                if agenda::is_standalone_acknowledgment(&ev.text) {
+                    return;
+                }
                 apply_cumulative_voice_update(input, committed_prefix, ev);
                 self.traces.update_goal(run_id, &input.text);
                 self.live_status.write().goal = input.text.clone();
@@ -3780,6 +4586,28 @@ impl AgentHarness {
                 notes.push(format!("[SYSTEM]: {}", ev.text));
             }
         }
+    }
+}
+
+enum PendingSpeechWake {
+    Event(SteerEvent),
+    Cancelled,
+    LostStream,
+}
+
+async fn await_pending_speech_or_cancel(
+    rx: &mut tokio::sync::broadcast::Receiver<SteerEvent>,
+    hub: &SteeringHub,
+    timeout: Duration,
+) -> PendingSpeechWake {
+    tokio::select! {
+        biased;
+        _ = hub.cancelled() => PendingSpeechWake::Cancelled,
+        ev = next_user_intent(rx) => match ev {
+            Some(e) => PendingSpeechWake::Event(e),
+            None => PendingSpeechWake::LostStream,
+        },
+        _ = tokio::time::sleep(timeout) => PendingSpeechWake::LostStream,
     }
 }
 
@@ -3954,13 +4782,15 @@ fn is_visual_creation_batch(
 fn capture_visual_verify_frame(
     pass: usize,
     max_passes: usize,
-) -> Option<(ChatImage, String, String)> {
+) -> Option<(ChatImage, u32, u32, u64, String, String)> {
+    let cap_t0 = Instant::now();
     let shot = buadive_cursor::capture_screenshot(
         buadive_cursor::ScreenResolution::P360,
         buadive_cursor::ScreenshotScope::Window,
         &[],
     )
     .ok()?;
+    let enc_ms = cap_t0.elapsed().as_millis() as u64;
     let kb = (shot.size_bytes + 512) / 1024;
     let max_x = shot.orig_left + shot.orig_width as i32;
     let max_y = shot.orig_top + shot.orig_height as i32;
@@ -4003,6 +4833,9 @@ fn capture_visual_verify_frame(
             mime_type: shot.mime_type,
             base64_data: shot.base64_data,
         },
+        shot.img_width,
+        shot.img_height,
+        enc_ms,
         note,
         detail,
     ))
@@ -4510,7 +5343,7 @@ impl Progress {
         action.args.hash(&mut h);
         let key = h.finish();
         let passive = matches!(action.tool.as_str(), "wait" | "watch_dom" | "inspect" | "screenshot" | "snippet");
-        if changed || (!passive && !self.recent.contains(&key)) {
+        if changed || (!passive && action.tool != "scroll" && !self.recent.contains(&key)) {
             self.idle = 0;
         }
         if self.recent.len() == 64 { self.recent.pop_front(); }
@@ -4997,6 +5830,7 @@ mod tests {
             covered_turns: 2,
             covered_actions: 2,
             elapsed_ms: 950,
+            watermark_intent_generation: 0,
         };
         let rendered = format_session_memory_block(Some(&compacted), &history, 4, &actions, 4, true);
         assert!(rendered.contains("[PRE-COMPACTED SESSION SUMMARY (through turn 2)]"));
@@ -5193,6 +6027,9 @@ fn is_mutating_desktop_tool(tool: &str) -> bool {
         tool,
         "done"
             | "inspect"
+            | "screenshot"
+            | "snippet"
+            | "watch_dom"
             | "wait"
             | "list_windows"
             | "list_files"
@@ -5369,6 +6206,208 @@ fn offline_retries_are_bounded_and_never_replay_actions() {
     for reason in [InvalidModel, AuthRequired, QuotaExceeded] {
         assert!(!retry_initial_turn(&reason, 0, 1, 0));
     }
+}
+
+#[test]
+fn spoken_object_completes_a_paused_drawing() {
+    assert_eq!(merge_voice_clauses("Draw me a...", "Two-story house."), "Draw me a Two-story house.");
+}
+
+fn panel_clock_ms() -> u64 {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+// All three dispatch paths require motion inside the requested region.
+fn track_scroll(
+    record: &mut TaskRecord,
+    action: &mut crate::executor::ExecutedAction,
+    before: Option<&UiSnapshot>,
+    args: &serde_json::Value,
+    generation: u64,
+) {
+    use crate::verify::PanelScrollOutcome;
+    if action.tool != "scroll" { return; }
+    action.observed_effect = false;
+    let (Some(old), Some(new), Some(rect), Some((x,y))) =
+        (before, action.new_snapshot.as_ref(), action.scroll_panel_rect, action.scroll_point)
+    else {
+        record.invalidate_scroll_target();
+        action.output.push_str(" [scroll unverified: missing panel evidence]");
+        return;
+    };
+    let direction = args["direction"].as_str().unwrap_or("down");
+    let url = new.nodes.iter().find(|n| n.role == "doc").and_then(|n| n.value.clone());
+    let prior = record.active_scroll_target(new.window.hwnd, url.as_deref(), panel_clock_ms(), 30_000)
+        .filter(|t| t.rect() == rect && t.last_direction == direction);
+    let outcome = crate::verify::verify_panel_scroll(old, new, rect, direction,
+        prior.is_some(), prior.map_or(0, |t| t.consecutive_unchanged));
+    match outcome {
+        PanelScrollOutcome::Moved { after_rows, .. } if !action.aborted_by_user => {
+            action.observed_effect = true;
+            action.output.push_str(" [verified row movement]");
+            record.record_verified_scroll(crate::task_record::VerifiedScrollTarget {
+                hwnd:new.window.hwnd, document_url:url, left:rect.left, top:rect.top,
+                right:rect.right, bottom:rect.bottom, point_x:x, point_y:y,
+                last_direction:direction.to_string(), visible_rows:after_rows, opener_name:None,
+                generation, verified_at_ms:panel_clock_ms(), consecutive_unchanged:0,
+            });
+        }
+        PanelScrollOutcome::AtBoundary { .. } => {
+            action.output.push_str(" [unchanged at probable boundary, do not repeat]");
+        }
+        _ => {
+            if prior.is_some() {
+                if let Some(t) = record.verified_scroll.as_mut() { t.consecutive_unchanged += 1; }
+            } else { record.invalidate_scroll_target(); }
+            action.output.push_str(" [movement unconfirmed. Check the panel before repeating.]");
+        }
+    }
+}
+
+fn needs_input_settle(static_canvas: bool, tool: &str) -> bool {
+    !(static_canvas && matches!(tool, "drag" | "draw_strokes"))
+}
+
+#[test]
+fn canvas_strokes_skip_only_redundant_settles() {
+    assert!(!needs_input_settle(true, "drag"));
+    assert!(!needs_input_settle(true, "draw_strokes"));
+    assert!(needs_input_settle(true, "hotkey"));
+    assert!(needs_input_settle(false, "drag"));
+    assert!(needs_input_settle(true, "click"));
+}
+
+fn should_retarget_scroll(
+    before: Option<&UiSnapshot>,
+    after: Option<&UiSnapshot>,
+    point: Option<(i32, i32)>,
+    region: Option<buadive_uia::Rect>,
+) -> bool {
+    let (Some(old), Some(new), Some((x,y)), Some(previous)) = (before,after,point,region) else { return false };
+    let url = |snap: &UiSnapshot| snap.nodes.iter().find(|n| n.role == "doc").and_then(|n| n.value.clone());
+    if old.window.hwnd != new.window.hwnd || url(old) != url(new) { return false; }
+    let Ok((_, _, panel)) = crate::executor::resolve_scroll_target_detailed(new,None,None,None,true,None)
+        else { return false };
+    if x >= panel.left && x < panel.right && y >= panel.top && y < panel.bottom { return false; }
+    let rows = crate::verify::visible_panel_rows(new, panel);
+    // Don't repeat after a late animation, while replacing the panel, or at a possible boundary.
+    rows.len() >= 2 && rows == crate::verify::visible_panel_rows(old, panel)
+        && crate::verify::visible_panel_rows(old, previous) == crate::verify::visible_panel_rows(new, previous)
+}
+
+#[test]
+fn only_retarget_a_stationary_popup_after_a_miss_outside_it() {
+    use crate::fixture::{Dive4Fixture, FixtureScene};
+    let scene = Dive4Fixture::new(FixtureScene::SwitcherPopupOpen { mirrored:false }).snapshot();
+    let retry = |pt| should_retarget_scroll(Some(&scene),Some(&scene),Some(pt),Some(scene.window.rect));
+    assert!(retry((700,450)));
+    assert!(!retry((1550,350)));
+    let mut next = scene.clone();
+    next.window.hwnd += 1;
+    assert!(!should_retarget_scroll(Some(&scene),Some(&next),Some((700,450)),Some(scene.window.rect)));
+}
+
+#[derive(Default)]
+struct LastObservation {
+    seq: u64,
+    latest: Option<(Instant, crate::verify::ActionObservationTag)>,
+}
+
+impl LastObservation {
+    fn note(&mut self, action: &crate::executor::ExecutedAction, args: &serde_json::Value) {
+        if !is_mutating_desktop_tool(&action.tool) || action.aborted_by_user { return; }
+        self.seq += 1;
+        let expected = match action.tool.as_str() {
+            "scroll" => "panel rows move",
+            "toggle" => "requested state",
+            "open_url" | "switch_tab" => "destination document",
+            "type_text" => "editor content changes",
+            "click" => "target reacts",
+            _ => "visible effect",
+        };
+        let tag = crate::verify::ActionObservationTag {
+            action_id:self.seq, tool:action.tool.clone(),
+            target:args.get("name").or_else(|| args.get("id")).and_then(|v| v.as_str())
+                .unwrap_or("").chars().take(64).collect(),
+            dt_ms:action.duration_ms.saturating_sub(action.dispatched_at_offset_ms),
+            expected:expected.into(),
+            state:if action.observed_effect { VerificationState::Verified } else { VerificationState::Checking },
+        };
+        self.latest = Some((Instant::now(),tag));
+    }
+
+    fn for_prompt(&self) -> Option<String> {
+        let (observed,tag) = self.latest.as_ref()?;
+        let mut tag = tag.clone();
+        tag.dt_ms = tag.dt_ms.saturating_add(observed.elapsed().as_millis() as u64);
+        Some(tag.format_prompt_tag())
+    }
+}
+
+#[derive(Default)]
+struct ViewBaseline {
+    delivered: Option<(String, buadive_cursor::cv_watch::LumaFrame)>,
+    queued: Option<(String, buadive_cursor::cv_watch::LumaFrame)>,
+}
+
+impl ViewBaseline {
+    fn clear(&mut self) {
+        self.delivered = None;
+        self.queued = None;
+    }
+
+    fn queue(&mut self, view: Option<(String, buadive_cursor::cv_watch::LumaFrame)>) {
+        if view.is_some() {
+            self.queued = view;
+        }
+    }
+
+    fn take_for_turn(
+        &mut self,
+        reset_session: bool,
+    ) -> Option<(String, buadive_cursor::cv_watch::LumaFrame)> {
+        if reset_session {
+            self.delivered = None;
+        }
+        self.queued.take()
+    }
+
+    fn commit_delivered(&mut self, sent: Option<(String, buadive_cursor::cv_watch::LumaFrame)>) {
+        if sent.is_some() {
+            self.delivered = sent;
+        }
+    }
+
+    fn delivered(&self) -> Option<&(String, buadive_cursor::cv_watch::LumaFrame)> {
+        self.delivered.as_ref()
+    }
+}
+
+#[test]
+fn view_baseline_survives_intervening_turns_and_ignores_failed_delivery() {
+    use buadive_cursor::cv_watch::{LumaFrame, CV_H, CV_W};
+    let frame = || LumaFrame::from_luma(7, (0, 0, 1280, 720), vec![12; CV_W * CV_H]);
+    let mut vb = ViewBaseline::default();
+    vb.queue(Some(("k1".into(), frame())));
+    // Failed turn drops requested_view without promoting delivered baseline!
+    let _failed = vb.take_for_turn(false);
+    assert!(vb.delivered().is_none());
+
+    // Successful delivery promotes baseline and survives an intervening non-screenshot turn!
+    vb.queue(Some(("k1".into(), frame())));
+    let sent = vb.take_for_turn(false);
+    vb.commit_delivered(sent);
+    assert_eq!(vb.delivered().map(|(k, _)| k.as_str()), Some("k1"));
+
+    let intervening = vb.take_for_turn(false);
+    assert!(intervening.is_none());
+    vb.commit_delivered(intervening);
+    assert_eq!(vb.delivered().map(|(k, _)| k.as_str()), Some("k1"));
+
+    // Session reset clears prior delivered baseline.
+    let _ = vb.take_for_turn(true);
+    assert!(vb.delivered().is_none());
 }
 
 #[test]
