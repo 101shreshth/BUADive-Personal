@@ -1454,11 +1454,11 @@ pub fn view(s: &CompanionState, _cx: &mut Cx<CompanionState>) -> El {
                 layout.home(s, !_cx.is_reduced_motion() && _cx.window_focused(), input)
             } else {
                 col().w_full().grow(1.).shrink().min_h(0.)
-                    .child(build_timeline_pane(s, &k)).child(input)
+                    .child(build_timeline_pane(s, &k, layout.stack)).child(input)
             }
         }
         ActiveTab::Models => build_models_pane(s, &k, layout.stack),
-        ActiveTab::Tests => build_timeline_pane(s, &k),
+        ActiveTab::Tests => build_timeline_pane(s, &k, layout.stack),
     });
     if layout.compact {
         root.child(content)
@@ -1791,7 +1791,7 @@ fn composer(s: &CompanionState, k: &Kit, stack: bool) -> El {
     panel.child(frame)
 }
 
-fn build_timeline_pane(s: &CompanionState, k: &Kit) -> El {
+fn build_timeline_pane(s: &CompanionState, k: &Kit, stack: bool) -> El {
     let selected = s
         .selected_run_id
         .as_deref()
@@ -1814,14 +1814,20 @@ fn build_timeline_pane(s: &CompanionState, k: &Kit) -> El {
     } else {
         short_model(&run.model)
     };
-    let header = row().w_full().px(28.).py(20.).gap(8.).items_center()
-        .child(col().grow(1.).shrink().min_w(0.).gap(6.)
-            .child(text(run.goal.clone()).font(inter_style(20., 600.).lh(26.)).color(text_primary()).truncate())
-            .child(text(format!("{}   ·   {}   ·   {:.2} s", state, shown_model, run.total_ms.unwrap_or(0) as f64 / 1000.))
-                .font(inter_style(12., 450.)).color(text_dim())))
+    let inset = if stack { 16. } else { 32. };
+    let duration = run.total_ms.map(|ms| format!("  ·  {:.2} s", ms as f64 / 1000.)).unwrap_or_default();
+    let description = col().grow(1.).shrink().min_w(0.).gap(9.)
+        .child(text(run.goal.clone()).font(inter_style(24., 590.).lh(30.)).color(text_primary())
+            .truncate().help(run.goal.clone()))
+        .child(row().w_full().gap(8.).items_center()
+            .child(el().size(7., 7.).radius(4.).fill(run_color(run.success)))
+            .child(text(state).font(inter_style(13., 500.)).color(run_color(run.success)))
+            .child(text(format!("·  {shown_model}{duration}")).truncate().grow(1.).shrink().min_w(0.)
+                .font(inter_style(13., 430.)).color(text_dim())));
+    let actions = row().gap(5.).items_center().flex_wrap()
         .child(Button::new(if s.details {"Summary"} else {"Details"})
             .variant(ButtonVariant::Neutral).on_press(|s: &mut CompanionState| s.details = !s.details).build(k).key("details"))
-        .child(Button::new("Copy").icon(&ICON_COPY).variant(ButtonVariant::GhostMuted)
+        .child(Button::new("Copy run").help("Copy run as Markdown").icon(&ICON_COPY).variant(ButtonVariant::GhostMuted)
             .on_press(move |s: &mut CompanionState| {
                 if let Some(r) = s.runs.iter().find(|r| r.run_id == run_id) { s.copy_text(&r.to_markdown(), "Markdown"); }
             }).build(k).key("copy-md"))
@@ -1830,7 +1836,13 @@ fn build_timeline_pane(s: &CompanionState, k: &Kit) -> El {
                 if let Some(r) = s.runs.iter().find(|r| r.run_id == json_id) { s.copy_text(&r.to_json_pretty(), "run data"); }
             }).build(k).key("copy-json"));
 
-    let mut feed = col().w_full().px(24.0).py(16.0).gap(10.0);
+    let header = if stack {
+        col().gap(12.).child(description.w_full()).child(actions.w_full())
+    } else {
+        row().gap(16.).items_center().child(description).child(actions)
+    }.w_full().px(inset).pt(14.).pb(22.);
+
+    let mut feed = col().w_full().px(inset).pb(14.).gap(if s.details { 12. } else { 0. });
     for (idx, ev) in run.events.iter().enumerate().rev() {
         if !s.details {
             let (label, body) = match ev.kind {
