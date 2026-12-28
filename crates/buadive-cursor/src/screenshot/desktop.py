@@ -159,9 +159,16 @@ def capture(x, y, w, h, ow, oh):
         img = Gdk.pixbuf_get_from_window(Gdk.get_default_root_window(), x, y, w, h)
     if not img:
         raise RuntimeError("Capture failed")
-    img = img.scale_simple(ow, oh, GdkPixbuf.InterpType.BILINEAR)
+    if img.get_width() != ow or img.get_height() != oh:
+        img = img.scale_simple(ow, oh, GdkPixbuf.InterpType.BILINEAR)
     if not img.get_has_alpha():
         img = img.add_alpha(False, 0, 0, 0)
+    elif img.get_rowstride() != ow * 4:
+        # A native-size PipeWire crop retains the parent stride, even with
+        # scale_simple at 1:1. Copy only its visible pixels into packed rows.
+        packed = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, True, 8, ow, oh)
+        img.copy_area(0, 0, ow, oh, packed, 0, 0)
+        img = packed
     data = img.get_pixels()
     if len(data) != ow * oh * 4:
         raise RuntimeError("Unexpected frame stride")

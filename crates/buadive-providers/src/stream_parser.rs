@@ -36,6 +36,8 @@ enum StreamMode {
 /// Enforces bounded buffer size, tool allowlist, required-arg validation, monotonic sequence
 /// numbers, and rejects conflicting sequences or trailing prose after a terminal action.
 pub struct StreamingActionParser {
+    #[cfg(target_os = "linux")]
+    steps_first: bool,
     buffer: String,
     mode: StreamMode,
     scan_pos: usize,
@@ -56,6 +58,8 @@ impl Default for StreamingActionParser {
 impl StreamingActionParser {
     pub fn new() -> Self {
         Self {
+            #[cfg(target_os = "linux")]
+            steps_first: false,
             buffer: String::new(),
             mode: StreamMode::Undecided,
             scan_pos: 0,
@@ -66,6 +70,13 @@ impl StreamingActionParser {
             thought_emitted: false,
             failed: false,
         }
+    }
+
+    /// CLI early execution accepts only a top-level steps array. Other replies
+    /// are still handled by the normal buffered decision parser.
+    #[cfg(target_os = "linux")]
+    pub fn steps_first() -> Self {
+        Self { steps_first: true, thought_emitted: true, ..Self::new() }
     }
 
     pub fn has_failed(&self) -> bool {
@@ -133,6 +144,19 @@ impl StreamingActionParser {
 
     fn detect_mode(&mut self) {
         if !matches!(self.mode, StreamMode::Undecided) {
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        if self.steps_first {
+            // Never scan prose, a quoted example or a thought for tool names.
+            let Some(rest) = self.buffer.trim_start().strip_prefix('{')
+                .and_then(|s| s.trim_start().strip_prefix("\"steps\""))
+                .and_then(|s| s.trim_start().strip_prefix(':'))
+                .and_then(|s| s.trim_start().strip_prefix('['))
+            else { return };
+            self.scan_pos = self.buffer.len() - rest.len();
+            self.in_steps_array = true;
+            self.mode = StreamMode::EnvelopeSteps;
             return;
         }
         let rest = &self.buffer[self.scan_pos..];
@@ -277,13 +301,25 @@ impl StreamingActionParser {
         loop {
             let rest = &self.buffer[self.scan_pos..];
             let trimmed = rest.trim_start_matches([' ', '\t', '\r', '\n', ',']);
-            self.scan_pos += rest.len() - trimmed.len();
-            let rest = &self.buffer[self.scan_pos..];
+            #[cfg(target_os = "linux")]
+            if self.steps_first {
+                if trimmed.is_empty() || trimmed.starts_with(']') {
+                    return;
+                }
+                let separators = &rest[..rest.len() - trimmed.len()];
+                if separators.matches(',').count() != usize::from(self.last_seq != 0) {
+                    self.failed = true;
+                    return;
+                }
+            }
+            // Keep the separator until the whole step is available.
+            let start = self.scan_pos + rest.len() - trimmed.len();
+            let rest = &self.buffer[start..];
             if rest.is_empty() {
                 break;
             }
             if rest.starts_with(']') {
-                self.scan_pos += 1;
+                self.scan_pos = start + 1;
                 break;
             }
             if !rest.starts_with('{') {
@@ -305,7 +341,7 @@ impl StreamingActionParser {
                 });
                 break;
             }
-            self.scan_pos += end + 1;
+            self.scan_pos = start + end + 1;
             self.parse_record(&slice, out);
             if self.failed || self.terminal_seen {
                 break;
@@ -331,6 +367,16 @@ impl StreamingActionParser {
             });
             return;
         };
+        #[cfg(target_os = "linux")]
+        if self.steps_first && (!obj.contains_key("tool")
+            || !obj.get("args").is_some_and(Value::is_object)
+            || obj.keys().any(|k| !matches!(k.as_str(), "tool" | "args" | "seq"))
+            || obj.get("seq").is_some_and(|v| v.as_u64() != Some(self.next_implicit_seq)))
+        {
+            self.failed = true;
+            out.push(StreamParseEvent::Rejected { reason: "Expected the next complete tool step".into() });
+            return;
+        }
 
         // Optional thought/plan-only JSONL header record (e.g. `{"thought":"..."}`)
         let has_action_key = obj.contains_key("op")
@@ -726,6 +772,41 @@ fn extract_thought_field(raw: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cli_dispatches_only_complete_steps_across_arbitrary_chunk_boundaries() {
+        let mut parser = StreamingActionParser::steps_first();
+        let json = r#" { "steps" : [ {"tool":"list_apps","args":{}}, {"tool":"list_windows","args":{}} ] }"#;
+        let mut seen = Vec::new();
+        for (i, ch) in json.char_indices() {
+            for event in parser.push_chunk(&ch.to_string()) {
+                let StreamParseEvent::Action(action) = event else { panic!("{event:?}") };
+                assert!(json[..=i].ends_with("}}"));
+                seen.push(action.seq);
+            }
+        }
+        assert_eq!(seen, [1, 2]);
+        assert!(!parser.has_failed());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cli_never_dispatches_from_a_thought_example_or_sparse_plan() {
+        for response in [
+            r#"{"thought":"plan","steps":[{"tool":"list_apps","args":{}}]}"#,
+            r#"Example: {"steps":[{"tool":"list_apps","args":{}}]}"#,
+            r#"{"nested":{"steps":[{"tool":"list_apps","args":{}}]}}"#,
+            r#"{"steps":[{"seq":2,"tool":"list_apps","args":{}}]}"#,
+            r#"{"steps":[,{"tool":"list_apps","args":{}}]}"#,
+            r#"{"steps":[{"tool":"list_apps","thought":"example","args":{}}]}"#,
+            r#"{"steps":[{"tool":"list_apps","args":{}"#,
+        ] {
+            let mut parser = StreamingActionParser::steps_first();
+            let records = parser.push_chunk(response);
+            assert!(!records.iter().any(|e| matches!(e, StreamParseEvent::Action(_))));
+        }
+    }
+
     use super::*;
 
     #[test]

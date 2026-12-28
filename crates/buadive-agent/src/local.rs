@@ -793,6 +793,13 @@ fn direct_folder_or_web_search(goal: &str, is_final: bool) -> Option<LocalLaunch
 /// "open google docs and", "open calculator and", or "open blender, delete the cube"
 /// so the browser or desktop app opens in <25ms WHILE the user keeps speaking!
 pub fn early_launch(input: &buadive_core::SteerEvent, apps: Option<&AppCatalog>) -> Option<LocalLaunch> {
+    #[cfg(target_os = "linux")]
+    if !input.is_final && input.source == buadive_core::SteerSource::VoicePartial
+        && input.signal == buadive_core::SteerSignal::DirectLocal
+        && let Some(args) = absolute_workspace(&input.text)
+    {
+        return Some(LocalLaunch { tool: "window_control", args, has_trailing_clause: true });
+    }
     if let Some(special) = direct_folder_or_web_search(&input.text, input.is_final) {
         return Some(special);
     }
@@ -1650,6 +1657,13 @@ fn navigation_retirement_does_not_discard_trailing_work() {
     assert!(!navigation_reached("Open YouTube Studio", &snap));
 }
 
+/// Relative switches and launcher toggles cannot safely be retried.
+#[cfg(target_os = "linux")]
+pub(crate) fn absolute_workspace(text: &str) -> Option<Value> {
+    let args = desktop_command(&command(text))?;
+    (args["action"] == "workspace").then_some(args)
+}
+
 #[cfg(target_os = "linux")]
 fn desktop_command(cmd: &str) -> Option<Value> {
     let mut cmd = cmd;
@@ -1695,6 +1709,25 @@ fn desktop_command(cmd: &str) -> Option<Value> {
         | ["open", "the", "app", "launcher"] => json!({"action":"launcher"}),
         _ => return None,
     })
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn early_workspace_needs_a_voice_clause_and_an_absolute_target() {
+    use buadive_core::{SteerEvent, SteerSignal};
+    let phrase = "Switch to workspace three";
+    let event = SteerEvent::voice_partial(phrase, phrase, 4);
+    assert!(early_launch(&event, None).is_none());
+    let action = early_launch(&event.with_signal(SteerSignal::DirectLocal), None).unwrap();
+    assert_eq!(action.tool, "window_control");
+    assert_eq!(action.args["workspace"], 3);
+    assert!(action.has_trailing_clause);
+    for text in ["switch to workspace", "switch to next workspace", "open app launcher",
+        "move this window to workspace three", "go to workspace 0", "go to workspace 3 or 4",
+        "type hello", "open docs", "I told him to go to workspace three"]
+    {
+        assert!(absolute_workspace(text).is_none(), "{text}");
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]

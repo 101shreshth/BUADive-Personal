@@ -232,6 +232,20 @@ impl ToolExecutor {
         &self, tool: &str, args: &Value, last_snap: Option<&UiSnapshot>, cfg: &AppConfig,
         observe_after: bool, cancel_hub: Option<SteeringHub>,
     ) -> Result<ExecutedAction> {
+        self.execute_batch_step(
+            tool, args, last_snap, cfg, observe_after, cancel_hub,
+            #[cfg(target_os = "linux")]
+            false,
+        ).await
+    }
+
+    pub(crate) async fn execute_batch_step(
+        &self, tool: &str, args: &Value, last_snap: Option<&UiSnapshot>, cfg: &AppConfig,
+        observe_after: bool, cancel_hub: Option<SteeringHub>,
+        #[cfg(target_os = "linux")] frame_follows_keys: bool,
+    ) -> Result<ExecutedAction> {
+        #[cfg(not(target_os = "linux"))]
+        let frame_follows_keys = false;
         // Preserve the established UIA / AX pointer policies on Windows and macOS.
         let linux_independent = cfg!(target_os = "linux") && cfg.pointer_independent_mode;
         #[cfg(target_os = "linux")]
@@ -315,7 +329,7 @@ impl ToolExecutor {
         let native_workspace_check = cfg!(target_os = "linux") && tool == "window_control"
             && args.get("action").and_then(Value::as_str) == Some("workspace")
             && std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some_and(|s| !s.is_empty());
-        let cv_baseline = if observe_after && !native_workspace_check
+        let cv_baseline = if observe_after && !native_workspace_check && !frame_follows_keys
             && !has_dom_watch_args
             && matches!(
                 tool,
@@ -1214,7 +1228,18 @@ impl ToolExecutor {
                 });
                 summary = format!("Pressing {}", keys);
                 cue(hover_xy.or_else(focus), &summary, false)?;
-                if window != 0 {
+                #[cfg(target_os = "linux")]
+                if frame_follows_keys {
+                    // Never steal focus to continue a rapid sequence after a
+                    // switch. Revalidate each key against the live foreground.
+                    let live = self.uia.foreground_window_info().await?;
+                    anyhow::ensure!(window != 0 && live.hwnd == window
+                        && !cfg.is_app_excluded(&live.process_name, &live.title)
+                        && !buadive_uia::is_self_window(&live),
+                        "Active window changed before keyboard input");
+                    check_cancel()?;
+                }
+                if window != 0 && !frame_follows_keys {
                     let _ = focus_window_by_hwnd(window);
                 }
                 if let Some((hx, hy)) = hover_xy.filter(|_| !linux_independent) {
@@ -1237,7 +1262,9 @@ impl ToolExecutor {
                 }
                 output = format!("Sent hotkey '{}'", keys);
                 need_dom_refresh = true;
-                settle_ms = 24;
+                // Preserve the key-down/up interval and the final accessibility
+                // refresh. The requested frame replaces the additional CV poll.
+                settle_ms = if frame_follows_keys { 0 } else { 24 };
             }
 
             "scroll" => {

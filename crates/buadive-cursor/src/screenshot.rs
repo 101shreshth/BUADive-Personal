@@ -165,6 +165,16 @@ fn fit_dimensions(orig_w: u32, orig_h: u32, max_w: u32, max_h: u32) -> (u32, u32
 }
 
 fn resolve_scope_bounds(scope: ScreenshotScope) -> (Option<isize>, i32, i32, i32, i32) {
+    // On Linux both foreground_hwnd() and window_rect() enumerate the entire
+    // accessibility tree's top-level windows. Bind identity and bounds to one
+    // live observation so a focus change cannot mix two different windows.
+    #[cfg(target_os = "linux")]
+    if scope == ScreenshotScope::Window {
+        let win = buadive_uia::foreground_window();
+        let bounds = win.as_ref().map(|w| w.rect).filter(|r| !r.is_empty())
+            .map(|r| (r.left, r.top, r.width(), r.height())).unwrap_or_else(primary_screen);
+        return (win.map(|w| w.hwnd), bounds.0, bounds.1, bounds.2, bounds.3);
+    }
     let fg = foreground_hwnd();
     let (target, (left, top, width, height)) = match scope {
         ScreenshotScope::Window => match fg.and_then(|h| Some((h, window_rect(h)?))) {

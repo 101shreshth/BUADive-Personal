@@ -2124,7 +2124,7 @@ impl AgentHarness {
             }
             #[cfg(target_os = "linux")]
             if last_snap.as_ref().is_some_and(keyboard_game) {
-                turn_prompt.push_str("During active keyboard gameplay use short batches of game keys, then inspect the same playfield region to confirm the new board. Do not navigate away, search the page or restart a running game.\n");
+                turn_prompt.push_str("When asked to play, try the requested game immediately. Slow reactions alone are no reason to ask again. For a moving board, use one short batch of plain game keys followed by a screenshot of the playfield in that same batch. Reassess the new piece before the next batch. Never search the page, navigate away or restart an active game.\n");
             }
             if let Some(packet) = handoff_packet.take() {
                 turn_prompt.push_str(&packet);
@@ -2353,9 +2353,14 @@ impl AgentHarness {
             let stream_answer = cfg.shows_answers_on_screen() && input.is_final && !continuous_mode
                 && !last_snap.as_ref().is_some_and(|s| should_reject_premature_chess_done(s, &input.text));
             let (stream_act_tx, mut stream_act_rx) = mpsc::unbounded_channel::<buadive_providers::StreamedAction>();
+            #[cfg(target_os = "linux")]
+            let steps_first = matches!(cfg.provider, buadive_core::ProviderKind::Codex | buadive_core::ProviderKind::Claude);
             let stream_watcher = tokio::spawn(async move {
                 let mut json = String::new();
                 let mut answer = String::new();
+                #[cfg(target_os = "linux")]
+                let mut parser = if steps_first { StreamingActionParser::steps_first() } else { StreamingActionParser::new() };
+                #[cfg(not(target_os = "linux"))]
                 let mut parser = StreamingActionParser::new();
                 let mut first_out = false;
                 let mut first_cmd = false;
@@ -2387,7 +2392,10 @@ impl AgentHarness {
                             }
                         }
                         if stream_enabled && !parser.has_failed() {
-                            for ev in parser.push_chunk(&t) {
+                            let records = parser.push_chunk(&t);
+                            #[cfg(target_os = "linux")]
+                            if parser.has_failed() { continue; }
+                            for ev in records {
                                 match ev {
                                     StreamParseEvent::Thought(th) => {
                                         status_arc.write().thinking_text = th;
@@ -2436,6 +2444,8 @@ impl AgentHarness {
             let mut last_streamed_sig: Option<String> = None;
             const MAX_STREAMED_CHAIN: usize = 4;
             let mut streamed_in_turn = 0usize;
+            #[cfg(target_os = "linux")]
+            let mut early = EarlySteps::default();
             let mut stream_guard = crate::plan_guard::WindowPinnedStreamGuard::new(
                 last_snap.as_ref().map_or(0, |s| s.window.hwnd),
             );
@@ -2474,6 +2484,10 @@ impl AgentHarness {
                     }
                     res = &mut turn_future => break Some(res),
                     Some(s_act) = stream_act_rx.recv(), if stream_enabled && pinned_hwnd.is_none() => {
+                        #[cfg(target_os = "linux")]
+                        if !early.accepts(s_act.seq) || dom_changed_mid_turn || plan_revised {
+                            continue;
+                        }
                         if s_act.is_consequential
                             || streamed_in_turn >= MAX_STREAMED_CHAIN
                             || !crate::plan_guard::is_safe_early_stream_action(
@@ -2497,6 +2511,37 @@ impl AgentHarness {
                             plan_revision: turn_plan_rev,
                             seq: s_act.seq,
                         };
+                        #[cfg(target_os = "linux")]
+                        let (ready, bound, current) = if is_mutating_desktop_tool(&s_act.step.tool) {
+                            if !model_ready || (cfg.confirm_dialog_enabled && self.executor
+                                .approval_label(&s_act.step.tool, &s_act.step.args, last_snap.as_ref()).is_some()) {
+                                continue;
+                            }
+                            let Some(snap) = last_snap.as_ref() else { continue; };
+                            let expected = WindowBinding {
+                                hwnd: snap.window.hwnd,
+                                process_name: snap.window.process_name.clone(),
+                                title: snap.window.title.clone(),
+                            };
+                            if expected.hwnd == 0 || expected.hwnd != stream_guard.pinned_hwnd()
+                                || task_record.bound_target.as_ref().filter(|t| t.valid)
+                                    .is_some_and(|t| !t.to_window_binding().matches(&expected)) {
+                                continue;
+                            }
+                            let Ok(Ok(w)) = tokio::time::timeout(
+                                Duration::from_millis(150), self.executor.uia.foreground_window_info()
+                            ).await else { continue; };
+                            let live = WindowBinding { hwnd: w.hwnd, process_name: w.process_name, title: w.title };
+                            if self.hub.is_cancelled() || live.hwnd == 0 || !expected.matches(&live) {
+                                continue;
+                            }
+                            (model_ready, Some(expected), Some(live))
+                        } else {
+                            // A complete read-only discovery request can establish first-turn readiness.
+                            (true, None, None)
+                        };
+                        #[cfg(not(target_os = "linux"))]
+                        let (ready, bound, current): (bool, Option<WindowBinding>, Option<WindowBinding>) = (true, None, None);
                         // D4.1 §4: Re-check intent generation right before streamed native dispatch!
                         if plan_revised
                             || exec_gate.check_intent_generation(
@@ -2511,16 +2556,18 @@ impl AgentHarness {
                             action_cancel_generation: cancel_epoch,
                             current_cancel_generation: self.hub.cancel_epoch(),
                             action_dom_generation: exec_gate.dom_generation(),
-                            provider_ready: true,
+                            provider_ready: ready,
                             tool: &s_act.step.tool,
                             args: &s_act.step.args,
-                            bound_window: None,
-                            current_window: None,
+                            bound_window: bound.as_ref(),
+                            current_window: current.as_ref(),
                             consequential_authorized: false,
                         });
                         if verdict == GateVerdict::Allow {
                             last_streamed_sig = Some(s_sig);
                             streamed_in_turn += 1;
+                            #[cfg(target_os = "linux")]
+                            early.sent.push(s_act.step.clone());
                             stream_guard.note_dispatched(&s_act.step);
                             streamed_actions_count += 1;
                             if !first_dispatch_recorded {
@@ -2555,6 +2602,11 @@ impl AgentHarness {
                                 )
                                 .await;
                             if let Ok(mut exec) = streamed {
+                                #[cfg(target_os = "linux")]
+                                if exec.aborted_by_user {
+                                    self.hub.request_cancel();
+                                    continue;
+                                }
                                 track_scroll(&mut task_record, &mut exec, last_snap.as_ref(), &s_act.step.args,
                                     exec_gate.dom_generation());
                                 self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::ToolResult,
@@ -2603,7 +2655,10 @@ impl AgentHarness {
                                 }
                             } else if let Err(err) = streamed {
                                 #[cfg(target_os = "linux")]
-                                progress.input_failed(&s_act.step.tool);
+                                {
+                                    early.failed = true;
+                                    progress.input_failed(&s_act.step.tool);
+                                }
                                 self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::Error,
                                     "Stream action failed", err.to_string())
                                     .with_duration(stream_started.elapsed().as_millis() as u64));
@@ -2722,6 +2777,10 @@ impl AgentHarness {
             if transition.is_some() { continue; }
 
             if restarted_for_steer && !self.hub.is_cancelled() {
+                #[cfg(target_os = "linux")]
+                if !streamed_batch_reports.is_empty() {
+                    last_action_report = streamed_batch_reports.join("\n");
+                }
                 if let Some(st_ev) = interrupted_by_steer.take() {
                     recovery_note = format!(
                         "User updated goal mid-flight to: \"{}\". Act immediately on this updated goal.",
@@ -2880,6 +2939,13 @@ impl AgentHarness {
                     continue;
                 }
             };
+
+            #[cfg(target_os = "linux")]
+            if !early.agrees(&decision) {
+                last_action_report = streamed_batch_reports.join("\n");
+                recovery_note = "An early step failed or the completed plan changed. Verify the current screen before continuing. Do not repeat completed actions.".into();
+                continue 'planning;
+            }
 
             // A CLI may mistake the absence of an in-process canvas for a missing
             // renderer. Recover once, without repeating any already executed action.
@@ -3317,7 +3383,11 @@ impl AgentHarness {
                     // Execute the ENTIRE planned step sequence through to completion without any
                     // arbitrary step cap (like a coding agent completing the full edit, then verifying once).
                     let pre_batch_snap = last_snap.clone();
-                    let batch_steps = if pre_batch_snap.as_ref().and_then(excalidraw_canvas_hint).is_some()
+                    #[cfg(target_os = "linux")]
+                    let rewrite_allowed = early.sent.is_empty();
+                    #[cfg(not(target_os = "linux"))]
+                    let rewrite_allowed = true;
+                    let batch_steps = if rewrite_allowed && pre_batch_snap.as_ref().and_then(excalidraw_canvas_hint).is_some()
                         && !steps.iter().any(|s| matches!(s.tool.as_str(),"switch_tab"|"open_url"|"focus_window"|"open_app")) {
                         crate::shapes::native(steps, &input.text)
                     } else {steps};
@@ -3337,6 +3407,17 @@ impl AgentHarness {
                     let batch_needs_verify = !in_chess_game
                         && is_visual_creation_batch(&batch_steps, in_static_canvas, &input.text)
                         && verify_passes < MAX_VISUAL_VERIFY_PASSES;
+                    // For short runs of unmodified keys with a requested image,
+                    // the image is the observation. Moving scenes may never settle.
+                    #[cfg(target_os = "linux")]
+                    let key_frame_batch = !in_static_canvas && !batch_needs_verify
+                        && pre_batch_snap.as_ref().is_some_and(|s| s.window.hwnd != 0
+                            && s.window.is_foreground
+                            && !s.nodes.iter().any(|n| n.has_focus && (n.is_protected
+                                || matches!(n.role.as_str(), "edit" | "combo" | "password"))))
+                        && keys_then_frame(&batch_steps);
+                    #[cfg(not(target_os = "linux"))]
+                    let key_frame_batch = false;
                     let step_needs_observe: Vec<bool> = (0..batch_len)
                         .map(|i| {
                             if i + 1 == batch_len {
@@ -3820,7 +3901,7 @@ impl AgentHarness {
                         // Never substitute a user capture, saved file, marked region or canvas review.
                         let mut dirty_crop = false;
                         let mut view = None;
-                        if planned.tool == "screenshot" && persistent && !needs_session
+                        if planned.tool == "screenshot" && !key_frame_batch && persistent && !needs_session
                             && !in_static_canvas && pending_images.is_empty()
                             && crate::verify::can_crop_recheck(&planned.args, &input.text)
                         {
@@ -3932,13 +4013,15 @@ impl AgentHarness {
                         let is_watch_tool = matches!(planned.tool.as_str(), "wait" | "watch_dom");
                         let action_started = Instant::now();
                         let exec_res = {
-                            let exec_fut = self.executor.execute_observed(
+                            let exec_fut = self.executor.execute_batch_step(
                                 &planned.tool,
                                 &planned.args,
                                 last_snap.as_ref(),
                                 &cfg,
                                 observe_after,
                                 Some(self.hub.clone()),
+                                #[cfg(target_os = "linux")]
+                                (key_frame_batch && idx + 1 < batch_len),
                             );
                             tokio::pin!(exec_fut);
                             loop {
@@ -4146,7 +4229,7 @@ impl AgentHarness {
                                     exec_gate.note_dom_refreshed();
                                     self.verifier.note_scene_mutated(snap.window.hwnd, exec.duration_ms);
                                 }
-                                if !observe_after && needs_input_settle(in_static_canvas, &exec.tool) {
+                                if !observe_after && !key_frame_batch && needs_input_settle(in_static_canvas, &exec.tool) {
                                     // Retain focus/shortcut barriers, skip them after completed pointer strokes.
                                     tokio::select! {
                                         _ = self.hub.cancelled() => { let _ = emergency_release_all_inputs(); }
@@ -5413,6 +5496,47 @@ fn needs_canvas_vision(snap: &UiSnapshot, goal: &str, round: usize) -> bool {
     false
 }
 
+/// Only dispatch a contiguous prefix. A held step blocks everything behind it,
+/// and the completed plan must still describe the actions we already attempted.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct EarlySteps {
+    sent: Vec<PlannedStep>,
+    failed: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl EarlySteps {
+    fn accepts(&self, seq: u64) -> bool {
+        !self.failed && seq == self.sent.len() as u64 + 1
+    }
+
+    fn agrees(&self, decision: &AgentDecision) -> bool {
+        self.sent.is_empty() || (!self.failed && matches!(
+            decision, AgentDecision::Steps { steps, .. } if steps.starts_with(&self.sent)
+        ))
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn early_dispatch_requires_a_matching_contiguous_successful_prefix() {
+    let mut early = EarlySteps::default();
+    assert!(!early.accepts(2));
+    let first = PlannedStep { tool: "list_apps".into(), args: serde_json::json!({}) };
+    let next = PlannedStep { tool: "list_windows".into(), args: serde_json::json!({}) };
+    early.sent.push(first.clone());
+    assert!(!early.accepts(1));
+    assert!(early.accepts(2));
+    assert!(!early.accepts(3));
+    let final_plan = AgentDecision::Steps { thought: None, steps: vec![first, next.clone()] };
+    assert!(early.agrees(&final_plan));
+    assert!(!early.agrees(&AgentDecision::Steps { thought: None, steps: vec![next] }));
+    early.failed = true;
+    assert!(!early.accepts(2));
+    assert!(!early.agrees(&final_plan));
+}
+
 /// Bound idle planning, including alternation between the same few actions.
 /// A productive task can keep working across provider context rollovers.
 #[derive(Default)]
@@ -6536,6 +6660,55 @@ fn track_scroll(
             action.output.push_str(" [movement unconfirmed. Check the panel before repeating.]");
         }
     }
+}
+
+/// Limit the optimization to an explicitly planned image after bare keys.
+/// A shortcut, target, expectation, explicit wait, or saved capture needs
+/// the normal barriers even if adjacent keys happen to be directional.
+#[cfg(target_os = "linux")]
+fn keys_then_frame(steps: &[PlannedStep]) -> bool {
+    let Some((frame, keys)) = steps.split_last() else { return false; };
+    if keys.is_empty() || frame.tool != "screenshot"
+        || frame.args.get("save_path").is_some()
+        || frame.args["copy_to_clipboard"].as_bool() == Some(true)
+        || !crate::plan_guard::StepExpectation::from_step(frame).is_empty()
+    {
+        return false;
+    }
+    keys.iter().all(|step| {
+        if !matches!(step.tool.as_str(), "hotkey" | "press" | "press_key" | "keypress" | "key")
+            || !step.args.as_object().is_some_and(|args| args.len() == 1)
+        {
+            return false;
+        }
+        let key = crate::executor::extract_hotkey_string(&step.args).to_ascii_lowercase();
+        matches!(key.as_str(), "left" | "right" | "up" | "down" | "space")
+            || (key.len() == 1 && key.as_bytes()[0].is_ascii_alphanumeric())
+    })
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn keyboard_observation_requires_plain_keys_and_a_fresh_frame() {
+    let action = |tool: &str, args| PlannedStep { tool: tool.to_string(), args };
+    let key = |k| action("hotkey", serde_json::json!({"keys":k}));
+    let frame = || action("screenshot", serde_json::json!({"resolution":"360p"}));
+    assert!(keys_then_frame(&[key("Left"), key("left"), key("z"), key("space"), frame()]));
+    assert!(keys_then_frame(&[action("press", serde_json::json!({"key":"up"})), frame()]));
+    assert!(!keys_then_frame(&[frame()]));
+    assert!(!keys_then_frame(&[key("down"), key("right")]));
+    for k in ["ctrl+w", "alt+tab", "tab", "delete", "enter", "esc", ""] {
+        assert!(!keys_then_frame(&[key(k), frame()]));
+    }
+    for step in [
+        action("hotkey", serde_json::json!({"keys":"left","expect_text":"Ready"})),
+        action("hotkey", serde_json::json!({"keys":"left","x":400,"y":500})),
+        action("wait", serde_json::json!({"ms":50})),
+        action("type_text", serde_json::json!({"text":"x"})),
+    ] {
+        assert!(!keys_then_frame(&[key("right"), step, frame()]));
+    }
+    assert!(!keys_then_frame(&[key("left"), action("screenshot", serde_json::json!({"copy_to_clipboard":true}))]));
 }
 
 fn needs_input_settle(static_canvas: bool, tool: &str) -> bool {
