@@ -93,18 +93,18 @@ static ICON_WIN_CLOSE: Icon = Icon {
 };
 
 // Companion palette. The overlay owns its own colours and text metrics.
-fn bg_void() -> Color { Color::srgb(0x101115) }
-fn bg_sidebar() -> Color { Color::srgb(0x191B23) }
-fn bg_surface() -> Color { Color::srgb(0x17181E) }
-fn bg_elevated() -> Color { Color::srgb(0x21232B) }
-fn bg_hover() -> Color { Color::srgb(0x2A2D37) }
-fn bg_code() -> Color { Color::srgb(0x111217) }
-fn border_subtle() -> Color { Color::srgb(0x292B34) }
-fn border_strong() -> Color { Color::srgb(0x3C404D) }
-fn text_primary() -> Color { Color::srgb(0xF3F4FA) }
-fn text_muted() -> Color { Color::srgb(0xBCC0CE) }
-fn text_dim() -> Color { Color::srgb(0x969BAC) }
-fn accent() -> Color { Color::srgb(0xA7BCFF) }
+fn bg_void() -> Color { Color::srgb(0x070708) }
+fn bg_sidebar() -> Color { Color::srgb(0x0C0C0E) }
+fn bg_surface() -> Color { Color::srgb(0x0F0F11) }
+fn bg_elevated() -> Color { Color::srgb(0x18181B) }
+fn bg_hover() -> Color { Color::srgb(0x242427) }
+fn bg_code() -> Color { Color::srgb(0x09090B) }
+fn border_subtle() -> Color { Color::srgb(0x232326) }
+fn border_strong() -> Color { Color::srgb(0x35353A) }
+fn text_primary() -> Color { Color::srgb(0xF4F4F5) }
+fn text_muted() -> Color { Color::srgb(0xB8B8C0) }
+fn text_dim() -> Color { Color::srgb(0x94949D) }
+fn accent() -> Color { Color::srgb(0xE4E4E7) }
 fn success_color() -> Color { Color::srgb(0x81D7BC) }
 fn warning_color() -> Color { Color::srgb(0xF3AB9E) }
 
@@ -1516,7 +1516,7 @@ fn build_sidebar(s: &CompanionState, k: &Kit, blurred: bool) -> El {
 
     let new_session = row().key("new-session-btn").role("button").label("New session")
         .w_full().h(38.).px(12.).gap(10.).radius(10.).items_center()
-        .fill(accent().alpha(0.13)).hover(accent().alpha(0.22))
+        .fill(accent().alpha(0.045)).border(1., border_strong()).hover(accent().alpha(0.11))
         .on_press(|s: &mut CompanionState| {
             s.menu_open = false;
             s.tab = ActiveTab::Timeline;
@@ -1602,11 +1602,11 @@ fn build_sidebar(s: &CompanionState, k: &Kit, blurred: bool) -> El {
     let footer = footer.child(shortcut_button).child(model);
 
     let sidebar = if blurred {
-        col().fill(bg_sidebar().alpha(0.68))
+        col().fill(bg_sidebar().alpha(0.79))
     } else if cfg!(target_os = "macos") {
         col().fill(bg_sidebar().alpha(0.82)).system_material(rune::SystemMaterial::Sidebar)
     } else {
-        col().gradient(Color::srgb(0x1D202B), Color::srgb(0x15161C))
+        col().gradient(Color::srgb(0x121214), Color::srgb(0x0D0D0F))
     };
     sidebar
         .key("sidebar")
@@ -3361,7 +3361,7 @@ fn toggle_row(
             .child(text(subtitle.to_owned()).w_full().wrap()
                 .font(inter_style(12.5, 420.).lh(18.)).color(text_dim())))
         .child(Switch::new(checked).key(key).label(title).hide_label()
-            .track_on_color(Color::srgb(0x587DDE)).on_toggle(on_toggle).build(k))
+            .track_on_color(Color::srgb(0x96969E)).on_toggle(on_toggle).build(k))
 }
 
 fn truncate(s: &str, max: usize) -> String {
