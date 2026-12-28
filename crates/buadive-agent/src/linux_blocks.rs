@@ -49,6 +49,7 @@ enum Await {
 pub(crate) struct Controller {
     last: Option<Board>,
     expected: Await,
+    partial_shift: Option<usize>,
     extent: (u32, u32, i32, i32, i32, i32),
 }
 
@@ -99,7 +100,19 @@ impl Controller {
             Await::Gravity => {
                 same_piece && falling && now.y > old.y && old.x == now.x && old.shape == now.shape
             }
-            Await::Shift(x) => same_piece && falling && now.x == x && old.shape == now.shape,
+            Await::Shift(x) => {
+                // A compositor can drop one key of a burst. Require two frames
+                // showing the same partial displacement before planning the
+                // remaining distance. Never resend on an unchanged board.
+                let partial = same_piece
+                    && falling
+                    && old.shape == now.shape
+                    && now.x > old.x.min(x)
+                    && now.x < old.x.max(x);
+                let stable = partial && self.partial_shift == Some(now.x);
+                self.partial_shift = partial.then_some(now.x);
+                same_piece && falling && old.shape == now.shape && (now.x == x || stable)
+            }
             // Rotation pivots vary. Trust the observed bounds for the next move.
             Await::Rotation => {
                 same_piece
@@ -115,6 +128,7 @@ impl Controller {
             }
             return Step::Waiting;
         }
+        self.partial_shift = None;
         self.last = Some(now);
         let target = placement(&now);
         if target.rotate {
@@ -568,6 +582,25 @@ mod tests {
         assert_eq!(c.observe(&moved), Step::Waiting);
         moved.bgra.truncate(1);
         assert_eq!(c.observe(&moved), Step::Missing);
+    }
+
+    #[test]
+    fn partial_burst_only_sends_the_missing_distance_after_confirmation() {
+        let mut c = Controller::default();
+        c.observe(&frame(SQUARE, 4, 1, [0; H]));
+        assert_eq!(
+            c.observe(&frame(SQUARE, 4, 2, [0; H])),
+            Step::Keys(vec!["left"; 4])
+        );
+        let short = frame(SQUARE, 1, 2, [0; H]);
+        assert_eq!(c.observe(&short), Step::Waiting);
+        assert_eq!(c.observe(&short), Step::Keys(vec!["left"]));
+        assert_eq!(c.observe(&short), Step::Waiting);
+        assert_eq!(c.observe(&short), Step::Waiting);
+        assert_eq!(
+            c.observe(&frame(SQUARE, 0, 2, [0; H])),
+            Step::Keys(vec!["space"])
+        );
     }
 
     #[test]
