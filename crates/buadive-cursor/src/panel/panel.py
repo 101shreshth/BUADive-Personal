@@ -86,9 +86,9 @@ def frame(*_):
         layer.set_monitor(win, mon)
         if not notch:
             layer.set_margin(win, layer.Edge.LEFT, x - r.x)
-            layer.set_margin(win, layer.Edge.TOP, y - r.y)
+        layer.set_margin(win, layer.Edge.TOP, y if notch else y - r.y)
     else:
-        win.move(r.x + (r.width - w) // 2 if notch else x, r.y if notch else y)
+        win.move(r.x + (r.width - w) // 2 if notch else x, r.y + y if notch else y)
     win.set_size_request(w, h)
     win.resize(w, h)
     win.set_opacity(float(opacity))
