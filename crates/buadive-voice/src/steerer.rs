@@ -173,6 +173,10 @@ impl IncrementalWordSteerer {
             "never mind", "nevermind", "stop "].iter().any(|p| command.starts_with(p)) {
             return SteerDecision::None;
         }
+        // "Hide the notch" is for the app, not the agent. Wait until it is clear which one is meant.
+        if !self.has_started && buadive_core::app_command::may_become(trimmed) {
+            return SteerDecision::None;
+        }
         let all_words: Vec<String> = trimmed.split_whitespace().map(|s| s.to_string()).collect();
 
         // Exclude the trailing potentially-incomplete token when typing without trailing space
@@ -613,6 +617,18 @@ pub fn classify_dormant_wake(transcript: &str, wake_word: &str) -> DormantWakeDe
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn app_commands_do_not_start_a_task_while_they_are_spoken() {
+        let mut steerer = IncrementalWordSteerer::new(3);
+        for text in ["Could you ask the app to", "Could you ask the app to stop listening and hide the notch."] {
+            assert!(!matches!(steerer.on_partial_adaptive(text, false).0, SteerDecision::EmitPartial { .. }), "{text}");
+        }
+        assert!(!steerer.has_started());
+        // The rest of the sentence turned out to be a task.
+        let (decision, _) = steerer.on_partial_adaptive("Hide the notch and open YouTube please.", false);
+        assert!(matches!(decision, SteerDecision::EmitPartial { .. }), "{decision:?}");
+    }
 
     #[test]
     fn wait_for_the_target_before_discarding_a_task() {

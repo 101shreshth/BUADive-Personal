@@ -861,6 +861,12 @@ fn run_continuous_listening(
                         hub.request_cancel();
                     } else if echo || !spk.should_accept_for_capture() {
                         tracing::debug!("Ignored utterance (echo={} speaker={:?})", echo, spk);
+                    } else if let Some(commands) = buadive_core::app_command::parse(&chosen_raw)
+                        .filter(|_| !steerer.has_started())
+                    {
+                        // Before the check for a cancel, because "Stop" may be heard before "listening".
+                        tracing::info!("App commands: {commands:?}");
+                        hub.send_app_commands(&commands);
                     } else if speech_epoch != hub.cancel_epoch()
                         || same_transcript(&chosen, &sent_partial)
                     {

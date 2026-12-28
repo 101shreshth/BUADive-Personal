@@ -1,3 +1,4 @@
+pub mod app_command;
 pub mod app_notes;
 pub mod config;
 pub mod indonesian;
@@ -8,6 +9,7 @@ pub mod russian;
 pub mod steer;
 pub mod trace;
 
+pub use app_command::AppCommand;
 pub use app_notes::{sanitize_note_line, AppNoteEntry, AppNotesStore};
 pub use config::{
     default_excluded_apps, find_moonshine_medium, is_excluded_app, moonshine_medium_installed,

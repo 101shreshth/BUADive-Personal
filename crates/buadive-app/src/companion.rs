@@ -542,6 +542,13 @@ impl CompanionState {
     fn submit_goal(&mut self) {
         let raw = self.goal_edit.text.trim();
         if raw.is_empty() { return; }
+        if let Some(commands) = buadive_core::app_command::parse(raw).filter(|_| !self.text_steerer.has_started()) {
+            if let Some(deps) = &self.deps {
+                deps.hub.send_app_commands(&commands);
+            }
+            self.goal_edit = TextEdit::new("");
+            return;
+        }
         if let SteerDecision::Finalize { full, word_count, .. } = self.text_steerer.on_final(raw) {
             if let Some(deps) = &self.deps {
                 deps.hub.send(SteerEvent::text_final(full, word_count).in_session(self.text_session));
@@ -3622,6 +3629,7 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
                 let mut was_active = false;
                 let mut was_running = false;
                 let mut voice_state = None;
+                let mut notch_hidden = pulse_deps.config.read().hide_notch;
                 loop {
                     tokio::time::sleep(Duration::from_millis(120)).await;
                     if pulse_deps.quit_signal.load(Ordering::SeqCst) {
@@ -3641,6 +3649,11 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
                     let next = (pulse_voice.ready, pulse_voice.last_error.clone());
                     let voice_changed = voice_state.as_ref() != Some(&next);
                     voice_state = Some(next);
+                    // Voice can change this setting. Without this, the next save here would undo it.
+                    let hidden = pulse_deps.config.read().hide_notch;
+                    if std::mem::replace(&mut notch_hidden, hidden) != hidden {
+                        pulse_handle.update(move |s, _| s.cfg_snapshot.hide_notch = hidden);
+                    }
                     if running || listening || was_active || open_req || voice_changed {
                         let pulse_deps_status = pulse_deps.harness.status();
                         pulse_handle.update(move |s, _| {

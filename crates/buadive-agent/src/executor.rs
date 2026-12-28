@@ -1,5 +1,5 @@
 use anyhow::{anyhow, Result};
-use buadive_core::{AppConfig, MemoryStore, SteeringHub};
+use buadive_core::{AppCommand, AppConfig, MemoryStore, SteeringHub};
 use buadive_cursor::{
     apply_set_of_mark, candidates_to_number_annotations, capture_cv_region, capture_screenshot,
     capture_screenshot_with_som, capture_snippet, capture_snippet_sized, clear_screen_annotations,
@@ -76,6 +76,7 @@ pub(crate) fn action_label(tool: &str) -> &'static str {
         "show_numbers" => "Showing numbers",
         "hide_numbers" => "Hiding numbers",
         "click_number" => "Clicking number",
+        "app_control" => "Updating BUA Dive",
         "inspect" => "Reading controls",
         "wait" | "watch_dom" => "Watching for changes",
         "memory_save" => "Saving memory",
@@ -107,6 +108,19 @@ pub(crate) fn action_caption(tool: &str, args: &Value) -> String {
         _ => return action_label(tool).into(),
     };
     if target.is_empty() { action_label(tool).into() } else { format!("{verb} {}", short_label(target, 30)) }
+}
+
+/// Hands a command for BUA Dive itself to the app and says what happens next.
+fn app_control(args: &Value, hub: Option<&SteeringHub>) -> Result<&'static str> {
+    let action = args["action"].as_str().unwrap_or("");
+    let command = AppCommand::from_id(action).ok_or_else(|| anyhow!("unknown app_control action '{action}'"))?;
+    anyhow::ensure!(hub.is_some_and(|hub| hub.send_app_commands(&[command])), "BUA Dive's window and notch are not running");
+    Ok(match command {
+        AppCommand::StopListening => "Listening stops when the user finishes this sentence.",
+        AppCommand::HideNotch => "Hid the notch.",
+        AppCommand::ShowNotch => "The notch is visible.",
+        AppCommand::OpenWindow => "Opened the BUA Dive window.",
+    })
 }
 
 impl ToolExecutor {
@@ -230,7 +244,7 @@ impl ToolExecutor {
             match tool {
                 "open_app" | "open_url" | "switch_tab" | "open_path" | "list_windows" | "list_apps"
                 | "list_files" | "read_file" | "memory_search" | "memory_read" | "memory_save"
-                | "inspect" | "clear_annotations" => {
+                | "inspect" | "clear_annotations" | "app_control" => {
                     cue(None, &action_caption(tool, args), false)?;
                 }
                 "clipboard_read" | "clipboard_write" | "clipboard_copy_files" => {
@@ -1647,6 +1661,11 @@ impl ToolExecutor {
                 }
                 need_dom_refresh = true;
                 settle_ms = 24;
+            }
+
+            "app_control" => {
+                output = app_control(args, cancel_hub.as_ref())?.into();
+                summary = output.clone();
             }
 
             "wait" | "watch_dom" => {
@@ -3607,6 +3626,18 @@ mod tests {
         let executor = super::ToolExecutor::new(uia, None, buadive_cursor::AppCatalog::new_indexed());
         let result = executor.execute("inspect", &serde_json::json!({}), None, &Default::default()).await;
         assert!(result.err().unwrap().to_string().contains("Accessibility permission is off"));
+    }
+
+    #[test]
+    fn app_control_reaches_the_app_and_reports_when_it_cannot() {
+        let hub = SteeringHub::new();
+        let hide = serde_json::json!({"action": "hide_notch"});
+        assert!(app_control(&hide, Some(&hub)).is_err(), "nothing is listening");
+        let mut app = hub.subscribe_app_commands();
+        assert_eq!(app_control(&hide, Some(&hub)).unwrap(), "Hid the notch.");
+        assert_eq!(app.try_recv().unwrap(), AppCommand::HideNotch);
+        assert!(app_control(&serde_json::json!({"action": "start_listening"}), Some(&hub)).is_err());
+        assert!(app_control(&hide, None).is_err());
     }
 
     #[test]
