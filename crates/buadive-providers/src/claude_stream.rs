@@ -643,6 +643,7 @@ for line in sys.stdin:
                     }],
                     model: "claude-sonnet-5-6".into(),
                     effort: ReasoningEffort::Low,
+                    codex_fast: false,
                     new_session: true,
                 },
                 Some(tx.clone()),
@@ -663,6 +664,7 @@ for line in sys.stdin:
                     images: vec![],
                     model: "claude-sonnet-5-6".into(),
                     effort: ReasoningEffort::Low,
+                    codex_fast: false,
                     new_session: false,
                 },
                 Some(tx),
@@ -712,6 +714,7 @@ for line in sys.stdin:
             images: vec![],
             model: "claude-sonnet-5-6".into(),
             effort: ReasoningEffort::Low,
+            codex_fast: false,
             new_session,
         };
 

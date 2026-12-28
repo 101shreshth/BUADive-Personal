@@ -60,6 +60,9 @@ enum Commands {
         model: Option<String>,
         #[arg(long)]
         effort: Option<String>,
+        /// Request Codex Fast mode for this run. May use more credits.
+        #[arg(long)]
+        fast: bool,
         #[arg(long)]
         no_cursor: bool,
         /// Simulate a mid-flight 3-word voice steer after N milliseconds
@@ -102,6 +105,9 @@ enum Commands {
         model: Option<String>,
         #[arg(long)]
         effort: Option<String>,
+        /// Request Codex Fast mode for this run. May use more credits.
+        #[arg(long)]
+        fast: bool,
     },
     /// Run deterministic Dive Arena replay benchmark suite and optional local Win32 sandbox fixture check
     Arena {
@@ -211,6 +217,7 @@ fn main() -> Result<()> {
             provider,
             model,
             effort,
+            fast,
             no_cursor,
             steer_after,
             steer_delay_ms,
@@ -220,6 +227,7 @@ fn main() -> Result<()> {
             provider,
             model,
             effort,
+            fast,
             no_cursor,
             steer_after,
             steer_delay_ms,
@@ -237,7 +245,8 @@ fn main() -> Result<()> {
             provider,
             model,
             effort,
-        } => run_desktop_task(&rt, run_test_suite(mode, provider, model, effort)),
+            fast,
+        } => run_desktop_task(&rt, run_test_suite(mode, provider, model, effort, fast)),
         Commands::Arena { trials, live } => {
             let report = run_dive_arena(trials);
             println!("{}", report.to_markdown());
@@ -563,20 +572,22 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
     result
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_cli_task(
-    goal: String,
+fn task_config(
     provider: Option<String>,
     model: Option<String>,
     effort: Option<String>,
-    no_cursor: bool,
-    steer_after: Option<String>,
-    steer_delay_ms: u64,
-    trace_out: Option<String>,
-) -> Result<()> {
+    fast: bool,
+) -> Result<AppConfig> {
     let mut cfg = AppConfig::load();
     if let Some(p) = provider.and_then(|s| ProviderKind::from_id(&s)) {
         cfg.provider = p;
+    }
+    if fast {
+        anyhow::ensure!(
+            cfg.provider == ProviderKind::Codex,
+            "--fast requires the Codex provider"
+        );
+        cfg.codex_fast = true;
     }
     if let Some(m) = model {
         cfg.model = m;
@@ -584,6 +595,22 @@ async fn run_cli_task(
     if let Some(e) = effort.and_then(|s| ReasoningEffort::from_str_loose(&s)) {
         cfg.reasoning_effort = e;
     }
+    Ok(cfg)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_cli_task(
+    goal: String,
+    provider: Option<String>,
+    model: Option<String>,
+    effort: Option<String>,
+    fast: bool,
+    no_cursor: bool,
+    steer_after: Option<String>,
+    steer_delay_ms: u64,
+    trace_out: Option<String>,
+) -> Result<()> {
+    let mut cfg = task_config(provider, model, effort, fast)?;
     if no_cursor {
         cfg.animate_cursor = false;
     }
@@ -879,17 +906,9 @@ async fn run_test_suite(
     provider: Option<String>,
     model: Option<String>,
     effort: Option<String>,
+    fast: bool,
 ) -> Result<()> {
-    let mut cfg = AppConfig::load();
-    if let Some(p) = provider.and_then(|s| ProviderKind::from_id(&s)) {
-        cfg.provider = p;
-    }
-    if let Some(m) = model {
-        cfg.model = m;
-    }
-    if let Some(e) = effort.and_then(|s| ReasoningEffort::from_str_loose(&s)) {
-        cfg.reasoning_effort = e;
-    }
+    let cfg = task_config(provider, model, effort, fast)?;
     let hub = SteeringHub::new();
     let traces = TraceStore::new();
     let uia = UiaEngine::start()?;

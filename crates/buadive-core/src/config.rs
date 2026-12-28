@@ -567,6 +567,9 @@ pub struct AppConfig {
     pub provider: ProviderKind,
     pub model: String,
     pub reasoning_effort: ReasoningEffort,
+    /// Request priority processing for Codex tasks. Otherwise inherit the CLI setting.
+    #[serde(default)]
+    pub codex_fast: bool,
     /// Zero uses the no-progress guard. Positive custom values remain hard turn limits.
     pub max_steps: usize,
     pub animate_cursor: bool,
@@ -632,6 +635,7 @@ impl Default for AppConfig {
             provider: ProviderKind::Antigravity,
             model: "gemini-helium".to_string(),
             reasoning_effort: ReasoningEffort::Low,
+            codex_fast: false,
             max_steps: 0,
             animate_cursor: true,
             cursor_glide_ms: 180,
@@ -868,6 +872,18 @@ mod tests {
         let c: AppConfig = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
         assert!(c.api().openai_api_key.is_empty());
         assert_eq!(c.account_id(&ProviderKind::Codex), id);
+    }
+
+    #[test]
+    fn codex_fast_is_opt_in_for_existing_profiles() {
+        let mut old = serde_json::to_value(AppConfig::default()).unwrap();
+        assert_eq!(old["codex_fast"], false);
+        old.as_object_mut().unwrap().remove("codex_fast");
+        let mut cfg: AppConfig = serde_json::from_value(old).unwrap();
+        assert!(!cfg.codex_fast);
+        cfg.codex_fast = true;
+        let saved = serde_json::to_value(cfg).unwrap();
+        assert!(serde_json::from_value::<AppConfig>(saved).unwrap().codex_fast);
     }
 
     #[test]

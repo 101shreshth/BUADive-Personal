@@ -80,15 +80,7 @@ pub async fn run_cli_turn_with_opts(
     let mut args: Vec<String> = Vec::new();
     match kind {
         ProviderKind::Codex => {
-            args.extend([
-                "exec".into(),
-                "--skip-git-repo-check".into(),
-                "--sandbox".into(),
-                "read-only".into(),
-                "--ephemeral".into(),
-                "-c".into(),
-                format!("model_reasoning_effort=\"{}\"", req.effort.as_str()),
-            ]);
+            args = codex_exec_args(req.effort, req.codex_fast);
             for p in &image_paths {
                 args.push("--image".into());
                 args.push(p.to_string_lossy().to_string());
@@ -603,6 +595,23 @@ pub async fn test_byok_connection(
     }
 }
 
+fn codex_exec_args(effort: buadive_core::ReasoningEffort, fast: bool) -> Vec<String> {
+    let mut args = Vec::new();
+    args.extend([
+        "exec".into(),
+        "--skip-git-repo-check".into(),
+        "--sandbox".into(),
+        "read-only".into(),
+        "--ephemeral".into(),
+        "-c".into(),
+        format!("model_reasoning_effort=\"{}\"", effort.as_str()),
+    ]);
+    if fast {
+        args.extend(["-c".into(), r#"service_tier="priority""#.into()]);
+    }
+    args
+}
+
 fn build_opencode_run_args(model: &str, resume_session_id: Option<&str>) -> Vec<String> {
     let mut args = vec!["run".into(), "--format".into(), "json".into()];
     if let Some(sid) = resume_session_id.filter(|s| !s.trim().is_empty()) {
@@ -629,6 +638,15 @@ fn extract_opencode_session_id(evt: &Value) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_fallback_only_sets_priority_when_requested() {
+        let normal = codex_exec_args(buadive_core::ReasoningEffort::Low, false);
+        assert!(normal.iter().all(|arg| !arg.starts_with("service_tier")));
+        let fast = codex_exec_args(buadive_core::ReasoningEffort::Low, true);
+        assert!(fast.starts_with(&normal));
+        assert_eq!(&fast[normal.len()..], ["-c", r#"service_tier="priority""#]);
+    }
 
     #[test]
     fn opencode_run_reuses_session_flag_and_extracts_session_id() {
