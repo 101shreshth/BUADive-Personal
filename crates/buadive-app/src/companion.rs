@@ -15,6 +15,8 @@ use buadive_providers::{
 use buadive_voice::{
     list_input_devices, IncrementalWordSteerer, SteerDecision, VoiceEngine, VoiceUiState,
 };
+#[cfg(target_os = "linux")]
+mod jev;
 use parking_lot::RwLock;
 use rune::{
     col, el, icon, row, text, App, AppHandle, AppSpec, CloseResponse, Color, ColorScheme, Cx, El, Icon, Key,
@@ -133,6 +135,8 @@ pub struct CompanionState {
     anthropic_url_edit: TextEdit,
     gemini_key_edit: TextEdit,
     gemini_url_edit: TextEdit,
+    #[cfg(target_os = "linux")]
+    jev_key: jev::KeyForm,
 
     recording_hotkey: bool,
     hotkey_error: Option<String>,
@@ -199,6 +203,8 @@ impl CompanionState {
             anthropic_url_edit: TextEdit::new(&cfg.api().anthropic_base_url),
             gemini_key_edit: TextEdit::new(&cfg.api().gemini_api_key),
             gemini_url_edit: TextEdit::new(&cfg.api().gemini_base_url),
+            #[cfg(target_os = "linux")]
+            jev_key: jev::KeyForm::new(),
             recording_hotkey: false,
             hotkey_error: None,
             byok_testing: false,
@@ -332,6 +338,8 @@ impl CompanionState {
             anthropic_url_edit: TextEdit::new(""),
             gemini_key_edit: TextEdit::new(""),
             gemini_url_edit: TextEdit::new(""),
+            #[cfg(target_os = "linux")]
+            jev_key: jev::KeyForm::new(),
             recording_hotkey: false,
             hotkey_error: None,
             byok_testing: false,
@@ -2448,8 +2456,10 @@ fn build_models_pane(s: &CompanionState, k: &Kit, #[cfg(target_os = "linux")] st
                 .child(accounts::controls(s, p, k, "roster")),
         );
     }
-    let roster_card = col().w_full().gap(14.)
-        .child(accounts::panel(s, k))
+    let roster_card = col().w_full().gap(14.).child(accounts::panel(s, k));
+    #[cfg(target_os = "linux")]
+    let roster_card = roster_card.child(jev::panel(s, k, stack));
+    let roster_card = roster_card
         .child(section_card("Provider availability", col().w_full().gap(10.)
             .child(field_label(s.connection_note.as_deref().unwrap_or("Access applies to the selected account for each provider.")))
             .child(roster)));
@@ -2684,6 +2694,26 @@ fn build_models_pane(s: &CompanionState, k: &Kit, #[cfg(target_os = "linux")] st
                     }),
             ),
     );
+
+    #[cfg(target_os = "linux")]
+    let voice_card = voice_card.child(toggle_row(
+        "Filter side conversations with Jev",
+        &format!(
+            "When the intended listener is unclear, BUA Dive sends the final transcript text to TypeSafe. API charges may apply. {}",
+            if s.deps.is_some() && buadive_providers::jev::is_configured() {
+                "Manage the key under Providers."
+            } else {
+                "Unavailable until you add a key under Providers or set TYPESAFE_API_KEY."
+            }
+        ),
+        s.cfg_snapshot.jev_voice_filter,
+        "sw-jev-voice-filter",
+        |s: &mut CompanionState| {
+            s.cfg_snapshot.jev_voice_filter = !s.cfg_snapshot.jev_voice_filter;
+            s.commit_config(true);
+        },
+        k,
+    ));
 
     // Clean Controls card (NO BYOK keys here — BYOK lives in OpenAI / Anthropic / Gemini under Model!)
     let notch_mode_idx = match s.cfg_snapshot.notch_mode {
@@ -3573,6 +3603,12 @@ fn handle_key_capture(s: &mut CompanionState, ev: &KeyEvent, _tx: &mut Tx) -> bo
     if !s.recording_hotkey {
         return false;
     }
+    #[cfg(target_os = "linux")]
+    if s.tab == ActiveTab::Models && s.settings_page == 3 && s.jev_key.edit.focused {
+        // A shortcut recording left open in Controls must not capture key entry or paste.
+        s.recording_hotkey = false;
+        return false;
+    }
     if ev.key == Key::Escape {
         s.recording_hotkey = false;
         s.hotkey_error = None;
@@ -3866,6 +3902,12 @@ pub fn render_headless_snap(out_path: &str, tab: ActiveTab, screen: &str) -> any
         "home" => state.runs.clear(),
         "details" => state.details = true,
         "providers" => { state.tab = ActiveTab::Models; state.settings_page = 3; }
+        #[cfg(target_os = "linux")]
+        "jev" => {
+            state.tab = ActiveTab::Models;
+            state.settings_page = 3;
+            state.jev_key.edit.paste("demo-only-masked-input");
+        }
         "add-provider" => {
             state.tab = ActiveTab::Models;
             state.settings_page = 3;

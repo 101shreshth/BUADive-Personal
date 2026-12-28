@@ -54,6 +54,37 @@ pub(crate) fn strip_mid_sentence_reversal(raw_text: &str) -> Option<String> {
     None
 }
 
+// A close command can arrive as a partial interruption before the recognizer
+// names the game. Check again at resume time with the completed utterance.
+#[cfg(target_os = "linux")]
+pub(crate) fn retires_game(old: &str, request: &str) -> bool {
+    let normalize = |text: &str| text.to_lowercase().split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty()).map(|s| if s == "tetros" { "tetris" } else { s })
+        .collect::<Vec<_>>().join(" ");
+    let old = normalize(old);
+    let next = normalize(request);
+    let names = ["tetris", "tetrio", "tetr io", "cookie clicker", "cookieclicker"];
+    let game = |line: &str, name: &str| format!(" {line} ").contains(&format!(" {name} "));
+    if !old.split_whitespace().any(|w| matches!(w, "play" | "playing" | "spil" | "click" | "clicker" | "autoclicker"))
+        || !(names.iter().any(|n| game(&old, n)) || old.contains("the cookie")) {
+        return false;
+    }
+    let mut cmd = next.as_str();
+    for prefix in ["yes ", "okay ", "hey ", "skydive ", "dive ", "please ", "can you ", "could you "] {
+        cmd = cmd.strip_prefix(prefix).unwrap_or(cmd);
+    }
+    if !["stop playing", "stop clicking", "stop the game", "close ", "quit ", "exit ", "luk ", "stop med at spille"].iter()
+        .any(|s| cmd.starts_with(s)) {
+        return false;
+    }
+    if names.iter().any(|name| game(cmd, name)) {
+        return names.iter().any(|name| game(cmd, name) &&
+            (game(&old, name) || (name.starts_with("cookie") && old.contains("the cookie"))));
+    }
+    cmd.starts_with("stop playing") || cmd.starts_with("stop clicking")
+        || matches!(cmd, "close it" | "close the game" | "quit the game" | "stop the game" | "exit the game" | "luk spillet")
+}
+
 fn clean(s: &str) -> String {
     s.trim()
         .trim_end_matches(['.', '!', '?', ','])
@@ -364,6 +395,10 @@ pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
     {
         return None;
     }
+    #[cfg(target_os = "linux")]
+    if ev.is_final && retires_game(&active.text, &ev.text) {
+        return Some(Change::Replace(ev.clone()));
+    }
     let raw = clean(&ev.text);
     let english = buadive_core::to_english(&raw);
     let mut text = english.as_deref().unwrap_or(&raw);
@@ -379,10 +414,14 @@ pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
             "so ",
             "well ",
             "no ",
+            #[cfg(target_os = "linux")]
+            "no, ",
             "bro ",
             "actually ",
             "actually, ",
             "wait, ",
+            #[cfg(target_os = "linux")]
+            "wait ",
         ] {
             if let Some(rest) = text.strip_prefix(lead) {
                 text = rest.trim_start_matches([' ', ',']);
@@ -536,6 +575,23 @@ pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
     if !active.is_final && active.session == ev.session && active.utterance == ev.utterance {
         return None;
     }
+    // A self-contained correction replaces the earlier request. A new
+    // attribute or constraint belongs to that request, never a detour.
+    #[cfg(target_os = "linux")]
+    if ["actually ", "actually, ", "no ", "no, ", "i said ", "i meant ", "i mean ", "wait, ", "wait "]
+        .iter().any(|prefix| raw.starts_with(prefix))
+    {
+        let request = ["i said ", "i meant ", "i mean "].iter()
+            .find_map(|prefix| text.strip_prefix(prefix)).unwrap_or(text);
+        if ["open ", "launch ", "switch ", "go to ", "close ", "find ", "search ", "navigate "]
+            .iter().any(|verb| request.starts_with(verb))
+        {
+            return Some(Change::Replace(ev.clone()));
+        }
+        if !text.ends_with(" instead") && !raw.starts_with("no, not ") {
+            return None;
+        }
+    }
     // A second utterance requests another wheel action. Its final is still the same occurrence.
     if active.session.is_some() && active.session == ev.session && active.utterance.is_some()
         && ev.utterance > active.utterance && crate::local::is_scroll_command(&active.text)
@@ -581,6 +637,7 @@ pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
     }
     if let Some(rest) = text
         .strip_prefix("also ")
+        .or_else(|| if cfg!(target_os = "linux") { text.strip_prefix("also, ") } else { None })
         .or_else(|| text.strip_prefix("and "))
     {
         if ["open ", "launch ", "switch to ", "look up ", "search for "]
@@ -593,6 +650,8 @@ pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
     if active.session.is_some() && active.session == ev.session && unfinished_request(&active.text) {
         return None;
     }
+    #[cfg(target_os = "linux")]
+    if buadive_voice::audience::follow_up(&raw) { return None; }
     // Refinements and the next clause of a spoken command stay with the active goal.
     if [
         "and ",
@@ -636,6 +695,22 @@ mod tests {
         SteerEvent::voice_final(s, s.split_whitespace().count())
             .in_session(8)
             .in_utterance(id)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn closing_a_game_retires_the_play_goal_including_paused_copies() {
+        let first = voice(1, "Hey Dive, play some Tetros.");
+        let close = voice(2, "Hey dive, stop playing Tetris and close the tab.");
+        assert!(matches!(route(&first, &close), Some(Change::Replace(_))));
+        let mut pending = vec!["draw a house", "play Cookie Clicker", &first.text];
+        pending.retain(|old| !retires_game(old, &close.text));
+        assert_eq!(pending, ["draw a house", "play Cookie Clicker"]);
+        pending.retain(|old| !retires_game(old, "Yes, Close Tetris and Cookie Clicker."));
+        assert_eq!(pending, ["draw a house"]);
+        for request in ["why did you close Tetris?", "don't stop playing", "close my email"] {
+            assert!(!retires_game(&first.text, request));
+        }
     }
 
     #[test]
@@ -736,6 +811,19 @@ mod tests {
         assert!(!unfinished_request("Draw a Lamborghini"));
         assert!(route(&voice(1, "Draw me a..."), &voice(2, "Two-story house.")).is_none());
         assert!(!unfinished_request("Draw me a two-story house."));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn spoken_corrections_and_additions_keep_the_right_task() {
+        let goal = voice(1, "Draw a house");
+        for text in ["Actually, make it blue", "I said red", "Also, give it a roof", "And, add a window"] {
+            assert!(route(&goal, &voice(2, text)).is_none(), "{text}");
+        }
+        for correction in ["Actually, open a terminal", "No, open Firefox", "Wait, switch to workspace 2"] {
+            assert!(matches!(route(&goal, &voice(2, correction)), Some(Change::Replace(_))));
+        }
+        assert!(matches!(route(&goal, &voice(2,"Also, open a terminal")), Some(Change::Interrupt(_))));
     }
 
     #[test]

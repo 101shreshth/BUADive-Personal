@@ -6,6 +6,8 @@ pub mod codex_app;
 pub mod decision;
 pub mod discovery;
 pub mod engine;
+#[cfg(target_os = "linux")]
+pub mod jev;
 pub mod readiness;
 pub mod ril;
 pub mod stream_parser;

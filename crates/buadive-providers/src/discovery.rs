@@ -15,6 +15,7 @@ pub fn clean_provider_env() -> HashMap<String, String> {
         .filter(|(k, _)| {
             let u = k.to_ascii_uppercase();
             !(u == "GEMINI_HOME"
+                || (cfg!(target_os = "linux") && u == "TYPESAFE_API_KEY")
                 || u.starts_with("AGY_ACP_")
                 || u.starts_with("AGY_CLI_FORCE")
                 || u.starts_with("ANTIGRAVITY_")
@@ -796,20 +797,18 @@ pub fn spawn_cli_command(exe: &Path, args: &[&str]) -> Command {
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    if ext == "cmd" || ext == "bat" {
+    let mut cmd = if ext == "cmd" || ext == "bat" {
         let mut cmd = Command::new("cmd.exe");
         cmd.arg("/D").arg("/C").arg(exe);
-        for a in args {
-            cmd.arg(a);
-        }
         cmd
     } else {
-        let mut cmd = Command::new(exe);
-        for a in args {
-            cmd.arg(a);
-        }
-        cmd
-    }
+        Command::new(exe)
+    };
+    // Some CLI fallback paths inherit the parent environment directly.
+    #[cfg(target_os = "linux")]
+    cmd.env_remove("TYPESAFE_API_KEY");
+    cmd.args(args);
+    cmd
 }
 
 async fn send_rpc(stdin: &mut tokio::process::ChildStdin, id: u64, method: &str, params: Value) -> Result<(), anyhow::Error> {
@@ -842,6 +841,16 @@ async fn read_rpc_response(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn jev_key_is_excluded_from_explicit_and_inherited_cli_environments() {
+        assert!(!clean_provider_env().contains_key("TYPESAFE_API_KEY"));
+        let cmd = spawn_cli_command(Path::new("claude"), &[]);
+        assert!(cmd.as_std().get_envs().any(|(name, value)| {
+            name == "TYPESAFE_API_KEY" && value.is_none()
+        }));
+    }
+
     #[cfg(not(windows))]
     #[test]
     fn finds_executables_only_and_gives_launchers_a_full_path() {

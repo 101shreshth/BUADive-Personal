@@ -641,6 +641,9 @@ fn tick_notch_animation(hwnd: Window) {
             detailed_output_fresh
         };
         let compact = is_effective_compact(st, live.running, listening, output_active, cli_booting);
+        #[cfg(target_os = "linux")]
+        let speaking = listening && voice.last_voice_frame.is_some_and(|t| t.elapsed() < Duration::from_millis(250));
+        #[cfg(not(target_os = "linux"))]
         let speaking = listening
             && (!voice.partial_transcript.trim().is_empty()
                 || voice.rms_level > 0.014
@@ -785,6 +788,9 @@ fn render_and_present(hwnd: Window) {
         detailed_output_fresh
     };
     let compact = is_effective_compact(st, live.running, listening, output_active, cli_booting);
+    #[cfg(target_os = "linux")]
+    let speaking = listening && voice.last_voice_frame.is_some_and(|t| t.elapsed() < Duration::from_millis(250));
+    #[cfg(not(target_os = "linux"))]
     let speaking = listening
         && (!voice.partial_transcript.trim().is_empty()
             || voice.rms_level > 0.014
@@ -889,6 +895,9 @@ fn resolve_compact_phase<'a>(rows: &'a NotchRows<'a>) -> (CompactPhase, &'a str,
         };
     }
     if rows.speaking {
+        #[cfg(target_os = "linux")]
+        let sub = rows.partial.to_string();
+        #[cfg(not(target_os = "linux"))]
         let sub = if !rows.speech.is_empty() && rows.speech != "Listening…" && rows.speech != "Stopped" {
             rows.speech.to_string()
         } else {
@@ -1732,11 +1741,18 @@ fn compact_notch_prioritizes_cli_startup_speaking_and_active_phases() {
 
     let speaking = NotchRows {
         speaking: true,
+        #[cfg(not(target_os = "linux"))]
         speech: "open youtube",
+        #[cfg(target_os = "linux")]
+        speech: "earlier request",
+        #[cfg(target_os = "linux")]
+        partial: "open youtube",
         ..base
     };
     let (p, lbl, sub) = resolve_compact_phase(&speaking);
     assert!(p == CompactPhase::Speaking && lbl == "Speaking" && sub == "open youtube");
+    #[cfg(target_os = "linux")]
+    assert!(resolve_compact_phase(&NotchRows { partial: "", ..speaking }).2.is_empty());
 
     let cli_boot = NotchRows {
         cli_startup: Some("Starting agy acp…"),

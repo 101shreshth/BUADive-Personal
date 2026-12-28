@@ -11,6 +11,8 @@ mod instance;
 mod mcp;
 mod notch;
 mod startup;
+#[cfg(target_os = "linux")]
+mod voice_route;
 
 use anyhow::Result;
 use buadive_agent::{
@@ -398,7 +400,12 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
     if let Some(ref w) = watcher {
         executor = executor.with_uia_signal(w.change_signal());
     }
-    let voice = VoiceEngine::start(cfg.read().voice.clone(), hub.clone());
+    let voice_hub = hub.clone();
+    #[cfg(target_os = "linux")]
+    let voice_hub = voice_hub
+        .with_short_pause(buadive_agent::controller::short_navigation_request)
+        .with_early_navigation(buadive_agent::controller::early_navigation_request);
+    let voice = VoiceEngine::start(cfg.read().voice.clone(), voice_hub);
     let confirm_cfg = Arc::clone(&cfg);
     let confirm_voice = voice.clone();
     let confirm_hub = hub.clone();
@@ -491,6 +498,24 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
     // across mute/unmute, Stop/Cancel, >90s idle gaps, or model switches so context is NEVER lost
     // and Recent never splits one session into multiple chats (unless user clicks "New").
     let mut events = hub.subscribe();
+    // Speech Stop must release held keys/buttons even if the task is waiting
+    // inside a tool and its event receiver is temporarily busy.
+    #[cfg(target_os = "linux")]
+    {
+        let mut stops = hub.subscribe();
+        let stop_hub = hub.clone();
+        rt.spawn(async move {
+            loop {
+                match stops.recv().await {
+                    Ok(ev) if ev.signal == SteerSignal::Stop && stop_hub.is_cancelled() => {
+                        let _ = buadive_cursor::emergency_release_all_inputs();
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    _ => {}
+                }
+            }
+        });
+    }
     let runner = harness.clone();
     let settings = Arc::clone(&cfg);
     let new_session_signal = Arc::new(AtomicBool::new(false));
@@ -499,6 +524,8 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
         let mut active_session: Option<buadive_agent::AgentRunOutcome> = None;
         loop {
             let ev = match events.recv().await {
+                #[cfg(target_os = "linux")]
+                Ok(ev) if ev.queued_epoch.is_some_and(|epoch| epoch != runner.hub.cancel_epoch()) => continue,
                 Ok(ev) if ev.signal == SteerSignal::PrepareSession => {
                     if !runner.status().running {
                         let prep_runner = runner.clone();
@@ -515,6 +542,13 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
                 _ => continue,
             };
             if runner.status().running { continue; }
+            #[cfg(target_os = "linux")]
+            {
+                let enabled = settings.read().jev_voice_filter;
+                if voice_route::skip(&ev, &runner.hub, enabled, buadive_providers::jev::is_aside(&ev.text)).await {
+                    continue;
+                }
+            }
             if new_session_bg.swap(false, std::sync::atomic::Ordering::SeqCst) {
                 active_session = None;
             }
