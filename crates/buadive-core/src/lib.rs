@@ -20,7 +20,9 @@ pub use network::{
 };
 pub use steer::{ControlPriority, SteerEvent, SteerSignal, SteerSource, SteeringHub};
 pub use trace::{
+    fnv1a_64, AttemptOutcome, AttemptSpan, CorrelationIds, ImageSourceKind, ImageTelemetry,
     LatencyStats, RunMetrics, RunTrace, TraceEvent, TraceEventKind, TraceStore, VerificationState,
+    TRACE_SCHEMA_VERSION,
 };
 
 pub use uuid::Uuid;
