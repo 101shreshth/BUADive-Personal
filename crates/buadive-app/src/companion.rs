@@ -2262,8 +2262,8 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
         }
         options
             .child(toggle_row(
-                "Disable CLI skills and MCP",
-                "Applies only to Codex CLI and Claude Code sessions in BUA Dive. Your global CLI settings stay unchanged.",
+                "Skip CLI skills, MCP and hooks",
+                "Only in BUA Dive. Codex skips personal extensions. Claude Code uses Safe Mode. Your terminal settings stay unchanged.",
                 s.cfg_snapshot.cli_isolation,
                 "sw-cli-isolation",
                 |s: &mut CompanionState| {

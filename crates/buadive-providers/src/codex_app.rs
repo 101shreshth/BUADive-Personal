@@ -77,7 +77,7 @@ fn isolated_thread_config(config: &Value, skills: &Value) -> Result<Value> {
         "notify": [], "mcp_servers": disabled,
         "skills.config": rules, "skills.include_instructions": false,
         "skills.bundled.enabled": false, "cloud.skills.enabled": false,
-        "features.apps": false, "features.plugins": false
+        "features.apps": false, "features.plugins": false, "features.hooks": false
     }))
 }
 
@@ -88,7 +88,7 @@ impl WarmCodexClient {
         // without these flags on older CLIs that do not support them.
         let mut client = Self::connect_with_args(account, &[
             "app-server", "--listen", "stdio://", "-c", "notify=[]",
-            "--disable", "plugins", "--disable", "apps",
+            "--disable", "plugins", "--disable", "apps", "--disable", "hooks",
             "-c", "skills.bundled.enabled=false", "-c", "cloud.skills.enabled=false",
             "-c", "skills.include_instructions=false",
         ]).await?;
@@ -891,6 +891,7 @@ fn isolated_thread_disables_each_inherited_server_and_skill_without_forwarding_s
     assert_eq!(cfg["skills.config"].as_array().unwrap().len(), 2);
     assert_eq!(cfg["skills.config"][0]["enabled"], false);
     assert_eq!(cfg["skills.include_instructions"], false);
+    assert_eq!(cfg["features.hooks"], false);
     assert!(isolated_thread_config(&json!({}), &skills).is_err());
     assert!(isolated_thread_config(&servers, &json!({"data": []})).is_err());
     assert!(isolated_thread_config(&servers, &json!({"data":[{"skills":[{}]}]})).is_err());
