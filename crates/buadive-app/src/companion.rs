@@ -1,6 +1,5 @@
 mod accounts;
-#[cfg(target_os = "linux")]
-mod linux;
+mod layout;
 use buadive_agent::{
     run_sandbox_deterministic_tests, run_test_case, AgentHarness, LiveStatus, TestCaseResult,
     TestMode,
@@ -124,7 +123,6 @@ pub struct CompanionState {
     app_handle: Option<AppHandle<CompanionState>>,
 
     tab: ActiveTab,
-    #[cfg(target_os = "linux")]
     menu_open: bool,
     goal_edit: TextEdit,
     custom_test_edit: TextEdit,
@@ -195,7 +193,6 @@ impl CompanionState {
         let stride = cfg.voice.steer_word_stride;
         Self {
             tab: ActiveTab::Timeline,
-            #[cfg(target_os = "linux")]
             menu_open: false,
             goal_edit: TextEdit::new(""),
             custom_test_edit: TextEdit::new("Open Calculator and compute 57 * 8"),
@@ -333,7 +330,6 @@ impl CompanionState {
             deps: None,
             app_handle: None,
             tab: ActiveTab::Timeline,
-            #[cfg(target_os = "linux")]
             menu_open: false,
             goal_edit: TextEdit::new(""),
             custom_test_edit: TextEdit::new("Open Calculator and compute 57 * 8"),
@@ -1114,7 +1110,7 @@ fn welcome_marker() -> std::path::PathBuf {
 }
 
 fn speech_options(s: &CompanionState, k: &Kit, id: &'static str, _compact: bool) -> El {
-    if _compact || !cfg!(target_os = "linux") {
+    if _compact {
         let mut choices = row().key(id).w_full().flex_wrap().center().gap(6.);
         for model in SpeechModel::ALL {
             let skin = if model == s.speech_model { ButtonVariant::Contrast } else { ButtonVariant::Neutral };
@@ -1131,9 +1127,7 @@ fn speech_options(s: &CompanionState, k: &Kit, id: &'static str, _compact: bool)
         .build(k)
 }
 
-fn welcome(s: &CompanionState, page: usize, k: &Kit, #[cfg(target_os = "linux")] window: (f32, f32)) -> El {
-    #[cfg(not(target_os = "linux"))]
-    let window = (f32::INFINITY, f32::INFINITY);
+fn welcome(s: &CompanionState, page: usize, k: &Kit, window: (f32, f32)) -> El {
     let content_width = (window.0 - 40.).max(0.);
     let small = window.0 < 620.;
     let wrap = |label: El| if content_width < 810. {
@@ -1197,7 +1191,6 @@ fn welcome(s: &CompanionState, page: usize, k: &Kit, #[cfg(target_os = "linux")]
                         .on_press(|s: &mut CompanionState| s.finish_setup(false)).build(k).key("finish")));
         }
     }
-    #[cfg(target_os = "linux")]
     if window.1 < 700. || small {
         center = col().grow(1.).shrink().min_h(0.).w_full()
             .scroll(ScrollSpec::default()).child(center.py(10.));
@@ -1412,16 +1405,14 @@ fn speech_model_banner(s: &CompanionState, k: &Kit) -> Option<El> {
 pub fn view(s: &CompanionState, _cx: &mut Cx<CompanionState>) -> El {
     let k = companion_kit();
 
-    #[cfg(target_os = "linux")]
-    let layout = linux::Layout::new(_cx.window_size());
+    let layout = layout::Layout::new(_cx.window_size());
     let inner = if let Some(page) = s.setup_page {
-        welcome(s, page, &k, #[cfg(target_os = "linux")] _cx.window_size())
+        welcome(s, page, &k, _cx.window_size())
     } else {
         let mut main_col = col().grow(1.0).shrink().min_w(0.0).h_full().fill(bg_void());
         if let Some(banner) = speech_model_banner(s, &k) {
             main_col = main_col.child(banner);
         }
-        #[cfg(target_os = "linux")]
         let timeline = || {
             if s.runs.is_empty() {
                 layout.home(s, !_cx.is_reduced_motion() && _cx.window_focused())
@@ -1429,8 +1420,6 @@ pub fn view(s: &CompanionState, _cx: &mut Cx<CompanionState>) -> El {
                 build_timeline_pane(s, &k)
             }
         };
-        #[cfg(not(target_os = "linux"))]
-        let timeline = || build_timeline_pane(s, &k);
         main_col = main_col.child(match s.tab {
             ActiveTab::Timeline => col()
                 .w_full()
@@ -1438,23 +1427,20 @@ pub fn view(s: &CompanionState, _cx: &mut Cx<CompanionState>) -> El {
                 .shrink()
                 .min_h(0.0)
                 .child(timeline())
-                .child(build_top_composer(s, &k, #[cfg(target_os = "linux")] layout.stack)),
-            ActiveTab::Models => build_models_pane(s, &k, #[cfg(target_os = "linux")] layout.stack),
+                .child(build_top_composer(s, &k, layout.stack)),
+            ActiveTab::Models => build_models_pane(s, &k, layout.stack),
             ActiveTab::Tests => build_timeline_pane(s, &k),
         });
         let wide = |content: El| row().w_full().grow(1.).shrink().min_h(0.).fill(bg_void())
             .child(build_sidebar(s, &k)).child(content);
-        #[cfg(target_os = "linux")]
         if layout.compact {
             let body = if s.menu_open { build_sidebar(s, &k).w_full() } else { main_col };
             col().w_full().min_w(0.).min_h(0.)
-                .child(linux::navigation(s))
+                .child(layout::navigation(s))
                 .child(el().grow(1.).shrink().min_h(0.).w_full().child(body))
         } else {
             wide(main_col)
         }
-        #[cfg(not(target_os = "linux"))]
-        wide(main_col)
     };
 
     col()
@@ -1513,7 +1499,6 @@ fn build_sidebar(s: &CompanionState, k: &Kit) -> El {
             .border(1.0, if active { border_strong() } else { Color::TRANSPARENT })
             .hover(bg_hover())
             .on_press(move |s: &mut CompanionState| {
-                #[cfg(target_os = "linux")]
                 { s.menu_open = false; }
                 s.tab = tab;
             })
@@ -1574,7 +1559,6 @@ fn build_sidebar(s: &CompanionState, k: &Kit) -> El {
                     )
                     .hover(bg_hover())
                     .on_press(move |s: &mut CompanionState| {
-                        #[cfg(target_os = "linux")]
                         { s.menu_open = false; }
                         s.selected_run_id = Some(rid.clone());
                         s.tab = ActiveTab::Timeline;
@@ -1734,7 +1718,6 @@ fn build_sidebar(s: &CompanionState, k: &Kit) -> El {
                                 .hover(bg_hover())
                                 .on_press(|s: &mut CompanionState| {
                                     if let Some(ref d) = s.deps {
-                                        #[cfg(target_os = "linux")]
                                         { s.menu_open = false; s.tab = ActiveTab::Timeline; }
                                         d.new_session_signal.store(true, Ordering::SeqCst);
                                         s.toast = Some("Next command starts a fresh session (memory .md persists)".into());
@@ -1759,9 +1742,7 @@ fn build_sidebar(s: &CompanionState, k: &Kit) -> El {
         .child(footer)
 }
 
-fn build_top_composer(s: &CompanionState, k: &Kit, #[cfg(target_os = "linux")] stack: bool) -> El {
-    #[cfg(not(target_os = "linux"))]
-    let stack = false;
+fn build_top_composer(s: &CompanionState, k: &Kit, stack: bool) -> El {
     let run_skin = ButtonSkin::for_variant(k, ButtonVariant::Contrast)
         .fill(text_primary())
         .ink(Color::srgb(0x080808))
@@ -1806,7 +1787,6 @@ fn build_top_composer(s: &CompanionState, k: &Kit, #[cfg(target_os = "linux")] s
         .build(k)
         .key("btn-voice");
 
-    #[cfg(target_os = "linux")]
     let (run_btn, mic_btn) = (run_btn.press_scale(0.96), mic_btn.press_scale(0.96));
     let mut top_row = row()
         .w_full()
@@ -2217,9 +2197,7 @@ fn voice_setup(s: &CompanionState, k: &Kit) -> El {
         )))
 }
 
-fn build_models_pane(s: &CompanionState, k: &Kit, #[cfg(target_os = "linux")] stack: bool) -> El {
-    #[cfg(not(target_os = "linux"))]
-    let stack = false;
+fn build_models_pane(s: &CompanionState, k: &Kit, stack: bool) -> El {
     let line = || if stack { col().w_full().gap(8.) } else { row().w_full().items_center().justify_between().gap(12.) };
     let label_column = || if stack { col().w_full() } else { col().grow(1.).shrink().min_w(0.) };
 
@@ -2294,7 +2272,6 @@ fn build_models_pane(s: &CompanionState, k: &Kit, #[cfg(target_os = "linux")] st
         .unwrap_or(0);
 
     let header = row();
-    #[cfg(target_os = "linux")]
     let header = header.flex_wrap().gap(8.);
     let header = header
         .w_full()
@@ -2745,9 +2722,7 @@ fn build_models_pane(s: &CompanionState, k: &Kit, #[cfg(target_os = "linux")] st
 
     let meter_width = if stack { 70.0 } else { 140.0 };
     let mic_level_pct = (s.voice_ui.rms_level * 1800.0).clamp(4.0, meter_width);
-    let mic_name = |label: String| if cfg!(target_os = "linux") {
-        text(label).grow(1.).shrink().min_w(0.)
-    } else { text(label) };
+    let mic_name = |label: String| text(label).grow(1.).shrink().min_w(0.);
     let voice_card = section_card(
         "Microphone",
         col()
@@ -2756,7 +2731,7 @@ fn build_models_pane(s: &CompanionState, k: &Kit, #[cfg(target_os = "linux")] st
             .child(
                 (if stack { col().w_full().gap(8.) } else { row().w_full().items_center().justify_between().gap(10.) })
                     .child(
-                        (if cfg!(target_os = "linux") { row().grow(1.).shrink().min_w(0.) } else { row() })
+                        (row().grow(1.).shrink().min_w(0.))
                             .gap(8.0)
                             .items_center()
                             .child(pill_badge(
@@ -3601,7 +3576,7 @@ fn toggle_row(
                 .child(
                     {
                         let detail = text(subtitle.to_string()).font(inter_style(11.5, 400.0).lh(15.0)).color(text_dim());
-                        if cfg!(target_os = "linux") { detail.w_full().wrap() } else { detail }
+                        detail.w_full().wrap()
                     },
                 ),
         )
@@ -4094,7 +4069,7 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
                     #[cfg(target_os = "linux")]
                     let needs_pulse = {
                         // Don't rebuild the companion for silent microphone frames.
-                        let meter = ((linux::level(&pulse_voice) * 10.) as u8,
+                        let meter = ((layout::level(&pulse_voice) * 10.) as u8,
                             pulse_voice.partial_transcript.clone(), listening, running);
                         let changed = meter != last_meter;
                         last_meter = meter;
