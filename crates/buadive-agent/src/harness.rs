@@ -3879,10 +3879,12 @@ impl AgentHarness {
                                     exec_gate.note_dom_refreshed();
                                     self.verifier.note_scene_mutated(snap.window.hwnd, exec.duration_ms);
                                 }
-                                if !observe_after {
-                                    // Brief 30ms inter-step settle so Chromium/Docs processes focus or hotkeys
-                                    // without paying 300-450ms for an unused intermediate UIA DOM scan.
-                                    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                                if !observe_after && needs_input_settle(in_static_canvas, &exec.tool) {
+                                    // Retain focus/shortcut barriers, skip them after completed pointer strokes.
+                                    tokio::select! {
+                                        _ = self.hub.cancelled() => { let _ = emergency_release_all_inputs(); }
+                                        _ = tokio::time::sleep(Duration::from_millis(30)) => {}
+                                    }
                                 }
                                 {
                                     let mut st = self.live_status.write();
@@ -5928,4 +5930,17 @@ fn track_scroll(
             action.output.push_str(" [movement unconfirmed. Check the panel before repeating.]");
         }
     }
+}
+
+fn needs_input_settle(static_canvas: bool, tool: &str) -> bool {
+    !(static_canvas && matches!(tool, "drag" | "draw_strokes"))
+}
+
+#[test]
+fn canvas_strokes_skip_only_redundant_settles() {
+    assert!(!needs_input_settle(true, "drag"));
+    assert!(!needs_input_settle(true, "draw_strokes"));
+    assert!(needs_input_settle(true, "hotkey"));
+    assert!(needs_input_settle(false, "drag"));
+    assert!(needs_input_settle(true, "click"));
 }
