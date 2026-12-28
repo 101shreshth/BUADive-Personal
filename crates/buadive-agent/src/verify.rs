@@ -48,6 +48,103 @@ impl VerificationCheck {
     }
 }
 
+/// Panel-scoped scroll verification outcome (D4.3 §3):
+/// Strictly inspects visible rows inside `panel_rect` while ignoring background feeds or videos!
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PanelScrollOutcome {
+    Moved {
+        before_rows: Vec<String>,
+        after_rows: Vec<String>,
+        detail: String,
+    },
+    AtBoundary {
+        detail: String,
+    },
+    MissedTarget {
+        detail: String,
+    },
+}
+
+/// Extracts ordered visible row signatures inside `panel_rect`, completely ignoring controls,
+/// ads, or animated feeds outside the target panel.
+pub fn visible_panel_rows(snap: &UiSnapshot, panel_rect: buadive_uia::Rect) -> Vec<(String, i32)> {
+    let mut rows: Vec<(String, i32)> = snap
+        .nodes
+        .iter()
+        .filter(|n| {
+            !n.rect.is_empty()
+                && !n.name.trim().is_empty()
+                && matches!(n.role.as_str(), "item" | "menu" | "link" | "btn" | "text" | "tab")
+                && {
+                    let (cx, cy) = n.center();
+                    cx >= panel_rect.left
+                        && cx <= panel_rect.right
+                        && cy >= panel_rect.top
+                        && cy <= panel_rect.bottom
+                }
+        })
+        .map(|n| (n.name.trim().to_string(), n.rect.top))
+        .collect();
+    rows.sort_by_key(|(_, top)| *top);
+    rows
+}
+
+/// Verifies whether a scroll actually changed the rows inside `panel_rect` (D4.3 §3).
+/// Unrelated background feed/video changes outside `panel_rect` NEVER count as a scroll effect.
+/// Distinguishes a confirmed scroll boundary (e.g. second unchanged scroll at end of list or
+/// native ScrollPattern boundary) from a missed target (zero movement on a fresh panel).
+pub fn verify_panel_scroll(
+    before: &UiSnapshot,
+    after: &UiSnapshot,
+    panel_rect: buadive_uia::Rect,
+    direction: &str,
+    panel_was_already_verified: bool,
+    prior_unchanged: usize,
+) -> PanelScrollOutcome {
+    let before_rows = visible_panel_rows(before, panel_rect);
+    let after_rows = visible_panel_rows(after, panel_rect);
+    let before_names: Vec<String> = before_rows.iter().map(|(n, _)| n.clone()).collect();
+    let after_names: Vec<String> = after_rows.iter().map(|(n, _)| n.clone()).collect();
+
+    if before_names != after_names && !after_names.is_empty() {
+        return PanelScrollOutcome::Moved {
+            before_rows: before_names,
+            after_rows: after_names,
+            detail: format!("Panel visible rows changed after scrolling {direction}."),
+        };
+    }
+
+    // Same names, check whether row vertical positions shifted consistently!
+    let pos_shifted = before_rows.len() == after_rows.len()
+        && !before_rows.is_empty()
+        && before_rows
+            .iter()
+            .zip(after_rows.iter())
+            .any(|((_, t0), (_, t1))| (t1 - t0).abs() >= 12);
+    if pos_shifted {
+        return PanelScrollOutcome::Moved {
+            before_rows: before_names,
+            after_rows: after_names,
+            detail: format!("Panel row geometry shifted after scrolling {direction}."),
+        };
+    }
+
+    // Unchanged rows inside the panel: distinguish confirmed boundary vs missed target!
+    if panel_was_already_verified || prior_unchanged >= 1 {
+        PanelScrollOutcome::AtBoundary {
+            detail: format!(
+                "Verified panel rows stayed identical scrolling {direction}; reached scroll boundary."
+            ),
+        }
+    } else {
+        PanelScrollOutcome::MissedTarget {
+            detail: format!(
+                "Target panel rows did not move after scrolling {direction} (possible missed target or non-scrollable area)."
+            ),
+        }
+    }
+}
+
 /// Verifies YouTube channel's Popular tab is actively selected and results belong to `channel_hint`.
 pub fn verify_youtube_popular(snap: &UiSnapshot, channel_hint: &str) -> VerificationCheck {
     let ch = channel_hint.trim().to_ascii_lowercase();
