@@ -4,7 +4,7 @@
 
 ## 1. Voice and desktop latency implementation plan
 
-**Status** — Phases D4.0–D4.6 runtime implementation and automated regression/adversarial test suites landed on `dive4` (zero ignored tests in `dive4_tests`); live laptop WAV audio replay and paired Helium Low release comparisons remain to be recorded on hardware. [Verification protocol and commands](docs/dive4-validation.md) · [Regression tests](crates/buadive-agent/src/dive4_tests.rs) · [Fixture runner](crates/buadive-agent/examples/dive4_fixture_bench.rs) · [Timing checker](crates/buadive-agent/examples/dive4_check.rs)
+**Status** — Phases D4.0–D4.6 plus Dive 4.1 live-recording fixes are merged and shipping in **v4.0.0** (17/17 passing in `dive4_tests`, 80/80 warm fixture trials in `dive4_check`, 20/20 `arena`). [Verification protocol and commands](docs/dive4-validation.md) · [Regression tests](crates/buadive-agent/src/dive4_tests.rs) · [Fixture runner](crates/buadive-agent/examples/dive4_fixture_bench.rs) · [Timing checker](crates/buadive-agent/examples/dive4_check.rs)
 
 ### What success looks like
 
