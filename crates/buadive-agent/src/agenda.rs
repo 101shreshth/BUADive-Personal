@@ -72,6 +72,166 @@ pub(crate) fn unfinished_request(s: &str) -> bool {
         .iter().any(|tail| text == *tail || text.ends_with(&format!(" {tail}")))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SpeechRouteKind {
+    Acknowledgment,
+    Extension,
+    Refinement,
+    Replacement,
+    ExplicitDetour,
+    Hold,
+    Stop,
+}
+
+/// Returns true for standalone courtesy / acknowledgment phrases (`"Thank you."`, `"Thanks!"`,
+/// `"Nice"`, `"Awesome"`, `"Good job"`, `"Perfect"`, `"Appreciate it"`) that must NOT interrupt
+/// an active task (e.g. drawing a house) or get appended to its goal. Dictation commands like
+/// `"Draft a reply saying thank you"` return `false` because they carry an action verb & payload.
+pub(crate) fn is_standalone_acknowledgment(raw_text: &str) -> bool {
+    let raw = clean(raw_text);
+    let english = buadive_core::russian::interpret(&raw);
+    let mut text = english.as_deref().unwrap_or(&raw).trim();
+    loop {
+        let before = text;
+        for lead in ["okay ", "ok ", "alright ", "oh ", "ah ", "hey ", "yo ", "bro "] {
+            if let Some(rest) = text.strip_prefix(lead) {
+                text = rest.trim_start_matches([' ', ',']);
+            }
+        }
+        if text == before {
+            break;
+        }
+    }
+    let text = text.trim_end_matches([' ', '.', '!', '?', ',']);
+    matches!(
+        text,
+        "thank you"
+            | "thanks"
+            | "thank you so much"
+            | "thanks a lot"
+            | "thanks so much"
+            | "thank you very much"
+            | "many thanks"
+            | "appreciate it"
+            | "i appreciate it"
+            | "cheers"
+            | "nice"
+            | "very nice"
+            | "awesome"
+            | "great"
+            | "great job"
+            | "good job"
+            | "well done"
+            | "perfect"
+            | "cool"
+            | "sounds good"
+            | "got it"
+            | "спасибо"
+            | "большое спасибо"
+            | "отлично"
+            | "круто"
+            | "молодец"
+    )
+}
+
+/// True when `incoming` repeats the same pending action/target already in flight
+/// (e.g. `"my profile"`, `"click my profile"`, `"go to my profile"`, `"open my profile"`
+/// repeated while the profile navigation is still unresolved) so it refines in place
+/// instead of pausing and stacking duplicate tasks.
+pub(crate) fn is_same_pending_intent(active_text: &str, incoming_text: &str) -> bool {
+    let extract_core = |s: &str| -> Vec<String> {
+        let words = norm_words(s);
+        words
+            .into_iter()
+            .filter(|w| {
+                !matches!(
+                    w.as_str(),
+                    "uh" | "um"
+                        | "okay"
+                        | "ok"
+                        | "please"
+                        | "can"
+                        | "could"
+                        | "would"
+                        | "you"
+                        | "just"
+                        | "now"
+                        | "open"
+                        | "click"
+                        | "go"
+                        | "to"
+                        | "on"
+                        | "the"
+                        | "my"
+                        | "a"
+                        | "an"
+                        | "show"
+                        | "me"
+                        | "see"
+                        | "view"
+                        | "visit"
+                )
+            })
+            .collect()
+    };
+    let a = extract_core(active_text);
+    let b = extract_core(incoming_text);
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if b.iter().any(|w| matches!(w.as_str(), "scroll" | "down" | "up" | "left" | "right")) {
+        return false;
+    }
+    a == b || (b.len() <= 2 && b.iter().all(|w| a.contains(w)))
+}
+
+/// Classifies an incoming user utterance against the active utterance into the D4.2 route kinds.
+#[allow(dead_code)]
+pub(crate) fn classify_route(active: &SteerEvent, ev: &SteerEvent) -> SpeechRouteKind {
+    if ev.signal == buadive_core::SteerSignal::Stop {
+        return SpeechRouteKind::Stop;
+    }
+    if ev.signal == buadive_core::SteerSignal::Hold {
+        return SpeechRouteKind::Hold;
+    }
+    if is_standalone_acknowledgment(&ev.text) {
+        return SpeechRouteKind::Acknowledgment;
+    }
+    match route(active, ev) {
+        Some(Change::Stop) => SpeechRouteKind::Stop,
+        Some(Change::Replace(_) | Change::Discard | Change::DropPrevious | Change::DropOriginal) => {
+            SpeechRouteKind::Replacement
+        }
+        Some(Change::Interrupt(_)) => SpeechRouteKind::ExplicitDetour,
+        Some(Change::Finished) | None => {
+            if ev.extends(active) {
+                SpeechRouteKind::Extension
+            } else {
+                SpeechRouteKind::Refinement
+            }
+        }
+    }
+}
+
+/// True when a task goal involves a destructive or irreversible mutation (e.g. delete/remove)
+/// that must NEVER be silently restored from a paused task stack after an unrelated navigation.
+pub(crate) fn is_destructive_goal(goal: &str) -> bool {
+    let low = clean(goal);
+    [
+        "delete ",
+        "delete",
+        "remove ",
+        "erase ",
+        "trash ",
+        "clear all",
+        "permanently delete",
+        "drop table",
+        "uninstall ",
+    ]
+    .iter()
+    .any(|kw| low == *kw || low.starts_with(kw) || low.contains(&format!(" {kw}")))
+}
+
 fn norm_words(s: &str) -> Vec<String> {
     s.split_whitespace()
         .map(|w| {
@@ -198,6 +358,7 @@ pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
         || !ev.text_changed
         || ev.signal == buadive_core::SteerSignal::UtteranceEnd
         || is_stale_revision(active, ev)
+        || is_standalone_acknowledgment(&ev.text)
     {
         return None;
     }
@@ -373,7 +534,10 @@ pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
     if !active.is_final && active.session == ev.session && active.utterance == ev.utterance {
         return None;
     }
-    if text == clean(&active.text) || raw == clean(&active.text) {
+    if text == clean(&active.text)
+        || raw == clean(&active.text)
+        || is_same_pending_intent(&active.text, &ev.text)
+    {
         return None;
     }
     if text.ends_with(" instead")
