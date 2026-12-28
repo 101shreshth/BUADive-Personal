@@ -1082,6 +1082,8 @@ impl ToolExecutor {
                             dir, amount, point.0, point.1, target_kind
                         );
                     }
+                } else if require_panel {
+                    return Err(anyhow!("panel_unresolved: missing foreground tree"));
                 } else if id.is_none() && name.is_none() {
                     let (fg_hwnd, l, t, r, b) = foreground_window_rect()
                         .ok_or_else(|| anyhow!("Scroll requires an active foreground window"))?;
@@ -3598,7 +3600,41 @@ pub(crate) fn resolve_scroll_target_detailed(
     require_panel_target: bool,
     verified_panel: Option<(buadive_uia::Rect, (i32, i32))>,
 ) -> Result<((i32, i32), &'static str, buadive_uia::Rect)> {
+    let win = snap.window.rect;
+    let rail = snap.nodes.iter().find(|n| {
+        matches!(n.automation_id.as_str(), "main-menu" | "navigation-rail" | "side-menu")
+            && n.role == "menu" && !n.rect.is_empty()
+    }).map(|n| n.rect);
+    let in_rail = |n: &UiNode| rail.is_some_and(|r| {
+        let (x, y) = n.center();
+        x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
+    });
+    let chart_doc = snap.nodes.iter().find(|n| n.role == "doc" && !n.rect.is_empty()
+        && (n.value.as_deref().is_some_and(|s| s.starts_with("https://studio.youtube.com/") && s.contains("/analytics"))
+            || snap.nodes.iter().any(|c| matches!(c.role.as_str(), "chart" | "graph") && !c.rect.is_empty())));
+    let gutter = |doc: &UiNode| {
+        let r = doc.rect;
+        let right = r.right.min(win.right);
+        let top = r.top.max(win.top);
+        let bottom = r.bottom.min(win.bottom);
+        ((right - (r.width() / 32).clamp(16, 96), top + (bottom - top) / 4), "document_gutter", r)
+    };
     if let Some(pt) = explicit_xy {
+        // Recover the full live popup for explicit points rather than testing a synthetic patch.
+        if let Ok((_, kind, rect)) = resolve_scroll_target_detailed(snap, None, None, None, true, None) {
+            if pt.0 >= rect.left && pt.0 < rect.right && pt.1 >= rect.top && pt.1 < rect.bottom {
+                return Ok((pt, kind, rect));
+            }
+        }
+        if require_panel_target {
+            return Err(anyhow!("panel_unresolved: previous panel no longer contains the target"));
+        }
+        if let Some(doc) = chart_doc {
+            let (x,y) = doc.center();
+            if (i64::from(pt.0) - i64::from(x)).abs() < 24 && (i64::from(pt.1) - i64::from(y)).abs() < 24 {
+                return Ok(gutter(doc));
+            }
+        }
         let r = buadive_uia::Rect {
             left: pt.0 - 160,
             top: pt.1 - 160,
@@ -3611,10 +3647,15 @@ pub(crate) fn resolve_scroll_target_detailed(
         let node = snap
             .find_node(id, name)
             .ok_or_else(|| anyhow!("Scroll target missing"))?;
+        if node.role == "doc" && chart_doc.is_some() && !require_panel_target {
+            return Ok(gutter(node));
+        }
+        if require_panel_target && (node.role == "doc" || in_rail(node)) {
+            return Err(anyhow!("panel_unresolved: expected a popup or scroller"));
+        }
         return Ok((node.center(), "element", node.rect));
     }
 
-    let win = snap.window.rect;
     let win_w = win.width().max(1);
     let win_h = win.height().max(1);
 
@@ -3638,7 +3679,7 @@ pub(crate) fn resolve_scroll_target_detailed(
             matches!(
                 n.layer,
                 Some(buadive_uia::UiLayer::Menu | buadive_uia::UiLayer::Dialog | buadive_uia::UiLayer::Sheet)
-            ) && !n.rect.is_empty()
+            ) && !in_rail(n) && !n.rect.is_empty()
                 && n.rect.width() < (win_w * 85) / 100
         })
         .collect();
@@ -3666,6 +3707,11 @@ pub(crate) fn resolve_scroll_target_detailed(
         }
     }
 
+    if let Some(doc) = chart_doc.filter(|_| !require_panel_target && !snap.nodes.iter().any(|n|
+        n.has_focus && matches!(n.role.as_str(), "list" | "menu" | "item" | "combo") && !in_rail(n))) {
+        return Ok(gutter(doc));
+    }
+
     // 2. Narrow scrollable sub-container (dropdown list, Accounts scroller, modal pane)
     let focused_pt = snap
         .nodes
@@ -3680,6 +3726,7 @@ pub(crate) fn resolve_scroll_target_detailed(
                 && !n.rect.is_empty()
                 && n.rect.width() >= 100
                 && n.rect.height() >= 100
+                && !in_rail(n)
                 && n.rect.width() < (win_w * 78) / 100
         })
         .map(|n| {
@@ -3711,6 +3758,7 @@ pub(crate) fn resolve_scroll_target_detailed(
         .filter(|n| {
             matches!(n.role.as_str(), "menu" | "item" | "link" | "btn")
                 && !n.rect.is_empty()
+                && !in_rail(n)
                 && n.rect.top >= top_chrome_cutoff
                 && n.rect.width() >= 90
                 && n.rect.width() <= max_popup_w
@@ -3766,6 +3814,7 @@ pub(crate) fn resolve_scroll_target_detailed(
     if let Some(foc) = snap.nodes.iter().find(|n| {
         n.has_focus
             && !n.rect.is_empty()
+            && !in_rail(n)
             && n.rect.top > top_chrome_cutoff
             && matches!(n.role.as_str(), "menu" | "list" | "item" | "combo")
     }) {
@@ -4112,4 +4161,22 @@ fn browser_focus_filters_drag_helpers_and_process_substrings() {
     assert!(best_browser_window(vec![other, helper.clone()]).is_none());
     main.is_minimized = true;
     assert_eq!(best_browser_window(vec![helper, main]).unwrap().hwnd, 1);
+}
+
+#[test]
+fn studio_rail_is_not_a_popup_and_document_center_avoids_chart() {
+    use buadive_uia::{Rect, UiLayer};
+    let mut s = UiSnapshot::default();
+    s.window.rect = Rect {left:0,top:0,right:3072,bottom:1824};
+    s.nodes.push(UiNode { role:"menu".into(), automation_id:"main-menu".into(),
+        layer:Some(UiLayer::Menu), rect:Rect {left:500,top:600,right:890,bottom:1416}, ..Default::default() });
+    s.nodes.push(UiNode {id:"e16".into(),role:"doc".into(),has_focus:true,
+        value:Some("https://studio.youtube.com/video/abc/analytics/hub".into()),
+        rect:Rect {left:448,top:104,right:3072,bottom:1800}, ..Default::default() });
+    for (id,point) in [(None,None),(Some("e16"),None),(None,Some((1760,952)))] {
+        let ((x,_),kind) = resolve_scroll_target_point(&s,id,None,point).unwrap();
+        assert_eq!(kind, "document_gutter");
+        assert!(x > 2900 && x < 3072);
+    }
+    assert!(resolve_scroll_target_detailed(&s,None,None,None,true,None).is_err());
 }
