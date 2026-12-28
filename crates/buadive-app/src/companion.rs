@@ -1932,15 +1932,13 @@ fn build_timeline_pane(s: &CompanionState, k: &Kit, stack: bool) -> El {
                     .items_center()
                     .flex_wrap()
                     .child(pill_badge(&format!("Step {} · {}", ev.step, tag), tone))
-                    .child(
+                    .child(if stack {
+                        el().grow(1.)
+                    } else {
                         text(ev.title.clone()).help(ev.title.clone())
-                            .font(inter_style(13.0, 600.0).lh(17.0))
-                            .color(text_primary())
-                            .truncate()
-                            .grow(1.0)
-                            .shrink()
-                            .min_w(0.0),
-                    )
+                            .font(inter_style(13., 550.).lh(17.)).color(text_primary())
+                            .truncate().grow(1.).shrink().min_w(0.)
+                    })
                     .child(
                         text(match ev.duration_ms {
                             Some(ms) => format!("{} ms  ·  {}", ms, time_str),
@@ -1963,6 +1961,10 @@ fn build_timeline_pane(s: &CompanionState, k: &Kit, stack: bool) -> El {
                     ),
             );
 
+        if stack {
+            card_inner = card_inner.child(text(ev.title.clone()).w_full().wrap()
+                .font(inter_style(14., 550.).lh(19.)).color(text_primary()));
+        }
         if let Some(ref args) = ev.tool_args {
             let pretty = serde_json::to_string_pretty(args).unwrap_or_default();
             card_inner = card_inner.child(code_block(&pretty, text_primary()));
