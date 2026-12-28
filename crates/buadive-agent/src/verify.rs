@@ -343,31 +343,33 @@ pub fn verify_panel_scroll(
     let before_names: Vec<String> = before_rows.iter().map(|(n, _)| n.clone()).collect();
     let after_names: Vec<String> = after_rows.iter().map(|(n, _)| n.clone()).collect();
 
-    if before_names != after_names && !after_names.is_empty() {
+    // Tooltips, clocks and single animated rows must not complete a wheel command.
+    // Prefer shared, unambiguous anchors. Virtual lists can replace a whole page.
+    let mut forward = 0;
+    let mut backward = 0;
+    for (name, y) in &before_rows {
+        if before_names.iter().filter(|n| *n == name).count() != 1 { continue; }
+        let mut matches = after_rows.iter().filter(|(label, _)| label == name);
+        let Some((_, next_y)) = matches.next() else { continue };
+        if matches.next().is_some() { continue; }
+        let dy = if direction == "up" { next_y - y } else { y - next_y };
+        if dy >= 12 { forward += 1; }
+        if dy <= -12 { backward += 1; }
+    }
+    let removed = before_names.iter().filter(|n| !after_names.contains(n)).count();
+    let added = after_names.iter().filter(|n| !before_names.contains(n)).count();
+    let changed_page = removed >= 2 && added >= 2;
+    if before.window.hwnd == after.window.hwnd && backward == 0
+        && (forward >= 2 || changed_page || (forward == 1 && removed > 0 && added > 0))
+    {
         return PanelScrollOutcome::Moved {
             before_rows: before_names,
             after_rows: after_names,
-            detail: format!("Panel visible rows changed after scrolling {direction}."),
+            detail: format!("Panel rows moved after scrolling {direction}."),
         };
     }
-
-    // Same names, check whether row vertical positions shifted consistently!
-    let pos_shifted = before_rows.len() == after_rows.len()
-        && !before_rows.is_empty()
-        && before_rows
-            .iter()
-            .zip(after_rows.iter())
-            .any(|((_, t0), (_, t1))| (t1 - t0).abs() >= 12);
-    if pos_shifted {
-        return PanelScrollOutcome::Moved {
-            before_rows: before_names,
-            after_rows: after_names,
-            detail: format!("Panel row geometry shifted after scrolling {direction}."),
-        };
-    }
-
     // Unchanged rows inside the panel: distinguish confirmed boundary vs missed target!
-    if panel_was_already_verified || prior_unchanged >= 1 {
+    if panel_was_already_verified && prior_unchanged >= 1 && before_rows == after_rows && !before_rows.is_empty() {
         PanelScrollOutcome::AtBoundary {
             detail: format!(
                 "Verified panel rows stayed identical scrolling {direction}; reached scroll boundary."
@@ -722,4 +724,22 @@ mod tests {
         assert_eq!(verify_ms, 420);
         assert_eq!(evidence, "new house ok");
     }
+}
+
+#[test]
+fn wheel_proof_rejects_tooltips_and_opposite_motion() {
+    use buadive_uia::{Rect, UiNode};
+    let r = Rect { left:0, right:600, top:0, bottom:600 };
+    let mut before = UiSnapshot::default();
+    for i in 1..4 {
+        before.nodes.push(UiNode { role:"item".into(), name:format!("item {i}"),
+            rect:Rect { top:100*i, bottom:100*i+40, ..r }, ..Default::default() });
+    }
+    let mut after = before.clone();
+    after.nodes.push(UiNode {role:"text".into(),name:"Graph tooltip".into(), rect:r, ..Default::default()});
+    let moved = |snap: &UiSnapshot, dir: &str| matches!(verify_panel_scroll(&before,snap,r,dir,false,0), PanelScrollOutcome::Moved{..});
+    assert!(!moved(&after,"down"));
+    for n in &mut after.nodes { n.rect.top -= 26; n.rect.bottom -= 26; }
+    assert!(moved(&after,"down"));
+    assert!(!moved(&after,"up"));
 }
