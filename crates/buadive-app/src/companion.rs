@@ -3965,6 +3965,27 @@ mod tests {
     }
 
     #[test]
+    fn home_arrow_stays_centered_and_submits_by_accessible_name() {
+        for size in [(1140., 720.), (390., 700.)] {
+            let mut state = CompanionState::preview_demo();
+            state.runs.clear();
+            state.voice_ui.listening = false;
+            state.goal_edit = TextEdit::new("Open calculator");
+            let mut rt = preview_runtime(state, size, 1.);
+            rt.frame(0.);
+            let elements = rt.elements();
+            let bounds = |key| elements.iter().find(|e| e.key.as_deref() == Some(key)).unwrap().rect;
+            let [x, y, w, h] = bounds("composer-frame");
+            let [bx, by, bw, bh] = bounds("btn-run");
+            assert_eq!(bw, bh);
+            assert_eq!(by - y, x + w - bx - bw);
+            assert_eq!(by - y, y + h - by - bh);
+            rt.click_by_role("button", "Run");
+            assert!(rt.state.goal_edit.text.is_empty());
+        }
+    }
+
+    #[test]
     fn compact_navigation_can_open_recent_tasks_and_return_to_settings() {
         let mut rt = preview_runtime(CompanionState::preview_demo(), (390., 700.), 1.);
         rt.frame(0.);
