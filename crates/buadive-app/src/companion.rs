@@ -1452,40 +1452,25 @@ pub fn view(s: &CompanionState, _cx: &mut Cx<CompanionState>) -> El {
 }
 
 fn build_sidebar(s: &CompanionState, k: &Kit, blurred: bool) -> El {
-    // Brand header: BUA PNG logo + BUA Dive, then Model · Effort on row 1 and Provider on row 2
-    let brand = row()
-        .key("sidebar-brand")
-        .window_drag()
-        .w_full()
-        .px(16.0)
-        .py(18.0)
-        .gap(11.0)
-        .items_center()
-        .child(logo(36.0))
-        .child(
-            col()
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .gap(2.0)
-                .child(
-                    text("BUA Dive")
-                        .font(inter_style(15.5, 640.0).lh(19.0))
-                        .color(text_primary()),
-                )
-                .child(
-                    text(s.cfg_snapshot.model_effort_label())
-                        .font(inter_style(11.5, 500.0).lh(14.0))
-                        .color(text_muted())
-                        .truncate(),
-                )
-                .child(
-                    text(s.cfg_snapshot.provider.short_name())
-                        .font(inter_style(10.5, 450.0).lh(13.0))
-                        .color(text_dim())
-                        .truncate(),
-                ),
-        );
+    let brand = row().key("sidebar-brand").w_full().h(72.).px(20.).gap(11.)
+        .window_drag().items_center()
+        .child(logo(32.))
+        .child(text("Bua Dive").font(inter_style(18., 620.).lh(24.)).color(text_primary()));
+
+    let model = row().key("sidebar-model").w_full().h(56.).px(10.).gap(11.)
+        .items_center().radius(10.).hover(bg_hover()).role("button").label("Change model")
+        .on_press(|s: &mut CompanionState| {
+            s.menu_open = false;
+            s.tab = ActiveTab::Models;
+            s.settings_page = 0;
+        })
+        .child(icon(&ICON_MODEL, 18.).color(accent()))
+        .child(col().grow(1.).shrink().min_w(0.).gap(3.)
+            .child(text(s.cfg_snapshot.model_effort_label()).truncate()
+                .font(inter_style(13.5, 550.).lh(17.)).color(text_primary()))
+            .child(text(s.cfg_snapshot.provider.short_name()).truncate()
+                .font(inter_style(12., 450.).lh(16.)).color(text_dim())))
+        .child(icon(&ICON_NEXT, 14.).color(text_dim()));
 
     let nav_item = |label: &'static str, ic: &'static Icon, tab: ActiveTab, key: &'static str| {
         let active = s.tab == tab;
@@ -1592,85 +1577,35 @@ fn build_sidebar(s: &CompanionState, k: &Kit, blurred: bool) -> El {
         }
     }
 
-    // Bottom nav bar: clickable shortcut recorder right from the sidebar footer!
-    let shortcut_pill = row()
-        .key("footer-hotkey-recorder")
-        .w_full()
-        .px(10.0)
-        .py(8.0)
-        .gap(8.0)
-        .items_center()
-        .radius(8.0)
-        .fill(if s.recording_hotkey {
-            text_primary().alpha(0.14)
-        } else {
-            bg_elevated()
-        })
-        .border(
-            1.0,
-            if s.recording_hotkey {
-                text_primary().alpha(0.75)
-            } else {
-                border_subtle()
-            },
-        )
-        .hover(bg_hover())
-        .on_press(|s: &mut CompanionState| s.start_recording_hotkey())
-        .child(icon(&ICON_MIC, 14.0).color(if s.recording_hotkey {
-            text_primary()
-        } else {
-            text_muted()
-        }))
-        .child(
-            col()
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .gap(1.0)
-                .child(
-                    text(if s.recording_hotkey {
-                        "Press keys…".to_string()
-                    } else {
-                        s.cfg_snapshot.hotkeys.toggle_notch.clone()
-                    })
-                    .font(inter_style(11.5, 550.0).lh(14.0))
-                    .color(if s.recording_hotkey {
-                        text_primary()
-                    } else {
-                        text_muted()
-                    })
-                    .truncate(),
-                )
-                .child(
-                    text(if s.recording_hotkey {
-                        "Esc to cancel"
-                    } else {
-                        "Click to change shortcut"
-                    })
-                    .font(inter_style(9.5, 450.0).lh(12.0))
-                    .color(text_dim()),
-                ),
-        );
-
-    let footer = if crate::updates::ready() {
-        col()
-            .w_full()
-            .px(12.0)
-            .py(12.0)
-            .gap(8.0)
-            .child(
-                Button::new("Update ready")
-                    .on_press(|s: &mut CompanionState| {
-                        s.tab = ActiveTab::Models;
-                        s.settings_page = 4;
-                    })
-                    .build(k)
-                    .key("show-updates"),
-            )
-            .child(shortcut_pill)
+    let shortcut = if s.recording_hotkey {
+        "Press keys…".to_string()
     } else {
-        row().w_full().px(12.0).py(12.0).child(shortcut_pill)
+        s.cfg_snapshot.hotkeys.toggle_notch.replace('+', " + ")
     };
+    let shortcut_button = row().key("footer-hotkey-recorder").w_full()
+        .h(40.).px(10.).gap(10.).radius(9.).items_center().hover(bg_hover())
+        .role("button").label("Change microphone shortcut")
+        .help("Record a new shortcut. Press Esc to cancel.")
+        .on_press(|s: &mut CompanionState| s.start_recording_hotkey())
+        .child(icon(&ICON_MIC, 17.).color(if s.voice_ui.listening { accent() } else { text_muted() }))
+        .child(text("Voice").font(inter_style(13., 500.)).color(text_muted()))
+        .child(el().grow(1.))
+        .child(row().px(7.).py(4.).radius(6.).shrink().min_w(0.)
+            .fill(text_primary().alpha(0.055)).border(1., text_primary().alpha(0.08))
+            .child(text(shortcut).font(inter_style(11.5, 500.).lh(14.)).truncate()
+                .color(if s.recording_hotkey { accent() } else { text_muted() })));
+
+    let mut footer = col().w_full().px(12.).pt(8.).pb(12.).gap(3.)
+        .border_sides([1., 0., 0., 0.], text_primary().alpha(0.07));
+    if crate::updates::ready() {
+        footer = footer.child(Button::new("Update ready")
+            .on_press(|s: &mut CompanionState| {
+                s.menu_open = false;
+                s.tab = ActiveTab::Models;
+                s.settings_page = 4;
+            }).build(k).key("show-updates"));
+    }
+    let footer = footer.child(shortcut_button).child(model);
 
     let sidebar = if blurred {
         col().fill(bg_sidebar().alpha(0.68))
