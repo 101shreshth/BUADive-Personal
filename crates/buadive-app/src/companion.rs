@@ -105,6 +105,16 @@ fn text_primary() -> Color { Color::srgb(0xF3F4FA) }
 fn text_muted() -> Color { Color::srgb(0xBCC0CE) }
 fn text_dim() -> Color { Color::srgb(0x969BAC) }
 fn accent() -> Color { Color::srgb(0xA7BCFF) }
+fn success_color() -> Color { Color::srgb(0x81D7BC) }
+fn warning_color() -> Color { Color::srgb(0xF3AB9E) }
+
+fn run_color(success: Option<bool>) -> Color {
+    match success {
+        Some(true) => success_color(),
+        Some(false) => warning_color(),
+        None => accent(),
+    }
+}
 
 fn logo(size: f32) -> El {
     static IMAGE: std::sync::OnceLock<rune::Pixels> = std::sync::OnceLock::new();
@@ -1513,76 +1523,36 @@ fn build_sidebar(s: &CompanionState, k: &Kit, blurred: bool) -> El {
         .child(nav_item("Timeline", &ICON_TIMELINE, ActiveTab::Timeline, "nav-timeline"))
         .child(nav_item("Settings", &ICON_MODELS, ActiveTab::Models, "nav-models"));
 
-    // Recent Runs list
-    let mut runs_list = col().w_full().gap(4.0);
+    let mut runs_list = col().w_full().gap(4.);
     if s.runs.is_empty() {
+        runs_list = runs_list.child(text("Your tasks will appear here.")
+            .font(inter_style(13., 420.).lh(18.)).color(text_dim()).wrap().px(11.).py(6.));
+    }
+    for run in s.runs.iter().rev().take(24) {
+        let id = run.run_id.clone();
+        let selected = s.tab == ActiveTab::Timeline && s.selected_run_id.as_ref() == Some(&id);
+        let count = run.events.iter().filter(|e| e.kind == TraceEventKind::RunStarted).count();
+        let label = if count > 1 { format!("{count} commands") } else { short_model(&run.model) };
+        let status = match run.success { Some(true) => "Completed", Some(false) => "Stopped", None => "Running" };
+        let duration = run.total_ms.map(|ms| format!("{:.1} s", ms as f64 / 1000.))
+            .unwrap_or_else(|| status.into());
         runs_list = runs_list.child(
-            text("No recent runs")
-                .font(inter_style(11.5, 400.0).lh(16.0))
-                .color(text_dim())
-                .wrap()
-                .px(6.0)
-                .py(8.0),
+            row().key(format!("run-{id}")).role("button").label(format!("{status} · {}", run.goal))
+                .w_full().px(11.).py(10.).gap(10.).radius(9.)
+                .fill(if selected { text_primary().alpha(0.065) } else { Color::TRANSPARENT })
+                .hover(text_primary().alpha(0.10))
+                .on_press(move |s: &mut CompanionState| {
+                    s.menu_open = false;
+                    s.selected_run_id = Some(id.clone());
+                    s.tab = ActiveTab::Timeline;
+                })
+                .child(el().size(6., 6.).mt(6.).radius(3.).fill(run_color(run.success)))
+                .child(col().grow(1.).shrink().min_w(0.).gap(4.)
+                    .child(text(run.goal.clone()).truncate().font(inter_style(13.5, 500.).lh(18.))
+                        .color(if selected { text_primary() } else { text_muted() }))
+                    .child(text(format!("{label}  ·  {duration}")).truncate()
+                        .font(inter_style(12., 420.).lh(16.)).color(text_dim()))),
         );
-    } else {
-        for run in s.runs.iter().rev().take(24) {
-            let rid = run.run_id.clone();
-            let selected = s.selected_run_id.as_deref() == Some(run.run_id.as_str());
-            let dot = if run.success.is_none() { text_primary() } else { text_dim() };
-            let commands = run.events.iter().filter(|e| e.kind == TraceEventKind::RunStarted).count();
-            let meta = if commands > 1 {
-                format!("{commands} commands  ·  {:.1} s", run.total_ms.unwrap_or(0) as f64 / 1000.)
-            } else {
-                format!("{}  ·  {:.1} s", short_model(&run.model), run.total_ms.unwrap_or(0) as f64 / 1000.)
-            };
-            runs_list = runs_list.child(
-                col()
-                    .key(format!("run-{}", run.run_id))
-                    .w_full()
-                    .px(10.0)
-                    .py(8.0)
-                    .gap(3.0)
-                    .radius(7.0)
-                    .fill(if selected { bg_elevated() } else { Color::TRANSPARENT })
-                    .border(
-                        1.0,
-                        if selected {
-                            text_primary().alpha(0.32)
-                        } else {
-                            Color::TRANSPARENT
-                        },
-                    )
-                    .hover(bg_hover())
-                    .on_press(move |s: &mut CompanionState| {
-                        { s.menu_open = false; }
-                        s.selected_run_id = Some(rid.clone());
-                        s.tab = ActiveTab::Timeline;
-                    })
-                    .child(
-                        row()
-                            .w_full()
-                            .gap(7.0)
-                            .items_center()
-                            .child(el().size(6.0, 6.0).radius(3.0).fill(dot))
-                            .child(
-                                text(truncate(&run.goal, 26))
-                                    .font(inter_style(12.2, 500.0).lh(15.0))
-                                    .color(if selected { text_primary() } else { text_muted() })
-                                    .truncate()
-                                    .grow(1.0)
-                                    .shrink()
-                                    .min_w(0.0),
-                            ),
-                    )
-                    .child(
-                        text(meta)
-                            .font(inter_style(10.5, 400.0).lh(13.0))
-                            .color(text_dim())
-                            .pl(13.0)
-                            .truncate(),
-                    ),
-            );
-        }
     }
 
     let shortcut = if s.recording_hotkey {
@@ -1633,7 +1603,7 @@ fn build_sidebar(s: &CompanionState, k: &Kit, blurred: bool) -> El {
             .font(inter_style(12.5, 520.).lh(17.)).color(text_dim()))
         .child(
             runs_list
-                .px(8.0)
+                .px(12.)
                 .grow(1.0)
                 .shrink()
                 .min_h(0.0)
