@@ -33,14 +33,22 @@ impl Default for WarmByokClient {
     }
 }
 
+/// How long a provider may go without sending a byte before the request fails.
+/// An idle limit, not a total one, so a long reply that keeps streaming is never cut off.
+const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
 impl WarmByokClient {
     pub fn new() -> Self {
+        Self::with_idle_timeout(STREAM_IDLE_TIMEOUT)
+    }
+
+    fn with_idle_timeout(idle: Duration) -> Self {
         let http = reqwest::Client::builder()
             .pool_idle_timeout(Duration::from_secs(90))
             .pool_max_idle_per_host(4)
             .tcp_keepalive(Duration::from_secs(30))
             .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(60))
+            .read_timeout(idle)
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         Self {
@@ -688,6 +696,83 @@ mod tests {
             captured
         });
         (format!("http://{}", addr), handle)
+    }
+
+    /// Serves one SSE response whose events arrive `gap` apart, as a slow model streams.
+    async fn spawn_drip_sse(events: Vec<String>, gap: Duration) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut tmp = [0u8; 8192];
+            let _ = sock.read(&mut tmp).await;
+            sock.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            for evt in events {
+                tokio::time::sleep(gap).await;
+                if sock.write_all(evt.as_bytes()).await.is_err() {
+                    return;
+                }
+            }
+            let _ = sock.shutdown().await;
+        });
+        base
+    }
+
+    fn openai_turn(base: String) -> (ByokConfig, TurnRequest) {
+        (
+            ByokConfig {
+                openai_api_key: "sk-test".into(),
+                openai_base_url: base,
+                ..Default::default()
+            },
+            TurnRequest {
+                system_prompt: "SYS".into(),
+                prompt: "Go".into(),
+                images: vec![],
+                model: "gpt-5.4-mini".into(),
+                effort: ReasoningEffort::High,
+                new_session: true,
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn a_stream_longer_than_the_idle_timeout_still_completes() {
+        // Six events 200 ms apart take about 1.2 s, longer than the 500 ms limit, but the
+        // connection is never idle for 500 ms, so the reply must arrive whole.
+        let mut events: Vec<String> = ["{", "\\\"done\\\":", "\\\"a", "b", "c\\\"", "}"]
+            .iter()
+            .map(|t| format!("data: {{\"choices\":[{{\"delta\":{{\"content\":\"{t}\"}}}}]}}\n\n"))
+            .collect();
+        events.push("data: [DONE]\n\n".into());
+        let base = spawn_drip_sse(events, Duration::from_millis(200)).await;
+        let (cfg, req) = openai_turn(base);
+        let r = WarmByokClient::with_idle_timeout(Duration::from_millis(500))
+            .send_turn(&ProviderKind::OpenAiByok, &cfg, &req, None)
+            .await
+            .unwrap();
+        assert_eq!(r.raw_text, "{\"done\":\"abc\"}");
+    }
+
+    #[tokio::test]
+    async fn a_stalled_stream_still_times_out() {
+        let first = "data: {\"choices\":[{\"delta\":{\"content\":\"{\"}}]}\n\n".to_string();
+        let base = spawn_drip_sse(
+            vec![first, "data: [DONE]\n\n".into()],
+            Duration::from_secs(3),
+        )
+        .await;
+        let (cfg, req) = openai_turn(base);
+        let started = std::time::Instant::now();
+        let err = WarmByokClient::with_idle_timeout(Duration::from_millis(300))
+            .send_turn(&ProviderKind::OpenAiByok, &cfg, &req, None)
+            .await
+            .unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(2), "{err:#}");
     }
 
     #[tokio::test]

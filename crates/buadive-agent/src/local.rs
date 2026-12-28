@@ -16,7 +16,9 @@ pub struct LocalLaunch {
 }
 
 fn command(goal: &str) -> String {
-    if let Some(english) = buadive_core::russian::command(goal) {
+    if let Some(english) = buadive_core::russian::command(goal)
+        .or_else(|| buadive_core::arabic::command(goal))
+    {
         return english;
     }
     let normalized = goal
@@ -807,10 +809,15 @@ pub fn early_launch(input: &buadive_core::SteerEvent, apps: Option<&AppCatalog>)
     let low = raw.to_ascii_lowercase();
 
     // 1. Trailing conjunction (works even on a paused partial like "Open Calculator and")
-    for suffix in [" and", " then", " а потом", " и потом", " и", " потом", " затем", ","] {
+    for suffix in [
+        " and", " then", " а потом", " и потом", " и", " потом", " затем", " وبعدين",
+        " وبعد ذلك", " ثم", " و", ",", "،",
+    ] {
         if let Some(head) = low.strip_suffix(suffix) {
             let head_raw = &raw[..head.len()];
-            if let Some((tool, args)) = launch_with_catalog_state(head_raw.trim_end_matches(','), false, apps) {
+            if let Some((tool, args)) =
+                launch_with_catalog_state(head_raw.trim_end_matches([',', '،']), false, apps)
+            {
                 return Some(LocalLaunch {
                     tool,
                     args,
@@ -820,12 +827,17 @@ pub fn early_launch(input: &buadive_core::SteerEvent, apps: Option<&AppCatalog>)
         }
     }
     // 2. Multi-clause sentence: "open google docs and type what's up" / "go back to whatsapp and message saim"
-    for sep in [" and ", " then ", " а потом ", " и потом ", " и ", " потом ", " затем ", ", "] {
+    for sep in [
+        " and ", " then ", " а потом ", " и потом ", " и ", " потом ", " затем ", " وبعدين ",
+        " وبعد ذلك ", " ثم ", " و ", ", ", "، ",
+    ] {
         if let Some(pos) = low.find(sep) {
             let head_raw = &raw[..pos];
             let tail = &raw[pos + sep.len()..];
             if !tail.trim().is_empty() {
-                if let Some((tool, args)) = launch_with_catalog_state(head_raw.trim_end_matches(','), input.is_final, apps) {
+                if let Some((tool, args)) =
+                    launch_with_catalog_state(head_raw.trim_end_matches([',', '،']), input.is_final, apps)
+                {
                     return Some(LocalLaunch {
                         tool,
                         args,
@@ -1510,6 +1522,26 @@ mod tests {
         assert_eq!(playback("Play", &yt_snap).unwrap().1["keys"], "media_play_pause");
         assert_eq!(playback("Mute", &yt_snap).unwrap().1["keys"], "volume_mute");
         assert_eq!(playback("Skip forward", &yt_snap).unwrap().1["keys"], "right");
+    }
+
+    #[test]
+    fn arabic_commands_use_the_same_local_actions() {
+        let event = |text: &str| buadive_core::SteerEvent::voice_final(text, text.split_whitespace().count());
+        for (text, tool, trailing) in [
+            ("افتح الحاسبة.", "open_app", false),
+            ("افتح التحميلات.", "open_path", false),
+            ("انزل لتحت.", "scroll", false),
+            ("أغلق التبويب", "hotkey", false),
+            ("ارجع إلى YouTube", "switch_tab", false),
+            ("افتح YouTube ثم ابحث عن درس برمجة.", "open_url", true),
+            ("افتح المفكرة، وبعدين اكتب مرحبا", "open_app", true),
+        ] {
+            let launch = early_launch(&event(text), None).unwrap_or_else(|| panic!("{text}"));
+            assert_eq!((launch.tool, launch.has_trailing_clause), (tool, trailing), "{text}");
+        }
+        for text in ["ارسم بيت وشجرة", "افتح فيديو عن القطط", "لا تفتح الحاسبة"] {
+            assert!(early_launch(&event(text), None).is_none(), "{text}");
+        }
     }
 
     #[test]

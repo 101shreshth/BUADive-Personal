@@ -1,3 +1,4 @@
+use crate::AppCommand;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -400,6 +401,7 @@ impl SteerEvent {
 #[derive(Clone)]
 pub struct SteeringHub {
     tx: broadcast::Sender<SteerEvent>,
+    app_tx: broadcast::Sender<AppCommand>,
     cancel_flag: Arc<AtomicBool>,
     cancel_epoch: Arc<AtomicU64>,
     intent_generation: Arc<AtomicU64>,
@@ -416,8 +418,10 @@ impl Default for SteeringHub {
 impl SteeringHub {
     pub fn new() -> Self {
         let (tx, _) = broadcast::channel(256);
+        let (app_tx, _) = broadcast::channel(16);
         Self {
             tx,
+            app_tx,
             cancel_flag: Arc::new(AtomicBool::new(false)),
             cancel_epoch: Arc::new(AtomicU64::new(0)),
             intent_generation: Arc::new(AtomicU64::new(0)),
@@ -432,6 +436,16 @@ impl SteeringHub {
 
     pub fn send(&self, event: SteerEvent) {
         let _ = self.tx.send(event);
+    }
+
+    /// Commands for BUA Dive itself. They never start, steer or cancel a task.
+    pub fn subscribe_app_commands(&self) -> broadcast::Receiver<AppCommand> {
+        self.app_tx.subscribe()
+    }
+
+    /// Returns false when nothing is listening, as in a command-line run without the app window.
+    pub fn send_app_commands(&self, commands: &[AppCommand]) -> bool {
+        commands.iter().all(|command| self.app_tx.send(*command).is_ok())
     }
 
     pub fn reset_for_run(&self) {
@@ -494,6 +508,19 @@ impl SteeringHub {
     pub fn cancel_handle(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.cancel_flag)
     }
+}
+
+#[test]
+fn app_commands_do_not_reach_the_agent_or_cancel_a_task() {
+    let hub = SteeringHub::new();
+    assert!(!hub.send_app_commands(&[AppCommand::HideNotch]), "no app to carry it out");
+    let mut agent = hub.subscribe();
+    let mut app = hub.subscribe_app_commands();
+    assert!(hub.send_app_commands(&[AppCommand::StopListening, AppCommand::HideNotch]));
+    assert_eq!(app.try_recv().unwrap(), AppCommand::StopListening);
+    assert_eq!(app.try_recv().unwrap(), AppCommand::HideNotch);
+    assert!(agent.try_recv().is_err());
+    assert!(!hub.is_cancelled());
 }
 
 #[test]

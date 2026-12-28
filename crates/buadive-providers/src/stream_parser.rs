@@ -497,6 +497,7 @@ pub fn is_allowed_tool(tool: &str) -> bool {
             | "annotate_screen"
             | "highlight"
             | "clear_annotations"
+            | "app_control"
             | "wait"
             | "watch_dom"
             | "inspect"
@@ -548,6 +549,11 @@ pub fn validate_tool_schema(tool: &str, args: &Value) -> Result<(), String> {
                 .trim();
             if keys.is_empty() {
                 return Err("hotkey requires non-empty 'keys'".into());
+            }
+        }
+        "app_control" => {
+            if args.get("action").and_then(|v| v.as_str()).and_then(buadive_core::AppCommand::from_id).is_none() {
+                return Err("app_control requires action stop_listening, hide_notch, show_notch or open_window".into());
             }
         }
         "hold_key" => {
@@ -714,6 +720,14 @@ fn extract_thought_field(raw: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn app_control_accepts_only_known_actions() {
+        let check = |action: &str| validate_tool_schema("app_control", &serde_json::json!({"action": action}));
+        assert!(check("stop_listening").is_ok() && check("show_notch").is_ok());
+        assert!(check("start_listening").is_err());
+        assert!(validate_tool_schema("app_control", &serde_json::json!({})).is_err());
+    }
 
     #[test]
     fn streams_strict_jsonl_records_across_split_chunks_and_normalizes_wait_for() {

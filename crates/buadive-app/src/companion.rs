@@ -542,6 +542,13 @@ impl CompanionState {
     fn submit_goal(&mut self) {
         let raw = self.goal_edit.text.trim();
         if raw.is_empty() { return; }
+        if let Some(commands) = buadive_core::app_command::parse(raw).filter(|_| !self.text_steerer.has_started()) {
+            if let Some(deps) = &self.deps {
+                deps.hub.send_app_commands(&commands);
+            }
+            self.goal_edit = TextEdit::new("");
+            return;
+        }
         if let SteerDecision::Finalize { full, word_count, .. } = self.text_steerer.on_final(raw) {
             if let Some(deps) = &self.deps {
                 deps.hub.send(SteerEvent::text_final(full, word_count).in_session(self.text_session));
@@ -2462,17 +2469,35 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                     ),
             )
             .child(mic_chips)
-            .child(
+            .children(cfg!(target_os = "macos").then(|| {
                 row()
                     .w_full()
                     .items_center()
                     .justify_between()
-                    .gap(12.0)
+                    .gap(10.0)
+                    .child(
+                        text("Sound from this Mac is left out. To leave out other people and noise, start listening and choose Voice Isolation.")
+                            .font(inter_style(12.0, 400.0).lh(15.0))
+                            .color(text_muted()),
+                    )
+                    .child(
+                        Button::new("Voice Isolation")
+                            .variant(ButtonVariant::GhostMuted)
+                            .control_size(ControlSize::Small)
+                            .on_press(|_: &mut CompanionState| {
+                                #[cfg(target_os = "macos")]
+                                buadive_voice::show_microphone_modes();
+                            })
+                            .build(k)
+                            .key("btn-mic-modes"),
+                    )
+            }))
+            .child(
+                col()
+                    .w_full()
+                    .gap(8.0)
                     .child(
                         col()
-                            .grow(1.0)
-                            .shrink()
-                            .min_w(0.0)
                             .gap(2.0)
                             .child(
                                 text("Speech model")
@@ -2480,7 +2505,7 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                                     .color(text_primary()),
                             )
                             .child(
-                                text("Cohere Transcribe 2 Nano (14 languages, recommended — ~2x faster & half the errors of Moonshine), Moonshine Medium (EN), or GigaAM v4 (RU+EN). All run locally.")
+                                text("Cohere Transcribe 2 Nano (14 languages, recommended — ~2x faster & half the errors of Moonshine), Moonshine Medium (EN), GigaAM v4 (RU+EN), or Qwen3-ASR (ID+EN). All run locally.")
                                     .font(inter_style(11.5, 400.0).lh(15.0))
                                     .color(text_dim())
                                     .wrap(),
@@ -2621,6 +2646,18 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                 },
                 k,
             ))
+            .children(cfg!(target_os = "macos").then(|| toggle_row(
+                "Answers on screen",
+                "Write replies on a blank part of the screen instead of in the notch, and skip confirmations of things you can see. Esc hides a reply.",
+                s.cfg_snapshot.answers_on_screen,
+                "sw-answers-on-screen",
+                |s: &mut CompanionState| {
+                    s.cfg_snapshot.answers_on_screen = !s.cfg_snapshot.answers_on_screen;
+                    s.commit_config(true);
+                    crate::notch::wake();
+                },
+                k,
+            )))
             .child(toggle_row(
                 &format!("Close to {TRAY}"),
                 &format!("Closing the window hides it to the {TRAY} while keeping the Dynamic Notch and shortcuts active."),
@@ -3627,6 +3664,7 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
                 let mut was_active = false;
                 let mut was_running = false;
                 let mut voice_state = None;
+                let mut notch_hidden = pulse_deps.config.read().hide_notch;
                 loop {
                     tokio::time::sleep(Duration::from_millis(120)).await;
                     if pulse_deps.quit_signal.load(Ordering::SeqCst) {
@@ -3646,6 +3684,11 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
                     let next = (pulse_voice.ready, pulse_voice.last_error.clone());
                     let voice_changed = voice_state.as_ref() != Some(&next);
                     voice_state = Some(next);
+                    // Voice can change this setting. Without this, the next save here would undo it.
+                    let hidden = pulse_deps.config.read().hide_notch;
+                    if std::mem::replace(&mut notch_hidden, hidden) != hidden {
+                        pulse_handle.update(move |s, _| s.cfg_snapshot.hide_notch = hidden);
+                    }
                     if running || listening || was_active || open_req || voice_changed {
                         let pulse_deps_status = pulse_deps.harness.status();
                         pulse_handle.update(move |s, _| {

@@ -29,7 +29,8 @@ pub(crate) enum Change {
 /// `"Then on scratch that, open docs and write a story"`.
 pub(crate) fn strip_mid_sentence_reversal(raw_text: &str) -> Option<String> {
     let raw = clean(raw_text);
-    let english = buadive_core::russian::interpret(&raw);
+    let english = buadive_core::russian::interpret(&raw)
+        .or_else(|| buadive_core::arabic::interpret(&raw));
     let text = english.as_deref().unwrap_or(&raw);
     for marker in [
         " scratch that",
@@ -63,7 +64,7 @@ fn clean(s: &str) -> String {
 /// A VAD boundary after a determiner isn't a new task, even if the
 /// recognizer emitted a final transcript for the first half.
 pub(crate) fn unfinished_request(s: &str) -> bool {
-    if buadive_core::russian::is_unfinished(s) {
+    if buadive_core::russian::is_unfinished(s) || buadive_core::arabic::is_unfinished(s) {
         return true;
     }
     let text = clean(s);
@@ -339,7 +340,7 @@ pub(crate) fn revises_plan(planned_for: &SteerEvent, ev: &SteerEvent) -> bool {
         return false;
     }
     let raw = clean(&ev.text);
-    let english = buadive_core::russian::interpret(&raw);
+    let english = buadive_core::to_english(&raw);
     let mut text = english.as_deref().unwrap_or(&raw);
     while let Some(rest) = ["okay", "ok", "please", "uh", "um", "so", "well"].iter()
         .find_map(|lead| text.strip_prefix(lead).filter(|rest| rest.starts_with([' ', ','])))
@@ -364,7 +365,7 @@ pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
         return None;
     }
     let raw = clean(&ev.text);
-    let english = buadive_core::russian::interpret(&raw);
+    let english = buadive_core::to_english(&raw);
     let mut text = english.as_deref().unwrap_or(&raw);
     loop {
         let before = text;
@@ -678,6 +679,37 @@ mod tests {
         assert!(!revises_plan(&part, &voice(1, "use the pencil and draw a house")));
         assert!(!revises_plan(&first, &SteerEvent::voice_partial("make it", "make it", 2).in_session(8).in_utterance(2)));
         assert!(revises_plan(&first, &SteerEvent::text_final("make it red", 3)));
+    }
+
+    #[test]
+    fn arabic_follow_ups_reach_the_right_task() {
+        let first = voice(1, "ارسم بيت");
+        for text in ["اجعلها حمراء", "خليها زرقاء", "نعم", "كمل"] {
+            assert!(route(&first, &voice(2, text)).is_none(), "{text}");
+        }
+        for text in ["افتح الحاسبة", "وافتح Blender"] {
+            assert!(matches!(route(&first, &voice(2, text)), Some(Change::Interrupt(_))), "{text}");
+        }
+        assert!(matches!(route(&first, &voice(2, "انسى هذا")), Some(Change::Discard)));
+        assert!(matches!(route(&first, &voice(2, "الغي المهمة السابقة")), Some(Change::DropPrevious)));
+        assert!(matches!(route(&first, &voice(2, "وقف كل شيء")), Some(Change::Stop)));
+        assert!(route(&voice(1, "ارسم"), &voice(2, "بيت عند البحر")).is_none());
+    }
+
+    #[test]
+    fn indonesian_stop_phrases_reach_the_right_task() {
+        let first = voice(1, "Gambar rumah");
+        for text in ["Berhenti", "Batal", "Hentikan semuanya"] {
+            assert!(matches!(route(&first, &voice(2, text)), Some(Change::Stop)), "{text}");
+        }
+        for text in ["Batalkan", "Gak jadi deh"] {
+            assert!(matches!(route(&first, &voice(2, text)), Some(Change::Discard)), "{text}");
+        }
+        assert!(matches!(route(&first, &voice(2, "Batalkan tugas sebelumnya")), Some(Change::DropPrevious)));
+        for text in ["Jangan berhenti", "Jangan tutup jendela ini", "Batalkan pesanan terakhir"] {
+            assert!(!matches!(route(&first, &voice(2, text)),
+                Some(Change::Stop | Change::Discard | Change::DropPrevious | Change::DropOriginal)), "{text}");
+        }
     }
 
     #[test]

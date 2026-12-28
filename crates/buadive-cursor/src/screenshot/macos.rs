@@ -107,11 +107,12 @@ struct Sendable<T>(T);
 unsafe impl<T> Send for Sendable<T> {}
 
 /// Listing displays takes far longer than a capture, so keep one filter per display.
-static FILTERS: Mutex<Vec<(u32, Bounds, Sendable<Retained<SCContentFilter>>)>> = Mutex::new(Vec::new());
+static FILTERS: Mutex<Vec<(u32, Bounds, Option<&'static str>, Sendable<Retained<SCContentFilter>>)>> = Mutex::new(Vec::new());
 
-fn filter_for(display: u32, bounds: Bounds) -> Result<Retained<SCContentFilter>> {
+/// `without` leaves out this app's windows with that title.
+fn filter_for(display: u32, bounds: Bounds, without: Option<&'static str>) -> Result<Retained<SCContentFilter>> {
     let mut filters = FILTERS.lock();
-    if let Some((_, _, filter)) = filters.iter().find(|(id, b, _)| *id == display && *b == bounds) {
+    if let Some((.., filter)) = filters.iter().find(|(id, b, w, _)| (*id, *b, *w) == (display, bounds, without)) {
         return Ok(filter.0.clone());
     }
     let (tx, rx) = mpsc::channel();
@@ -129,11 +130,23 @@ fn filter_for(display: u32, bounds: Bounds) -> Result<Retained<SCContentFilter>>
         .iter()
         .find(|d| unsafe { d.displayID() } == display)
         .ok_or_else(|| anyhow!("The display is no longer connected"))?;
+    let excluded: Vec<_> = unsafe { content.windows() }
+        .iter()
+        .filter(|w| unsafe {
+            without.is_some_and(|title| w.title().is_some_and(|t| t.to_string() == title))
+                && w.owningApplication().is_some_and(|app| app.processID() == std::process::id() as i32)
+        })
+        .collect();
     let filter = unsafe {
-        SCContentFilter::initWithDisplay_excludingWindows(SCContentFilter::alloc(), &shared, &NSArray::new())
+        SCContentFilter::initWithDisplay_excludingWindows(
+            SCContentFilter::alloc(), &shared, &NSArray::from_retained_slice(&excluded),
+        )
     };
-    filters.retain(|(id, ..)| *id != display);
-    filters.push((display, bounds, Sendable(filter.clone())));
+    // The window may not exist yet, so look for it again next time.
+    if without.is_none() || !excluded.is_empty() {
+        filters.retain(|(id, _, w, _)| (*id, *w) != (display, without));
+        filters.push((display, bounds, without, Sendable(filter.clone())));
+    }
     Ok(filter)
 }
 
@@ -167,17 +180,23 @@ pub(crate) fn capture_scaled_bgra(
     out_w: i32,
     out_h: i32,
 ) -> Result<Vec<u8>> {
+    capture_without(None, (left, top, width, height), out_w, out_h)
+}
+
+/// Like `capture_scaled_bgra`, leaving out this app's windows with the given title.
+pub(crate) fn capture_without(
+    title: Option<&'static str>, region: Bounds, out_w: i32, out_h: i32,
+) -> Result<Vec<u8>> {
     if !can_record_screen() {
         bail!(RECORDING_HELP);
     }
-    let region = (left, top, width, height);
     let (display, bounds, (source, target)) = displays()
         .into_iter()
         .filter_map(|(id, b)| Some((id, b, visible_part(region, b, (out_w, out_h))?)))
         .max_by_key(|(_, _, (s, _))| s.2 as i64 * s.3 as i64)
         .ok_or_else(|| anyhow!("Capture area is outside every display"))?;
 
-    let filter = filter_for(display, bounds)?;
+    let filter = filter_for(display, bounds, title)?;
     let image = capture(&filter, source, target.2, target.3).inspect_err(|_| FILTERS.lock().clear())?;
 
     let mut pixels = vec![0u8; (out_w * out_h * 4) as usize];

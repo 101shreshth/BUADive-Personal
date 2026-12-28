@@ -361,10 +361,11 @@ pub enum SpeechModel {
     Cohere2Nano,
     Moonshine,
     GigaAm,
+    Qwen3Asr,
 }
 
 impl SpeechModel {
-    pub const ALL: [Self; 3] = [Self::Cohere2Nano, Self::Moonshine, Self::GigaAm];
+    pub const ALL: [Self; 4] = [Self::Cohere2Nano, Self::Moonshine, Self::GigaAm, Self::Qwen3Asr];
 
     pub fn from_path(path: &str) -> Self {
         let name = path.rsplit(['\\', '/']).next().unwrap_or(path).to_ascii_lowercase();
@@ -372,6 +373,8 @@ impl SpeechModel {
             Self::Cohere2Nano
         } else if name.contains("gigaam") {
             Self::GigaAm
+        } else if name.contains("qwen3-asr") {
+            Self::Qwen3Asr
         } else if name.contains("moonshine") {
             Self::Moonshine
         } else {
@@ -384,6 +387,7 @@ impl SpeechModel {
             Self::Cohere2Nano => "Cohere Transcribe 2 Nano",
             Self::Moonshine => "Moonshine Medium",
             Self::GigaAm => "GigaAM v4",
+            Self::Qwen3Asr => "Qwen3-ASR",
         }
     }
 
@@ -392,12 +396,13 @@ impl SpeechModel {
             Self::Cohere2Nano => "Cohere 2 (14 lang)",
             Self::Moonshine => "Moonshine (EN)",
             Self::GigaAm => "GigaAM (RU+EN)",
+            Self::Qwen3Asr => "Qwen3 (ID+EN)",
         }
     }
 
     pub fn quant_label(self) -> &'static str {
         match self {
-            Self::Cohere2Nano => "Q4_K_M",
+            Self::Cohere2Nano | Self::Qwen3Asr => "Q4_K_M",
             Self::Moonshine | Self::GigaAm => "Q8_0",
         }
     }
@@ -407,6 +412,7 @@ impl SpeechModel {
             Self::Cohere2Nano => "cohere-transcribe-2.0-nano-Q4_K_M.gguf",
             Self::Moonshine => "moonshine-streaming-medium-Q8_0.gguf",
             Self::GigaAm => "gigaam-v4-e2e-rnnt-Q8_0.gguf",
+            Self::Qwen3Asr => "Qwen3-ASR-0.6B-Q4_K_M.gguf",
         }
     }
 
@@ -414,7 +420,7 @@ impl SpeechModel {
         match self {
             Self::Cohere2Nano => find_cohere_2_nano(),
             Self::Moonshine => find_moonshine_medium(),
-            Self::GigaAm => {
+            Self::GigaAm | Self::Qwen3Asr => {
                 let base = crate::paths::local_data_root()?.join("BUADive-Computer");
                 ["models", "voice-0.6"]
                     .iter()
@@ -589,6 +595,9 @@ pub struct AppConfig {
     /// Keep the notch off screen. Shortcuts, the tray icon and Esc keep working.
     #[serde(default)]
     pub hide_notch: bool,
+    /// Write replies on a blank part of the screen instead of in the notch (macOS)
+    #[serde(default)]
+    pub answers_on_screen: bool,
     /// Closing the companion window hides it to the system tray and keeps the Dynamic Notch & hotkeys active
     #[serde(default = "default_true")]
     pub close_to_tray: bool,
@@ -636,6 +645,7 @@ impl Default for AppConfig {
             network_health_monitoring: true,
             notch_mode: NotchMode::Compact,
             hide_notch: false,
+            answers_on_screen: false,
             close_to_tray: true,
             launch_at_startup: false,
             excluded_apps: default_excluded_apps(),
@@ -651,6 +661,10 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    pub fn shows_answers_on_screen(&self) -> bool {
+        cfg!(target_os = "macos") && self.answers_on_screen
+    }
+
     pub fn is_app_excluded(&self, process_name: &str, window_title: &str) -> bool {
         is_excluded_app(&self.excluded_apps, process_name, window_title)
     }
@@ -888,10 +902,12 @@ mod tests {
         let mut old = serde_json::to_value(AppConfig::default()).unwrap();
         let fields = old.as_object_mut().unwrap();
         assert!(fields.remove("hide_notch").is_some());
+        assert!(fields.remove("answers_on_screen").is_some());
         assert!(fields.remove("close_to_tray").is_some());
         assert!(fields.remove("launch_at_startup").is_some());
         let mut cfg: AppConfig = serde_json::from_value(old).unwrap();
         assert!(!cfg.hide_notch);
+        assert!(!cfg.answers_on_screen);
         assert!(cfg.close_to_tray);
         assert!(!cfg.launch_at_startup);
         assert_eq!(cfg.voice.idle_unload_secs, 300);

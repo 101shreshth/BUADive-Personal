@@ -101,6 +101,7 @@ struct Frame {
     x: i32,
     y: i32,
     pixmap: Pixmap,
+    scale: f32,
     opacity: f32,
 }
 
@@ -123,7 +124,12 @@ impl Panel {
     }
 
     pub fn present(&self, x: i32, y: i32, pixmap: &Pixmap, opacity: f32) {
-        let frame = Frame { x, y, pixmap: pixmap.clone(), opacity };
+        self.present_scaled(x, y, pixmap, 1., opacity);
+    }
+
+    /// `scale` is how many pixels of the pixmap cover one point.
+    pub fn present_scaled(&self, x: i32, y: i32, pixmap: &Pixmap, scale: f32, opacity: f32) {
+        let frame = Frame { x, y, pixmap: pixmap.clone(), scale, opacity };
         if self.next.lock().replace(frame).is_some() {
             return; // The main thread has yet to draw the frame this one replaces.
         }
@@ -131,7 +137,8 @@ impl Panel {
         self.with(move |panel| {
             let Some(f) = next.lock().take() else { return };
             let Some(image) = image_from_pixmap(&f.pixmap) else { return };
-            let rect = appkit_rect(f.x, f.y, f.pixmap.width() as i32, f.pixmap.height() as i32);
+            let points = |pixels: u32| (pixels as f32 / f.scale).round() as i32;
+            let rect = appkit_rect(f.x, f.y, points(f.pixmap.width()), points(f.pixmap.height()));
             show_image(panel, rect, &image, f.opacity);
         });
     }
@@ -165,6 +172,13 @@ impl Drop for Panel {
 }
 
 pub(crate) use crate::screenshot::display_at as monitor_at;
+
+/// Pixels per point on the main display.
+pub(crate) fn main_scale() -> f32 {
+    // Only reads a number, as in `usable_screen_at`.
+    let mtm = unsafe { MainThreadMarker::new_unchecked() };
+    objc2_app_kit::NSScreen::screens(mtm).firstObject().map_or(1., |s| s.backingScaleFactor() as f32).max(1.)
+}
 
 pub fn escape_down() -> bool {
     const ESCAPE: u16 = 53;

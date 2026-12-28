@@ -24,6 +24,7 @@ pub struct ProviderEngine {
     warm_claude: Arc<Mutex<HashMap<Option<uuid::Uuid>, Arc<WarmClaudeClient>>>>,
     warm_byok: Arc<WarmByokClient>,
     grok_sessions: Arc<Mutex<HashMap<Option<uuid::Uuid>, String>>>,
+    opencode_sessions: Arc<Mutex<HashMap<Option<uuid::Uuid>, String>>>,
     cli_cancel: Arc<Notify>,
     readiness: ReadinessCache,
     conn_generations: Arc<parking_lot::Mutex<HashMap<(ProviderKind, Option<uuid::Uuid>), u64>>>,
@@ -44,6 +45,7 @@ impl Default for ProviderEngine {
             warm_claude: Arc::new(Mutex::new(HashMap::new())),
             warm_byok: Arc::new(WarmByokClient::new()),
             grok_sessions: Arc::new(Mutex::new(HashMap::new())),
+            opencode_sessions: Arc::new(Mutex::new(HashMap::new())),
             cli_cancel: Arc::new(Notify::new()),
             readiness: ReadinessCache::new(),
             conn_generations: Arc::new(parking_lot::Mutex::new(HashMap::new())),
@@ -79,6 +81,7 @@ impl ProviderEngine {
             warm_claude: self.warm_claude.clone(),
             warm_byok: self.warm_byok.clone(),
             grok_sessions: self.grok_sessions.clone(),
+            opencode_sessions: self.opencode_sessions.clone(),
             cli_cancel: self.cli_cancel.clone(),
             readiness: self.readiness.clone(),
             conn_generations: self.conn_generations.clone(),
@@ -324,6 +327,9 @@ impl ProviderEngine {
             self.grok_sessions.lock().await.remove(&self.account);
             return;
         }
+        if matches!(kind, ProviderKind::OpenCode) {
+            self.opencode_sessions.lock().await.remove(&self.account);
+        }
         if let Some(client) = self.warm_acp.lock().await.remove(&(kind.clone(), self.account)) {
             client.shutdown().await;
         }
@@ -451,6 +457,7 @@ impl ProviderEngine {
                         delta_tx,
                         CliTurnOptions {
                             resume_session: None,
+                            captured_session_id: None,
                             cancel_notify: Some(self.cli_cancel.clone()),
                         },
                     )
@@ -480,6 +487,7 @@ impl ProviderEngine {
                 delta_tx,
                 CliTurnOptions {
                     resume_session: None,
+                    captured_session_id: None,
                     cancel_notify: Some(self.cli_cancel.clone()),
                 },
             )
@@ -520,6 +528,62 @@ impl ProviderEngine {
             }
         }
 
+        // OpenCode CLI fallback (`opencode run --session <id>`) reuses the active session across
+        // consecutive commands and creates a new session only on `req.new_session` or prune retry.
+        if matches!(kind, ProviderKind::OpenCode) {
+            let existing = if req.new_session {
+                self.opencode_sessions.lock().await.remove(&self.account);
+                None
+            } else {
+                self.opencode_sessions.lock().await.get(&self.account).cloned()
+            };
+            let captured = Arc::new(parking_lot::Mutex::new(None));
+            let res = run_cli_turn_with_opts(
+                kind,
+                self.account,
+                req,
+                delta_tx.clone(),
+                CliTurnOptions {
+                    resume_session: existing.as_ref().map(|sid| (sid.clone(), true)),
+                    captured_session_id: Some(Arc::clone(&captured)),
+                    cancel_notify: Some(self.cli_cancel.clone()),
+                },
+            )
+            .await;
+            if let Ok(resp) = res {
+                let new_sid = captured.lock().take();
+                if let Some(sid) = new_sid {
+                    self.opencode_sessions.lock().await.insert(self.account, sid);
+                }
+                return Ok(resp);
+            } else if existing.is_some() {
+                self.opencode_sessions.lock().await.remove(&self.account);
+                let retry_captured = Arc::new(parking_lot::Mutex::new(None));
+                let retry = run_cli_turn_with_opts(
+                    kind,
+                    self.account,
+                    req,
+                    delta_tx,
+                    CliTurnOptions {
+                        resume_session: None,
+                        captured_session_id: Some(Arc::clone(&retry_captured)),
+                        cancel_notify: Some(self.cli_cancel.clone()),
+                    },
+                )
+                .await;
+                if let Ok(resp) = retry {
+                    let new_sid = retry_captured.lock().take();
+                    if let Some(sid) = new_sid {
+                        self.opencode_sessions.lock().await.insert(self.account, sid);
+                    }
+                    return Ok(resp);
+                }
+                return retry;
+            } else {
+                return res;
+            }
+        }
+
         // Grok multi-turn session persistence (`--session-id` on turn 1, `--resume` on turn 2+)
         if matches!(kind, ProviderKind::Grok) {
             let (sid, is_resume) = {
@@ -539,6 +603,7 @@ impl ProviderEngine {
                 delta_tx.clone(),
                 CliTurnOptions {
                     resume_session: Some((sid, is_resume)),
+                    captured_session_id: None,
                     cancel_notify: Some(self.cli_cancel.clone()),
                 },
             )
@@ -557,6 +622,7 @@ impl ProviderEngine {
                     delta_tx,
                     CliTurnOptions {
                         resume_session: Some((fresh, false)),
+                        captured_session_id: None,
                         cancel_notify: Some(self.cli_cancel.clone()),
                     },
                 )
@@ -572,6 +638,7 @@ impl ProviderEngine {
             delta_tx,
             CliTurnOptions {
                 resume_session: None,
+                captured_session_id: None,
                 cancel_notify: Some(self.cli_cancel.clone()),
             },
         )

@@ -59,6 +59,10 @@ pub struct LiveStatus {
     pub output_text: String,
     /// Timestamp when `output_text` was last updated (keeps notch gently open to read responses)
     pub output_updated_at: Option<Instant>,
+    /// `output_text` only confirms something the user can already see.
+    pub output_quiet: bool,
+    /// The answer so far, while the model is still writing it. Not yet accepted as the reply.
+    pub draft_text: String,
     /// Compact network warning badge shown in Notch & Companion when internet is degraded/offline
     pub network_badge: Option<String>,
     /// Actionable user-facing network guidance when internet health drops
@@ -70,6 +74,8 @@ impl LiveStatus {
         self.output_text = text.to_owned();
         self.output_clock = chrono::Local::now().format("%H:%M:%S").to_string();
         self.output_updated_at = Some(Instant::now());
+        self.draft_text.clear();
+        self.output_quiet = false;
     }
 
     fn begin_tool(&mut self, tool: &str, args: &serde_json::Value) {
@@ -304,6 +310,7 @@ impl AgentHarness {
             status.running = true;
             status.activity = Activity::Reading;
             status.output_text.clear();
+            status.draft_text.clear();
             status.output_clock.clear();
             status.action_flash = None;
             status.output_updated_at = None;
@@ -322,6 +329,7 @@ impl AgentHarness {
             fn drop(&mut self) {
                 let mut st = self.live_status.write();
                 st.running = false;
+                st.draft_text.clear();
                 st.offline_retry = None;
                 st.activity = Activity::Idle;
                 if let Some(ref flag) = self.dom_watch_flag {
@@ -568,6 +576,7 @@ impl AgentHarness {
         let mut verify_passes = 0usize;
         const MAX_VISUAL_VERIFY_PASSES: usize = 2;
         let mut final_success = false;
+        let mut final_quiet = false;
         let mut final_summary = String::new();
         let mut steps_taken = 0usize;
         let mut committed_prefix = String::new();
@@ -1122,6 +1131,7 @@ impl AgentHarness {
                                             self.record_snapshot_visit(&s);
                                         }
                                         final_success = true;
+                                        final_quiet = true;
                                         final_summary = exec.summary.clone();
                                         self.traces.push_event(
                                             &run_id,
@@ -1378,23 +1388,28 @@ impl AgentHarness {
                                 )
                                 .with_duration(check_ms),
                             );
-                            needs_session = true;
+                            // Only a live readiness probe overwrote the active provider session;
+                            // a cached hit must keep reusing the existing session!
+                            if !cached {
+                                needs_session = true;
+                            }
                             model_ready = true;
                             self.live_status.write().thinking_text.clear();
-                            if direct.is_some() {
+                            if direct.is_some() && needs_session {
                                 // Overlap SYSTEM_PROMPT thread/session warm-up with local app/URL launch
-                                // so Step 2 hits a pre-warmed standby thread with 0ms setup!
+                                // only when a fresh session is actually needed, using the exact turn prompt!
                                 let warm_p = providers.clone();
                                 let warm_kind = cfg.provider.clone();
                                 let warm_model = cfg.model.clone();
                                 let warm_effort = cfg.reasoning_effort;
+                                let warm_prompt = build_turn_system_prompt(&cfg, &warm_model, warm_effort);
                                 tokio::spawn(async move {
                                     let _ = warm_p
                                         .warm_up_session(
                                             warm_kind,
                                             &warm_model,
                                             warm_effort,
-                                            system_prompt(),
+                                            &warm_prompt,
                                         )
                                         .await;
                                 });
@@ -1726,6 +1741,8 @@ impl AgentHarness {
                             final_success = true;
                             verification_state = if action.observed_effect { VerificationState::Verified }
                                 else { VerificationState::Executed };
+                            // Opening, switching and highlighting are visible.
+                            final_quiet = true;
                             final_summary = std::mem::take(&mut last_action_report);
                             if !pending.is_empty() {
                                 transition = Some(Change::Finished);
@@ -1791,6 +1808,7 @@ impl AgentHarness {
                     exec_total_ms += res.elapsed_ms;
                     local_actions_count += res.moves_played.len();
                     final_success = res.won;
+                    final_quiet = false;
                     final_summary = res.summary;
                     self.traces.push_event(
                         &run_id,
@@ -1864,6 +1882,7 @@ impl AgentHarness {
                             last_snap = Some(fresh);
                             if let Some(won) = end {
                                 final_success = won;
+                                final_quiet = false;
                                 final_summary = if won {format!("Checkmate verified after {label}.")}
                                     else {"Game ended without a verified checkmate by our side.".into()};
                                 if won && !pending.is_empty() {
@@ -2248,7 +2267,8 @@ impl AgentHarness {
                 } else if paint_plan {
                     crate::prompt::PAINT_PLAN.to_string()
                 } else {
-                    model_profile.build_system_prompt(system_prompt())
+                    let base = model_profile.build_system_prompt(system_prompt());
+                    if cfg.shows_answers_on_screen() { base + crate::prompt::ON_SCREEN_ANSWERS } else { base }
                 },
                 prompt: turn_prompt,
                 images: std::mem::take(&mut pending_images),
@@ -2274,9 +2294,14 @@ impl AgentHarness {
             let run_id_stream = run_id.clone();
             let stream_started = started;
             let stream_attempt_id = attempt_id;
+            status_arc.write().draft_text.clear();
+            // Only stream answers that will not be held back for more speech or a game still in play.
+            let stream_answer = cfg.shows_answers_on_screen() && input.is_final && !continuous_mode
+                && !last_snap.as_ref().is_some_and(|s| should_reject_premature_chess_done(s, &input.text));
             let (stream_act_tx, mut stream_act_rx) = mpsc::unbounded_channel::<buadive_providers::StreamedAction>();
             let stream_watcher = tokio::spawn(async move {
                 let mut json = String::new();
+                let mut answer = String::new();
                 let mut parser = StreamingActionParser::new();
                 let mut first_out = false;
                 let mut first_cmd = false;
@@ -2294,6 +2319,12 @@ impl AgentHarness {
                             traces_stream.update_attempt(&run_id_stream, stream_attempt_id, |s| {
                                 AttemptSpan::record_earliest(&mut s.first_token_ms, ms);
                             });
+                        }
+                        if stream_answer && answer.len() <= 16_384 {
+                            answer.push_str(&t);
+                            if let Some(text) = partial_answer(&answer) {
+                                status_arc.write().draft_text = text;
+                            }
                         }
                         if json.len() <= 4096 {
                             json.push_str(&t);
@@ -2795,7 +2826,7 @@ impl AgentHarness {
                 continue;
             }
             match decision {
-                AgentDecision::Done { thought, summary } => {
+                AgentDecision::Done { thought, summary, quiet } => {
                     if let Some(th) = thought {
                         self.traces.push_event(
                             &run_id,
@@ -3105,6 +3136,7 @@ impl AgentHarness {
                         }
                     }
                     final_success = !is_clarification_or_incomplete(&summary);
+                    final_quiet = quiet;
                     final_summary = summary;
                     if final_success && !pending.is_empty() {
                         transition = Some(Change::Finished);
@@ -3671,6 +3703,7 @@ impl AgentHarness {
                                 break;
                             }
                             final_success = !is_clarification_or_incomplete(&final_summary);
+                            final_quiet = planned.args.get("quiet").and_then(|v| v.as_bool()) == Some(true);
                             if final_success && !pending.is_empty() && !is_placeholder_done(&final_summary) {
                                 transition = Some(Change::Finished);
                                 continue 'planning;
@@ -4121,6 +4154,7 @@ impl AgentHarness {
                                             | "snippet"
                                             | "inspect"
                                             | "wait"
+                                            | "app_control"
                                             | "memory_save"
                                             | "memory_read"
                                             | "memory_search"
@@ -4302,6 +4336,8 @@ impl AgentHarness {
             st.activity = Activity::Idle;
             if !final_success { st.action_flash = None; }
             st.publish_reply(&final_summary);
+            let stopped = matches!(final_summary.as_str(), "Cancelled by user." | "Stopped by user.");
+            st.output_quiet = stopped || (final_success && final_quiet && !mentions_problem(&final_summary));
             st.status_text = if final_success {
                 format!("Done ({}ms): {}", total_ms, final_summary)
             } else {
@@ -4322,15 +4358,18 @@ impl AgentHarness {
         if provider_blocked {
             used_provider = false;
         }
-        if used_provider {
-            // Pre-warm the NEXT standby ACP session in the background so the next command has 0ms setup!
+        if used_provider && should_prewarm_standby_session(provider_turns_in_session, PRECOMPACT_TRIGGER_TURN) {
+            // Pre-warm the NEXT standby ACP session only when approaching context rollover,
+            // so consecutive follow-up commands reuse the active session instead of spawning
+            // an unused session after every command (Issue #25).
             let bg_providers = providers.clone();
             let bg_provider = cfg.provider.clone();
             let bg_model = cfg.model.clone();
             let bg_effort = cfg.reasoning_effort;
+            let bg_prompt = build_turn_system_prompt(&cfg, &bg_model, bg_effort);
             tokio::spawn(async move {
                 let _ = bg_providers
-                    .warm_up_session(bg_provider, &bg_model, bg_effort, system_prompt())
+                    .warm_up_session(bg_provider, &bg_model, bg_effort, &bg_prompt)
                     .await;
             });
         }
@@ -5335,6 +5374,38 @@ fn public_plan(raw: &str) -> Option<String> {
     (!plan.trim().is_empty()).then(|| plan.trim().chars().take(240).collect())
 }
 
+/// The text of a top-level `"done"` answer, as far as it has arrived. A `done` step inside a batch
+/// doesn't count: the steps before it haven't run yet.
+fn partial_answer(raw: &str) -> Option<String> {
+    let mut rest = raw[raw.find('{')? + 1..].trim_start();
+    loop {
+        let mut key = serde_json::Deserializer::from_str(rest).into_iter::<String>();
+        let name = key.next()?.ok()?;
+        rest = rest[key.byte_offset()..].trim_start().strip_prefix(':')?.trim_start();
+        if name == "done" { break; }
+        let mut value = serde_json::Deserializer::from_str(rest).into_iter::<serde_json::Value>();
+        // A confirmation of something visible is never written out.
+        if value.next()?.ok()? == true && name == "quiet" { return None; }
+        rest = rest[value.byte_offset()..].trim_start().strip_prefix(',')?.trim_start();
+    }
+    let text = rest.strip_prefix('"')?;
+    let mut escaped = false;
+    let end = text.find(|c| {
+        let closes = c == '"' && !escaped;
+        escaped = c == '\\' && !escaped;
+        closes
+    });
+    let mut text = &text[..end.unwrap_or(text.len())];
+    // An escape cut in half, or half of a surrogate pair, waits for the rest.
+    for _ in 0..3 {
+        if let Ok(answer) = serde_json::from_str::<String>(&format!("\"{text}\"")) {
+            return (!is_placeholder_done(&answer)).then_some(answer);
+        }
+        text = &text[..text.rfind('\\')?];
+    }
+    None
+}
+
 fn ready_reply(raw: &str) -> bool {
     raw.trim().eq_ignore_ascii_case("READY") ||
         matches!(extract_decision(raw), Ok(AgentDecision::Done { summary, .. }) if summary.trim().eq_ignore_ascii_case("READY"))
@@ -5407,6 +5478,29 @@ fn missing_draw_tool(summary: &str) -> bool {
         .iter().any(|phrase| s.contains(phrase))
 }
 
+/// Whether a confirmation also says that something went wrong, so it must be shown.
+fn mentions_problem(summary: &str) -> bool {
+    let low = summary.to_ascii_lowercase().replace('’', "'");
+    low.split(|c: char| !c.is_alphanumeric() && c != '\'').any(|word| {
+        ["n't", "fail", "error", "permission"].iter().any(|part| word.contains(part))
+            || ["not", "no", "cannot", "unable", "missing", "instead", "but", "however", "unconfirmed"].contains(&word)
+    })
+}
+
+fn build_turn_system_prompt(cfg: &AppConfig, model: &str, effort: buadive_core::ReasoningEffort) -> String {
+    let base = crate::model_profile::ModelPromptProfile::for_model(&cfg.provider, model, effort)
+        .build_system_prompt(system_prompt());
+    if cfg.shows_answers_on_screen() {
+        base + crate::prompt::ON_SCREEN_ANSWERS
+    } else {
+        base
+    }
+}
+
+fn should_prewarm_standby_session(turns_in_session: usize, precompact_trigger_turn: usize) -> bool {
+    turns_in_session + 1 >= precompact_trigger_turn
+}
+
 fn is_clarification_or_incomplete(summary: &str) -> bool {
     let s = summary.trim();
     let low = s.to_ascii_lowercase();
@@ -5452,6 +5546,51 @@ mod tests {
             "Antigravity quota reached. Resets in 1h13m56s. Switch providers or retry later.");
         assert!(super::provider_limit("HTTP 429 Too Many Requests", "API").is_some());
         assert!(super::provider_limit("invalid JSON", "API").is_none());
+    }
+
+    #[test]
+    fn answers_can_be_read_while_they_arrive() {
+        let part = super::partial_answer;
+        assert_eq!(part(r#"{"done":"Red, gre"#).as_deref(), Some("Red, gre"));
+        assert_eq!(part("```json\n{ \"thought\": \"Say \\\"done\\\"\", \"done\" : \"Red").as_deref(), Some("Red"));
+        assert_eq!(part(r#"{"done":"Say \"hi\" now"}"#).as_deref(), Some("Say \"hi\" now"));
+        // Escapes cut in half.
+        assert_eq!(part(r#"{"done":"One line\"#).as_deref(), Some("One line"));
+        assert_eq!(part(r#"{"done":"Smile \ud83d\ude"#).as_deref(), Some("Smile "));
+        // No answer yet, or a claim about steps that have not run.
+        for raw in [r#"{"quiet":true,"done":"Opened GitHub"}"#, "", "{", r#"{"do"#, r#"{"done":"#, r#"{"done":""#, r#"{"done":"..."#, r#"{"thought":"The done"#,
+            r#"{"tool":"click","args":{"done":"x"}}"#,
+            r#"{"steps":[{"tool":"done","args":{"summary":"Opened it"}}]}"#] {
+            assert_eq!(part(raw), None, "{raw}");
+        }
+        // Every prefix of a full answer only ever adds to what is on screen.
+        let full = r#"{"thought":"x","done":"Caf\u00e9 \ud83d\ude00 costs \"5\"\nBye"}"#;
+        let mut last = String::new();
+        for (i, _) in full.char_indices() {
+            if let Some(now) = part(&full[..i]) {
+                assert!(now.starts_with(&last), "{last:?} -> {now:?}");
+                last = now;
+            }
+        }
+        assert_eq!(last, "Café 😀 costs \"5\"\nBye");
+
+        let mut live = super::LiveStatus { draft_text: last, ..Default::default() };
+        live.publish_reply("Done");
+        assert!(live.draft_text.is_empty());
+    }
+
+    #[test]
+    fn confirmations_that_mention_a_problem_are_shown() {
+        for text in ["Opened GitHub", "Switched to Notes.", "Opened https://github.com", "Paused the video"] {
+            assert!(!super::mentions_problem(text), "{text}");
+        }
+        for text in ["Opened Chrome, but the page is blank", "Chrome launched, but I can’t confirm the window",
+            "Opened Safari instead", "Accessibility permission missing", "Opened it; sign-in failed", "Page not found"] {
+            assert!(super::mentions_problem(text), "{text}");
+        }
+        let mut live = super::LiveStatus { output_quiet: true, ..Default::default() };
+        live.publish_reply("42");
+        assert!(!live.output_quiet, "a new reply is shown unless marked");
     }
 
     #[test]
@@ -6269,4 +6408,17 @@ fn view_baseline_survives_intervening_turns_and_ignores_failed_delivery() {
     // Session reset clears prior delivered baseline.
     let _ = vb.take_for_turn(true);
     assert!(vb.delivered().is_none());
+}
+
+#[test]
+fn standby_session_prewarm_waits_for_rollover_window() {
+    for turn in 0..6 {
+        assert!(
+            !should_prewarm_standby_session(turn, 7),
+            "turn {turn} should reuse active session without creating a standby session"
+        );
+    }
+    for turn in 6..=10 {
+        assert!(should_prewarm_standby_session(turn, 7));
+    }
 }

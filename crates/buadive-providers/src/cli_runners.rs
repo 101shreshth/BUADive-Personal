@@ -12,8 +12,11 @@ use tokio::sync::{mpsc, Notify};
 
 #[derive(Debug, Clone, Default)]
 pub struct CliTurnOptions {
-    /// For session-capable CLIs like Grok (`--session-id` / `--resume`): `(session_uuid, is_resume)`.
+    /// For session-capable CLIs like Grok (`--session-id` / `--resume`) and OpenCode (`--session`):
+    /// `(session_id, is_resume)`.
     pub resume_session: Option<(String, bool)>,
+    /// Populated when a CLI emits its server-assigned session ID (e.g. OpenCode JSON `sessionID`).
+    pub captured_session_id: Option<Arc<parking_lot::Mutex<Option<String>>>>,
     /// Optional cancel notifier that immediately aborts the child process on Stop/steer.
     pub cancel_notify: Option<Arc<Notify>>,
 }
@@ -117,11 +120,12 @@ pub async fn run_cli_turn_with_opts(
             }
         }
         ProviderKind::OpenCode => {
-            args.extend(["run".into(), "--format".into(), "json".into()]);
-            if !req.model.is_empty() && req.model != "default" {
-                args.push("--model".into());
-                args.push(req.model.clone());
-            }
+            args.extend(build_opencode_run_args(
+                &req.model,
+                opts.resume_session
+                    .as_ref()
+                    .and_then(|(sid, resuming)| resuming.then_some(sid.as_str())),
+            ));
         }
         ProviderKind::Cursor => {
             args.extend(["-p".into(), "--output-format".into(), "text".into()]);
@@ -200,7 +204,17 @@ pub async fn run_cli_turn_with_opts(
     let mut child = cmd.spawn().with_context(|| format!("spawn {} failed", exe.display()))?;
     if let Some(mut stdin) = child.stdin.take() {
         if !matches!(kind, ProviderKind::Grok) {
-            tokio::time::timeout(Duration::from_secs(10), stdin.write_all(combined_prompt.as_bytes()))
+            let resuming_opencode = matches!(kind, ProviderKind::OpenCode)
+                && opts
+                    .resume_session
+                    .as_ref()
+                    .is_some_and(|(_, resuming)| *resuming);
+            let stdin_prompt = if resuming_opencode {
+                req.prompt.as_str()
+            } else {
+                combined_prompt.as_str()
+            };
+            tokio::time::timeout(Duration::from_secs(10), stdin.write_all(stdin_prompt.as_bytes()))
                 .await.context("Provider did not accept its prompt in time")??;
         }
         let _ = stdin.shutdown().await;
@@ -247,6 +261,11 @@ pub async fn run_cli_turn_with_opts(
                 }
             } else if matches!(kind, ProviderKind::OpenCode) {
                 if let Ok(evt) = serde_json::from_str::<Value>(line.trim()) {
+                    if let Some(ref slot) = opts.captured_session_id {
+                        if let Some(sid) = extract_opencode_session_id(&evt) {
+                            *slot.lock() = Some(sid.to_string());
+                        }
+                    }
                     let etype = evt.get("type").and_then(|v| v.as_str()).unwrap_or("");
                     if etype == "text" {
                         if let Some(txt) = evt.pointer("/part/text").and_then(|v| v.as_str()) {
@@ -584,9 +603,56 @@ pub async fn test_byok_connection(
     }
 }
 
+fn build_opencode_run_args(model: &str, resume_session_id: Option<&str>) -> Vec<String> {
+    let mut args = vec!["run".into(), "--format".into(), "json".into()];
+    if let Some(sid) = resume_session_id.filter(|s| !s.trim().is_empty()) {
+        args.push("--session".into());
+        args.push(sid.to_string());
+    }
+    if !model.is_empty() && model != "default" {
+        args.push("--model".into());
+        args.push(model.to_string());
+    }
+    args
+}
+
+fn extract_opencode_session_id(evt: &Value) -> Option<&str> {
+    evt.get("sessionID")
+        .or_else(|| evt.get("sessionId"))
+        .or_else(|| evt.pointer("/part/sessionID"))
+        .or_else(|| evt.pointer("/part/sessionId"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opencode_run_reuses_session_flag_and_extracts_session_id() {
+        assert_eq!(
+            build_opencode_run_args("opencode-go/gpt-6-luna", None),
+            vec!["run", "--format", "json", "--model", "opencode-go/gpt-6-luna"]
+        );
+        assert_eq!(
+            build_opencode_run_args("opencode-go/gpt-6-luna", Some("ses_abc123")),
+            vec![
+                "run",
+                "--format",
+                "json",
+                "--session",
+                "ses_abc123",
+                "--model",
+                "opencode-go/gpt-6-luna"
+            ]
+        );
+        let top = json!({"type": "text", "sessionID": "ses_1", "part": {"text": "ok"}});
+        assert_eq!(extract_opencode_session_id(&top), Some("ses_1"));
+        let nested = json!({"type": "text", "part": {"sessionID": "ses_2", "text": "ok"}});
+        assert_eq!(extract_opencode_session_id(&nested), Some("ses_2"));
+    }
 
     #[test]
     fn redacts_api_keys_from_error_bodies() {
