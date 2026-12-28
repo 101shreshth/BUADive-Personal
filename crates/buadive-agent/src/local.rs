@@ -487,12 +487,9 @@ pub(crate) fn is_scroll_command(text: &str) -> bool {
 
 fn instant_scroll(original: &str) -> Option<(&'static str, Value)> {
     // A corrective "no" only qualifies a positive wheel command. Never strip negation generally.
-    let cmd = cmd.strip_prefix("no, scroll ").or_else(|| cmd.strip_prefix("no scroll "))
-        .map(|suffix| format!("scroll {suffix}"));
-    let normalized = cmd.as_deref().unwrap_or(original)
-        .strip_prefix("keep ")
-        .unwrap_or(cmd.as_deref().unwrap_or(original))
-        .trim();
+    let cmd = original.strip_prefix("no, ").or_else(|| original.strip_prefix("no "))
+        .filter(|s| s.starts_with("scroll ")).unwrap_or(original);
+    let normalized = cmd.strip_prefix("keep ").unwrap_or(cmd).trim();
     match normalized {
         "page down" | "go down a page" => return Some(("hotkey", json!({"keys": "pagedown"}))),
         "page up" | "go up a page" => return Some(("hotkey", json!({"keys": "pageup"}))),
@@ -505,7 +502,7 @@ fn instant_scroll(original: &str) -> Option<(&'static str, Value)> {
         _ => {}
     }
     let rest = normalized.strip_prefix("scroll ")?.trim();
-    for noun in [" this list", " the list", " this menu", " this dropdown", " this panel"] {
+    for noun in [" this list", " the list", " this menu", " this dropdown", " this panel", " the panel"] {
         if let Some(dir @ ("up" | "down")) = rest.strip_suffix(noun) {
             return Some(("scroll", json!({"direction":dir, "amount":7, "require_panel":true})));
         }
@@ -1539,4 +1536,13 @@ mod tests {
         assert_eq!(early_launch(&final_ev("play tic-tac-toe for me"), None).unwrap().args["url"],
             "https://www.google.com/search?q=tic+tac+toe");
     }
+}
+
+#[test]
+fn corrections_only_strip_no_before_an_exact_wheel_request() {
+    assert!(instant_scroll("no scroll up").is_some());
+    assert!(instant_scroll("no, scroll down").is_some());
+    assert!(instant_scroll("no, go to top").is_none());
+    assert!(instant_scroll("no, do not scroll down").is_none());
+    assert_eq!(instant_scroll("scroll down this list").unwrap().1["require_panel"], true);
 }
