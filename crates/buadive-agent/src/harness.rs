@@ -2213,6 +2213,8 @@ impl AgentHarness {
             let mut dom_changed_mid_turn = false;
             let mut streamed_batch_reports: Vec<String> = Vec::new();
             let mut last_streamed_sig: Option<String> = None;
+            const MAX_STREAMED_CHAIN: usize = 4;
+            let mut streamed_in_turn = 0usize;
             let mut stream_guard = crate::plan_guard::WindowPinnedStreamGuard::new(
                 last_snap.as_ref().map_or(0, |s| s.window.hwnd),
             );
@@ -2252,7 +2254,11 @@ impl AgentHarness {
                     res = &mut turn_future => break Some(res),
                     Some(s_act) = stream_act_rx.recv(), if stream_enabled && pinned_hwnd.is_none() => {
                         if s_act.is_consequential
-                            || !matches!(s_act.step.tool.as_str(), "open_url" | "open_app" | "switch_tab" | "list_apps")
+                            || streamed_in_turn >= MAX_STREAMED_CHAIN
+                            || !crate::plan_guard::is_safe_early_stream_action(
+                                &s_act.step,
+                                last_snap.as_ref(),
+                            )
                             || stream_guard.should_hold_stream_step(&s_act.step)
                         {
                             continue;
@@ -2293,6 +2299,7 @@ impl AgentHarness {
                         });
                         if verdict == GateVerdict::Allow {
                             last_streamed_sig = Some(s_sig);
+                            streamed_in_turn += 1;
                             stream_guard.note_dispatched(&s_act.step);
                             streamed_actions_count += 1;
                             if !first_dispatch_recorded {
@@ -2599,9 +2606,19 @@ impl AgentHarness {
                         )
                         .with_duration(resp.elapsed_ms),
                     );
-                    recovery_note =
-                        "Your last response was not valid JSON. Reply ONLY with {\"tool\":\"...\",\"args\":{...}} or {\"done\":\"...\"}."
-                            .into();
+                    if !streamed_batch_reports.is_empty() {
+                        // D4.5 §3: Preserve already-executed streamed steps on parse failure
+                        // and recover ONLY for unexecuted remainder from fresh state!
+                        last_action_report = streamed_batch_reports.join("\n");
+                        recovery_note = format!(
+                            "Your last streamed response became malformed after {} safe step(s) already ran. Do NOT repeat them; continue from the current screen with ONE valid JSON object.",
+                            streamed_batch_reports.len()
+                        );
+                    } else {
+                        recovery_note =
+                            "Your last response was not valid JSON. Reply ONLY with {\"tool\":\"...\",\"args\":{...}} or {\"done\":\"...\"}."
+                                .into();
+                    }
                     continue;
                 }
             };
