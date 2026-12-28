@@ -98,7 +98,7 @@ impl CompanionState {
         if kind.is_byok() {
             self.settings_page = 0;
             self.toast =
-                Some("Set the endpoint, API key and model, then test the connection.".into());
+                Some("Enter the endpoint, access key and model, then test the connection.".into());
         } else {
             self.connection_note =
                 Some("Account added. Select Sign in to connect it in the provider window.".into());
@@ -112,7 +112,7 @@ impl CompanionState {
         };
         if !self.remove_confirm {
             self.remove_confirm = true;
-            self.connection_note = Some("Remove this entry? Sign out first to revoke CLI access. Local CLI files will remain.".into());
+            self.connection_note = Some("Remove this entry? Sign out first to revoke access. Local provider files will remain.".into());
             return;
         }
         if let Some(deps) = &self.deps {
@@ -233,9 +233,9 @@ pub(super) fn panel(s: &CompanionState, k: &Kit) -> El {
         body = body
             .child(drivers)
             .child(field_label(if selected.is_byok() {
-                "Each connection has its own API key, endpoint and model."
+                "Each connection has its own access key, endpoint and model."
             } else {
-                "Sign in separately with the provider CLI. Your default login stays available."
+                "Sign in separately with the provider. Your default login stays available."
             }))
             .child(
                 row()
