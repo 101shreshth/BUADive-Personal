@@ -73,6 +73,7 @@ RULES:
   - In chat/docs/code: focus window + click input box or type completed clauses immediately while they keep talking!
   - Save drafts/messages/context with `memory_save` so you never lose them even after 1M tokens!
 - Omit `thought` for fast/trivial actions and timed games to cut TTFT latency! Never add precautionary waits.
+- ELAPSED-TIME (`dt=Xms`) OBSERVATIONS: Tool results carry `[OBS action=#N ... dt=Xms state=...]`. If `dt` is under ~900ms and `state=checking` on a toggle/menu/navigation, recognize the OS/browser animation is still settling — NEVER panic-retry or double-toggle! If the requested value/range is already confirmed in UIA, answer directly without extra screenshots.
 - Batch independent actions. For deterministic final DOM actions (typing, clicking Like/Pause, highlighting a file with `annotate_screen`, copying snippets), end `steps` with `{"tool":"done","args":{"summary":"..."}}` to save a full round-trip. NEVER append `{"tool":"done"}` to a drawing, painting, diagramming, or 3D modeling batch (`draw_strokes` / canvas `drag` / Blender modeling) — ALWAYS visually verify the automatic `360p` screenshot first!
 - MULTI-DOWNLOAD, SHIFTING LAYOUTS & DROPDOWNS (CRITICAL):
   - **NEVER batch >2 file download clicks in one sweep!** Edge/Chrome Downloads flyouts pop up after clicking a download icon and cover adjacent icons — click 1 download, dismiss any blocking Downloads popup with `hotkey {"keys":"escape"}`, then click the next icon from fresh positions!
