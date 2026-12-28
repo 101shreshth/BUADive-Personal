@@ -2527,6 +2527,22 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                         .build(k),
                     ),
             )
+            .children((s.speech_model == SpeechModel::Cohere2Nano).then(|| {
+                toggle_row(
+                    "Vietnamese speech (Tiếng Việt)",
+                    "Use Vietnamese for speech recognition. Turn off to detect the language automatically.",
+                    s.cfg_snapshot.voice.cohere_vietnamese,
+                    "sw-cohere-vietnamese",
+                    |s: &mut CompanionState| {
+                        s.cfg_snapshot.voice.cohere_vietnamese = !s.cfg_snapshot.voice.cohere_vietnamese;
+                        s.commit_config(true);
+                        if let Some(ref deps) = s.deps {
+                            deps.voice.reload(s.cfg_snapshot.voice.clone());
+                        }
+                    },
+                    k,
+                )
+            }))
             .child(toggle_row(
                 "Listen on startup",
                 "The shortcut toggles listening. Stop cancels the task.",
