@@ -530,10 +530,10 @@ impl AgentHarness {
                         width: 0,
                         height: 0,
                         encoded_bytes: encoded,
-                        request_bytes: Some(encoded),
+                        request_bytes: None,
                         hash_fnv64: fnv1a_64(crop.base64_data.as_bytes()),
                         encode_ms: 0,
-                        provider_delivered: true,
+                        provider_delivered: false,
                         monotonic_ms: Some(started.elapsed().as_millis() as u64),
                     },
                 );
@@ -1843,10 +1843,10 @@ impl AgentHarness {
                             width: w,
                             height: h,
                             encoded_bytes: encoded,
-                            request_bytes: Some(encoded),
+                            request_bytes: None,
                             hash_fnv64: fnv1a_64(img.base64_data.as_bytes()),
                             encode_ms: enc_ms,
-                            provider_delivered: true,
+                            provider_delivered: false,
                             monotonic_ms: Some(started.elapsed().as_millis() as u64),
                         },
                     );
@@ -1926,10 +1926,10 @@ impl AgentHarness {
                                     width: shot.img_width,
                                     height: shot.img_height,
                                     encoded_bytes: encoded,
-                                    request_bytes: Some(encoded),
+                                    request_bytes: None,
                                     hash_fnv64: fnv1a_64(shot.base64_data.as_bytes()),
                                     encode_ms: enc_ms,
-                                    provider_delivered: true,
+                                    provider_delivered: false,
                                     monotonic_ms: Some(started.elapsed().as_millis() as u64),
                                 },
                             );
@@ -2127,7 +2127,28 @@ impl AgentHarness {
                 &turn_model,
                 turn_effort,
             );
-            saw_visual_on_last_turn = !pending_images.is_empty();
+            // Only a successful, persistent turn can supply a previous frame.
+            let persistent = matches!(cfg.provider, buadive_core::ProviderKind::Antigravity | buadive_core::ProviderKind::Codex);
+            if needs_session || is_escalated_turn || !persistent {
+                image_dedup = crate::verify::ImageDeduplicator::new();
+            }
+            let mut next_images = image_dedup.clone();
+            let context = last_snap.as_ref().map_or(0, |snap| {
+                let url = snap.nodes.iter().find(|n| n.role == "doc").and_then(|n| n.value.as_deref());
+                fnv1a_64(format!("{}|{}|{:?}|{}|{}",snap.window.hwnd,snap.window.title,url,
+                    snap.nodes.len(),input.text).as_bytes())
+            });
+            let requested = pending_images.len();
+            pending_images.retain(|img| {
+                let hash = fnv1a_64(img.base64_data.as_bytes());
+                if !next_images.should_send(&account_scope_key, context, hash) { return false; }
+                self.traces.update_metrics(&run_id, |m| m.mark_image_requested(hash));
+                true
+            });
+            if requested > pending_images.len() {
+                turn_prompt.push_str("\nAn identical frame was omitted. Reuse the previous image in this context.\n");
+            }
+            saw_visual_on_last_turn = requested > 0;
             let req = TurnRequest {
                 system_prompt: if native_form {
                     crate::prompt::controls_prompt().to_string()
@@ -2525,6 +2546,7 @@ impl AgentHarness {
 
             let resp = match turn_res {
                 Some(Ok(mut r)) => {
+                    image_dedup = next_images;
                     r.elapsed_ms = provider_started.elapsed().as_millis() as u64;
                     if turn_is_verify {
                         verify_total_ms += r.elapsed_ms;
@@ -2858,10 +2880,10 @@ impl AgentHarness {
                                     width: w,
                                     height: h,
                                     encoded_bytes: encoded,
-                                    request_bytes: Some(encoded),
+                                    request_bytes: None,
                                     hash_fnv64: fnv1a_64(img.base64_data.as_bytes()),
                                     encode_ms: enc_ms,
-                                    provider_delivered: true,
+                                    provider_delivered: false,
                                     monotonic_ms: Some(started.elapsed().as_millis() as u64),
                                 },
                             );
@@ -2948,10 +2970,10 @@ impl AgentHarness {
                                     width: shot.img_width,
                                     height: shot.img_height,
                                     encoded_bytes: encoded,
-                                    request_bytes: Some(encoded),
+                                    request_bytes: None,
                                     hash_fnv64: fnv1a_64(shot.base64_data.as_bytes()),
                                     encode_ms: enc_ms,
-                                    provider_delivered: true,
+                                    provider_delivered: false,
                                     monotonic_ms: Some(started.elapsed().as_millis() as u64),
                                 },
                             );
@@ -3481,10 +3503,10 @@ impl AgentHarness {
                                             width: w,
                                             height: h,
                                             encoded_bytes: encoded,
-                                            request_bytes: Some(encoded),
+                                            request_bytes: None,
                                             hash_fnv64: fnv1a_64(img.base64_data.as_bytes()),
                                             encode_ms: enc_ms,
-                                            provider_delivered: true,
+                                            provider_delivered: false,
                                             monotonic_ms: Some(started.elapsed().as_millis() as u64),
                                         },
                                     );
@@ -3816,10 +3838,6 @@ impl AgentHarness {
                                 }
                                 if let Some(ref img) = exec.attached_image {
                                     let img_hash = fnv1a_64(img.base64_data.as_bytes());
-                                    let dom_fp = last_snap.as_ref().map_or(0, |s| {
-                                        fnv1a_64(format!("{}|{}|{}", s.window.hwnd, s.window.title, s.nodes.len()).as_bytes())
-                                    });
-                                    let should_deliver = image_dedup.should_send(&account_scope_key, dom_fp, img_hash);
                                     let (w, h, enc_ms, enc_bytes, src_kind) = match &exec.image_meta {
                                         Some(meta) => (
                                             meta.width,
@@ -3848,10 +3866,10 @@ impl AgentHarness {
                                             width: w,
                                             height: h,
                                             encoded_bytes: enc_bytes,
-                                            request_bytes: should_deliver.then_some(enc_bytes),
+                                            request_bytes: None,
                                             hash_fnv64: img_hash,
                                             encode_ms: enc_ms,
-                                            provider_delivered: should_deliver,
+                                            provider_delivered: false,
                                             monotonic_ms: Some(started.elapsed().as_millis() as u64),
                                         },
                                     );

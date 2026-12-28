@@ -243,6 +243,19 @@ impl RunMetrics {
         AttemptSpan::record_earliest(&mut self.first_effect_ms, ms);
     }
 
+    /// Count frames in assembled provider requests, never just a local capture.
+    /// This metric is not a transport or server acknowledgment.
+    pub fn mark_image_requested(&mut self, hash: u64) {
+        if let Some(image) = self.image_telemetry.iter_mut().rev()
+            .find(|i| i.hash_fnv64 == hash && !i.provider_delivered)
+        {
+            image.provider_delivered = true;
+            image.request_bytes = Some(image.encoded_bytes);
+            self.provider_images_count += 1;
+            self.provider_image_bytes = self.provider_image_bytes.saturating_add(image.encoded_bytes);
+        }
+    }
+
     pub fn record_image(&mut self, entry: ImageTelemetry) {
         self.screenshot_bytes = self.screenshot_bytes.saturating_add(entry.encoded_bytes);
         if entry.provider_delivered {
@@ -881,4 +894,19 @@ mod tests {
         assert_eq!(parsed.metrics.model_calls, 1);
         assert_eq!(parsed.metrics.provider_images_count, 0);
     }
+}
+
+#[test]
+fn discarded_frames_do_not_count_as_requested() {
+    let mut m = RunMetrics::default();
+    let frame = ImageTelemetry {source: ImageSourceKind::ExplicitScreenshot, step:1,
+        width:20,height:20, encoded_bytes:1234,request_bytes:None,hash_fnv64:17,
+        encode_ms:5,provider_delivered:false,monotonic_ms:None};
+    m.record_image(frame.clone());
+    m.record_image(frame);
+    assert_eq!(m.provider_images_count, 0);
+    m.mark_image_requested(17);
+    assert_eq!((m.provider_images_count,m.provider_image_bytes), (1,1234));
+    assert!(!m.image_telemetry[0].provider_delivered);
+    assert!(m.image_telemetry[1].provider_delivered);
 }
