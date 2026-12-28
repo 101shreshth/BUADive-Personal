@@ -25,6 +25,7 @@ impl CompanionState {
         self.anthropic_key_edit = TextEdit::new(&api.anthropic_api_key);
         self.anthropic_url_edit = TextEdit::new(&api.anthropic_base_url);
         self.gemini_key_edit = TextEdit::new(&api.gemini_api_key);
+        self.freebuff_key_edit = TextEdit::new(&api.freebuff_api_key);
         self.gemini_url_edit = TextEdit::new(&api.gemini_base_url);
         self.remove_confirm = false;
         self.signout_confirm = None;

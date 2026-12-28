@@ -75,6 +75,7 @@ pub fn command_for_provider(kind: &ProviderKind) -> &'static str {
         ProviderKind::Pi => "pi",
         ProviderKind::OpenAiByok => "http",
         ProviderKind::AnthropicByok => "http",
+        ProviderKind::FreebuffByok => "node",
         ProviderKind::GeminiByok => "http",
     }
 }
@@ -91,6 +92,7 @@ pub fn login_command_for_provider(kind: &ProviderKind) -> &'static str {
         ProviderKind::Pi => "pi login",
         ProviderKind::OpenAiByok => "Set OpenAI API key in Settings",
         ProviderKind::AnthropicByok => "Set Anthropic API key in Settings",
+        ProviderKind::FreebuffByok => "Set Codebuff API key in Settings",
         ProviderKind::GeminiByok => "Set Gemini API key in Settings",
     }
 }
@@ -105,6 +107,7 @@ pub fn protocol_for_provider(kind: &ProviderKind) -> &'static str {
         ProviderKind::Claude => "claude stream-json",
         ProviderKind::Grok => "grok-session",
         ProviderKind::Pi => "pi-cli",
+        ProviderKind::FreebuffByok => "codebuff-sdk",
         ProviderKind::OpenAiByok | ProviderKind::AnthropicByok | ProviderKind::GeminiByok => {
             "byok-http-sse"
         }
@@ -209,6 +212,7 @@ pub fn fallback_models(kind: &ProviderKind) -> Vec<ModelInfo> {
             ModelInfo { id: "claude-sonnet-5-5".into(), name: "Claude Sonnet 5.5".into(), description: "".into(), supported_efforts: effort_none() },
             ModelInfo { id: "claude-sonnet-4-6".into(), name: "Claude Sonnet 4.6".into(), description: "".into(), supported_efforts: effort_none() },
         ],
+        ProviderKind::FreebuffByok => vec![ModelInfo { id: crate::freebuff::MODEL.into(), name: "Gemini 3.1 Flash Lite".into(), description: "Codebuff API credits".into(), supported_efforts: effort_none() }],
         ProviderKind::GeminiByok => vec![
             ModelInfo { id: "gemini-2.5-flash".into(), name: "Gemini 2.5 Flash".into(), description: "".into(), supported_efforts: effort_none() },
             ModelInfo { id: "gemini-2.5-pro".into(), name: "Gemini 2.5 Pro".into(), description: "".into(), supported_efforts: effort_none() },

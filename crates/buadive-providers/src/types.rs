@@ -101,6 +101,11 @@ impl ProviderCapabilities {
                 supports_sidecar_compaction: true,
                 supports_persistent_session: true,
             },
+            ProviderKind::FreebuffByok => Self {
+                supports_streaming_actions: false,
+                supports_sidecar_compaction: true,
+                supports_persistent_session: true,
+            },
             ProviderKind::Grok | ProviderKind::Pi => Self {
                 supports_streaming_actions: false,
                 supports_sidecar_compaction: false,

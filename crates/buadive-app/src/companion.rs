@@ -134,6 +134,7 @@ pub struct CompanionState {
     anthropic_key_edit: TextEdit,
     anthropic_url_edit: TextEdit,
     gemini_key_edit: TextEdit,
+    freebuff_key_edit: TextEdit,
     gemini_url_edit: TextEdit,
     #[cfg(target_os = "linux")]
     jev_key: jev::KeyForm,
@@ -202,6 +203,7 @@ impl CompanionState {
             anthropic_key_edit: TextEdit::new(&cfg.api().anthropic_api_key),
             anthropic_url_edit: TextEdit::new(&cfg.api().anthropic_base_url),
             gemini_key_edit: TextEdit::new(&cfg.api().gemini_api_key),
+            freebuff_key_edit: TextEdit::new(&cfg.api().freebuff_api_key),
             gemini_url_edit: TextEdit::new(&cfg.api().gemini_base_url),
             #[cfg(target_os = "linux")]
             jev_key: jev::KeyForm::new(),
@@ -337,6 +339,7 @@ impl CompanionState {
             anthropic_key_edit: TextEdit::new(""),
             anthropic_url_edit: TextEdit::new(""),
             gemini_key_edit: TextEdit::new(""),
+            freebuff_key_edit: TextEdit::new(""),
             gemini_url_edit: TextEdit::new(""),
             #[cfg(target_os = "linux")]
             jev_key: jev::KeyForm::new(),
@@ -949,6 +952,7 @@ impl CompanionState {
         api.anthropic_api_key = self.anthropic_key_edit.text.trim().to_string();
         api.anthropic_base_url = self.anthropic_url_edit.text.trim().to_string();
         api.gemini_api_key = self.gemini_key_edit.text.trim().to_string();
+        api.freebuff_api_key = self.freebuff_key_edit.text.trim().to_string();
         api.gemini_base_url = self.gemini_url_edit.text.trim().to_string();
 
         if let Some(ref deps) = self.deps {
@@ -3462,14 +3466,13 @@ fn short_model(m: &str) -> String {
 /// Inline BYOK API Key + Base URL override + live "Test API" card rendered right inside
 /// the OpenAI / Anthropic / Gemini provider area in Settings → Model.
 fn build_byok_config_section(s: &CompanionState, k: &Kit) -> El {
-    let (key_label, key_placeholder, url_placeholder, key_edit, url_edit, kind) =
+    let (key_label, key_placeholder, url_placeholder, key_edit, kind) =
         match s.cfg_snapshot.provider {
             ProviderKind::OpenAiByok => (
                 "OpenAI API Key",
                 "sk-...",
                 "https://api.openai.com/v1 (optional proxy/compatible endpoint)",
                 &s.openai_key_edit,
-                &s.openai_url_edit,
                 ProviderKind::OpenAiByok,
             ),
             ProviderKind::AnthropicByok => (
@@ -3477,15 +3480,20 @@ fn build_byok_config_section(s: &CompanionState, k: &Kit) -> El {
                 "sk-ant-...",
                 "https://api.anthropic.com (optional proxy/gateway URL)",
                 &s.anthropic_key_edit,
-                &s.anthropic_url_edit,
                 ProviderKind::AnthropicByok,
+            ),
+            ProviderKind::FreebuffByok => (
+                "Codebuff API Key",
+                "codebuff.com/api-keys",
+                "",
+                &s.freebuff_key_edit,
+                ProviderKind::FreebuffByok,
             ),
             _ => (
                 "Gemini API Key",
                 "AIza...",
                 "https://generativelanguage.googleapis.com (optional URL override)",
                 &s.gemini_key_edit,
-                &s.gemini_url_edit,
                 ProviderKind::GeminiByok,
             ),
         };
@@ -3507,6 +3515,14 @@ fn build_byok_config_section(s: &CompanionState, k: &Kit) -> El {
             .on_blur(|s: &mut CompanionState, _| s.commit_config(true))
             .build(k)
             .label(key_label),
+        ProviderKind::FreebuffByok => TextInput::new(key_edit)
+            .secure()
+            .width(None)
+            .placeholder(key_placeholder)
+            .on_edit(|s: &mut CompanionState| &mut s.freebuff_key_edit)
+            .on_blur(|s: &mut CompanionState, _| s.commit_config(true))
+            .build(k)
+            .label(key_label),
         _ => TextInput::new(key_edit)
             .secure()
             .width(None)
@@ -3518,21 +3534,22 @@ fn build_byok_config_section(s: &CompanionState, k: &Kit) -> El {
     };
 
     let url_input = match kind {
-        ProviderKind::OpenAiByok => TextInput::new(url_edit)
+        ProviderKind::OpenAiByok => TextInput::new(&s.openai_url_edit)
             .width(None)
             .placeholder(url_placeholder)
             .on_edit(|s: &mut CompanionState| &mut s.openai_url_edit)
             .on_blur(|s: &mut CompanionState, _| s.commit_config(true))
             .build(k)
             .label("Base URL override"),
-        ProviderKind::AnthropicByok => TextInput::new(url_edit)
+        ProviderKind::AnthropicByok => TextInput::new(&s.anthropic_url_edit)
             .width(None)
             .placeholder(url_placeholder)
             .on_edit(|s: &mut CompanionState| &mut s.anthropic_url_edit)
             .on_blur(|s: &mut CompanionState, _| s.commit_config(true))
             .build(k)
             .label("Base URL override"),
-        _ => TextInput::new(url_edit)
+        ProviderKind::FreebuffByok => field_label("Uses separate API credits, including Test. See README for SDK setup."),
+        _ => TextInput::new(&s.gemini_url_edit)
             .width(None)
             .placeholder(url_placeholder)
             .on_edit(|s: &mut CompanionState| &mut s.gemini_url_edit)
@@ -3581,7 +3598,7 @@ fn build_byok_config_section(s: &CompanionState, k: &Kit) -> El {
                         .shrink()
                         .min_w(0.0)
                         .gap(4.0)
-                        .child(field_label("Base URL Override (Optional)"))
+                        .child(field_label(if kind == ProviderKind::FreebuffByok { "Freebuff CLI credits unavailable" } else { "Base URL Override (Optional)" }))
                         .child(url_input),
                 ),
         )

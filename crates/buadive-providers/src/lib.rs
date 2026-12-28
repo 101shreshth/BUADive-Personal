@@ -6,6 +6,7 @@ pub mod codex_app;
 pub mod decision;
 pub mod discovery;
 pub mod engine;
+mod freebuff;
 #[cfg(target_os = "linux")]
 pub mod jev;
 pub mod readiness;

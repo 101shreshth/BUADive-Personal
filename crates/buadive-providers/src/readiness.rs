@@ -62,6 +62,7 @@ fn endpoint_fingerprint(kind: &ProviderKind, byok: &ByokConfig) -> u64 {
             byok.anthropic_base_url.trim().hash(&mut h);
             byok.anthropic_api_key.trim().hash(&mut h);
         }
+        ProviderKind::FreebuffByok => byok.freebuff_api_key.trim().hash(&mut h),
         ProviderKind::GeminiByok => {
             byok.gemini_base_url.trim().hash(&mut h);
             byok.gemini_api_key.trim().hash(&mut h);

@@ -91,6 +91,7 @@ impl WarmByokClient {
         let (raw_text, _) = match kind {
             ProviderKind::OpenAiByok => self.send_openai(byok, &req, &empty, None).await?,
             ProviderKind::AnthropicByok => self.send_anthropic(byok, &req, &empty, None).await?,
+            ProviderKind::FreebuffByok => crate::freebuff::send(byok, &req, &empty).await?,
             ProviderKind::GeminiByok => self.send_gemini(byok, &req, &empty, None).await?,
             _ => return Err(anyhow!("not a BYOK provider")),
         };
@@ -127,6 +128,7 @@ impl WarmByokClient {
                 ProviderKind::AnthropicByok => {
                     self.send_anthropic(byok, req, &history, delta_tx.as_ref()).await
                 }
+                ProviderKind::FreebuffByok => crate::freebuff::send(byok, req, &history).await,
                 ProviderKind::GeminiByok => {
                     self.send_gemini(byok, req, &history, delta_tx.as_ref()).await
                 }
@@ -1048,6 +1050,7 @@ mod tests {
                     anthropic_api_key: "test".into(),
                     anthropic_base_url: base.clone(),
                     gemini_api_key: "test".into(),
+                    freebuff_api_key: String::new(),
                     gemini_base_url: base,
                 };
                 let request = TurnRequest {
@@ -1135,6 +1138,7 @@ mod tests {
                 anthropic_api_key: secret.into(),
                 anthropic_base_url: base.clone(),
                 gemini_api_key: secret.into(),
+                freebuff_api_key: String::new(),
                 gemini_base_url: base,
             };
             let request = TurnRequest {
