@@ -44,6 +44,9 @@ pub struct ExecutedAction {
     pub cv_checked: bool,
     pub uia_full_snapshots: usize,
     pub image_meta: Option<ExecutedImageMeta>,
+    /// Resolved panel bounds and target point when `tool == "scroll"` (used by D4.3 panel verification).
+    pub scroll_panel_rect: Option<buadive_uia::Rect>,
+    pub scroll_point: Option<(i32, i32)>,
     pub new_snapshot: Option<UiSnapshot>,
     pub attached_image: Option<ChatImage>,
     pub aborted_by_user: bool,
@@ -171,6 +174,8 @@ impl ToolExecutor {
         let mut cv_saw_change = false;
         let mut uia_full_snapshots = 0usize;
         let mut dom_watch_hit = false;
+        let mut scroll_panel_rect: Option<buadive_uia::Rect> = None;
+        let mut scroll_point: Option<(i32, i32)> = None;
         let summary: String;
         let mut output: String;
         // Subscribe BEFORE dispatch so event-driven DOM waits wake immediately on real WinEvents!
@@ -1019,10 +1024,22 @@ impl ToolExecutor {
                     .and_then(|v| v.as_i64())
                     .zip(args.get("y").and_then(|v| v.as_i64()))
                     .map(|(x, y)| (x as i32, y as i32));
+                let require_panel = args
+                    .get("require_panel")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
                 summary = format!("Scrolling {}", dir);
                 if let Some(snap) = last_snap {
-                    let (point, target_kind) =
-                        resolve_scroll_target_point(snap, id, name, explicit_xy)?;
+                    let (point, target_kind, panel_rect) = resolve_scroll_target_detailed(
+                        snap,
+                        id,
+                        name,
+                        explicit_xy,
+                        require_panel,
+                        None,
+                    )?;
+                    scroll_panel_rect = Some(panel_rect);
+                    scroll_point = Some(point);
                     cue(Some(point), &summary, false)?;
                     // Chromium/Electron UIA ScrollPattern frequently reports success without moving
                     // web scrollers (e.g. LinkedIn/YouTube/Dia). Use hardware SendInput wheel at target
@@ -2254,6 +2271,8 @@ impl ToolExecutor {
             cv_checked,
             uia_full_snapshots,
             image_meta,
+            scroll_panel_rect,
+            scroll_point,
             new_snapshot,
             attached_image,
             aborted_by_user,

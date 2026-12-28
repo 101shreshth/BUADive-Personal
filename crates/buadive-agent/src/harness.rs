@@ -1078,9 +1078,28 @@ impl AgentHarness {
                 }
 
                 // GS1-inspired deterministic controller: handles status queries ("What's left?"),
+                // contextual verified-panel "more down", unique open-menu links ("my profile"),
                 // filler prep, missing-composer targeted UIA escalation, consequential auth checks,
                 // and fast local actions before touching the cloud planner!
-                let ctrl_decision = controller::decide(&input, last_snap.as_ref(), Some(&self.executor.apps));
+                let live_hwnd = last_snap.as_ref().map_or(0, |s| s.window.hwnd);
+                let live_doc_url = last_snap.as_ref().and_then(|s| {
+                    s.nodes
+                        .iter()
+                        .find(|n| n.role == "doc")
+                        .and_then(|n| n.value.as_deref())
+                });
+                let active_scroll = task_record.active_scroll_target(
+                    live_hwnd,
+                    live_doc_url,
+                    started.elapsed().as_millis() as u64,
+                    30_000,
+                );
+                let ctrl_decision = controller::decide_with_context(
+                    &input,
+                    last_snap.as_ref(),
+                    Some(&self.executor.apps),
+                    active_scroll,
+                );
                 match &ctrl_decision {
                     ControllerDecision::Stop => {
                         self.hub.request_cancel();
@@ -1518,6 +1537,50 @@ impl AgentHarness {
                             total_actions_count += 1;
                             if recent_actions.len() > 10 { recent_actions.remove(0); }
                             last_action_report = action.output;
+                            if tool == "scroll" {
+                                if let (Some(prev), Some(curr), Some(prect), Some(pt)) = (
+                                    last_snap.as_ref(),
+                                    action.new_snapshot.as_ref(),
+                                    action.scroll_panel_rect,
+                                    action.scroll_point,
+                                ) {
+                                    let dir = args.get("direction").and_then(|v| v.as_str()).unwrap_or("down");
+                                    let prev_verified = task_record.verified_scroll.as_ref();
+                                    let outcome = crate::verify::verify_panel_scroll(
+                                        prev,
+                                        curr,
+                                        prect,
+                                        dir,
+                                        prev_verified.is_some(),
+                                        prev_verified.map_or(0, |v| v.consecutive_unchanged),
+                                    );
+                                    let doc_url = curr
+                                        .nodes
+                                        .iter()
+                                        .find(|n| n.role == "doc")
+                                        .and_then(|n| n.value.clone());
+                                    if let crate::verify::PanelScrollOutcome::Moved { after_rows, .. } = outcome {
+                                        task_record.record_verified_scroll(
+                                            crate::task_record::VerifiedScrollTarget {
+                                                hwnd: curr.window.hwnd,
+                                                document_url: doc_url,
+                                                left: prect.left,
+                                                top: prect.top,
+                                                right: prect.right,
+                                                bottom: prect.bottom,
+                                                point_x: pt.0,
+                                                point_y: pt.1,
+                                                last_direction: dir.to_string(),
+                                                visible_rows: after_rows,
+                                                opener_name: None,
+                                                generation: exec_gate.dom_generation(),
+                                                verified_at_ms: started.elapsed().as_millis() as u64,
+                                                consecutive_unchanged: 0,
+                                            },
+                                        );
+                                    }
+                                }
+                            }
                             if let Some(ref s) = action.new_snapshot {
                                 self.record_snapshot_visit(s);
                                 exec_gate.note_dom_refreshed();
