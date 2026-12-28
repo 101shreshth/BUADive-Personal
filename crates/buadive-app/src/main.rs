@@ -451,6 +451,8 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
     // Pre-warm active ACP provider + standby configured session in background for 0ms first-turn setup!
     let warm_cfg = cfg.read().clone();
     let providers_warm = providers.for_account(warm_cfg.account_id(&warm_cfg.provider));
+    #[cfg(target_os = "linux")]
+    let providers_warm = providers_warm.with_cli_isolation(warm_cfg.cli_isolation_enabled());
     rt.spawn(async move {
         if let Err(e) = providers_warm
             .warm_up_session(

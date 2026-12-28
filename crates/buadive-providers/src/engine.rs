@@ -18,6 +18,8 @@ use tokio::sync::{mpsc, Mutex, Notify};
 /// BYOK HTTP/2 SSE + prompt caching, and Grok session persistence.
 #[derive(Clone)]
 pub struct ProviderEngine {
+    #[cfg(target_os = "linux")]
+    isolated: bool,
     account: Option<uuid::Uuid>,
     warm_acp: Arc<Mutex<HashMap<(ProviderKind, Option<uuid::Uuid>), Arc<WarmAcpClient>>>>,
     warm_codex: Arc<Mutex<HashMap<Option<uuid::Uuid>, Arc<WarmCodexClient>>>>,
@@ -39,6 +41,8 @@ pub struct ProviderEngine {
 impl Default for ProviderEngine {
     fn default() -> Self {
         Self {
+            #[cfg(target_os = "linux")]
+            isolated: false,
             account: None,
             warm_acp: Arc::new(Mutex::new(HashMap::new())),
             warm_codex: Arc::new(Mutex::new(HashMap::new())),
@@ -73,8 +77,16 @@ impl Drop for StartupStatusGuard {
 }
 
 impl ProviderEngine {
+    #[cfg(target_os = "linux")]
+    pub fn with_cli_isolation(mut self, enabled: bool) -> Self {
+        self.isolated = enabled;
+        self
+    }
+
     pub fn for_account(&self, account: Option<uuid::Uuid>) -> Self {
         Self {
+            #[cfg(target_os = "linux")]
+            isolated: self.isolated,
             account,
             warm_acp: self.warm_acp.clone(),
             warm_codex: self.warm_codex.clone(),
@@ -141,11 +153,17 @@ impl ProviderEngine {
         if matches!(kind, ProviderKind::Codex) {
             let guard = self.warm_codex.lock().await;
             return match guard.get(&self.account) {
+                #[cfg(target_os = "linux")]
+                Some(c) if c.isolated != self.isolated => false,
                 Some(c) => c.is_alive().await,
                 None => false,
             };
         }
         if matches!(kind, ProviderKind::Claude) {
+            #[cfg(target_os = "linux")]
+            return self.warm_claude.lock().await.get(&self.account)
+                .is_some_and(|c| c.isolated == self.isolated);
+            #[cfg(not(target_os = "linux"))]
             return self.warm_claude.lock().await.contains_key(&self.account);
         }
         if is_acp_provider(kind) {
@@ -211,14 +229,17 @@ impl ProviderEngine {
         model: &str,
         effort: ReasoningEffort,
     ) -> ReadinessKey {
-        ReadinessKey::build(
+        let key = ReadinessKey::build(
             kind.clone(),
             self.account,
             byok,
             model,
             effort,
             self.connection_generation(kind),
-        )
+        );
+        #[cfg(target_os = "linux")]
+        let key = ReadinessKey { isolated: self.isolated && kind.supports_cli_isolation(), ..key };
+        key
     }
 
     pub fn is_ready_cached(
@@ -450,6 +471,10 @@ impl ProviderEngine {
                     }
                 },
                 Err(connect_err) => {
+                    #[cfg(target_os = "linux")]
+                    if self.isolated {
+                        anyhow::bail!("CLI isolation requires a compatible Codex app-server: {connect_err:#}");
+                    }
                     tracing::warn!(
                         "Warm codex app-server unavailable ({connect_err:#}); falling back to codex exec"
                     );
@@ -459,6 +484,8 @@ impl ProviderEngine {
                         req,
                         delta_tx,
                         CliTurnOptions {
+                            #[cfg(target_os = "linux")]
+                            isolated: self.isolated,
                             resume_session: None,
                             captured_session_id: None,
                             cancel_notify: Some(self.cli_cancel.clone()),
@@ -489,6 +516,8 @@ impl ProviderEngine {
                 req,
                 delta_tx,
                 CliTurnOptions {
+                    #[cfg(target_os = "linux")]
+                    isolated: self.isolated,
                     resume_session: None,
                     captured_session_id: None,
                     cancel_notify: Some(self.cli_cancel.clone()),
@@ -547,6 +576,8 @@ impl ProviderEngine {
                 req,
                 delta_tx.clone(),
                 CliTurnOptions {
+                    #[cfg(target_os = "linux")]
+                    isolated: self.isolated,
                     resume_session: existing.as_ref().map(|sid| (sid.clone(), true)),
                     captured_session_id: Some(Arc::clone(&captured)),
                     cancel_notify: Some(self.cli_cancel.clone()),
@@ -568,6 +599,8 @@ impl ProviderEngine {
                     req,
                     delta_tx,
                     CliTurnOptions {
+                        #[cfg(target_os = "linux")]
+                        isolated: self.isolated,
                         resume_session: None,
                         captured_session_id: Some(Arc::clone(&retry_captured)),
                         cancel_notify: Some(self.cli_cancel.clone()),
@@ -605,6 +638,8 @@ impl ProviderEngine {
                 req,
                 delta_tx.clone(),
                 CliTurnOptions {
+                    #[cfg(target_os = "linux")]
+                    isolated: self.isolated,
                     resume_session: Some((sid, is_resume)),
                     captured_session_id: None,
                     cancel_notify: Some(self.cli_cancel.clone()),
@@ -624,6 +659,8 @@ impl ProviderEngine {
                     req,
                     delta_tx,
                     CliTurnOptions {
+                        #[cfg(target_os = "linux")]
+                        isolated: self.isolated,
                         resume_session: Some((fresh, false)),
                         captured_session_id: None,
                         cancel_notify: Some(self.cli_cancel.clone()),
@@ -640,6 +677,8 @@ impl ProviderEngine {
             req,
             delta_tx,
             CliTurnOptions {
+                #[cfg(target_os = "linux")]
+                isolated: self.isolated,
                 resume_session: None,
                 captured_session_id: None,
                 cancel_notify: Some(self.cli_cancel.clone()),
@@ -703,6 +742,10 @@ impl ProviderEngine {
         {
             let guard = self.warm_codex.lock().await;
             if let Some(existing) = guard.get(&self.account) {
+                #[cfg(target_os = "linux")]
+                if existing.isolated != self.isolated {
+                    existing.shutdown().await;
+                }
                 if existing.is_alive().await {
                     return Ok(Arc::clone(existing));
                 }
@@ -713,6 +756,13 @@ impl ProviderEngine {
             ProviderKind::Codex,
             Self::cli_startup_label(&ProviderKind::Codex).unwrap_or("Starting Codex CLI…"),
         );
+        #[cfg(target_os = "linux")]
+        let connected = if self.isolated {
+            Arc::new(WarmCodexClient::connect_isolated(self.account).await?)
+        } else {
+            Arc::new(WarmCodexClient::connect(self.account).await?)
+        };
+        #[cfg(not(target_os = "linux"))]
         let connected = Arc::new(WarmCodexClient::connect(self.account).await?);
         self.warm_codex
             .lock()
@@ -725,6 +775,13 @@ impl ProviderEngine {
         {
             let guard = self.warm_claude.lock().await;
             if let Some(existing) = guard.get(&self.account) {
+                #[cfg(target_os = "linux")]
+                if existing.isolated != self.isolated {
+                    existing.shutdown().await;
+                } else {
+                    return Ok(Arc::clone(existing));
+                }
+                #[cfg(not(target_os = "linux"))]
                 return Ok(Arc::clone(existing));
             }
         }
@@ -732,7 +789,10 @@ impl ProviderEngine {
             ProviderKind::Claude,
             Self::cli_startup_label(&ProviderKind::Claude).unwrap_or("Starting Claude CLI…"),
         );
-        let created = Arc::new(WarmClaudeClient::new(self.account)?);
+        let client = WarmClaudeClient::new(self.account)?;
+        #[cfg(target_os = "linux")]
+        let client = client.with_isolation(self.isolated);
+        let created = Arc::new(client);
         self.warm_claude
             .lock()
             .await
@@ -827,4 +887,18 @@ mod tests {
         assert_eq!(engine.startup_status_for(&ProviderKind::Codex), None);
         assert_eq!(wakes.load(Ordering::SeqCst), 4);
     }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn isolation_separates_readiness_across_account_scopes() {
+    let engine = ProviderEngine::new();
+    let isolated = engine.clone().with_cli_isolation(true).for_account(None);
+    let key = |e: &ProviderEngine, kind| {
+        e.readiness_key(&kind, &ByokConfig::default(), "demo", ReasoningEffort::Low)
+    };
+    for kind in [ProviderKind::Codex, ProviderKind::Claude] {
+        assert_ne!(key(&engine, kind.clone()), key(&isolated, kind));
+    }
+    assert_eq!(key(&engine, ProviderKind::Pi), key(&isolated, ProviderKind::Pi));
 }

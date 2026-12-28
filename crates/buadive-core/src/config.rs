@@ -119,6 +119,11 @@ impl ProviderKind {
             ProviderKind::OpenAiByok | ProviderKind::AnthropicByok | ProviderKind::GeminiByok
         )
     }
+
+    #[cfg(target_os = "linux")]
+    pub fn supports_cli_isolation(&self) -> bool {
+        matches!(self, Self::Codex | Self::Claude)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -571,6 +576,10 @@ pub struct AppConfig {
     /// Request priority processing for Codex tasks. Otherwise inherit the CLI setting.
     #[serde(default)]
     pub codex_fast: bool,
+    /// Disable skills and MCP only for Codex CLI and Claude Code sessions launched by BUA Dive.
+    #[cfg(target_os = "linux")]
+    #[serde(default)]
+    pub cli_isolation: bool,
     /// Zero uses the no-progress guard. Positive custom values remain hard turn limits.
     pub max_steps: usize,
     pub animate_cursor: bool,
@@ -638,6 +647,8 @@ impl Default for AppConfig {
             reasoning_effort: ReasoningEffort::Low,
             #[cfg(target_os = "linux")]
             codex_fast: false,
+            #[cfg(target_os = "linux")]
+            cli_isolation: false,
             max_steps: 0,
             animate_cursor: true,
             cursor_glide_ms: 180,
@@ -670,6 +681,11 @@ impl AppConfig {
     #[cfg(target_os = "linux")]
     pub fn codex_fast_enabled(&self) -> bool {
         self.provider == ProviderKind::Codex && self.codex_fast
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn cli_isolation_enabled(&self) -> bool {
+        self.provider.supports_cli_isolation() && self.cli_isolation
     }
 
     pub fn shows_answers_on_screen(&self) -> bool {
@@ -897,6 +913,32 @@ mod tests {
         assert!(!cfg.codex_fast_enabled());
         let saved = serde_json::to_value(cfg).unwrap();
         assert!(serde_json::from_value::<AppConfig>(saved).unwrap().codex_fast);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cli_isolation_is_opt_in_for_new_and_existing_profiles() {
+        let mut old = serde_json::to_value(AppConfig::default()).unwrap();
+        assert_eq!(old["cli_isolation"], false);
+        old.as_object_mut().unwrap().remove("cli_isolation");
+        let cfg: AppConfig = serde_json::from_value(old).unwrap();
+        assert!(!cfg.cli_isolation);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cli_isolation_survives_reload_and_only_applies_to_codex_and_claude() {
+        let cfg = AppConfig { cli_isolation: true, ..AppConfig::default() };
+        let saved = serde_json::to_value(cfg).unwrap();
+        assert_eq!(saved["cli_isolation"], true);
+        let mut cfg: AppConfig = serde_json::from_value(saved).unwrap();
+        for provider in ProviderKind::all() {
+            cfg.provider = provider.clone();
+            assert_eq!(
+                cfg.cli_isolation_enabled(),
+                matches!(provider, ProviderKind::Codex | ProviderKind::Claude)
+            );
+        }
     }
 
     #[test]

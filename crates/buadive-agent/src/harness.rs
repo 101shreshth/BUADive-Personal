@@ -210,6 +210,8 @@ impl AgentHarness {
     pub async fn prepare_for_activation(&self, cfg: &AppConfig) {
         let account = cfg.account_id(&cfg.provider);
         let providers = self.providers.for_account(account);
+        #[cfg(target_os = "linux")]
+        let providers = providers.with_cli_isolation(cfg.cli_isolation_enabled());
         let ctx = self
             .preparer
             .prepare_concurrent(
@@ -583,6 +585,8 @@ impl AgentHarness {
 
         let account = cfg.account_id(&cfg.provider);
         let providers = self.providers.for_account(account);
+        #[cfg(target_os = "linux")]
+        let providers = providers.with_cli_isolation(cfg.cli_isolation_enabled());
         let model_signature = format!(
             "{}:{}:{}:{account:?}",
             cfg.provider.id(),

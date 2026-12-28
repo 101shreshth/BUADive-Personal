@@ -3,7 +3,7 @@ use crate::types::{ChatImage, TurnDelta, TurnRequest, TurnResponse};
 use anyhow::{anyhow, Context, Result};
 use buadive_core::{ProviderKind, ReasoningEffort};
 use serde_json::{json, Value};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -48,26 +48,29 @@ struct LiveClaudeProcess {
 
 impl LiveClaudeProcess {
     async fn spawn(
-        exe: &Path,
-        account: Option<uuid::Uuid>,
+        client: &WarmClaudeClient,
         model: &str,
         effort: ReasoningEffort,
-        use_env: bool,
     ) -> Result<Self> {
         let cwd = std::env::temp_dir().join("buadive-claude-cwd");
         let _ = std::fs::create_dir_all(&cwd);
 
+        let exe = &client.exe;
         let args = build_claude_stream_args(model, effort);
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
         let mut cmd = spawn_cli_command(exe, &arg_refs);
+        #[cfg(target_os = "linux")]
+        if client.isolated {
+            cmd.arg("--safe-mode");
+        }
         cmd.current_dir(&cwd)
             .kill_on_drop(true)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        if use_env {
+        if client.use_env {
             cmd.env_clear()
-                .envs(account_env(&ProviderKind::Claude, account)?);
+                .envs(account_env(&ProviderKind::Claude, client.account)?);
         }
         #[cfg(windows)]
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
@@ -174,6 +177,8 @@ pub struct WarmClaudeClient {
     exe: PathBuf,
     account: Option<uuid::Uuid>,
     use_env: bool,
+    #[cfg(target_os = "linux")]
+    pub(crate) isolated: bool,
     active: Arc<Mutex<Option<LiveClaudeProcess>>>,
     standby: Arc<Mutex<Option<LiveClaudeProcess>>>,
     /// The conversation lives in the process, which is killed when a turn is cancelled.
@@ -190,10 +195,18 @@ impl WarmClaudeClient {
             exe,
             account,
             use_env: true,
+            #[cfg(target_os = "linux")]
+            isolated: false,
             active: Arc::new(Mutex::new(None)),
             standby: Arc::new(Mutex::new(None)),
             history: Mutex::new(Vec::new()),
         })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn with_isolation(mut self, isolated: bool) -> Self {
+        self.isolated = isolated;
+        self
     }
 
     #[cfg(test)]
@@ -202,6 +215,8 @@ impl WarmClaudeClient {
             exe,
             account: None,
             use_env: false,
+            #[cfg(target_os = "linux")]
+            isolated: false,
             active: Arc::new(Mutex::new(None)),
             standby: Arc::new(Mutex::new(None)),
             history: Mutex::new(Vec::new()),
@@ -220,14 +235,7 @@ impl WarmClaudeClient {
                 }
             }
         }
-        let fresh = LiveClaudeProcess::spawn(
-            &self.exe,
-            self.account,
-            clean_model,
-            effort,
-            self.use_env,
-        )
-        .await?;
+        let fresh = LiveClaudeProcess::spawn(self, clean_model, effort).await?;
         let old = self.standby.lock().await.replace(fresh);
         if let Some(old_proc) = old {
             old_proc.shutdown().await;
@@ -408,7 +416,7 @@ impl WarmClaudeClient {
             proc.shutdown().await;
         }
 
-        LiveClaudeProcess::spawn(&self.exe, self.account, model, effort, self.use_env).await
+        LiveClaudeProcess::spawn(self, model, effort).await
     }
 
     pub async fn cancel_active_turn(&self) {
@@ -557,6 +565,7 @@ fn parse_claude_stream_line(evt: &Value) -> ClaudeStreamEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     /// Wraps a Python script in something that can be started like the Claude CLI.
     fn python_shim(script: &Path) -> PathBuf {
@@ -599,6 +608,43 @@ mod tests {
         assert_eq!(msg["message"]["content"][0]["source"]["data"], "abc123");
         assert_eq!(msg["message"]["content"][1]["type"], "text");
         assert_eq!(msg["message"]["content"][1]["text"], "Click Send");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn linux_isolation_applies_to_standby_and_replacement_processes() {
+        let dir = std::env::temp_dir().join(format!("buadive-claude-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("mock_claude.py");
+        std::fs::write(&script, r#"import json, sys
+for line in sys.stdin:
+    print(json.dumps({"type":"result", "result":json.dumps(sys.argv[1:])}), flush=True)
+"#).unwrap();
+        let exe = python_shim(&script);
+        for isolated in [false, true] {
+            let client = WarmClaudeClient::for_test_exe(exe.clone()).with_isolation(isolated);
+            client.prewarm_session("sonnet", ReasoningEffort::Low).await.unwrap();
+            for model in ["sonnet", "opus"] {
+                let request = TurnRequest {
+                    system_prompt: String::new(),
+                    prompt: "Check arguments".into(),
+                    images: vec![],
+                    model: model.into(),
+                    effort: ReasoningEffort::Low,
+                    codex_fast: false,
+                    new_session: true,
+                };
+                let reply = client.send_turn(&request, None).await.unwrap();
+                let args: Vec<String> = serde_json::from_str(&reply.raw_text).unwrap();
+                let mut expected = build_claude_stream_args(model, request.effort);
+                if isolated {
+                    expected.push("--safe-mode".into());
+                }
+                assert_eq!(args, expected);
+            }
+            client.shutdown().await;
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
