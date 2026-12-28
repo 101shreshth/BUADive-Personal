@@ -184,6 +184,7 @@ pub struct CompanionState {
     details: bool,
     settings_page: usize,
     provider_picker: SelectState,
+    model_picker: SelectState,
     update_status: String,
     checking: bool,
     connecting: Option<ProviderKind>,
@@ -252,6 +253,7 @@ impl CompanionState {
             details: false,
             settings_page: 0,
             provider_picker: SelectState::new(),
+            model_picker: SelectState::new(),
             update_status: "Automatic updates enabled".into(),
             checking: false,
             connecting: None,
@@ -391,6 +393,7 @@ impl CompanionState {
             details: false,
             settings_page: 0,
             provider_picker: SelectState::new(),
+            model_picker: SelectState::new(),
             update_status: "Automatic updates enabled".into(),
             checking: false,
             connecting: None,
@@ -2240,56 +2243,28 @@ fn model_settings(s: &CompanionState, k: &Kit, stack: bool, overlays: &mut Vec<E
         })
         .build(k, overlays);
 
-    // Quick-pick models for active provider (always populated from live catalog or fallback)
-    let mut model_chips = row().w_full().flex_wrap().gap(6.0);
-    for m in provider_models.iter().take(36) {
-            let selected = s.cfg_snapshot.model == m.id;
-            let mid = m.id.clone();
-            let sup_effs = m.supported_efforts.clone();
-            model_chips = model_chips.child(
-                row()
-                    .key(format!("mod-{}", m.id))
-                    .px(9.0)
-                    .py(5.0)
-                    .radius(6.0)
-                    .fill(if selected { bg_hover() } else { bg_code() })
-                    .border(
-                        1.0,
-                        if selected {
-                            text_primary().alpha(0.6)
-                        } else {
-                            border_subtle()
-                        },
-                    )
-                    .hover(bg_hover())
-                    .on_press(move |s: &mut CompanionState| {
-                        s.cfg_snapshot.model = mid.clone();
-                        s.model_edit = TextEdit::new(&mid);
-                        if !sup_effs.is_empty()
-                            && s.cfg_snapshot.reasoning_effort != ReasoningEffort::None
-                            && !sup_effs
-                                .iter()
-                                .any(|e| e.eq_ignore_ascii_case(s.cfg_snapshot.reasoning_effort.as_str()))
-                        {
-                            if let Some(first) = sup_effs
-                                .first()
-                                .and_then(|e| ReasoningEffort::from_str_loose(e))
-                            {
-                                s.cfg_snapshot.reasoning_effort = first;
-                            }
-                        }
-                        s.commit_config(true);
-                        s.prewarm_selected_provider();
-                    })
-                    .child(
-                        text(m.name.clone())
-                            .font(inter_style(11.5, if selected { 600.0 } else { 400.0 }).lh(14.0))
-                            .color(if selected { text_primary() } else { text_muted() }),
-                    ),
-            );
-        }
+    let models = Select::options("model-picker", provider_models.iter()
+        .map(|m| SelectOption::new(m.id.clone(), m.name.clone())))
+        .label("Model").placeholder("Custom model").current(Some(&s.cfg_snapshot.model))
+        .appearance(SelectAppearance::Field).fill().control_size(ControlSize::Large)
+        .open_state(&s.model_picker, |s: &mut CompanionState| &mut s.model_picker)
+        .on_choose(move |s: &mut CompanionState, value, _| {
+            let Some(model) = provider_models.iter().find(|m| m.id == value) else { return };
+            s.cfg_snapshot.model = model.id.clone();
+            s.model_edit = TextEdit::new(&model.id);
+            let effort = s.cfg_snapshot.reasoning_effort;
+            if effort != ReasoningEffort::None
+                && !model.supported_efforts.iter().any(|e| e.eq_ignore_ascii_case(effort.as_str()))
+            {
+                if let Some(first) = model.supported_efforts.iter().find_map(|e| ReasoningEffort::from_str_loose(e)) {
+                    s.cfg_snapshot.reasoning_effort = first;
+                }
+            }
+            s.commit_config(true);
+            s.prewarm_selected_provider();
+        }).build(k, overlays);
 
-    let model_chips = {
+    let execution = {
         let mut options = col().w_full().gap(12.0);
         if s.cfg_snapshot.provider == ProviderKind::Codex {
             options = options.child(toggle_row(
@@ -2426,22 +2401,25 @@ fn model_settings(s: &CompanionState, k: &Kit, stack: bool, overlays: &mut Vec<E
                 },
                 k,
             ));
-        options.child(model_chips)
+        options
     };
 
     let active_card = section_card(
-        "Model",
+        "Connection",
         col()
             .w_full()
             .gap(12.0)
-            .child(providers)
-            .child(accounts::picker(s, k, &s.cfg_snapshot.provider, "model"))
+            .child((if stack { col() } else { row() }).w_full().gap(14.)
+                .child(label_column().gap(6.).child(field_label("Provider")).child(providers))
+                .child(label_column().gap(6.).child(field_label("Model")).child(models)))
+            .children(s.cfg_snapshot.accounts.iter().any(|a| a.kind == s.cfg_snapshot.provider)
+                .then(|| accounts::picker(s, k, &s.cfg_snapshot.provider, "model")))
             .child(
                 (if stack { col().w_full().gap(8.) } else { row().w_full().gap(12.).items_center() })
                     .child(
                         label_column()
                             .gap(4.0)
-                            .child(field_label("Model ID"))
+                            .child(field_label("Model identifier"))
                             .child(
                                 TextInput::new(&s.model_edit)
                                     .width(None)
@@ -2476,11 +2454,10 @@ fn model_settings(s: &CompanionState, k: &Kit, stack: bool, overlays: &mut Vec<E
                         el()
                     }),
             )
-            .child(model_chips)
             .child(if s.cfg_snapshot.provider.is_byok() {
                 build_byok_config_section(s, k)
             } else if let Some(p) = s.providers.iter().find(|p| p.kind == s.cfg_snapshot.provider) {
-                row().gap(12.).items_center().child(accounts::controls(s,p,k,"selected"))
+                row().w_full().gap(12.).items_center().flex_wrap().child(accounts::controls(s,p,k,"selected"))
                     .child(field_label(s.connection_note.as_deref().unwrap_or(
                         if p.signed_in == Some(true) { p.account_email.as_deref().unwrap_or("Signed in and ready on this computer.") }
                         else if p.signed_in == Some(false) { "Sign in to connect your account." }
@@ -2489,7 +2466,7 @@ fn model_settings(s: &CompanionState, k: &Kit, stack: bool, overlays: &mut Vec<E
                         else { "Follow the setup guide, then refresh models." })))
             } else {el()}),
     );
-    active_card
+    col().gap(16.).child(active_card).child(section_card("Execution", execution))
 }
 
 fn provider_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
