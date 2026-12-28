@@ -1629,39 +1629,8 @@ fn build_sidebar(s: &CompanionState, k: &Kit, blurred: bool) -> El {
         .border_sides([0., 1., 0., 0.], text_primary().alpha(0.075))
         .child(brand)
         .child(nav)
-        .child(el().w_full().h(1.0).my(12.0).fill(border_subtle()))
-        .child(
-            row()
-                .w_full()
-                .px(16.0)
-                .pb(6.0)
-                .items_center()
-                .justify_between()
-                .child(
-                    text("Recent")
-                        .font(inter_style(10.0, 600.0).lh(12.0))
-                        .color(text_dim()),
-                )
-                .child(
-                    row()
-                        .gap(4.0)
-                        .items_center()
-                        .child(
-                            el()
-                                .key("clear-memory-sidebar-btn")
-                                .px(6.0)
-                                .py(2.0)
-                                .radius(4.0)
-                                .hover(bg_hover())
-                                .on_press(|s: &mut CompanionState| s.clear_memory())
-                                .child(
-                                    text("Clear")
-                                        .font(inter_style(10.0, 500.0).lh(12.0))
-                                        .color(text_dim()),
-                                ),
-                        )
-                ),
-        )
+        .child(text("Recent activity").px(23.).pt(24.).pb(9.)
+            .font(inter_style(12.5, 520.).lh(17.)).color(text_dim()))
         .child(
             runs_list
                 .px(8.0)
