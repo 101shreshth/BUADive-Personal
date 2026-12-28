@@ -895,6 +895,120 @@ pub(crate) fn point_out(goal: &str, snap: &UiSnapshot) -> Option<LocalLaunch> {
     })
 }
 
+/// Contextual `"more down"` / `"more up"` / `"a bit more"` fast-path (D4.3 §1):
+/// ONLY fires when a recently verified scroll panel exists in the same document & window!
+/// Outside that context, returns `None` so ambiguous phrases never scroll randomly.
+pub(crate) fn contextual_scroll_followup(
+    goal: &str,
+    verified: Option<&crate::task_record::VerifiedScrollTarget>,
+) -> Option<LocalLaunch> {
+    let target = verified?;
+    let cmd = command(goal);
+    let (dir, amount) = match cmd.as_str() {
+        "more down" | "down more" | "further down" | "keep going down" | "keep scrolling down" => {
+            ("down", 6)
+        }
+        "a bit more down" | "a little more down" | "slightly more down" => ("down", 4),
+        "more up" | "up more" | "further up" | "keep going up" | "keep scrolling up" => ("up", 6),
+        "a bit more up" | "a little more up" | "slightly more up" => ("up", 4),
+        "more" | "scroll more" | "keep scrolling" | "a bit more" => {
+            (target.last_direction.as_str(), 5)
+        }
+        _ => return None,
+    };
+    Some(LocalLaunch {
+        tool: "scroll",
+        args: json!({
+            "direction": dir,
+            "amount": amount,
+            "x": target.point_x,
+            "y": target.point_y,
+            "require_panel": true
+        }),
+        has_trailing_clause: false,
+    })
+}
+
+/// Resolves a unique, enabled, safe menu link locally (D4.3 §2) — e.g. `"Click my profile."`
+/// or `"My profile"` or `"Open my profile"` matching `"Your profile"` inside an open menu
+/// with ZERO planner calls! Never matches consequential controls (`Sign out`, `Delete`, `Send`).
+pub(crate) fn click_unique_menu_link(goal: &str, snap: &UiSnapshot) -> Option<LocalLaunch> {
+    let cmd = command(goal);
+    let raw = cmd
+        .strip_prefix("click on ")
+        .or_else(|| cmd.strip_prefix("click the "))
+        .or_else(|| cmd.strip_prefix("click "))
+        .or_else(|| cmd.strip_prefix("open the "))
+        .or_else(|| cmd.strip_prefix("open "))
+        .or_else(|| cmd.strip_prefix("go to the "))
+        .or_else(|| cmd.strip_prefix("go to "))
+        .or_else(|| cmd.strip_prefix("show me "))
+        .or_else(|| cmd.strip_prefix("show "))
+        .unwrap_or(&cmd)
+        .trim();
+    if raw.len() < 4 || raw.contains(" and ") || raw.contains(" then ") {
+        return None;
+    }
+    let clean_target = raw
+        .strip_suffix(" link")
+        .or_else(|| raw.strip_suffix(" page"))
+        .or_else(|| raw.strip_suffix(" menu"))
+        .unwrap_or(raw)
+        .trim();
+    let alt_your = clean_target
+        .strip_prefix("my ")
+        .map(|rest| format!("your {rest}"));
+    let alt_bare = clean_target
+        .strip_prefix("my ")
+        .or_else(|| clean_target.strip_prefix("your "))
+        .map(str::to_string);
+
+    let matches_label = |label: &str| -> bool {
+        let l = label.trim().to_ascii_lowercase();
+        if l.is_empty() {
+            return false;
+        }
+        if l == clean_target {
+            return true;
+        }
+        if alt_your.as_deref() == Some(l.as_str()) {
+            return true;
+        }
+        if let Some(ref bare) = alt_bare {
+            if bare.len() >= 5 && (l == *bare || l == format!("your {bare}") || l == format!("my {bare}")) {
+                return true;
+            }
+        }
+        false
+    };
+
+    // First look strictly inside open menu overlays (`UiLayer::Menu`)!
+    let menu_hits: Vec<&buadive_uia::UiNode> = snap
+        .nodes
+        .iter()
+        .filter(|n| {
+            matches!(n.layer, Some(buadive_uia::UiLayer::Menu))
+                && matches!(n.role.as_str(), "link" | "menu" | "item" | "btn")
+                && n.is_enabled
+                && !n.is_protected
+                && !n.rect.is_empty()
+                && matches_label(&n.name)
+        })
+        .collect();
+    if menu_hits.len() == 1 {
+        let node = menu_hits[0];
+        let args = json!({"id": node.id, "name": node.name});
+        if !buadive_providers::is_consequential_step("click", &args) {
+            return Some(LocalLaunch {
+                tool: "click",
+                args,
+                has_trailing_clause: false,
+            });
+        }
+    }
+    None
+}
+
 /// Zero-LLM local click when a finalized spoken/typed command directly names a unique
 /// visible enabled UIA button (e.g. `"show full message"`, `"click show full message"`).
 pub(crate) fn click_visible_button(goal: &str, snap: &UiSnapshot) -> Option<LocalLaunch> {
