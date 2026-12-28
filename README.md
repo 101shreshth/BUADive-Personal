@@ -125,6 +125,8 @@ Needs macOS 14 or later on Apple Silicon.
 
 An update that isn't signed with the same Developer ID counts as a new app to macOS, so it asks for both permissions again.
 
+Voice commands leave out videos and other sound playing on the Mac. To leave out other people and noise too, start listening, open **Settings → Voice → Voice Isolation** and choose **Voice Isolation**. macOS remembers the choice.
+
 What differs on a Mac: the notch sits at the top of the main display, below the camera housing if there is one. Clicking the menu bar icon toggles the mic, and right-clicking it opens or quits the app. **Close to tray** is called **Close to menu bar**. Settings live in `~/Library/Application Support/BUADive-Computer`. A click that Accessibility can't perform moves the pointer and puts it back. Shortcuts are typed by key position on a US layout.
 
 ## Using BUA Dive
