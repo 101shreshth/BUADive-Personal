@@ -3765,6 +3765,13 @@ pub fn render_headless_snap(out_path: &str, tab: ActiveTab, screen: &str) -> any
             state.voice_ui.listening = true;
         }
         "details" => state.details = true,
+        "provider-menu" => { state.tab = ActiveTab::Models; state.provider_picker.open(); }
+        "model-menu" => { state.tab = ActiveTab::Models; state.model_picker.open(); }
+        "microphone-menu" => {
+            state.tab = ActiveTab::Models;
+            state.settings_page = 1;
+            state.microphone_picker.open();
+        }
         "providers" => { state.tab = ActiveTab::Models; state.settings_page = 3; }
         #[cfg(target_os = "linux")]
         "jev" => {
@@ -3879,14 +3886,7 @@ mod tests {
             CompanionState::preview_demo,
             view,
         ));
-        // Keep the workspace opaque. Only the sidebar reveals the system surface.
-    #[cfg(windows)]
-    let app = app.transparent(true).window_backdrop(rune::WindowBackdrop::Acrylic);
-    #[cfg(target_os = "linux")]
-    let app = app.transparent(true).window_backdrop(rune::WindowBackdrop::Blur);
-    #[cfg(target_os = "macos")]
-    let app = app.transparent(true);
-    let handle = app.handle();
+        let handle = app.handle();
         app.init(move || {
             let mut state = CompanionState::preview_demo();
             state.app_handle = Some(handle);
