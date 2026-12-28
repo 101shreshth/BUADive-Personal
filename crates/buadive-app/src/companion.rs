@@ -654,7 +654,7 @@ impl CompanionState {
         if logout && self.signout_confirm.as_ref() != Some(&kind) {
             self.signout_confirm = Some(kind.clone());
             self.connection_note = Some(if self.cfg_snapshot.account(&kind).is_none() {
-                format!("Sign out of the shared {} CLI? This affects other apps using it.", kind.short_name())
+                format!("Sign out of the shared {} account? This affects other apps using it.", kind.short_name())
             } else {
                 format!("Sign out of this {} account?", kind.short_name())
             });
@@ -1049,7 +1049,7 @@ impl CompanionState {
         let version = self.discovery_version;
         self.discovering_providers = true;
         if live {
-            self.toast = Some("Probing installed CLIs via ACP / app-server...".into());
+            self.toast = Some("Looking for installed providers…".into());
         }
         deps.runtime.spawn(async move {
             let list = probe_all_providers(live).await;
@@ -2284,7 +2284,7 @@ fn model_settings(s: &CompanionState, k: &Kit, stack: bool, overlays: &mut Vec<E
         if s.cfg_snapshot.provider == ProviderKind::Codex {
             options = options.child(toggle_row(
                 "Codex Fast mode",
-                "Request priority processing for supported models. Uses more credits. Off follows your CLI settings.",
+                "Request priority processing for supported models. This uses more credits. Turn off to follow your terminal settings.",
                 s.cfg_snapshot.codex_fast,
                 "sw-codex-fast",
                 |s: &mut CompanionState| {
@@ -2296,8 +2296,8 @@ fn model_settings(s: &CompanionState, k: &Kit, stack: bool, overlays: &mut Vec<E
         }
         if s.cfg_snapshot.provider.supports_cli_isolation() {
             options = options.child(toggle_row(
-                "Skip CLI skills, MCP and hooks",
-                "Only in BUA Dive. Codex skips personal extensions. Claude Code uses Safe Mode. Your terminal settings stay unchanged.",
+                "Skip personal extensions",
+                "Skip skills, connected tools and hooks in Codex or use Claude Code safe mode. Terminal settings stay unchanged.",
                 s.cfg_snapshot.cli_isolation,
                 "sw-cli-isolation",
                 |s: &mut CompanionState| {
@@ -2655,7 +2655,7 @@ fn voice_settings(s: &CompanionState, k: &Kit, stack: bool, overlays: &mut Vec<E
     let voice_card = voice_card.child(toggle_row(
         "Filter side conversations with Jev",
         &format!(
-            "When the intended listener is unclear, BUA Dive sends the final transcript text to TypeSafe. API charges may apply. {}",
+            "When the intended listener is unclear, Bua Dive sends the final transcript to TypeSafe. Usage charges may apply. {}",
             if s.deps.is_some() && buadive_providers::jev::is_configured() {
                 "Manage the key under Providers."
             } else {
@@ -3039,7 +3039,7 @@ fn build_tests_pane(s: &CompanionState, k: &Kit) -> El {
                 ),
         )
         .child(
-            Button::new("Clear Results")
+            Button::new("Clear results")
                 .variant(ButtonVariant::GhostMuted)
                 .control_size(ControlSize::Regular)
                 .on_press(|s: &mut CompanionState| s.test_results.clear())
@@ -3145,7 +3145,7 @@ fn build_tests_pane(s: &CompanionState, k: &Kit) -> El {
         );
     } else {
         for (i, r) in s.test_results.iter().rev().enumerate() {
-            let accent = if r.passed { text_primary() } else { text_primary() };
+            let accent = if r.passed { success_color() } else { warning_color() };
             let mut row_top = row()
                 .w_full()
                 .gap(8.0)
@@ -3167,7 +3167,7 @@ fn build_tests_pane(s: &CompanionState, k: &Kit) -> El {
             if let Some(ref rid) = r.run_id {
                 let rid = rid.clone();
                 row_top = row_top.child(
-                    Button::new("Inspect Trace")
+                    Button::new("Inspect trace")
                         .variant(ButtonVariant::GhostMuted)
                         .control_size(ControlSize::Small)
                         .on_press(move |s: &mut CompanionState| {
@@ -3264,36 +3264,36 @@ fn short_model(m: &str) -> String {
     m.replace("gemini-4-", "").replace("gemini-", "")
 }
 
-/// Inline BYOK API Key + Base URL override + live "Test API" card rendered right inside
+/// Inline BYOK API Key + Custom endpoint + live "Test API" card rendered right inside
 /// the OpenAI / Anthropic / Gemini provider area in Settings → Model.
 fn build_byok_config_section(s: &CompanionState, k: &Kit, stack: bool) -> El {
     let (key_label, key_placeholder, url_placeholder, key_edit, kind) =
         match s.cfg_snapshot.provider {
             ProviderKind::OpenAiByok => (
-                "OpenAI API key",
+                "OpenAI access key",
                 "sk-...",
-                "https://api.openai.com/v1 (optional proxy/compatible endpoint)",
+                "https://api.openai.com/v1",
                 &s.openai_key_edit,
                 ProviderKind::OpenAiByok,
             ),
             ProviderKind::AnthropicByok => (
-                "Anthropic API key",
+                "Anthropic access key",
                 "sk-ant-...",
-                "https://api.anthropic.com (optional proxy/gateway URL)",
+                "https://api.anthropic.com",
                 &s.anthropic_key_edit,
                 ProviderKind::AnthropicByok,
             ),
             ProviderKind::FreebuffByok => (
-                "Codebuff API key",
+                "Codebuff access key",
                 "codebuff.com/api-keys",
                 "",
                 &s.freebuff_key_edit,
                 ProviderKind::FreebuffByok,
             ),
             _ => (
-                "Gemini API key",
+                "Gemini access key",
                 "AIza...",
-                "https://generativelanguage.googleapis.com (optional URL override)",
+                "https://generativelanguage.googleapis.com",
                 &s.gemini_key_edit,
                 ProviderKind::GeminiByok,
             ),
@@ -3340,22 +3340,22 @@ fn build_byok_config_section(s: &CompanionState, k: &Kit, stack: bool) -> El {
             .placeholder(url_placeholder)
             .on_edit(|s: &mut CompanionState| &mut s.openai_url_edit)
             .on_blur(|s: &mut CompanionState, _| s.commit_config(true))
-            .label("Base URL override")
+            .label("Custom endpoint")
             .build(k),
         ProviderKind::AnthropicByok => TextInput::new(&s.anthropic_url_edit)
             .width(None)
             .placeholder(url_placeholder)
             .on_edit(|s: &mut CompanionState| &mut s.anthropic_url_edit)
             .on_blur(|s: &mut CompanionState, _| s.commit_config(true))
-            .label("Base URL override")
+            .label("Custom endpoint")
             .build(k),
-        ProviderKind::FreebuffByok => field_label("Uses separate API credits, including Test. See README for SDK setup."),
+        ProviderKind::FreebuffByok => field_label("Testing and usage require separate Codebuff credits. See the setup guide."),
         _ => TextInput::new(&s.gemini_url_edit)
             .width(None)
             .placeholder(url_placeholder)
             .on_edit(|s: &mut CompanionState| &mut s.gemini_url_edit)
             .on_blur(|s: &mut CompanionState, _| s.commit_config(true))
-            .label("Base URL override")
+            .label("Custom endpoint")
             .build(k),
     };
 
@@ -3390,7 +3390,7 @@ fn build_byok_config_section(s: &CompanionState, k: &Kit, stack: bool) -> El {
                         .shrink()
                         .min_w(0.0)
                         .gap(4.0)
-                        .child(field_label(if kind == ProviderKind::FreebuffByok { "Freebuff CLI credits unavailable" } else { "Custom endpoint (optional)" }))
+                        .child(field_label(if kind == ProviderKind::FreebuffByok { "Freebuff credits unavailable" } else { "Custom endpoint (optional)" }))
                         .child(url_input),
                 ),
         )
