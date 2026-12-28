@@ -1,5 +1,5 @@
 use anyhow::{anyhow, Result};
-use buadive_agent::{AgentHarness, harness::Activity};
+use buadive_agent::{AgentHarness, harness::{Activity, LiveStatus}};
 use buadive_core::{AppConfig, NotchMode, SteeringHub};
 use buadive_voice::VoiceEngine;
 use fontdue::Font;
@@ -152,6 +152,12 @@ struct NotchWindowState {
     wave: [f32; 16],
     timer_running: bool,
     stop_flash_until: Option<Instant>,
+    /// When the reply last written on the screen was published.
+    #[cfg(target_os = "macos")]
+    caption: Option<Instant>,
+    /// How much of an unfinished answer has been sent to the screen.
+    #[cfg(target_os = "macos")]
+    drafted: usize,
 }
 
 static NOTCH_STATE: OnceLock<Arc<parking_lot::Mutex<Option<NotchWindowState>>>> = OnceLock::new();
@@ -205,6 +211,10 @@ pub fn spawn_dynamic_notch(shared: Arc<NotchShared>) -> Result<()> {
         wave: [0.0; 16],
         timer_running: false,
         stop_flash_until: None,
+        #[cfg(target_os = "macos")]
+        caption: None,
+        #[cfg(target_os = "macos")]
+        drafted: 0,
     });
 
     std::thread::Builder::new()
@@ -278,6 +288,42 @@ fn is_effective_compact(st: &NotchWindowState, running: bool, listening: bool, o
     let pref_compact = st.shared.config.read().notch_mode == NotchMode::Compact;
     // Always use the sleek compact pill for passive background CLI cold-starts when idle!
     pref_compact || (cli_booting && !running && !listening && !output_fresh)
+}
+
+/// The agent's status as the notch shows it. A reply written on the screen doesn't hold the notch open.
+fn live_status(st: &NotchWindowState) -> LiveStatus {
+    let mut live = st.shared.harness.status();
+    if st.shared.config.read().shows_answers_on_screen() {
+        live.output_updated_at = None;
+    }
+    live
+}
+
+/// Writes each reply on the screen as it arrives, and clears it when the next task starts.
+#[cfg(target_os = "macos")]
+fn update_caption(st: &mut NotchWindowState) {
+    let live = st.shared.harness.status();
+    let on = st.shared.config.read().shows_answers_on_screen();
+    let draft = live.draft_text.trim();
+    if on && !draft.is_empty() {
+        if draft.len() != st.drafted {
+            st.drafted = draft.len();
+            buadive_cursor::stream_caption(draft);
+        }
+        return;
+    }
+    let text = live.output_text.trim();
+    let latest = live.output_updated_at.filter(|_| on && !text.is_empty() && !live.output_quiet);
+    if latest == st.caption && st.drafted == 0 {
+        return;
+    }
+    // A draft that ends without a new reply was withdrawn, so it is cleared.
+    let new = latest.filter(|_| latest != st.caption);
+    (st.caption, st.drafted) = (latest, 0);
+    match new {
+        Some(_) => buadive_cursor::show_caption(text, buadive_cursor::reading_time(text)),
+        None => buadive_cursor::clear_caption(),
+    }
 }
 
 /// Returns whether the agent's latest output should be shown in the compact output drawer.
@@ -364,7 +410,7 @@ fn hit_test_expanded(st: &NotchWindowState, client_x: i32, client_y: i32) -> Not
     if st.anim_progress < 0.75 {
         return NotchHit::None;
     }
-    let live = st.shared.harness.status();
+    let live = live_status(st);
     let listening = st.shared.voice.is_listening();
     let active_provider = st.shared.config.read().provider.clone();
     let cli_booting = st
@@ -440,7 +486,7 @@ fn handle_notch_click(hwnd: Window, x: i32, y: i32) {
     if st.expanded {
         match hit_test_expanded(st, x, y) {
             NotchHit::Stop => {
-                let live = st.shared.harness.status();
+                let live = live_status(st);
                 let _ = buadive_cursor::emergency_release_all_inputs();
                 st.shared.hub.request_cancel();
                 st.shared.voice.stop_listening();
@@ -458,7 +504,7 @@ fn handle_notch_click(hwnd: Window, x: i32, y: i32) {
                 render_and_present(hwnd);
             }
             NotchHit::HideOutput => {
-                let live = st.shared.harness.status();
+                let live = live_status(st);
                 st.dismissed_output_at = live.output_updated_at;
                 st.hovered_hide = false;
                 st.last_tick = Instant::now();
@@ -467,7 +513,7 @@ fn handle_notch_click(hwnd: Window, x: i32, y: i32) {
                 render_and_present(hwnd);
             }
             NotchHit::ToggleMode => {
-                let live = st.shared.harness.status();
+                let live = live_status(st);
                 let listening = st.shared.voice.is_listening();
                 let has_out = is_compact_output_visible(
                     &live.output_text,
@@ -556,7 +602,9 @@ fn tick_notch_animation(hwnd: Window) {
         let dt = st.last_tick.elapsed().as_secs_f32().min(0.05);
         st.last_tick = Instant::now();
         let voice = st.shared.voice.ui_state();
-        let live = st.shared.harness.status();
+        #[cfg(target_os = "macos")]
+        update_caption(st);
+        let live = live_status(st);
         if live.running
             && !buadive_cursor::is_synthetic_escape_active()
             && escape_down()
@@ -706,7 +754,7 @@ fn render_and_present(hwnd: Window) {
         return;
     }
     let voice = st.shared.voice.ui_state();
-    let live = st.shared.harness.status();
+    let live = live_status(st);
     let listening = st.shared.voice.is_listening();
     let active_provider = st.shared.config.read().provider.clone();
     let cli_startup = st
