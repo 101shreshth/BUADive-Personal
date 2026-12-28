@@ -185,6 +185,7 @@ pub struct CompanionState {
     settings_page: usize,
     provider_picker: SelectState,
     model_picker: SelectState,
+    microphone_picker: SelectState,
     update_status: String,
     checking: bool,
     connecting: Option<ProviderKind>,
@@ -254,6 +255,7 @@ impl CompanionState {
             settings_page: 0,
             provider_picker: SelectState::new(),
             model_picker: SelectState::new(),
+            microphone_picker: SelectState::new(),
             update_status: "Automatic updates enabled".into(),
             checking: false,
             connecting: None,
@@ -394,6 +396,7 @@ impl CompanionState {
             settings_page: 0,
             provider_picker: SelectState::new(),
             model_picker: SelectState::new(),
+            microphone_picker: SelectState::new(),
             update_status: "Automatic updates enabled".into(),
             checking: false,
             connecting: None,
@@ -2129,7 +2132,7 @@ fn build_models_pane(s: &CompanionState, k: &Kit, stack: bool) -> El {
     }
     let mut overlays = Vec::new();
     let page = match s.settings_page {
-            1 => col().w_full().gap(16.).child(voice_settings(s, k, stack)).child(voice_setup(s,k))
+            1 => col().w_full().gap(16.).child(voice_settings(s, k, stack, &mut overlays)).child(voice_setup(s,k))
                 .child(Button::new("Review setup").variant(ButtonVariant::GhostMuted)
                     .on_press(|s: &mut CompanionState| {s.intro_seconds = 3.; s.setup_page = Some(0);})
                     .build(k).key("review-setup")),
@@ -2507,120 +2510,36 @@ fn provider_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
     roster_card
 }
 
-fn voice_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
+fn voice_settings(s: &CompanionState, k: &Kit, stack: bool, overlays: &mut Vec<El>) -> El {
     let line = || if stack { col().w_full().gap(8.) } else { row().w_full().items_center().justify_between().gap(12.) };
     let label_column = || if stack { col().w_full() } else { col().grow(1.).shrink().min_w(0.) };
-    // Microphone & Always-On Voice selector card
-    let mut mic_chips = row().w_full().flex_wrap().gap(6.0);
-    let default_selected = self_mic_matches(&s.cfg_snapshot.voice.input_device, None);
-    mic_chips = mic_chips.child(
-        row()
-            .key("mic-default")
-            .px(11.0)
-            .py(6.0)
-            .radius(7.0)
-            .fill(if default_selected {
-                text_primary().alpha(0.14)
-            } else {
-                bg_elevated()
-            })
-            .border(
-                1.0,
-                if default_selected {
-                    text_primary().alpha(0.55)
-                } else {
-                    border_subtle()
-                },
-            )
-            .hover(bg_hover())
-            .on_press(|s: &mut CompanionState| s.select_microphone(None))
-            .child(
-                text("System default")
-                    .font(inter_style(12.0, if default_selected { 600.0 } else { 400.0 }).lh(15.0))
-                    .color(if default_selected { text_primary() } else { text_muted() }),
-            ),
-    );
-    for (idx, dev) in s.input_devices.iter().enumerate() {
-        let selected = self_mic_matches(&s.cfg_snapshot.voice.input_device, Some(dev.as_str()));
-        let dev_clone = dev.clone();
-        mic_chips = mic_chips.child(
-            row()
-                .key(format!("mic-dev-{idx}"))
-                .px(11.0)
-                .py(6.0)
-                .radius(7.0)
-                .fill(if selected {
-                    text_primary().alpha(0.14)
-                } else {
-                    bg_elevated()
-                })
-                .border(
-                    1.0,
-                    if selected {
-                        text_primary().alpha(0.55)
-                    } else {
-                        border_subtle()
-                    },
-                )
-                .hover(bg_hover())
-                .on_press(move |s: &mut CompanionState| s.select_microphone(Some(dev_clone.clone())))
-                .child(
-                    text(dev.clone())
-                        .font(inter_style(12.0, if selected { 600.0 } else { 400.0 }).lh(15.0))
-                        .color(if selected { text_primary() } else { text_muted() }),
-                ),
-        );
-    }
-
-    let meter_width = if stack { 70.0 } else { 140.0 };
-    let mic_level_pct = (s.voice_ui.rms_level * 1800.0).clamp(4.0, meter_width);
-    let mic_name = |label: String| text(label).grow(1.).shrink().min_w(0.);
-    let voice_card = section_card(
-        "Microphone",
-        col()
-            .w_full()
-            .gap(10.0)
-            .child(
-                (if stack { col().w_full().gap(8.) } else { row().w_full().items_center().justify_between().gap(10.) })
-                    .child(
-                        (row().grow(1.).shrink().min_w(0.))
-                            .gap(8.0)
-                            .items_center()
-                            .child(pill_badge(
-                                if s.voice_ui.listening { "Listening" } else { "Muted" },
-                                if s.voice_ui.listening { text_primary() } else { text_primary() },
-                            ))
-                            .child(
-                                mic_name(if s.voice_ui.mic_name.is_empty() {
-                                    "Waiting for microphone...".to_string()
-                                } else {
-                                    format!("Active: {}", s.voice_ui.mic_name)
-                                })
-                                .font(inter_style(12.0, 500.0).lh(15.0))
-                                .color(text_primary())
-                                .truncate(),
-                            )
-                            .child(
-                                row()
-                                    .w(meter_width)
-                                    .h(6.0)
-                                    .radius(3.0)
-                                    .fill(bg_code())
-                                    .border(1.0, border_subtle())
-                                    .clip_rounded(3.0)
-                                    .child(el().w(mic_level_pct).h_full().fill(text_primary())),
-                            ),
-                    )
-                    .child(
-                        Button::new("Refresh")
-                            .variant(ButtonVariant::GhostMuted)
-                            .control_size(ControlSize::Small)
-                            .on_press(|s: &mut CompanionState| s.refresh_microphones())
-                            .build(k)
-                            .key("btn-refresh-mics"),
-                    ),
-            )
-            .child(mic_chips)
+    let devices = std::iter::once(SelectOption::new("", "System default"))
+        .chain(s.input_devices.iter().map(|name| SelectOption::new(name, name)));
+    let current = s.cfg_snapshot.voice.input_device.as_deref().unwrap_or_default().trim();
+    let microphone = Select::options("microphone-picker", devices)
+        .current(Some(current)).placeholder("Device unavailable").label("Input device")
+        .appearance(SelectAppearance::Field).fill().control_size(ControlSize::Large)
+        .open_state(&s.microphone_picker, |s: &mut CompanionState| &mut s.microphone_picker)
+        .on_choose(|s: &mut CompanionState, name, _| {
+            s.select_microphone((!name.is_empty()).then(|| name.to_owned()));
+        }).build(k, overlays);
+    let meter_width = if stack { 60. } else { 136. };
+    let listening = s.voice_ui.listening;
+    let level = if listening { (s.voice_ui.rms_level * 1800.).clamp(0., meter_width) } else { 0. };
+    let name = if s.voice_ui.mic_name.is_empty() { "Waiting for microphone…" } else { &s.voice_ui.mic_name };
+    let input = section_card("Microphone", col().w_full().gap(14.)
+        .child(row().w_full().gap(12.).items_center()
+            .child(col().grow(1.).shrink().min_w(0.).child(microphone))
+            .child(Button::new("Refresh").variant(ButtonVariant::GhostMuted)
+                .on_press(|s: &mut CompanionState| s.refresh_microphones())
+                .build(k).key("btn-refresh-mics")))
+        .child(row().w_full().gap(10.).items_center()
+            .child(pill_badge(if listening { "Listening" } else { "Muted" },
+                if listening { success_color() } else { text_muted() }))
+            .child(text(name.to_owned()).grow(1.).min_w(0.).shrink().truncate()
+                .font(inter_style(13., 440.)).color(text_muted()))
+            .child(row().w(meter_width).h(5.).radius(3.).fill(bg_hover())
+                .child(el().w(level).h_full().radius(3.).fill(success_color()))))
             .children(cfg!(target_os = "macos").then(|| {
                 row()
                     .w_full()
@@ -2644,29 +2563,10 @@ fn voice_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
                             .key("btn-mic-modes"),
                     )
             }))
-            .child(
-                col()
-                    .w_full()
-                    .gap(8.0)
-                    .child(
-                        col()
-                            .gap(2.0)
-                            .child(
-                                text("Speech model")
-                                    .font(inter_style(13.0, 500.0).lh(16.0))
-                                    .color(text_primary()),
-                            )
-                            .child(
-                                text("Cohere Transcribe 2 Nano (14 languages, recommended — ~2x faster & half the errors of Moonshine), Moonshine Medium (EN), GigaAM v4 (RU+EN), Qwen3-ASR (ID+EN), or Whisper Small (Urdu, Pakistan). All run locally.")
-                                    .font(inter_style(11.5, 400.0).lh(15.0))
-                                    .color(text_dim())
-                                    .wrap(),
-                            ),
-                    )
-                    .child(
-                        speech_options(s, k, "seg-speech-model", stack),
-                    ),
-            )
+    );
+    let voice_card = section_card("Speech recognition", col().w_full().gap(12.)
+            .child(field_label("Choose a language model. Speech is transcribed on this computer."))
+            .child(speech_options(s, k, "seg-speech-model", stack))
             .children((s.speech_model == SpeechModel::Cohere2Nano).then(|| {
                 toggle_row(
                     "Vietnamese speech (Tiếng Việt)",
@@ -2758,7 +2658,7 @@ fn voice_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
         },
         k,
     ));
-    voice_card
+    col().w_full().gap(16.).child(input).child(voice_card)
 }
 
 fn control_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
@@ -3348,14 +3248,6 @@ fn truncate(s: &str, max: usize) -> String {
         s.to_string()
     } else {
         format!("{}…", s.chars().take(max.saturating_sub(1)).collect::<String>())
-    }
-}
-
-fn self_mic_matches(configured: &Option<String>, candidate: Option<&str>) -> bool {
-    match (configured.as_deref().map(str::trim).filter(|s| !s.is_empty()), candidate) {
-        (None, None) => true,
-        (Some(a), Some(b)) => a == b,
-        _ => false,
     }
 }
 
