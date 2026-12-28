@@ -1691,7 +1691,8 @@ fn composer(s: &CompanionState, k: &Kit, stack: bool) -> El {
     if s.live_status.running {
         let stop_btn = Button::new("Stop")
             .icon(&ICON_STOP)
-            .variant(ButtonVariant::Contrast)
+            .skin(ButtonSkin::for_variant(k, ButtonVariant::Neutral)
+                .fill(warning_color().alpha(0.12)).ink(warning_color()).icon(warning_color()))
             .control_size(ControlSize::Large)
             .on_press(|s: &mut CompanionState| s.stop_active())
             .build(k)
@@ -1743,9 +1744,9 @@ fn composer(s: &CompanionState, k: &Kit, stack: bool) -> El {
                 .py(8.)
                 .gap(8.)
                 .items_center()
-                .fill(Color::srgb(0x241B08))
+                .fill(bg_surface())
                 .radius(10.)
-                .border(1., Color::srgb(0x6B4A0E))
+                .border(1., border_strong())
                 .child(
                     text(badge.to_string())
                         .font(inter_style(11.5, 650.))
@@ -1757,7 +1758,7 @@ fn composer(s: &CompanionState, k: &Kit, stack: bool) -> El {
                         .shrink()
                         .min_w(0.)
                         .font(inter_style(12., 450.))
-                        .color(Color::srgb(0xFDE68A))
+                        .color(text_muted())
                         .truncate(),
                 ),
         );
@@ -1771,16 +1772,16 @@ fn composer(s: &CompanionState, k: &Kit, stack: bool) -> El {
                 .gap(8.)
                 .items_center()
                 .justify_between()
-                .fill(Color::srgb(0x111C2D))
+                .fill(bg_surface())
                 .radius(10.)
-                .border(1., Color::srgb(0x2563EB))
+                .border(1., border_strong())
                 .child(
                     text(lens_label.clone())
                         .grow(1.)
                         .shrink()
                         .min_w(0.)
                         .font(inter_style(11.8, 550.))
-                        .color(Color::srgb(0x93C5FD))
+                        .color(text_muted())
                         .truncate(),
                 )
                 .child(
@@ -1798,7 +1799,7 @@ fn composer(s: &CompanionState, k: &Kit, stack: bool) -> El {
             .font(inter_style(13., 500.)).color(text_primary()).truncate());
     }
     if let Some(msg) = message {
-        panel = panel.child(text(msg.clone()).font(inter_style(12., 450.)).color(text_muted()).truncate());
+        panel = panel.child(text(msg.clone()).font(inter_style(13., 440.).lh(18.)).color(text_muted()).truncate().help(msg.clone()));
     }
     if let Some(input) = field {
         panel = panel.px(12.).pb(12.);
