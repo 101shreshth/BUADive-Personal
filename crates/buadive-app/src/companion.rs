@@ -3903,6 +3903,40 @@ mod tests {
     }
 
     #[test]
+    fn sidebar_spans_the_window_and_leaves_the_caption_buttons_clear() {
+        let mut rt = preview_runtime(CompanionState::preview_demo(), (1140., 720.), 1.);
+        rt.frame(0.);
+        let elements = rt.elements();
+        let bounds = |key| elements.iter().find(|e| e.key.as_deref() == Some(key)).unwrap().rect;
+        assert_eq!(bounds("sidebar"), [0., 0., layout::SIDEBAR, 720.]);
+        assert_eq!(bounds("custom-titlebar")[0], layout::SIDEBAR);
+        assert!(bounds("win-close")[0] > 1080.);
+        rt.click("new-session-btn");
+        assert!(rt.find("home").is_some());
+        assert_eq!(rt.state.runs.len(), 1);
+        rt.click("nav-timeline");
+        assert!(rt.find("details").is_some());
+        rt.click("details");
+        assert!(rt.state.details);
+    }
+
+    #[test]
+    fn compact_navigation_can_open_recent_tasks_and_return_to_settings() {
+        let mut rt = preview_runtime(CompanionState::preview_demo(), (390., 700.), 1.);
+        rt.frame(0.);
+        assert!(rt.find("sidebar").is_none());
+        rt.click("mobile-recent");
+        assert!(rt.state.menu_open);
+        rt.click("sidebar-model");
+        assert!(!rt.state.menu_open);
+        assert_eq!(rt.state.tab, ActiveTab::Models);
+        rt.click("settings-page-1");
+        assert_eq!(rt.state.settings_page, 1);
+        rt.click("mobile-timeline");
+        assert!(rt.find("composer-frame").is_some());
+    }
+
+    #[test]
     fn closing_only_hides_to_tray_when_enabled_and_recoverable() {
         assert!(runtime(true).state.hide_to_tray(true));
         assert!(!runtime(false).state.hide_to_tray(true), "off by default: close still quits");
