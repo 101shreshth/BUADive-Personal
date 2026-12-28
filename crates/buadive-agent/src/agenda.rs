@@ -67,7 +67,8 @@ pub(crate) fn unfinished_request(s: &str) -> bool {
         return true;
     }
     let text = clean(s);
-    ["draw a", "draw an", "draw the", "paint a", "sketch a", "open the",
+    ["draw a", "draw an", "draw the", "draw me a", "draw me an", "draw me the",
+        "sketch me a", "paint me a", "make me a", "create me a", "paint a", "sketch a", "open the",
      "find the", "search for", "show me where", "make a", "create a", "like a"]
         .iter().any(|tail| text == *tail || text.ends_with(&format!(" {tail}")))
 }
@@ -694,6 +695,8 @@ mod tests {
         assert!(route(&voice(1,"Can you draw a"), &voice(2,"car like a")).is_none());
         assert!(route(&voice(2,"Can you draw a car like a"), &voice(3,"Lamborghini")).is_none());
         assert!(!unfinished_request("Draw a Lamborghini"));
+        assert!(route(&voice(1, "Draw me a..."), &voice(2, "Two-story house.")).is_none());
+        assert!(!unfinished_request("Draw me a two-story house."));
     }
 
     #[test]

@@ -5842,3 +5842,8 @@ fn offline_retries_are_bounded_and_never_replay_actions() {
         assert!(!retry_initial_turn(&reason, 0, 1, 0));
     }
 }
+
+#[test]
+fn spoken_object_completes_a_paused_drawing() {
+    assert_eq!(merge_voice_clauses("Draw me a...", "Two-story house."), "Draw me a Two-story house.");
+}
