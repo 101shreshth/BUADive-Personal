@@ -484,6 +484,13 @@ impl AgentHarness {
         let mut targeted_uia_count = 0usize;
         let mut local_cv_checks = 0usize;
         let mut observation_wait_ms = 0u64;
+        let mut action_seq_counter = 0u64;
+        let mut image_dedup = crate::verify::ImageDeduplicator::new();
+        let account_scope_key = format!(
+            "{}:{:?}",
+            cfg.provider.id(),
+            cfg.account_id(&cfg.provider)
+        );
         let mut active_lens_prompt: Option<String> = None;
         let mut pending_images: Vec<ChatImage> = Vec::new();
         if last_snap.is_some() {
@@ -3750,6 +3757,11 @@ impl AgentHarness {
                                     }
                                 }
                                 if let Some(ref img) = exec.attached_image {
+                                    let img_hash = fnv1a_64(img.base64_data.as_bytes());
+                                    let dom_fp = last_snap.as_ref().map_or(0, |s| {
+                                        fnv1a_64(format!("{}|{}|{}", s.window.hwnd, s.window.title, s.nodes.len()).as_bytes())
+                                    });
+                                    let should_deliver = image_dedup.should_send(&account_scope_key, dom_fp, img_hash);
                                     let (w, h, enc_ms, enc_bytes, src_kind) = match &exec.image_meta {
                                         Some(meta) => (
                                             meta.width,
@@ -3778,10 +3790,10 @@ impl AgentHarness {
                                             width: w,
                                             height: h,
                                             encoded_bytes: enc_bytes,
-                                            request_bytes: Some(enc_bytes),
-                                            hash_fnv64: fnv1a_64(img.base64_data.as_bytes()),
+                                            request_bytes: should_deliver.then_some(enc_bytes),
+                                            hash_fnv64: img_hash,
                                             encode_ms: enc_ms,
-                                            provider_delivered: true,
+                                            provider_delivered: should_deliver,
                                             monotonic_ms: Some(started.elapsed().as_millis() as u64),
                                         },
                                     );
@@ -3840,7 +3852,29 @@ impl AgentHarness {
                                         "- [LAYOUT CHANGED]: Dropdown/filter changed — do NOT reuse old (x,y) click coordinates from earlier turns; re-read fresh UIA IDs/positions (or take a 360p screenshot) for shifted icons!".into(),
                                     );
                                 }
-                                batch_reports.push(format!("- {}: {}", exec.tool, exec.output));
+                                action_seq_counter += 1;
+                                let obs_dt_ms = exec.duration_ms.saturating_sub(exec.dispatched_at_offset_ms);
+                                let obs_state = if exec.observed_effect {
+                                    VerificationState::Verified
+                                } else {
+                                    VerificationState::Checking
+                                };
+                                let obs_tag = crate::verify::ActionObservationTag {
+                                    action_id: action_seq_counter,
+                                    tool: exec.tool.clone(),
+                                    target: planned
+                                        .args
+                                        .get("name")
+                                        .or_else(|| planned.args.get("id"))
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("")
+                                        .to_string(),
+                                    dt_ms: obs_dt_ms,
+                                    expected: String::new(),
+                                    state: obs_state,
+                                }
+                                .format_prompt_tag();
+                                batch_reports.push(format!("- {}: {} {}", exec.tool, exec.output, obs_tag));
                                 recent_actions.push(format!("{}: {}", exec.summary, exec.output.chars().take(120).collect::<String>()));
                                 total_actions_count += 1;
                                 if recent_actions.len() > 10 {
@@ -4001,7 +4035,13 @@ impl AgentHarness {
         }
 
         let total_ms = started.elapsed().as_millis() as u64;
-        if final_success && verification_state == VerificationState::Executed {
+        // D4.4 §1: NEVER blindly promote Executed -> Verified merely from a model summary!
+        // Only mark Verified when an actual observed effect confirmed the mutation (or when
+        // no mutating desktop action occurred, e.g. read-only answers / list_apps).
+        if final_success
+            && verification_state == VerificationState::Executed
+            && (first_effect_recorded || model_executed_actions == 0)
+        {
             verification_state = VerificationState::Verified;
         }
         let attempt_outcome = if self.hub.is_cancelled() {
