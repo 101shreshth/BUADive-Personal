@@ -18,6 +18,7 @@ async fn text_only_latency() -> anyhow::Result<()> {
         images: vec![],
         model: cfg.model.clone(),
         effort: cfg.reasoning_effort,
+        #[cfg(target_os = "linux")]
         codex_fast: false,
         new_session: true,
     };
@@ -83,6 +84,7 @@ e5 btn "Increment Counter" @(310,145) [inv]"#;
             images: vec![],
             model: warmup_model.into(),
             effort: ReasoningEffort::Low,
+            #[cfg(target_os = "linux")]
             codex_fast: false,
             new_session: true,
         };
@@ -97,6 +99,7 @@ e5 btn "Increment Counter" @(310,145) [inv]"#;
             images: vec![],
             model: (*model).into(),
             effort: ReasoningEffort::Low,
+            #[cfg(target_os = "linux")]
             codex_fast: false,
             new_session: true,
         };

@@ -30,7 +30,7 @@ Already signed in to a supported CLI? Choose it under **Settings → Providers**
 
 Your provider’s model access, quotas and charges still apply. If you choose an OpenAI, Anthropic or Gemini API key instead, your provider bills that usage separately. Speech recognition and local desktop shortcuts run on your PC.
 
-### Codex Fast mode
+### Codex Fast mode on Linux
 
 With ChatGPT / Codex selected, turn on **Codex Fast mode** in the model settings, or pass `--fast` to a single task.
 

@@ -643,6 +643,7 @@ for line in sys.stdin:
                     }],
                     model: "claude-sonnet-5-6".into(),
                     effort: ReasoningEffort::Low,
+                    #[cfg(target_os = "linux")]
                     codex_fast: false,
                     new_session: true,
                 },
@@ -664,6 +665,7 @@ for line in sys.stdin:
                     images: vec![],
                     model: "claude-sonnet-5-6".into(),
                     effort: ReasoningEffort::Low,
+                    #[cfg(target_os = "linux")]
                     codex_fast: false,
                     new_session: false,
                 },
@@ -714,6 +716,7 @@ for line in sys.stdin:
             images: vec![],
             model: "claude-sonnet-5-6".into(),
             effort: ReasoningEffort::Low,
+            #[cfg(target_os = "linux")]
             codex_fast: false,
             new_session,
         };

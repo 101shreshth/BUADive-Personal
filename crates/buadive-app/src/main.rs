@@ -60,6 +60,7 @@ enum Commands {
         model: Option<String>,
         #[arg(long)]
         effort: Option<String>,
+        #[cfg(target_os = "linux")]
         /// Request Codex Fast mode for this run. May use more credits.
         #[arg(long)]
         fast: bool,
@@ -105,6 +106,7 @@ enum Commands {
         model: Option<String>,
         #[arg(long)]
         effort: Option<String>,
+        #[cfg(target_os = "linux")]
         /// Request Codex Fast mode for this run. May use more credits.
         #[arg(long)]
         fast: bool,
@@ -217,6 +219,7 @@ fn main() -> Result<()> {
             provider,
             model,
             effort,
+            #[cfg(target_os = "linux")]
             fast,
             no_cursor,
             steer_after,
@@ -227,6 +230,7 @@ fn main() -> Result<()> {
             provider,
             model,
             effort,
+            #[cfg(target_os = "linux")]
             fast,
             no_cursor,
             steer_after,
@@ -245,8 +249,16 @@ fn main() -> Result<()> {
             provider,
             model,
             effort,
+            #[cfg(target_os = "linux")]
             fast,
-        } => run_desktop_task(&rt, run_test_suite(mode, provider, model, effort, fast)),
+        } => run_desktop_task(&rt, run_test_suite(
+            mode,
+            provider,
+            model,
+            effort,
+            #[cfg(target_os = "linux")]
+            fast,
+        )),
         Commands::Arena { trials, live } => {
             let report = run_dive_arena(trials);
             println!("{}", report.to_markdown());
@@ -572,30 +584,11 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
     result
 }
 
-fn task_config(
-    provider: Option<String>,
-    model: Option<String>,
-    effort: Option<String>,
-    fast: bool,
-) -> Result<AppConfig> {
-    let mut cfg = AppConfig::load();
-    if let Some(p) = provider.and_then(|s| ProviderKind::from_id(&s)) {
-        cfg.provider = p;
-    }
-    if fast {
-        anyhow::ensure!(
-            cfg.provider == ProviderKind::Codex,
-            "--fast requires the Codex provider"
-        );
-        cfg.codex_fast = true;
-    }
-    if let Some(m) = model {
-        cfg.model = m;
-    }
-    if let Some(e) = effort.and_then(|s| ReasoningEffort::from_str_loose(&s)) {
-        cfg.reasoning_effort = e;
-    }
-    Ok(cfg)
+#[cfg(target_os = "linux")]
+fn enable_codex_fast(cfg: &mut AppConfig) -> Result<()> {
+    anyhow::ensure!(cfg.provider == ProviderKind::Codex, "--fast requires the Codex provider");
+    cfg.codex_fast = true;
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -604,13 +597,26 @@ async fn run_cli_task(
     provider: Option<String>,
     model: Option<String>,
     effort: Option<String>,
-    fast: bool,
+    #[cfg(target_os = "linux")] fast: bool,
     no_cursor: bool,
     steer_after: Option<String>,
     steer_delay_ms: u64,
     trace_out: Option<String>,
 ) -> Result<()> {
-    let mut cfg = task_config(provider, model, effort, fast)?;
+    let mut cfg = AppConfig::load();
+    if let Some(p) = provider.and_then(|s| ProviderKind::from_id(&s)) {
+        cfg.provider = p;
+    }
+    #[cfg(target_os = "linux")]
+    if fast {
+        enable_codex_fast(&mut cfg)?;
+    }
+    if let Some(m) = model {
+        cfg.model = m;
+    }
+    if let Some(e) = effort.and_then(|s| ReasoningEffort::from_str_loose(&s)) {
+        cfg.reasoning_effort = e;
+    }
     if no_cursor {
         cfg.animate_cursor = false;
     }
@@ -906,9 +912,22 @@ async fn run_test_suite(
     provider: Option<String>,
     model: Option<String>,
     effort: Option<String>,
-    fast: bool,
+    #[cfg(target_os = "linux")] fast: bool,
 ) -> Result<()> {
-    let cfg = task_config(provider, model, effort, fast)?;
+    let mut cfg = AppConfig::load();
+    if let Some(p) = provider.and_then(|s| ProviderKind::from_id(&s)) {
+        cfg.provider = p;
+    }
+    #[cfg(target_os = "linux")]
+    if fast {
+        enable_codex_fast(&mut cfg)?;
+    }
+    if let Some(m) = model {
+        cfg.model = m;
+    }
+    if let Some(e) = effort.and_then(|s| ReasoningEffort::from_str_loose(&s)) {
+        cfg.reasoning_effort = e;
+    }
     let hub = SteeringHub::new();
     let traces = TraceStore::new();
     let uia = UiaEngine::start()?;

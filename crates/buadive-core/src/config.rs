@@ -567,6 +567,7 @@ pub struct AppConfig {
     pub provider: ProviderKind,
     pub model: String,
     pub reasoning_effort: ReasoningEffort,
+    #[cfg(target_os = "linux")]
     /// Request priority processing for Codex tasks. Otherwise inherit the CLI setting.
     #[serde(default)]
     pub codex_fast: bool,
@@ -635,6 +636,7 @@ impl Default for AppConfig {
             provider: ProviderKind::Antigravity,
             model: "gemini-helium".to_string(),
             reasoning_effort: ReasoningEffort::Low,
+            #[cfg(target_os = "linux")]
             codex_fast: false,
             max_steps: 0,
             animate_cursor: true,
@@ -665,6 +667,11 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    #[cfg(target_os = "linux")]
+    pub fn codex_fast_enabled(&self) -> bool {
+        self.provider == ProviderKind::Codex && self.codex_fast
+    }
+
     pub fn shows_answers_on_screen(&self) -> bool {
         cfg!(target_os = "macos") && self.answers_on_screen
     }
@@ -874,6 +881,7 @@ mod tests {
         assert_eq!(c.account_id(&ProviderKind::Codex), id);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn codex_fast_is_opt_in_for_existing_profiles() {
         let mut old = serde_json::to_value(AppConfig::default()).unwrap();
@@ -881,7 +889,12 @@ mod tests {
         old.as_object_mut().unwrap().remove("codex_fast");
         let mut cfg: AppConfig = serde_json::from_value(old).unwrap();
         assert!(!cfg.codex_fast);
+        cfg.provider = ProviderKind::Codex;
+        assert!(!cfg.codex_fast_enabled());
         cfg.codex_fast = true;
+        assert!(cfg.codex_fast_enabled());
+        cfg.provider = ProviderKind::Claude;
+        assert!(!cfg.codex_fast_enabled());
         let saved = serde_json::to_value(cfg).unwrap();
         assert!(serde_json::from_value::<AppConfig>(saved).unwrap().codex_fast);
     }

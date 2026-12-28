@@ -581,9 +581,18 @@ impl WarmCodexClient {
                 (text, thoughts)
             });
 
-            let turn_params = turn_start_params(
-                &thread_id, &clean_model, input_items, req.effort, req.codex_fast,
-            );
+            let mut turn_params = json!({
+                "threadId": thread_id,
+                "effort": req.effort.as_str(),
+                "summary": codex_reasoning_summary(req.effort),
+                "input": input_items
+            });
+            if !clean_model.is_empty() && clean_model != "default" {
+                turn_params["model"] = json!(clean_model);
+            }
+            #[cfg(target_os = "linux")]
+            apply_codex_fast(&mut turn_params, req.codex_fast);
+
             let start_res = self
                 .request("turn/start", turn_params, Duration::from_secs(15))
                 .await;
@@ -663,27 +672,12 @@ impl WarmCodexClient {
     }
 }
 
-fn turn_start_params(
-    thread_id: &str,
-    clean_model: &str,
-    input_items: Vec<Value>,
-    effort: ReasoningEffort,
-    fast: bool,
-) -> Value {
-    let mut turn_params = json!({
-        "threadId": thread_id,
-        "effort": effort.as_str(),
-        "summary": codex_reasoning_summary(effort),
-        "input": input_items
-    });
-    if !clean_model.is_empty() && clean_model != "default" {
-        turn_params["model"] = json!(clean_model);
-    }
+#[cfg(target_os = "linux")]
+fn apply_codex_fast(params: &mut Value, fast: bool) {
     // A thread-level serviceTier would leak priority into later turns on reuse.
     if fast {
-        turn_params["serviceTierForTurn"] = json!("priority");
+        params["serviceTierForTurn"] = json!("priority");
     }
-    turn_params
 }
 
 fn normalize_codex_model(model: &str) -> String {
@@ -780,10 +774,12 @@ fn is_retryable_thread_error(msg: &str) -> bool {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn fast_is_scoped_to_one_turn_and_preserves_reasoning() {
         for fast in [true, false] {
-            let params = turn_start_params("thread", "model", vec![], ReasoningEffort::High, fast);
+            let mut params = json!({"effort":"high", "model":"model"});
+            apply_codex_fast(&mut params, fast);
             assert_eq!(params["effort"], "high");
             assert_eq!(params["model"], "model");
             assert!(params.get("serviceTier").is_none());

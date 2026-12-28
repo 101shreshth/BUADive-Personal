@@ -1348,7 +1348,16 @@ impl AgentHarness {
                             final_summary = "Cancelled by user.".into();
                             break;
                         }
-                        res = providers.ensure_ready(&cfg, readiness_ttl, ready_reply) => res,
+                        res = providers.ensure_ready(
+                            &cfg.provider,
+                            cfg.api(),
+                            &cfg.model,
+                            cfg.reasoning_effort,
+                            #[cfg(target_os = "linux")]
+                            cfg.codex_fast_enabled(),
+                            readiness_ttl,
+                            ready_reply,
+                        ) => res,
                     };
                     match result {
                         Ok((ms, cached)) => {
@@ -2267,7 +2276,8 @@ impl AgentHarness {
                 images: std::mem::take(&mut pending_images),
                 model: turn_model,
                 effort: turn_effort,
-                codex_fast: cfg.codex_fast && cfg.provider == buadive_core::ProviderKind::Codex,
+                #[cfg(target_os = "linux")]
+                codex_fast: cfg.codex_fast_enabled(),
                 new_session: needs_session || is_escalated_turn,
             };
 

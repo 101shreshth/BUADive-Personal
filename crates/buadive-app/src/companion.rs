@@ -2242,6 +2242,25 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
             );
         }
 
+    #[cfg(target_os = "linux")]
+    let model_chips = if s.cfg_snapshot.provider == ProviderKind::Codex {
+        col().w_full().gap(12.0)
+            .child(toggle_row(
+                "Codex Fast mode",
+                "Request priority processing for supported models. Uses more credits. Off follows your CLI settings.",
+                s.cfg_snapshot.codex_fast,
+                "sw-codex-fast",
+                |s: &mut CompanionState| {
+                    s.cfg_snapshot.codex_fast = !s.cfg_snapshot.codex_fast;
+                    s.commit_config(true);
+                },
+                k,
+            ))
+            .child(model_chips)
+    } else {
+        model_chips
+    };
+
     let active_card = section_card(
         "Model",
         col()
@@ -2295,17 +2314,6 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                         el()
                     }),
             )
-            .children((s.cfg_snapshot.provider == ProviderKind::Codex).then(|| toggle_row(
-                "Codex Fast mode",
-                "Request priority processing for supported models. Uses more credits. Off follows your CLI settings.",
-                s.cfg_snapshot.codex_fast,
-                "sw-codex-fast",
-                |s: &mut CompanionState| {
-                    s.cfg_snapshot.codex_fast = !s.cfg_snapshot.codex_fast;
-                    s.commit_config(true);
-                },
-                k,
-            )))
             .child(model_chips)
             .child(if s.cfg_snapshot.provider.is_byok() {
                 build_byok_config_section(s, k)
