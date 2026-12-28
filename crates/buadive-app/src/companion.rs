@@ -2596,6 +2596,22 @@ fn build_models_pane(s: &CompanionState, k: &Kit, #[cfg(target_os = "linux")] st
                         speech_options(s, k, "seg-speech-model", stack),
                     ),
             )
+            .children((s.speech_model == SpeechModel::Cohere2Nano).then(|| {
+                toggle_row(
+                    "Vietnamese speech (Tiếng Việt)",
+                    "Use Vietnamese for speech recognition. Turn off to detect the language automatically.",
+                    s.cfg_snapshot.voice.cohere_vietnamese,
+                    "sw-cohere-vietnamese",
+                    |s: &mut CompanionState| {
+                        s.cfg_snapshot.voice.cohere_vietnamese = !s.cfg_snapshot.voice.cohere_vietnamese;
+                        s.commit_config(true);
+                        if let Some(ref deps) = s.deps {
+                            deps.voice.reload(s.cfg_snapshot.voice.clone());
+                        }
+                    },
+                    k,
+                )
+            }))
             .child(toggle_row(
                 "Listen on startup",
                 "The shortcut toggles listening. Stop cancels the task.",
@@ -2695,6 +2711,18 @@ fn build_models_pane(s: &CompanionState, k: &Kit, #[cfg(target_os = "linux")] st
                             .build(k),
                     ),
             )
+            .child(toggle_row(
+                "Floating notch",
+                "Show a rounded panel with a gap at the top of the screen.",
+                s.cfg_snapshot.floating_notch,
+                "sw-floating-notch",
+                |s: &mut CompanionState| {
+                    s.cfg_snapshot.floating_notch = !s.cfg_snapshot.floating_notch;
+                    s.commit_config(true);
+                    crate::notch::wake();
+                },
+                k,
+            ))
             .child(toggle_row(
                 "Hide notch",
                 &format!("Keep the top notch off screen. Shortcuts, the {TRAY} icon and Esc to stop still work."),
@@ -3318,7 +3346,7 @@ fn toggle_row(
                 .key(key)
                 .label(title)
                 .hide_label()
-                .track_on_color(text_primary())
+                .track_on_color(Color::srgb(0x777780))
                 .on_toggle(on_toggle)
                 .build(k),
         )

@@ -15,7 +15,10 @@ use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 pub(super) use buadive_cursor::panel::escape_down;
 
 const FRAME: Duration = Duration::from_millis(16);
-/// Re-centers the notch after a display change.
+// Only poll between frames on multi-display setups. Keep the slower refresh for
+// display reconfiguration, menu bar changes and single-display desktops.
+const POINTER_CHECK: Duration = Duration::from_millis(100);
+static FOLLOW_BOUNDS: Mutex<Option<NSRect>> = Mutex::new(None);
 const IDLE_CHECK: Duration = Duration::from_millis(1500);
 
 /// The panel lives on the main thread, so there is nothing to carry around here.
@@ -34,8 +37,14 @@ enum Input {
 
 static INPUT: OnceLock<Sender<Input>> = OnceLock::new();
 static BACKING_SCALE: AtomicU32 = AtomicU32::new(0);
+// Keep the panel placement in sync with the rounded or flat pixels it displays.
+struct NotchFrame {
+    pixels: Pixmap,
+    floating: bool,
+}
+
 /// Only the newest frame matters when the main thread falls behind.
-static NEXT_FRAME: Mutex<Option<(Pixmap, f32)>> = Mutex::new(None);
+static NEXT_FRAME: Mutex<Option<(NotchFrame, f32)>> = Mutex::new(None);
 static HOTKEY: Mutex<Option<(AppHandle<CompanionState>, Option<ShortcutId>)>> = Mutex::new(None);
 
 thread_local! {
@@ -95,8 +104,37 @@ impl NotchView {
     }
 }
 
+// AppKit uses global points with the Y axis pointing up. Include the top and
+// left edges so a pointer on a shared edge belongs to exactly one display.
+fn contains_pointer(bounds: NSRect, point: NSPoint) -> bool {
+    point.x >= bounds.origin.x && point.x < bounds.origin.x + bounds.size.width
+        && point.y > bounds.origin.y && point.y <= bounds.origin.y + bounds.size.height
+}
+
+fn pointer_screen(mtm: MainThreadMarker) -> Option<Retained<NSScreen>> {
+    let screens = NSScreen::screens(mtm);
+    let primary = screens.firstObject()?;
+    let mut bounds = FOLLOW_BOUNDS.lock();
+    if screens.count() < 2 {
+        *bounds = None;
+        return Some(primary);
+    }
+    // Don't chase the temporary cursor moves used by desktop automation.
+    let synthetic = buadive_cursor::input::is_synthetic_pointer_active();
+    let point = NSEvent::mouseLocation();
+    let screen = screens.into_iter().find(|screen| {
+        if synthetic && bounds.is_some() {
+            Some(screen.frame()) == *bounds
+        } else {
+            contains_pointer(screen.frame(), point)
+        }
+    }).unwrap_or(primary);
+    *bounds = Some(screen.frame());
+    Some(screen)
+}
+
 fn create(mtm: MainThreadMarker, open_companion: Arc<AtomicBool>, quit: Arc<AtomicBool>) {
-    if let Some(screen) = NSScreen::screens(mtm).firstObject() {
+    if let Some(screen) = pointer_screen(mtm) {
         BACKING_SCALE.store((screen.backingScaleFactor() as f32).to_bits(), Ordering::Relaxed);
     }
     let panel = new_panel(mtm, "BUADive Dynamic Notch");
@@ -152,10 +190,23 @@ pub(super) fn run_notch_window(shared: Arc<NotchShared>) -> Result<()> {
     let mut next_check = Instant::now();
     loop {
         let animating = state_slot().lock().as_ref().is_some_and(|st| st.timer_running);
-        let deadline = if animating { next_frame } else { next_check };
+        let deadline = if animating {
+            next_frame
+        } else if FOLLOW_BOUNDS.lock().is_some() {
+            next_check.min(Instant::now() + POINTER_CHECK)
+        } else {
+            next_check
+        };
         match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok(input) => handle(input),
             Err(RecvTimeoutError::Timeout) => {
+                if !animating && Instant::now() < next_check {
+                    if buadive_cursor::input::is_synthetic_pointer_active()
+                        || FOLLOW_BOUNDS.lock().is_none_or(|rect| contains_pointer(rect, NSEvent::mouseLocation()))
+                    {
+                        continue;
+                    }
+                }
                 if let Some(st) = state_slot().lock().as_mut() {
                     st.scale = f32::from_bits(BACKING_SCALE.load(Ordering::Relaxed)).max(1.0);
                 }
@@ -226,6 +277,7 @@ pub(super) fn ensure_timer(_: Window, st: &mut NotchWindowState, run: bool) {
 
 /// The next frame shows the panel again.
 pub(super) fn hide(_: Window) {
+    *FOLLOW_BOUNDS.lock() = None;
     on_main(|_| {
         UI.with_borrow(|ui| {
             if let Some((panel, _)) = ui {
@@ -235,21 +287,30 @@ pub(super) fn hide(_: Window) {
     });
 }
 
-pub(super) fn present(_: Window, frame: &Pixmap, scale: f32) {
+pub(super) fn present(_: Window, frame: &Pixmap, scale: f32, floating: bool) {
     let scale = scale.max(1.0);
-    if NEXT_FRAME.lock().replace((frame.clone(), scale)).is_some() {
+    let frame = NotchFrame { pixels: frame.clone(), floating };
+    if NEXT_FRAME.lock().replace((frame, scale)).is_some() {
         return; // The main thread has yet to draw the frame this one replaces.
     }
     on_main(|mtm| {
         let Some((frame, scale)) = NEXT_FRAME.lock().take() else { return };
-        let Some(screen) = NSScreen::screens(mtm).firstObject() else { return };
+        let Some(screen) = pointer_screen(mtm) else { return };
         let backing = (screen.backingScaleFactor() as f32).max(1.0);
         if BACKING_SCALE.swap(backing.to_bits(), Ordering::Relaxed) != backing.to_bits() {
             wake();
         }
+        let NotchFrame { pixels: frame, floating } = frame;
         let Some(image) = image_from_pixmap(&frame) else { return };
         let size = NSSize::new(frame.width() as f64 / scale as f64, frame.height() as f64 / scale as f64);
-        let rect = below_camera(screen.frame(), screen.safeAreaInsets().top, size);
+        let bounds = screen.frame();
+        let camera = screen.safeAreaInsets().top;
+        let inset = if floating {
+            floating_inset(bounds, screen.visibleFrame(), camera)
+        } else {
+            camera
+        };
+        let rect = below_camera(bounds, inset, size);
         UI.with_borrow(|ui| {
             if let Some((panel, _)) = ui {
                 show_image(panel, rect, &image, 1.0);
@@ -261,10 +322,15 @@ pub(super) fn present(_: Window, frame: &Pixmap, scale: f32) {
     });
 }
 
-/// Top center of the screen, hanging from the camera housing on Macs that have one.
-fn below_camera(screen: NSRect, camera: f64, size: NSSize) -> NSRect {
+fn floating_inset(screen: NSRect, visible: NSRect, camera: f64) -> f64 {
+    let top = |rect: NSRect| rect.origin.y + rect.size.height;
+    camera.max(top(screen) - top(visible)) + f64::from(FLOATING_GAP)
+}
+
+/// Keep the top edge fixed as the panel expands.
+fn below_camera(screen: NSRect, inset: f64, size: NSSize) -> NSRect {
     let x = screen.origin.x + (screen.size.width - size.width) / 2.0;
-    let y = screen.origin.y + screen.size.height - camera - size.height;
+    let y = screen.origin.y + screen.size.height - inset - size.height;
     NSRect::new(NSPoint::new(x, y), size)
 }
 
@@ -329,10 +395,38 @@ mod tests {
     }
 
     #[test]
+    fn floating_clears_menu_and_camera_even_with_a_dock() {
+        let screen = NSRect::new(NSPoint::new(0., 100.), NSSize::new(1512., 982.));
+        let visible = NSRect::new(NSPoint::new(0., 160.), NSSize::new(1512., 885.));
+        assert_eq!(floating_inset(screen, visible, 32.), 47.);
+        assert_eq!(floating_inset(screen, visible, 0.), 47.);
+        assert_eq!(floating_inset(screen, screen, 32.), 42.);
+        assert_eq!(floating_inset(screen, screen, 0.), 10.);
+    }
+
+    #[test]
     fn hangs_from_the_camera_housing() {
         let screen = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1512.0, 982.0));
         let at = |camera| below_camera(screen, camera, NSSize::new(166.0, 26.0)).origin;
         assert_eq!((at(0.0).x, at(0.0).y), (673.0, 956.0));
         assert_eq!(at(32.0).y, 924.0);
+    }
+
+    #[test]
+    fn follows_side_by_side_and_stacked_displays() {
+        let rect = |x, y| NSRect::new(NSPoint::new(x, y), NSSize::new(1440., 900.));
+        let displays = [rect(0., 0.), rect(-1440., 0.), rect(0., 900.), rect(0., -900.)];
+        for (x, y, expected) in [
+            (-1., 500., 1), (0., 500., 0), (900., 900., 0), (900., 901., 2),
+            (400., 0., 3), (400., 1., 0), (-1440., 900., 1),
+        ] {
+            let matches: Vec<_> = displays.iter().enumerate()
+                .filter(|(_, rect)| contains_pointer(**rect, NSPoint::new(x, y)))
+                .map(|(index, _)| index).collect();
+            assert_eq!(matches, [expected]);
+        }
+        let size = NSSize::new(166., 26.);
+        assert_eq!(below_camera(displays[1], 0., size).origin, NSPoint::new(-803., 874.));
+        assert_eq!(below_camera(displays[2], 42., size).origin, NSPoint::new(637., 1732.));
     }
 }

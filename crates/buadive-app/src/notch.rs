@@ -33,6 +33,7 @@ use platform::{ensure_timer, escape_down, hide, present, run_notch_window, Windo
 
 /// Sleek, compact MacBook-Pro–style Dynamic Notch dimensions (logical px, DPI-scaled cleanly).
 const IDLE_W: i32 = 166;
+const FLOATING_GAP: f32 = 10.0;
 const IDLE_H: i32 = 26;
 const COMPACT_W: i32 = 342;
 const COMPACT_H: i32 = 36;
@@ -113,6 +114,7 @@ struct NotchRows<'a> {
     network_badge: Option<&'a str>,
     cli_startup: Option<&'a str>,
     speaking: bool,
+    floating: bool,
     compact: bool,
     running: bool,
     listening: bool,
@@ -152,8 +154,6 @@ struct NotchWindowState {
     last_tick: Instant,
     velocity: f32,
     scale: f32,
-    #[cfg(windows)]
-    last_screen_w: i32,
     wave: [f32; 16],
     timer_running: bool,
     stop_flash_until: Option<Instant>,
@@ -211,8 +211,6 @@ pub fn spawn_dynamic_notch(shared: Arc<NotchShared>) -> Result<()> {
         last_tick: Instant::now(),
         velocity: 0.0,
         scale: 1.0,
-        #[cfg(windows)]
-        last_screen_w: 0,
         wave: [0.0; 16],
         timer_running: false,
         stop_flash_until: None,
@@ -676,6 +674,7 @@ fn tick_notch_animation(hwnd: Window) {
             network_badge: live.offline_retry.as_deref().or(live.network_badge.as_deref()),
             cli_startup: cli_startup.as_deref(),
             speaking,
+            floating: st.shared.config.read().floating_notch,
             compact,
             running: live.running,
             listening,
@@ -811,6 +810,7 @@ fn render_and_present(hwnd: Window) {
         network_badge: live.offline_retry.as_deref().or(live.network_badge.as_deref()),
         cli_startup: cli_startup.as_deref(),
         speaking,
+        floating: st.shared.config.read().floating_notch,
         compact,
         running: live.running,
         listening,
@@ -830,7 +830,7 @@ fn render_and_present(hwnd: Window) {
         st.font_reg,
         st.font_bold,
     ) {
-        present(hwnd, &frame, st.scale);
+        present(hwnd, &frame, st.scale, rows.floating);
     }
 }
 
@@ -983,7 +983,7 @@ fn paint_compact_notch(
 
     // Pure borderless obsidian notch — zero glow underneath, zero outline!
     let bottom_r = (13.0 + t * 5.0 + (extra_h / 40.0).min(1.0) * 3.0) * scale;
-    let body = notch_path(w, h, bottom_r)?;
+    let body = notch_path(w, h, bottom_r, rows.floating)?;
     let mut paint = Paint::default();
     paint.set_color(Color::BLACK);
     paint.anti_alias = true;
@@ -1374,7 +1374,7 @@ fn paint_notch(
     let mut frame = Pixmap::new(w as u32, h as u32)?;
 
     // Pure borderless obsidian MacBook notch — ZERO white outline!
-    let body = notch_path(w, h, (13.0 + t * 9.0) * scale)?;
+    let body = notch_path(w, h, (13.0 + t * 9.0) * scale, rows.floating)?;
     let mut paint = Paint::default();
     paint.set_color(Color::BLACK);
     paint.anti_alias = true;
@@ -1713,6 +1713,7 @@ fn compact_notch_prioritizes_cli_startup_speaking_and_active_phases() {
         network_badge: None,
         cli_startup: None,
         speaking: false,
+        floating: false,
         compact: true,
         running: false,
         listening: true,
@@ -1855,7 +1856,26 @@ fn wrap_text_lines(
     out
 }
 
-fn notch_path(w: f32, h: f32, bottom_r: f32) -> Option<tiny_skia::Path> {
+#[test]
+fn floating_notch_rounds_the_top_without_changing_the_default() {
+    for floating in [false, true] {
+        for (w, h, r) in [(166, 26, 13.), (720, 240, 44.)] {
+            let mut frame = Pixmap::new(w, h).unwrap();
+            let path = notch_path(w as f32, h as f32, r, floating).unwrap();
+            frame.fill_path(&path, &Paint::default(), FillRule::Winding, Transform::identity(), None);
+            for x in [0, w - 1] {
+                assert_eq!(frame.pixel(x, 0).unwrap().alpha(), if floating { 0 } else { 255 });
+                assert_eq!(frame.pixel(x, h - 1).unwrap().alpha(), 0);
+            }
+            assert_eq!(frame.pixel(w / 2, 0).unwrap().alpha(), 255);
+        }
+    }
+}
+
+fn notch_path(w: f32, h: f32, bottom_r: f32, floating: bool) -> Option<tiny_skia::Path> {
+    if floating {
+        return rounded_rect(0.0, 0.0, w, h, bottom_r);
+    }
     let r = bottom_r.min(w * 0.45).min(h * 0.85);
     let mut pb = PathBuilder::new();
     pb.move_to(0.0, 0.0);
@@ -1923,6 +1943,7 @@ pub fn preview(path: &str) -> Result<()> {
         network_badge: None,
         cli_startup: None,
         speaking: false,
+        floating: AppConfig::load().floating_notch,
         compact: false,
         running: false,
         listening: true,
@@ -2097,4 +2118,19 @@ pub fn preview(path: &str) -> Result<()> {
     .ok_or_else(|| anyhow!("Could not paint expanded notch"))?
     .save_png(&exp_path)?;
     Ok(())
+}
+
+/// Win32 uses physical pixels in a virtual desktop with a top-left origin.
+#[cfg(any(windows, test))]
+fn panel_origin(bounds: (i32, i32, i32, i32), width: i32, inset: i32) -> (i32, i32) {
+    let (left, top, right, _) = bounds;
+    (left + (right - left - width) / 2, top + inset)
+}
+
+#[test]
+fn panel_tracks_equal_sized_displays_and_preserves_top_inset() {
+    assert_eq!(panel_origin((0, 0, 1920, 1080), 166, 0), (877, 0));
+    assert_eq!(panel_origin((-1920, 0, 0, 1080), 166, 0), (-1043, 0));
+    assert_eq!(panel_origin((0, -1080, 1920, 0), 332, 20), (794, -1060));
+    assert_eq!(panel_origin((1920, 120, 4480, 1560), 738, 15), (2831, 135));
 }
