@@ -2470,14 +2470,23 @@ fn model_settings(s: &CompanionState, k: &Kit, stack: bool, overlays: &mut Vec<E
             )
             .child(if s.cfg_snapshot.provider.is_byok() {
                 build_byok_config_section(s, k, stack)
-            } else if let Some(p) = s.providers.iter().find(|p| p.kind == s.cfg_snapshot.provider) {
-                row().w_full().gap(12.).items_center().flex_wrap().child(accounts::controls(s,p,k,"selected"))
-                    .child(field_label(s.connection_note.as_deref().unwrap_or(
-                        if p.signed_in == Some(true) { p.account_email.as_deref().unwrap_or("Signed in and ready on this computer.") }
-                        else if p.signed_in == Some(false) { "Sign in to connect your account." }
-                        else if p.installed { "Installed. Manage access in the provider window." }
-                        else if crate::dependencies::package(&p.kind).is_some() { crate::dependencies::INSTALL_NOTE }
-                        else { "Follow the setup guide, then refresh models." })))
+            } else if let Some(p) = active_provider {
+                let note = s.connection_note.as_deref().unwrap_or_else(|| {
+                    if p.signed_in == Some(true) { p.account_email.as_deref().unwrap_or("Signed in on this computer") }
+                    else if p.signed_in == Some(false) { "Sign in to connect your account." }
+                    else if p.installed { "Manage access in the provider window." }
+                    else if crate::dependencies::package(&p.kind).is_some() { crate::dependencies::INSTALL_NOTE }
+                    else { "Follow the setup guide, then refresh models." }
+                });
+                let info = row().items_center().gap(8.)
+                    .children((p.signed_in == Some(true)).then(|| el().size(6., 6.).radius(3.).fill(success_color())))
+                    .child(field_label(note).grow(1.).shrink().min_w(0.));
+                let actions = accounts::controls(s, p, k, "selected");
+                if stack {
+                    col().w_full().gap(10.).child(info.w_full()).child(actions)
+                } else {
+                    row().w_full().items_center().gap(16.).child(info.grow(1.).shrink().min_w(0.)).child(actions)
+                }
             } else {el()}),
     );
     col().gap(16.).child(active_card)
