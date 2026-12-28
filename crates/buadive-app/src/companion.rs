@@ -90,10 +90,10 @@ static ICON_WIN_CLOSE: Icon = Icon {
 // Companion palette. The overlay owns its own colours and text metrics.
 fn bg_void() -> Color { Color::srgb(0x000000) }
 fn bg_sidebar() -> Color { Color::srgb(0x050506) }
-fn bg_surface() -> Color { Color::srgb(0x0F0F11) }
+fn bg_surface() -> Color { Color::srgb(0x09090B) }
 fn bg_elevated() -> Color { Color::srgb(0x18181B) }
 fn bg_hover() -> Color { Color::srgb(0x242427) }
-fn bg_code() -> Color { Color::srgb(0x09090B) }
+fn bg_code() -> Color { Color::srgb(0x040405) }
 fn border_subtle() -> Color { Color::srgb(0x232326) }
 fn border_strong() -> Color { Color::srgb(0x35353A) }
 fn text_primary() -> Color { Color::srgb(0xF4F4F5) }
