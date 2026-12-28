@@ -3451,6 +3451,7 @@ impl AgentHarness {
                                             | "snippet"
                                             | "inspect"
                                             | "wait"
+                                            | "app_control"
                                             | "memory_save"
                                             | "memory_read"
                                             | "memory_search"

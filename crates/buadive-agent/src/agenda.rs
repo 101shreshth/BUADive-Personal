@@ -85,8 +85,7 @@ pub(crate) fn revises_plan(planned_for: &SteerEvent, ev: &SteerEvent) -> bool {
         return false;
     }
     let raw = clean(&ev.text);
-    let english = buadive_core::russian::interpret(&raw)
-        .or_else(|| buadive_core::arabic::interpret(&raw));
+    let english = buadive_core::to_english(&raw);
     let mut text = english.as_deref().unwrap_or(&raw);
     while let Some(rest) = ["okay", "ok", "please", "uh", "um", "so", "well"].iter()
         .find_map(|lead| text.strip_prefix(lead).filter(|rest| rest.starts_with([' ', ','])))
@@ -106,8 +105,7 @@ pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
         return None;
     }
     let raw = clean(&ev.text);
-    let english = buadive_core::russian::interpret(&raw)
-        .or_else(|| buadive_core::arabic::interpret(&raw));
+    let english = buadive_core::to_english(&raw);
     let mut text = english.as_deref().unwrap_or(&raw);
     loop {
         let before = text;
@@ -426,6 +424,22 @@ mod tests {
         assert!(matches!(route(&first, &voice(2, "الغي المهمة السابقة")), Some(Change::DropPrevious)));
         assert!(matches!(route(&first, &voice(2, "وقف كل شيء")), Some(Change::Stop)));
         assert!(route(&voice(1, "ارسم"), &voice(2, "بيت عند البحر")).is_none());
+    }
+
+    #[test]
+    fn indonesian_stop_phrases_reach_the_right_task() {
+        let first = voice(1, "Gambar rumah");
+        for text in ["Berhenti", "Batal", "Hentikan semuanya"] {
+            assert!(matches!(route(&first, &voice(2, text)), Some(Change::Stop)), "{text}");
+        }
+        for text in ["Batalkan", "Gak jadi deh"] {
+            assert!(matches!(route(&first, &voice(2, text)), Some(Change::Discard)), "{text}");
+        }
+        assert!(matches!(route(&first, &voice(2, "Batalkan tugas sebelumnya")), Some(Change::DropPrevious)));
+        for text in ["Jangan berhenti", "Jangan tutup jendela ini", "Batalkan pesanan terakhir"] {
+            assert!(!matches!(route(&first, &voice(2, text)),
+                Some(Change::Stop | Change::Discard | Change::DropPrevious | Change::DropOriginal)), "{text}");
+        }
     }
 
     #[test]

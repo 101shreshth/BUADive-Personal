@@ -1,3 +1,4 @@
+mod app_control;
 mod dependencies;
 mod updates;
 mod package;
@@ -526,6 +527,7 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
         open_companion: Arc::clone(&open_companion),
         quit: Arc::clone(&quit),
     });
+    app_control::spawn(&rt, &hub, voice.clone(), Arc::clone(&cfg), Arc::clone(&open_companion));
     notch::spawn_dynamic_notch(notch_shared)?;
 
     let deps = Arc::new(companion::AppDeps {

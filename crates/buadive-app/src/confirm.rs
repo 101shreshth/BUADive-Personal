@@ -94,6 +94,10 @@ impl ConfirmRequest {
 /// Classifies a live spoken phrase heard while the confirmation card is active.
 #[allow(dead_code)]
 pub fn classify_voice_approval(transcript: &str) -> Option<ConfirmOutcome> {
+    // Before the English words, because "Okay, jangan" is a refusal.
+    if let Some(approved) = buadive_core::indonesian::answer(transcript) {
+        return Some(if approved { ConfirmOutcome::Approved } else { ConfirmOutcome::Denied });
+    }
     let norm: String = transcript
         .to_ascii_lowercase()
         .replace('’', "'")
@@ -858,6 +862,15 @@ mod tests {
             assert_eq!(classify_voice_approval(bypass), Some(ConfirmOutcome::BypassAll), "{bypass}");
         }
         assert_eq!(classify_voice_approval("um let me see"), None);
+    }
+
+    #[test]
+    fn indonesian_refusals_win_over_an_english_yes() {
+        for no in ["Okay, jangan", "Tidak ok", "Jangan confirm", "Jangan"] {
+            assert_eq!(classify_voice_approval(no), Some(ConfirmOutcome::Denied), "{no}");
+        }
+        assert_eq!(classify_voice_approval("Ya, lanjutkan"), Some(ConfirmOutcome::Approved));
+        assert_eq!(classify_voice_approval("Itu apa ya?"), None);
     }
 
     #[test]

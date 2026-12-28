@@ -361,10 +361,11 @@ pub enum SpeechModel {
     Cohere2Nano,
     Moonshine,
     GigaAm,
+    Qwen3Asr,
 }
 
 impl SpeechModel {
-    pub const ALL: [Self; 3] = [Self::Cohere2Nano, Self::Moonshine, Self::GigaAm];
+    pub const ALL: [Self; 4] = [Self::Cohere2Nano, Self::Moonshine, Self::GigaAm, Self::Qwen3Asr];
 
     pub fn from_path(path: &str) -> Self {
         let name = path.rsplit(['\\', '/']).next().unwrap_or(path).to_ascii_lowercase();
@@ -372,6 +373,8 @@ impl SpeechModel {
             Self::Cohere2Nano
         } else if name.contains("gigaam") {
             Self::GigaAm
+        } else if name.contains("qwen3-asr") {
+            Self::Qwen3Asr
         } else if name.contains("moonshine") {
             Self::Moonshine
         } else {
@@ -384,6 +387,7 @@ impl SpeechModel {
             Self::Cohere2Nano => "Cohere Transcribe 2 Nano",
             Self::Moonshine => "Moonshine Medium",
             Self::GigaAm => "GigaAM v4",
+            Self::Qwen3Asr => "Qwen3-ASR",
         }
     }
 
@@ -392,12 +396,13 @@ impl SpeechModel {
             Self::Cohere2Nano => "Cohere 2 (14 lang)",
             Self::Moonshine => "Moonshine (EN)",
             Self::GigaAm => "GigaAM (RU+EN)",
+            Self::Qwen3Asr => "Qwen3 (ID+EN)",
         }
     }
 
     pub fn quant_label(self) -> &'static str {
         match self {
-            Self::Cohere2Nano => "Q4_K_M",
+            Self::Cohere2Nano | Self::Qwen3Asr => "Q4_K_M",
             Self::Moonshine | Self::GigaAm => "Q8_0",
         }
     }
@@ -407,6 +412,7 @@ impl SpeechModel {
             Self::Cohere2Nano => "cohere-transcribe-2.0-nano-Q4_K_M.gguf",
             Self::Moonshine => "moonshine-streaming-medium-Q8_0.gguf",
             Self::GigaAm => "gigaam-v4-e2e-rnnt-Q8_0.gguf",
+            Self::Qwen3Asr => "Qwen3-ASR-0.6B-Q4_K_M.gguf",
         }
     }
 
@@ -414,7 +420,7 @@ impl SpeechModel {
         match self {
             Self::Cohere2Nano => find_cohere_2_nano(),
             Self::Moonshine => find_moonshine_medium(),
-            Self::GigaAm => {
+            Self::GigaAm | Self::Qwen3Asr => {
                 let base = crate::paths::local_data_root()?.join("BUADive-Computer");
                 ["models", "voice-0.6"]
                     .iter()

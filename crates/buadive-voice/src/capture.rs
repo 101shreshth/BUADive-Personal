@@ -610,7 +610,9 @@ fn start_plain_mic(device: &cpal::Device, dev_name: &str) -> Result<(cpal::Strea
         channels,
         sample_fmt
     );
-    let (pcm_tx, pcm_rx) = mpsc::sync_channel::<Vec<f32>>(128);
+    // Audio arrives in chunks of about 10 ms and is dropped once this is full. Qwen3 can take seconds
+    // to decode a long window on a slow CPU, so keep about 10 s.
+    let (pcm_tx, pcm_rx) = mpsc::sync_channel::<Vec<f32>>(1024);
     let stream = build_resampled_input_stream(device, &stream_cfg, sample_fmt, pcm_tx)?;
     stream.play()?;
     Ok((stream, pcm_rx))
@@ -668,6 +670,7 @@ fn run_continuous_listening(
     let mut quiet_frames = 0usize;
     let mut exit_reason = ListenExit::Muted;
     let silence_limit = vad.silence_limit_frames();
+    let fuzzy_names = stt.allows_fuzzy_names();
     let mut missed = 0;
     #[cfg(target_os = "macos")]
     let mut output_checked = Instant::now();
@@ -804,7 +807,7 @@ fn run_continuous_listening(
                         // Discard the rest of an utterance interrupted by Stop.
                     } else {
                         let corrected_out = if contextual_correction {
-                            corrector.correct(&last_partial)
+                            corrector.correct_with(&last_partial, fuzzy_names)
                         } else {
                             crate::corrector::CorrectionOutcome {
                                 raw_transcript: last_partial.clone(),
@@ -902,7 +905,7 @@ fn run_continuous_listening(
                     let spk = speaker_verifier.verify(&utterance_pcm, is_stop);
                     let echo = speech_guard.is_likely_self_echo(&chosen_raw, is_stop);
                     let corr = if contextual_correction {
-                        corrector.correct(&chosen_raw)
+                        corrector.correct_with(&chosen_raw, fuzzy_names)
                     } else {
                         crate::corrector::CorrectionOutcome {
                             raw_transcript: chosen_raw.clone(),
@@ -926,6 +929,12 @@ fn run_continuous_listening(
                         hub.request_cancel();
                     } else if echo || !spk.should_accept_for_capture() {
                         tracing::debug!("Ignored utterance (echo={} speaker={:?})", echo, spk);
+                    } else if let Some(commands) = buadive_core::app_command::parse(&chosen_raw)
+                        .filter(|_| !steerer.has_started())
+                    {
+                        // Before the check for a cancel, because "Stop" may be heard before "listening".
+                        tracing::info!("App commands: {commands:?}");
+                        hub.send_app_commands(&commands);
                     } else if speech_epoch != hub.cancel_epoch()
                         || same_transcript(&chosen, &sent_partial)
                     {
@@ -976,6 +985,7 @@ fn is_cancel_command(text: &str) -> bool {
         .to_ascii_lowercase();
     let clean = buadive_core::russian::command(&clean)
         .or_else(|| buadive_core::arabic::command(&clean))
+        .or_else(|| buadive_core::indonesian::command(text).map(Into::into))
         .unwrap_or(clean);
     let mut command = clean.as_str();
     while let Some(rest) = ["okay ", "ok ", "hey ", "no ", "wait ", "please ", "just "].iter().find_map(|p| command.strip_prefix(p)) {
@@ -992,6 +1002,16 @@ fn natural_stop_phrases_cancel_but_other_uses_of_stop_do_not() {
         assert!(is_cancel_command(text), "{text}");
     }
     for text in ["Stop the music", "Don't stop", "Open the bus stop page", "Okay"] {
+        assert!(!is_cancel_command(text), "{text}");
+    }
+}
+
+#[test]
+fn indonesian_stop_words_cancel_but_requests_that_contain_them_do_not() {
+    for text in ["Berhenti.", "Berhenti, berhenti!", "Oke, stop dulu.", "Tolong hentikan", "Batal."] {
+        assert!(is_cancel_command(text), "{text}");
+    }
+    for text in ["Jangan berhenti", "Jangan tutup jendela", "Batalkan", "Batalkan pesanan ini", "Berhenti berlangganan", "Tunggu"] {
         assert!(!is_cancel_command(text), "{text}");
     }
 }

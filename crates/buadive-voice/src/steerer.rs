@@ -154,9 +154,7 @@ impl IncrementalWordSteerer {
         // Strip leading conversational filler before checking control phrases so a partial
         // never spawns a zombie discard fragment onto the task stack.
         let lower = trimmed.to_ascii_lowercase().replace('’', "'");
-        let lower = buadive_core::russian::interpret(&lower)
-            .or_else(|| buadive_core::arabic::interpret(&lower))
-            .unwrap_or(lower);
+        let lower = buadive_core::to_english(&lower).unwrap_or(lower);
         let mut command = lower.as_str();
         loop {
             let before = command;
@@ -173,6 +171,10 @@ impl IncrementalWordSteerer {
         }
         if ["scratch ", "cancel ", "forget ", "drop ", "skip ", "don't ", "do not ",
             "never mind", "nevermind", "stop "].iter().any(|p| command.starts_with(p)) {
+            return SteerDecision::None;
+        }
+        // "Hide the notch" is for the app, not the agent. Wait until it is clear which one is meant.
+        if !self.has_started && buadive_core::app_command::may_become(trimmed) {
             return SteerDecision::None;
         }
         let all_words: Vec<String> = trimmed.split_whitespace().map(|s| s.to_string()).collect();
@@ -346,9 +348,7 @@ pub fn classify_speech_signal(raw: &str) -> SteerSignal {
         .trim_end_matches(['.', '!', '?', ','])
         .to_ascii_lowercase()
         .replace('’', "'");
-    let clean = buadive_core::russian::interpret(&clean)
-        .or_else(|| buadive_core::arabic::interpret(&clean))
-        .unwrap_or(clean);
+    let clean = buadive_core::to_english(&clean).unwrap_or(clean);
     let text = clean.strip_prefix("please ").unwrap_or(&clean).trim();
 
     if matches!(
@@ -627,6 +627,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn app_commands_do_not_start_a_task_while_they_are_spoken() {
+        let mut steerer = IncrementalWordSteerer::new(3);
+        for text in ["Could you ask the app to", "Could you ask the app to stop listening and hide the notch."] {
+            assert!(!matches!(steerer.on_partial_adaptive(text, false).0, SteerDecision::EmitPartial { .. }), "{text}");
+        }
+        assert!(!steerer.has_started());
+        // The rest of the sentence turned out to be a task.
+        let (decision, _) = steerer.on_partial_adaptive("Hide the notch and open YouTube please.", false);
+        assert!(matches!(decision, SteerDecision::EmitPartial { .. }), "{decision:?}");
+    }
+
+    #[test]
     fn wait_for_the_target_before_discarding_a_task() {
         let mut s = IncrementalWordSteerer::new(3);
         for text in ["don't do the ", "don't do the previous task ", "scratch that and "] {
@@ -785,6 +797,25 @@ mod tests {
         // The model still gets the original words.
         assert!(matches!(s.on_partial("Нарисуй дом с красной ", false),
             SteerDecision::EmitPartial { full, .. } if full == "Нарисуй дом с"));
+    }
+
+    #[test]
+    fn indonesian_stop_phrases_follow_the_same_policy() {
+        for (text, signal) in [
+            ("Berhenti.", SteerSignal::Stop),
+            ("Batal", SteerSignal::Stop),
+            ("Hentikan semuanya!", SteerSignal::Stop),
+            ("Tunggu dulu", SteerSignal::Hold),
+            ("Jangan tutup jendela ini", SteerSignal::Speech),
+            ("Berhenti berlangganan channel ini", SteerSignal::Speech),
+        ] {
+            assert_eq!(classify_speech_signal(text), signal, "{text}");
+        }
+        let mut s = IncrementalWordSteerer::new(3);
+        assert_eq!(s.on_partial("Batalkan tugas sebelumnya, ", false), SteerDecision::None);
+        // The model gets the user's own words, including "jangan".
+        assert!(matches!(s.on_partial("Jangan tutup jendela ini ", false),
+            SteerDecision::EmitPartial { full, .. } if full == "Jangan tutup jendela"));
     }
 
     #[test]
