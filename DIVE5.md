@@ -116,6 +116,8 @@ flowchart TD
 
 ## 4. Execution Order
 
-1. **Sub-1B CPU Local Model (`Dive-Reflex-0.6B`)** — Build dataset distillation + partial-speech slicing pipeline, train SFT + GRPO via Colab CLI (A100/L4) & Kaggle T4, quantize with domain `imatrix` to GGUF Q4_K_M/Q5_K_M, wire pure-Rust `llama.dll` + GBNF runtime.
-2. **Phases D5.0 → D5.3** — Ship cross-platform `cli_isolation`, `steps_first`, modular ~380-token prompt, OpenAI WebSocket + anti-thinking locks + Speculative Thought-Stream Execution, FlashCUA RIL live typing, Dual-Brain routing, and continuous observer ring.
-3. **Measure Live Speed & Accuracy** — Verify end-to-end voice-to-click latency and desktop accuracy on real tasks, then launch **D5.4 (Realtime-Bench v1.5)** & **D5.5 (OSWorld-50 / OSWorld)**.
+1. **Sub-1B CPU Local Model (`Dive-Reflex-0.6B`)** — Build dataset distillation + partial-speech slicing pipeline, train SFT + GRPO via Colab CLI (A100/L4) & Kaggle T4, quantize with domain `imatrix` to GGUF Q4_K_M/Q5_K_M, wire pure-Rust `llama-server` + GBNF runtime.
+2. **Phases D5.0 → D5.3** — Ship cross-platform `cli_isolation`, `steps_first`, modular ~420-token Core Kernel, hard BYOK no-think locks + Speculative Thought-Stream Execution, FlashCUA RIL v2 live typing, Local Reflex CPU bridge, and continuous event-driven `ObservationRing`.
+3. **Local Multimodal System-1 Judge (`OmniJev/OneJev-0.8B`)** — Pure-Rust `llama-server` logprob client + 1-click SHA-256-verified installer (`752 MB`) in Settings → Model for free offline voice aside/nav gating (`jev.rs`) and async local visual verification (`done` / `loading` / `blocker`), keeping it off the fast DOM critical path (see [docs/DIVE5_LOCAL_MODEL.md §8](docs/DIVE5_LOCAL_MODEL.md#8-3-tier-local-ai-roadmap-dive-reflex-06b--onejev-08b--dive-vision-08b)).
+4. **Adaptive Live Video-Stream Model (`Dive-Vision-0.8B`, `Qwen/Qwen3.5-0.8B`)** — After validating v1 + OneJev numbers, train a single ~750 MB `Qwen3.5-0.8B` (18/24 linear-attention layers + `temporal_patch_size=2`) over UIA RIL + ScreenSpot/OS-Atlas/GroundUI + DXGI motion-diff frames for real-time games and DOM-blind canvases.
+5. **Measure Live Speed & Accuracy** — Verify end-to-end voice-to-click latency and desktop accuracy on real tasks, then launch **D5.4 (Realtime-Bench v1.5)** & **D5.5 (OSWorld-50 / OSWorld)**.

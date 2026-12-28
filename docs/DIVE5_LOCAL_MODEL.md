@@ -143,3 +143,22 @@ e3 link "Subscriptions" @(80,260)<|im_end|>
 - **Pinned System KV Cache + GBNF Grammar Sampler (`crates/buadive-providers/src/local_reflex.rs`):** Evaluates the 120-token RIL system prompt once on load (`0 ms` per-turn system prefill), forces `«` prefix, and streams RIL atoms directly into `RilStreamParser` + `draft_stream.rs`.
 - **Target Voice-to-Action Latency on Laptop CPU:** `Earlybird-29M` (`80–160 ms`) + continuous UIA (`0–12 ms`) + `Dive-Reflex-0.6B` (`80–180 ms`) + native execute (`10 ms`) = **`~170–360 ms`** *(10×–15× faster than current `2.6–4.5 s` cloud turns)*.
 - **Promotion Gates:** `Dive-Reflex-0.6B` `>= 94%` exact DOM action accuracy, `0.0%` syntax errors, `< 0.5%` unguarded consequential actions, `>= 85%` escalation F1, `<= 200 ms` p95 CPU turn time (`<= 650 MB` RSS); `Dive-Ground-0.5B` `>= 72%` `ScreenSpot-v2` (`>= 82%` on `384×384` crops).
+
+---
+
+## 8. 3-Tier Local AI Roadmap (`Dive-Reflex-0.6B` + `OneJev-0.8B` + `Dive-Vision-0.8B`)
+
+To avoid losing context across sessions, this section records the full local model progression combining text/UIA speed, multimodal System-1 verification, and live video-stream vision for games and DOM-blind apps:
+
+| Tier | Model & Base | Footprint (GGUF) | Hardware Speed | Exact Role in BUA Dive |
+|---|---|---|---|---|
+| **Tier 1 (Live v1)** | **`Dive-Reflex-0.6B`** (`Qwen/Qwen3-0.6B` BF16 SFT + GRPO + domain `imatrix`) | **~390 MB** (`Q4_K_M`, zero mmproj) | **~80–180 ms** pure CPU (`i7-12700H`) | **Hands & Reflexes:** Instant offline UIA DOM + 3-word partial-speech RIL v2 action chains (`click!`, `type!`, `open!`, `switch!`, `confirm!`, `wait_speech!`, `escalate!`). Handles ~85% of desktop tasks with 0 screenshots and 0 cloud cost. |
+| **Tier 2 (1-Click Add-on)** | **`OmniJev/OneJev-0.8B`** (`Qwen/Qwen3.5-0.8B` Apache 2.0, `mradermacher/OneJev-0.8B-GGUF`) | **752 MB** (`641 MB Q4_K_M` + `111 MB mmproj-Q8_0`) | **~40–80 ms** text CPU · **~150–350 ms** downscaled screenshot CPU | **Eyes & Conscience (Complementary, NEVER blocks fast DOM path!):** Pure-Rust `llama-server` single-token logprob readout (`n_probs`, 0 Python!).<br>1. Free offline drop-in backend for `jev.rs` (`is_aside` + early `navigation` on Windows/macOS/Linux).<br>2. Async local visual verification (`done`, `loading`, `blocker: none\|popup_modal\|captcha\|login_wall\|error_dialog`) replacing slow 2–5s cloud VLM verification turns. |
+| **Tier 3 (v2 Live Video Stream)** | **`Dive-Vision-0.8B`** (`Qwen/Qwen3.5-0.8B` fine-tuned on UIA RIL + ScreenSpot/OS-Atlas/GroundUI + 2-frame motion pairs) | **~750 MB** (`Q4_K_M` + `mmproj`) | **~50–100 ms** text DOM · **3–5 FPS** CPU · **5–10 FPS** Intel Iris Xe Vulkan · **15–30 FPS** dGPU | **Adaptive Live Screen-Stream Agent (Games & DOM-Blind Apps):** Exploits `Qwen3.5-0.8B`'s **18/24 Gated DeltaNet linear-attention layers** (`O(1)` streaming state) + native **`temporal_patch_size=2` motion fusion** + Windows **DXGI Desktop Duplication** (`<1 ms` motion-diff frame skip). Skips vision (`0 ms`) when UIA DOM is rich; switches seamlessly to 512×288 (`144` tokens) live video streaming for games, Paint/Figma canvases, and unlabeled UIs. |
+| **Optional GPU Sidekick** | **`vllm-sr/mobius-1-flash`** (`Qwen3.5-9B` Loop Transformer INT4) | **6.4 GiB VRAM** (12 GB+ GPU via `vllm-srun`) | **~70 ms** single pass · **64 questions in 222 ms** | Optional external `/v1/decisions` server for desktop GPU power users adding single-pass visual **`box`** bounding-box grounding + `verify` + `track`. |
+
+### Execution Order & Pinned OneJev-0.8B Pack
+1. **Finish & benchmark `Dive-Reflex-0.6B`** (Colab Pro L4 → HF `alisharjeell/dive-reflex-0.6b-gguf` → `buadive test-reflex` on `i7-12700H` CPU).
+2. **Ship 1-Click `OneJev-0.8B` Installer & Pure-Rust Client** (`crates/buadive-providers/src/onejev.rs`, `crates/buadive-app/src/install.rs`, Settings → Model 1-click button):
+   - Pinned Hugging Face commit `428e979708430abab4317e86575cbafad0e9bec4` (`mradermacher/OneJev-0.8B-GGUF`), SHA-256 verified into `%LOCALAPPDATA%\BUADive-Computer\onejev-pack\`.
+3. **Train `Dive-Vision-0.8B` (`Qwen/Qwen3.5-0.8B`)** after reviewing v1 + OneJev real-world latency and accuracy numbers, adding DXGI Desktop Duplication motion-diff capture for live games and canvases.
