@@ -1067,8 +1067,12 @@ impl CompanionState {
     }
 }
 
+// Use the bundled variable face for both slots, including kit labels and trace values.
+const FONTS: &[&[u8]] = &[rune_theme_opencode::FONTS[0]];
+const FAMILIES: (&str, &str) = ("Inter", "Inter");
+
 fn inter_style(size: f32, weight: f32) -> TextStyle {
-    TextStyle::new(size, weight).tracking(size * buadive_cursor::typography::TRACKING)
+    TextStyle::new(size, weight).tracking(-0.06 * size)
 }
 
 fn companion_kit() -> Kit {
@@ -3937,8 +3941,8 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
     // from `App::run()`, which would skip `updates::finish()`, hotkey cleanup, and instance release.
     rune::orderly_exit();
     let spec = AppSpec::<CompanionState> {
-        fonts: rune_theme_opencode::FONTS,
-        families: rune_theme_opencode::FAMILIES,
+        fonts: FONTS,
+        families: FAMILIES,
         ..AppSpec::new(
             "BUA Dive",
             (1140.0, 720.0),
@@ -4184,13 +4188,10 @@ pub fn render_headless_snap(out_path: &str, tab: ActiveTab, screen: &str) -> any
         Err(_) => (w_pt, h_pt, scale),
     };
     let mut rt = rune::Runtime::new(state, view, (w_pt, h_pt), rune::Env::new(true, scale));
-    for font_bytes in rune_theme_opencode::FONTS {
+    for font_bytes in FONTS {
         rt.add_font(font_bytes.to_vec());
     }
-    rt.set_font_families(
-        rune_theme_opencode::FAMILIES.0,
-        rune_theme_opencode::FAMILIES.1,
-    );
+    rt.set_font_families(FAMILIES.0, FAMILIES.1);
     rt.frame(0.0);
     rt.frame(0.1);
 
