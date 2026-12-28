@@ -1880,7 +1880,7 @@ fn build_timeline_pane(s: &CompanionState, k: &Kit, stack: bool) -> El {
                         .font(inter_style(15., 420.).lh(22.)).color(text_primary()))));
             continue;
         }
-        let (accent, tag) = match ev.kind {
+        let (tone, tag) = match ev.kind {
             TraceEventKind::ContextHandoff => (text_primary(), "Handoff"),
             TraceEventKind::ReadinessCheck => (text_muted(), "Ready"),
             TraceEventKind::LocalDecision => (text_primary(), "Local"),
@@ -1893,9 +1893,9 @@ fn build_timeline_pane(s: &CompanionState, k: &Kit, stack: bool) -> El {
             TraceEventKind::ToolResult => (text_primary(), "Result"),
             TraceEventKind::Verification => (text_primary(), "Verification"),
             TraceEventKind::LensSelection => (text_primary(), "Lens"),
-            TraceEventKind::Error => (text_primary(), "Error"),
-            TraceEventKind::RunCompleted => (text_primary(), "Completed"),
-            TraceEventKind::RunCancelled => (text_primary(), "Cancelled"),
+            TraceEventKind::Error => (warning_color(), "Error"),
+            TraceEventKind::RunCompleted => (success_color(), "Completed"),
+            TraceEventKind::RunCancelled => (warning_color(), "Cancelled"),
             _ => (text_muted(), "Info"),
         };
 
@@ -1907,17 +1907,18 @@ fn build_timeline_pane(s: &CompanionState, k: &Kit, stack: bool) -> El {
             .grow(1.0)
             .shrink()
             .min_w(0.0)
-            .px(14.0)
-            .py(11.0)
-            .gap(6.0)
+            .px(16.)
+            .py(14.)
+            .gap(10.)
             .child(
                 row()
                     .w_full()
                     .gap(8.0)
                     .items_center()
-                    .child(pill_badge(&format!("Step {} · {}", ev.step, tag), accent))
+                    .flex_wrap()
+                    .child(pill_badge(&format!("Step {} · {}", ev.step, tag), tone))
                     .child(
-                        text(ev.title.clone())
+                        text(ev.title.clone()).help(ev.title.clone())
                             .font(inter_style(13.0, 600.0).lh(17.0))
                             .color(text_primary())
                             .truncate()
@@ -1927,7 +1928,7 @@ fn build_timeline_pane(s: &CompanionState, k: &Kit, stack: bool) -> El {
                     )
                     .child(
                         text(match ev.duration_ms {
-                            Some(ms) => format!("{}ms · {}", ms, time_str),
+                            Some(ms) => format!("{} ms  ·  {}", ms, time_str),
                             None => time_str,
                         })
                         .font(inter_style(11.0, 400.0).lh(14.0))
@@ -1962,7 +1963,7 @@ fn build_timeline_pane(s: &CompanionState, k: &Kit, stack: bool) -> El {
             } else {
                 card_inner = card_inner.child(
                     text(ev.content.trim().to_string())
-                        .font(inter_style(12.5, 400.0).lh(18.0))
+                        .font(inter_style(14., 420.).lh(20.))
                         .color(text_primary().alpha(0.9))
                         .wrap(),
                 );
@@ -1972,10 +1973,9 @@ fn build_timeline_pane(s: &CompanionState, k: &Kit, stack: bool) -> El {
         let card = row()
             .key(format!("ev-card-{}", ev.id))
             .w_full()
-            .radius(9.0)
+            .radius(13.)
             .fill(bg_surface())
-            .border(1.0, border_subtle())
-            .clip_rounded(9.0)
+            .border(1., border_subtle())
             .child(card_inner);
 
         feed = feed.child(card);
@@ -3414,33 +3414,13 @@ fn field_label(label: &str) -> El {
 }
 
 fn pill_badge(label: &str, color: Color) -> El {
-    row()
-        .px(7.0)
-        .py(2.0)
-        .radius(5.0)
-        .fill(bg_elevated())
-        .border(1.0, border_subtle())
-        .child(
-            text(label.to_string())
-                .font(inter_style(10.5, 600.0).lh(13.0))
-                .color(color),
-        )
+    row().px(8.).py(4.).radius(6.).fill(color.alpha(0.08))
+        .child(text(label.to_owned()).font(inter_style(12., 510.).lh(15.)).color(color))
 }
 
 fn code_block(content: &str, color: Color) -> El {
-    el()
-        .w_full()
-        .px(10.0)
-        .py(8.0)
-        .radius(6.0)
-        .fill(bg_code())
-        .border(1.0, border_subtle())
-        .child(
-            text(content.to_string())
-                .font(inter_style(11.5, 400.0).lh(16.0))
-                .color(color)
-                .wrap(),
-        )
+    el().w_full().px(14.).py(11.).radius(8.).fill(bg_code())
+        .child(text(content.to_owned()).font(inter_style(13., 420.).lh(19.)).color(color).wrap())
 }
 
 fn toggle_row(
