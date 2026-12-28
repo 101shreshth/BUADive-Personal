@@ -2093,9 +2093,104 @@ fn voice_setup(s: &CompanionState, k: &Kit) -> El {
 }
 
 fn build_models_pane(s: &CompanionState, k: &Kit, stack: bool) -> El {
-    let line = || if stack { col().w_full().gap(8.) } else { row().w_full().items_center().justify_between().gap(12.) };
-    let label_column = || if stack { col().w_full() } else { col().grow(1.).shrink().min_w(0.) };
+    let header = row();
+    let header = header.flex_wrap().gap(8.);
+    let header = header
+        .w_full()
+        .items_center()
+        .justify_between()
+        .child(
+            col()
+                .gap(2.0)
+                .child(
+                    text("Settings")
+                        .font(inter_style(17.0, 600.0).lh(22.0))
+                        .color(text_primary()),
+                )
+                .child(
+                    text("Choose how BUA Dive works on this computer.")
+                        .font(inter_style(12.5, 400.0).lh(17.0))
+                        .color(text_muted()),
+                ),
+        )
+        .child(
+            row()
+                .gap(8.0)
+                .child(
+                    Button::new(if s.discovering_providers {
+                        "Discovering..."
+                    } else {
+                        "Refresh models"
+                    })
+                    .disabled(s.discovering_providers)
+                    .variant(ButtonVariant::Neutral)
+                    .control_size(ControlSize::Regular)
+                    .on_press(|s: &mut CompanionState| s.trigger_provider_discovery(true))
+                    .build(k)
+                    .key("btn-discover"),
+                )
+                .child(
+                    Button::new("Save")
+                        .variant(ButtonVariant::Contrast)
+                        .control_size(ControlSize::Regular)
+                        .on_press(|s: &mut CompanionState| s.commit_config(true))
+                        .build(k)
+                        .key("btn-save"),
+                ),
+        );
 
+
+    col()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
+        .w_full()
+        .px(24.0)
+        .py(20.0)
+        .gap(16.0)
+        .scroll(ScrollSpec::default())
+        .child(header)
+        .child({
+            let pages = ["Model", "Voice", "Controls", "Providers", "Updates"];
+            if stack {
+                let mut tabs = row().w_full().flex_wrap().gap(5.);
+                for (idx, title) in pages.iter().enumerate() {
+                    let style = if s.settings_page == idx { ButtonVariant::Contrast } else { ButtonVariant::Neutral };
+                    tabs = tabs.child(Button::new(*title).variant(style).control_size(ControlSize::Small)
+                        .on_press(move |s: &mut CompanionState| s.settings_page = idx).build(k).key(format!("settings-page-{idx}")));
+                }
+                tabs
+            } else {
+                SegmentedControl::new(&pages, Some(s.settings_page))
+                    .key("settings-section").fit().on_pick(|s: &mut CompanionState, page, _| s.settings_page = page).build(k)
+            }
+        })
+        .child(match s.settings_page {
+            1 => col().w_full().gap(16.).child(voice_settings(s, k, stack)).child(voice_setup(s,k))
+                .child(Button::new("Review setup").variant(ButtonVariant::GhostMuted)
+                    .on_press(|s: &mut CompanionState| {s.intro_seconds = 3.; s.setup_page = Some(0);})
+                    .build(k).key("review-setup")),
+            2 => control_settings(s, k, stack),
+            3 => provider_settings(s, k, stack),
+            4 => {
+                let ready = crate::updates::ready();
+                let busy = s.live_status.running || s.voice_ui.listening || s.test_running || s.connecting.is_some() || s.installing.is_some();
+                section_card(concat!("BUA Dive  ·  ", env!("CARGO_PKG_VERSION")), col().gap(14.)
+                    .child(field_label(if s.checking { "Checking GitHub…" } else { &s.update_status }))
+                    .child(field_label(if ready && busy { "Finish your task and turn off the microphone to restart." }
+                        else { "Checks every six hours. Installed copies update when you quit." }))
+                    .child(row().child(Button::new(if ready { "Install and restart" } else { "Check now" })
+                        .disabled(s.checking || (ready && busy)).variant(ButtonVariant::Contrast)
+                        .on_press(|s: &mut CompanionState| if crate::updates::ready() {s.restart_for_update()} else {s.check_updates()})
+                        .build(k).key("check-updates"))))
+            }
+            _ => model_settings(s, k, stack),
+        })
+        .child(field_label(s.toast.as_deref().unwrap_or("")))
+}
+
+fn model_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
+    let label_column = || if stack { col().w_full() } else { col().grow(1.).shrink().min_w(0.) };
     let active_provider = s.providers.iter().find(|p| p.kind == s.cfg_snapshot.provider);
     let provider_models: Vec<ModelInfo> = active_provider
         .map(|p| p.models.clone())
@@ -2165,52 +2260,6 @@ fn build_models_pane(s: &CompanionState, k: &Kit, stack: bool) -> El {
         .iter()
         .position(|e| *e == s.cfg_snapshot.reasoning_effort)
         .unwrap_or(0);
-
-    let header = row();
-    let header = header.flex_wrap().gap(8.);
-    let header = header
-        .w_full()
-        .items_center()
-        .justify_between()
-        .child(
-            col()
-                .gap(2.0)
-                .child(
-                    text("Settings")
-                        .font(inter_style(17.0, 600.0).lh(22.0))
-                        .color(text_primary()),
-                )
-                .child(
-                    text("Choose how BUA Dive works on this computer.")
-                        .font(inter_style(12.5, 400.0).lh(17.0))
-                        .color(text_muted()),
-                ),
-        )
-        .child(
-            row()
-                .gap(8.0)
-                .child(
-                    Button::new(if s.discovering_providers {
-                        "Discovering..."
-                    } else {
-                        "Refresh models"
-                    })
-                    .disabled(s.discovering_providers)
-                    .variant(ButtonVariant::Neutral)
-                    .control_size(ControlSize::Regular)
-                    .on_press(|s: &mut CompanionState| s.trigger_provider_discovery(true))
-                    .build(k)
-                    .key("btn-discover"),
-                )
-                .child(
-                    Button::new("Save")
-                        .variant(ButtonVariant::Contrast)
-                        .control_size(ControlSize::Regular)
-                        .on_press(|s: &mut CompanionState| s.commit_config(true))
-                        .build(k)
-                        .key("btn-save"),
-                ),
-        );
 
     // Active Provider chips
     let mut prov_chips = row().w_full().flex_wrap().gap(6.0);
@@ -2498,8 +2547,11 @@ fn build_models_pane(s: &CompanionState, k: &Kit, stack: bool) -> El {
                         else { "Follow the setup guide, then refresh models." })))
             } else {el()}),
     );
+    active_card
+}
 
-    // Subscription CLI roster table (aligned fixed columns, zero overlap)
+fn provider_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
+    // Provider accounts and available connections.
     let mut roster = col().w_full().gap(6.0);
     for p in &s.providers {
         let badge_color = if p.installed { text_primary() } else { text_dim() };
@@ -2552,7 +2604,12 @@ fn build_models_pane(s: &CompanionState, k: &Kit, stack: bool) -> El {
         .child(section_card("Provider availability", col().w_full().gap(10.)
             .child(field_label(s.connection_note.as_deref().unwrap_or("Access applies to the selected account for each provider.")))
             .child(roster)));
+    roster_card
+}
 
+fn voice_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
+    let line = || if stack { col().w_full().gap(8.) } else { row().w_full().items_center().justify_between().gap(12.) };
+    let label_column = || if stack { col().w_full() } else { col().grow(1.).shrink().min_w(0.) };
     // Microphone & Always-On Voice selector card
     let mut mic_chips = row().w_full().flex_wrap().gap(6.0);
     let default_selected = self_mic_matches(&s.cfg_snapshot.voice.input_device, None);
@@ -2801,8 +2858,12 @@ fn build_models_pane(s: &CompanionState, k: &Kit, stack: bool) -> El {
         },
         k,
     ));
+    voice_card
+}
 
-    // Clean Controls card (NO BYOK keys here — BYOK lives in OpenAI / Anthropic / Gemini under Model!)
+fn control_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
+    let line = || if stack { col().w_full().gap(8.) } else { row().w_full().items_center().justify_between().gap(12.) };
+    let label_column = || if stack { col().w_full() } else { col().grow(1.).shrink().min_w(0.) };
     let notch_mode_idx = match s.cfg_snapshot.notch_mode {
         NotchMode::Compact => 0,
         NotchMode::Detailed => 1,
@@ -3144,54 +3205,7 @@ fn build_models_pane(s: &CompanionState, k: &Kit, stack: bool) -> El {
                     ),
             ),
     );
-
-    col()
-        .grow(1.0)
-        .shrink()
-        .min_h(0.0)
-        .w_full()
-        .px(24.0)
-        .py(20.0)
-        .gap(16.0)
-        .scroll(ScrollSpec::default())
-        .child(header)
-        .child({
-            let pages = ["Model", "Voice", "Controls", "Providers", "Updates"];
-            if stack {
-                let mut tabs = row().w_full().flex_wrap().gap(5.);
-                for (idx, title) in pages.iter().enumerate() {
-                    let style = if s.settings_page == idx { ButtonVariant::Contrast } else { ButtonVariant::Neutral };
-                    tabs = tabs.child(Button::new(*title).variant(style).control_size(ControlSize::Small)
-                        .on_press(move |s: &mut CompanionState| s.settings_page = idx).build(k).key(format!("settings-page-{idx}")));
-                }
-                tabs
-            } else {
-                SegmentedControl::new(&pages, Some(s.settings_page))
-                    .key("settings-section").fit().on_pick(|s: &mut CompanionState, page, _| s.settings_page = page).build(k)
-            }
-        })
-        .child(match s.settings_page {
-            1 => col().w_full().gap(16.).child(voice_card).child(voice_setup(s,k))
-                .child(Button::new("Review setup").variant(ButtonVariant::GhostMuted)
-                    .on_press(|s: &mut CompanionState| {s.intro_seconds = 3.; s.setup_page = Some(0);})
-                    .build(k).key("review-setup")),
-            2 => toggles_card,
-            3 => roster_card,
-            4 => {
-                let ready = crate::updates::ready();
-                let busy = s.live_status.running || s.voice_ui.listening || s.test_running || s.connecting.is_some() || s.installing.is_some();
-                section_card(concat!("BUA Dive  ·  ", env!("CARGO_PKG_VERSION")), col().gap(14.)
-                    .child(field_label(if s.checking { "Checking GitHub…" } else { &s.update_status }))
-                    .child(field_label(if ready && busy { "Finish your task and turn off the microphone to restart." }
-                        else { "Checks every six hours. Installed copies update when you quit." }))
-                    .child(row().child(Button::new(if ready { "Install and restart" } else { "Check now" })
-                        .disabled(s.checking || (ready && busy)).variant(ButtonVariant::Contrast)
-                        .on_press(|s: &mut CompanionState| if crate::updates::ready() {s.restart_for_update()} else {s.check_updates()})
-                        .build(k).key("check-updates"))))
-            }
-            _ => active_card,
-        })
-        .child(field_label(s.toast.as_deref().unwrap_or("")))
+    toggles_card
 }
 
 #[allow(dead_code)]
