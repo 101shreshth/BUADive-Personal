@@ -68,6 +68,10 @@ enum Commands {
         model: Option<String>,
         #[arg(long)]
         effort: Option<String>,
+        #[cfg(target_os = "linux")]
+        /// Request Codex Fast mode for this run. May use more credits.
+        #[arg(long)]
+        fast: bool,
         #[arg(long)]
         no_cursor: bool,
         /// Simulate a mid-flight 3-word voice steer after N milliseconds
@@ -110,6 +114,10 @@ enum Commands {
         model: Option<String>,
         #[arg(long)]
         effort: Option<String>,
+        #[cfg(target_os = "linux")]
+        /// Request Codex Fast mode for this run. May use more credits.
+        #[arg(long)]
+        fast: bool,
     },
     /// Run deterministic Dive Arena replay benchmark suite and optional local Win32 sandbox fixture check
     #[cfg_attr(target_os = "linux", command(about = "Run deterministic Dive Arena replay benchmark suite and optional local desktop sandbox fixture check"))]
@@ -223,6 +231,8 @@ fn main() -> Result<()> {
             provider,
             model,
             effort,
+            #[cfg(target_os = "linux")]
+            fast,
             no_cursor,
             steer_after,
             steer_delay_ms,
@@ -232,6 +242,8 @@ fn main() -> Result<()> {
             provider,
             model,
             effort,
+            #[cfg(target_os = "linux")]
+            fast,
             no_cursor,
             steer_after,
             steer_delay_ms,
@@ -249,7 +261,16 @@ fn main() -> Result<()> {
             provider,
             model,
             effort,
-        } => run_desktop_task(&rt, run_test_suite(mode, provider, model, effort)),
+            #[cfg(target_os = "linux")]
+            fast,
+        } => run_desktop_task(&rt, run_test_suite(
+            mode,
+            provider,
+            model,
+            effort,
+            #[cfg(target_os = "linux")]
+            fast,
+        )),
         Commands::Arena { trials, live } => {
             let report = run_dive_arena(trials);
             println!("{}", report.to_markdown());
@@ -451,6 +472,8 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
     // Pre-warm active ACP provider + standby configured session in background for 0ms first-turn setup!
     let warm_cfg = cfg.read().clone();
     let providers_warm = providers.for_account(warm_cfg.account_id(&warm_cfg.provider));
+    #[cfg(target_os = "linux")]
+    let providers_warm = providers_warm.with_cli_isolation(warm_cfg.cli_isolation_enabled());
     rt.spawn(async move {
         if let Err(e) = providers_warm
             .warm_up_session(
@@ -614,12 +637,20 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
     result
 }
 
+#[cfg(target_os = "linux")]
+fn enable_codex_fast(cfg: &mut AppConfig) -> Result<()> {
+    anyhow::ensure!(cfg.provider == ProviderKind::Codex, "--fast requires the Codex provider");
+    cfg.codex_fast = true;
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_cli_task(
     goal: String,
     provider: Option<String>,
     model: Option<String>,
     effort: Option<String>,
+    #[cfg(target_os = "linux")] fast: bool,
     no_cursor: bool,
     steer_after: Option<String>,
     steer_delay_ms: u64,
@@ -628,6 +659,10 @@ async fn run_cli_task(
     let mut cfg = AppConfig::load();
     if let Some(p) = provider.and_then(|s| ProviderKind::from_id(&s)) {
         cfg.provider = p;
+    }
+    #[cfg(target_os = "linux")]
+    if fast {
+        enable_codex_fast(&mut cfg)?;
     }
     if let Some(m) = model {
         cfg.model = m;
@@ -925,10 +960,15 @@ async fn run_test_suite(
     provider: Option<String>,
     model: Option<String>,
     effort: Option<String>,
+    #[cfg(target_os = "linux")] fast: bool,
 ) -> Result<()> {
     let mut cfg = AppConfig::load();
     if let Some(p) = provider.and_then(|s| ProviderKind::from_id(&s)) {
         cfg.provider = p;
+    }
+    #[cfg(target_os = "linux")]
+    if fast {
+        enable_codex_fast(&mut cfg)?;
     }
     if let Some(m) = model {
         cfg.model = m;

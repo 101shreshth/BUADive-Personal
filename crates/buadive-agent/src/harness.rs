@@ -233,6 +233,8 @@ impl AgentHarness {
     pub async fn prepare_for_activation(&self, cfg: &AppConfig) {
         let account = cfg.account_id(&cfg.provider);
         let providers = self.providers.for_account(account);
+        #[cfg(target_os = "linux")]
+        let providers = providers.with_cli_isolation(cfg.cli_isolation_enabled());
         let ctx = self
             .preparer
             .prepare_concurrent(
@@ -624,6 +626,8 @@ impl AgentHarness {
 
         let account = cfg.account_id(&cfg.provider);
         let providers = self.providers.for_account(account);
+        #[cfg(target_os = "linux")]
+        let providers = providers.with_cli_isolation(cfg.cli_isolation_enabled());
         let model_signature = format!(
             "{}:{}:{}:{account:?}",
             cfg.provider.id(),
@@ -722,6 +726,8 @@ impl AgentHarness {
             cfg.api(),
             &cfg.model,
             cfg.reasoning_effort,
+            #[cfg(target_os = "linux")]
+            cfg.codex_fast_enabled(),
             readiness_ttl,
         );
         #[cfg(target_os = "linux")]
@@ -1462,6 +1468,8 @@ impl AgentHarness {
                             cfg.api(),
                             &cfg.model,
                             cfg.reasoning_effort,
+                            #[cfg(target_os = "linux")]
+                            cfg.codex_fast_enabled(),
                             readiness_ttl,
                             ready_reply,
                         ) => res,
@@ -2582,6 +2590,8 @@ impl AgentHarness {
                 images: std::mem::take(&mut pending_images),
                 model: turn_model,
                 effort: turn_effort,
+                #[cfg(target_os = "linux")]
+                codex_fast: cfg.codex_fast_enabled(),
                 new_session: needs_session || is_escalated_turn,
             };
 
@@ -3196,6 +3206,8 @@ impl AgentHarness {
                         cfg.api(),
                         &cfg.model,
                         cfg.reasoning_effort,
+                        #[cfg(target_os = "linux")]
+                        cfg.codex_fast_enabled(),
                         resp.elapsed_ms,
                     );
                     parse_failures = 0;

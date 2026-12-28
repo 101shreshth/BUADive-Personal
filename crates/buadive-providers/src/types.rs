@@ -49,6 +49,9 @@ pub struct TurnRequest {
     pub images: Vec<ChatImage>,
     pub model: String,
     pub effort: ReasoningEffort,
+    #[cfg(target_os = "linux")]
+    /// Only Codex transports read this per-turn override.
+    pub codex_fast: bool,
     /// True on step 1 of a task (starts a fresh session on warm ACP); false reuses the warm task session!
     pub new_session: bool,
 }

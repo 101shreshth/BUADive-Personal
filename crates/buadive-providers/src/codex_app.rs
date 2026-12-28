@@ -57,6 +57,8 @@ fn warm_thread_drops_unbound_and_previous_turn_events() {
 /// across turns on a persistent thread, overrides Codex's heavy coding base instructions with
 /// BUA Dive's compact `SYSTEM_PROMPT`, streams live deltas, and supports instant `turn/interrupt`.
 pub struct WarmCodexClient {
+    #[cfg(target_os = "linux")]
+    pub(crate) isolated: bool,
     cwd: PathBuf,
     stdin: Arc<Mutex<ChildStdin>>,
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>>,
@@ -71,7 +73,45 @@ pub struct WarmCodexClient {
     standby_thread: Arc<Mutex<Option<StandbyThread>>>,
 }
 
+#[cfg(target_os = "linux")]
+fn isolated_thread_config(config: &Value, skills: &Value) -> Result<Value> {
+    // An empty map merges with the user's entries. Override every server explicitly.
+    let servers = config.pointer("/config/mcp_servers").and_then(Value::as_object)
+        .context("Codex did not return its effective MCP configuration")?;
+    let disabled = servers.keys().map(|name| (name.clone(), json!({"enabled": false})))
+        .collect::<serde_json::Map<_, _>>();
+    let groups = skills["data"].as_array().filter(|v| v.len() == 1)
+        .context("Codex did not report skills for this directory")?;
+    let paths = groups[0]["skills"].as_array().context("Incomplete Codex skills response")?;
+    let mut rules = Vec::with_capacity(paths.len());
+    for skill in paths {
+        let path = skill["path"].as_str().filter(|s| !s.is_empty())
+            .context("Codex reported a skill without a path")?;
+        rules.push(json!({"path": path, "enabled": false}));
+    }
+    Ok(json!({
+        "notify": [], "mcp_servers": disabled,
+        "skills.config": rules, "skills.include_instructions": false,
+        "skills.bundled.enabled": false, "cloud.skills.enabled": false,
+        "features.apps": false, "features.plugins": false, "features.hooks": false
+    }))
+}
+
 impl WarmCodexClient {
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn connect_isolated(account: Option<uuid::Uuid>) -> Result<Self> {
+        // Keep the user's existing login, model cache and managed policies. Do not retry
+        // without these flags on older CLIs that do not support them.
+        let mut client = Self::connect_with_args(account, &[
+            "app-server", "--listen", "stdio://", "-c", "notify=[]",
+            "--disable", "plugins", "--disable", "apps", "--disable", "hooks",
+            "-c", "skills.bundled.enabled=false", "-c", "cloud.skills.enabled=false",
+            "-c", "skills.include_instructions=false",
+        ]).await?;
+        client.isolated = true;
+        Ok(client)
+    }
+
     pub async fn connect(account: Option<uuid::Uuid>) -> Result<Self> {
         let fast_args: &[&str] = &[
             "app-server",
@@ -333,6 +373,8 @@ impl WarmCodexClient {
         });
 
         let client = Self {
+            #[cfg(target_os = "linux")]
+            isolated: false,
             cwd,
             stdin,
             pending,
@@ -459,6 +501,17 @@ impl WarmCodexClient {
         });
         if !model.is_empty() && model != "default" {
             params["model"] = json!(model);
+        }
+        #[cfg(target_os = "linux")]
+        if self.isolated {
+            // Refresh at thread creation, including standby threads, so newly installed
+            // extensions never slip into a reused app-server process.
+            let timeout = Duration::from_secs(8);
+            let (config, skills) = tokio::try_join!(
+                self.request("config/read", json!({"cwd": self.cwd}), timeout),
+                self.request("skills/list", json!({"cwds": [&self.cwd], "forceReload": true}), timeout)
+            )?;
+            params["config"] = isolated_thread_config(&config, &skills)?;
         }
         let resp = self
             .request("thread/start", params, Duration::from_secs(20))
@@ -630,6 +683,8 @@ impl WarmCodexClient {
             if !clean_model.is_empty() && clean_model != "default" {
                 turn_params["model"] = json!(clean_model);
             }
+            #[cfg(target_os = "linux")]
+            apply_codex_fast(&mut turn_params, req.codex_fast);
 
             let start_res = self
                 .request("turn/start", turn_params, Duration::from_secs(15))
@@ -715,6 +770,14 @@ impl WarmCodexClient {
         if let Some(mut child) = self.child.lock().await.take() {
             let _ = child.kill().await;
         }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn apply_codex_fast(params: &mut Value, fast: bool) {
+    // A thread-level serviceTier would leak priority into later turns on reuse.
+    if fast {
+        params["serviceTierForTurn"] = json!("priority");
     }
 }
 
@@ -812,6 +875,19 @@ fn is_retryable_thread_error(msg: &str) -> bool {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fast_is_scoped_to_one_turn_and_preserves_reasoning() {
+        for fast in [true, false] {
+            let mut params = json!({"effort":"high", "model":"model"});
+            apply_codex_fast(&mut params, fast);
+            assert_eq!(params["effort"], "high");
+            assert_eq!(params["model"], "model");
+            assert!(params.get("serviceTier").is_none());
+            assert_eq!(params.get("serviceTierForTurn"), fast.then(|| json!("priority")).as_ref());
+        }
+    }
+
     #[test]
     fn builds_compact_base_instructions_and_image_detail_tiers() {
         let base = codex_base_instructions("SYS");
@@ -844,4 +920,27 @@ mod tests {
         assert_eq!(reply["id"], 7);
         assert_eq!(reply["result"]["decision"], "decline");
     }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn isolated_thread_disables_each_inherited_server_and_skill_without_forwarding_secrets() {
+    let servers = json!({"config": {"mcp_servers": {
+        "demo": {"command": "private", "env": {"TOKEN": "secret"}},
+        "other": {"url": "private"}
+    }}});
+    let skills = json!({"data": [{"skills": [
+        {"path": "/home/demo/.agents/skills/a/SKILL.md"},
+        {"path": "/profile/skills/b/SKILL.md", "enabled": false}
+    ]}]});
+    let cfg = isolated_thread_config(&servers, &skills).unwrap();
+    assert_eq!(cfg["mcp_servers"], json!({"demo":{"enabled":false},"other":{"enabled":false}}));
+    assert!(!cfg.to_string().contains("secret"));
+    assert_eq!(cfg["skills.config"].as_array().unwrap().len(), 2);
+    assert_eq!(cfg["skills.config"][0]["enabled"], false);
+    assert_eq!(cfg["skills.include_instructions"], false);
+    assert_eq!(cfg["features.hooks"], false);
+    assert!(isolated_thread_config(&json!({}), &skills).is_err());
+    assert!(isolated_thread_config(&servers, &json!({"data": []})).is_err());
+    assert!(isolated_thread_config(&servers, &json!({"data":[{"skills":[{}]}]})).is_err());
 }

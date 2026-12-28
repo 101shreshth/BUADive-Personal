@@ -12,6 +12,8 @@ use tokio::sync::{mpsc, Notify};
 
 #[derive(Debug, Clone, Default)]
 pub struct CliTurnOptions {
+    #[cfg(target_os = "linux")]
+    pub isolated: bool,
     /// For session-capable CLIs like Grok (`--session-id` / `--resume`) and OpenCode (`--session`):
     /// `(session_id, is_resume)`.
     pub resume_session: Option<(String, bool)>,
@@ -80,6 +82,8 @@ pub async fn run_cli_turn_with_opts(
     let mut args: Vec<String> = Vec::new();
     match kind {
         ProviderKind::Codex => {
+            #[cfg(target_os = "linux")]
+            anyhow::ensure!(!opts.isolated, "CLI isolation requires Codex app-server");
             args.extend([
                 "exec".into(),
                 "--skip-git-repo-check".into(),
@@ -89,6 +93,8 @@ pub async fn run_cli_turn_with_opts(
                 "-c".into(),
                 format!("model_reasoning_effort=\"{}\"", req.effort.as_str()),
             ]);
+            #[cfg(target_os = "linux")]
+            append_codex_fast_args(&mut args, req.codex_fast);
             for p in &image_paths {
                 args.push("--image".into());
                 args.push(p.to_string_lossy().to_string());
@@ -100,6 +106,10 @@ pub async fn run_cli_turn_with_opts(
             args.push("-".into());
         }
         ProviderKind::Claude => {
+            #[cfg(target_os = "linux")]
+            if opts.isolated {
+                args.push("--safe-mode".into());
+            }
             args.extend([
                 "-p".into(),
                 "--tools".into(),
@@ -603,6 +613,13 @@ pub async fn test_byok_connection(
     }
 }
 
+#[cfg(target_os = "linux")]
+fn append_codex_fast_args(args: &mut Vec<String>, fast: bool) {
+    if fast {
+        args.extend(["-c".into(), r#"service_tier="priority""#.into()]);
+    }
+}
+
 fn build_opencode_run_args(model: &str, resume_session_id: Option<&str>) -> Vec<String> {
     let mut args = vec!["run".into(), "--format".into(), "json".into()];
     if let Some(sid) = resume_session_id.filter(|s| !s.trim().is_empty()) {
@@ -629,6 +646,16 @@ fn extract_opencode_session_id(evt: &Value) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn codex_fallback_only_sets_priority_when_requested() {
+        let mut args = vec!["exec".into()];
+        append_codex_fast_args(&mut args, false);
+        assert_eq!(args, ["exec"]);
+        append_codex_fast_args(&mut args, true);
+        assert_eq!(args, ["exec", "-c", r#"service_tier="priority""#]);
+    }
 
     #[test]
     fn opencode_run_reuses_session_flag_and_extracts_session_id() {

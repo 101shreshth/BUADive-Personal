@@ -11,6 +11,10 @@ use tokio::sync::watch;
 /// model, reasoning effort, and live connection generation (DIVE2.md §1).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ReadinessKey {
+    #[cfg(target_os = "linux")]
+    pub codex_fast: bool,
+    #[cfg(target_os = "linux")]
+    pub isolated: bool,
     pub provider: ProviderKind,
     pub account_id: Option<uuid::Uuid>,
     pub endpoint_fingerprint: u64,
@@ -29,6 +33,10 @@ impl ReadinessKey {
         connection_generation: u64,
     ) -> Self {
         Self {
+            #[cfg(target_os = "linux")]
+            codex_fast: false,
+            #[cfg(target_os = "linux")]
+            isolated: false,
             endpoint_fingerprint: endpoint_fingerprint(&provider, byok),
             provider,
             account_id,

@@ -90,6 +90,8 @@ impl SessionPreparer {
             cfg.api(),
             &cfg.model,
             cfg.reasoning_effort,
+            #[cfg(target_os = "linux")]
+            cfg.codex_fast_enabled(),
             ttl,
             validate_reply,
         );

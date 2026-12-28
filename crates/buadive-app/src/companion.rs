@@ -807,6 +807,8 @@ impl CompanionState {
     fn prewarm_selected_provider(&self) {
         let Some(ref deps) = self.deps else { return };
         let providers = deps.harness.providers.for_account(self.cfg_snapshot.account_id(&self.cfg_snapshot.provider));
+        #[cfg(target_os = "linux")]
+        let providers = providers.with_cli_isolation(self.cfg_snapshot.cli_isolation_enabled());
         let kind = self.cfg_snapshot.provider.clone();
         let model = self.cfg_snapshot.model.clone();
         let effort = self.cfg_snapshot.reasoning_effort;
@@ -2352,6 +2354,40 @@ fn build_models_pane(s: &CompanionState, k: &Kit, #[cfg(target_os = "linux")] st
                     ),
             );
         }
+
+    #[cfg(target_os = "linux")]
+    let model_chips = if s.cfg_snapshot.provider.supports_cli_isolation() {
+        let mut options = col().w_full().gap(12.0);
+        if s.cfg_snapshot.provider == ProviderKind::Codex {
+            options = options.child(toggle_row(
+                "Codex Fast mode",
+                "Request priority processing for supported models. Uses more credits. Off follows your CLI settings.",
+                s.cfg_snapshot.codex_fast,
+                "sw-codex-fast",
+                |s: &mut CompanionState| {
+                    s.cfg_snapshot.codex_fast = !s.cfg_snapshot.codex_fast;
+                    s.commit_config(true);
+                },
+                k,
+            ));
+        }
+        options
+            .child(toggle_row(
+                "Skip CLI skills, MCP and hooks",
+                "Only in BUA Dive. Codex skips personal extensions. Claude Code uses Safe Mode. Your terminal settings stay unchanged.",
+                s.cfg_snapshot.cli_isolation,
+                "sw-cli-isolation",
+                |s: &mut CompanionState| {
+                    s.cfg_snapshot.cli_isolation = !s.cfg_snapshot.cli_isolation;
+                    s.commit_config(true);
+                    s.reset_session();
+                },
+                k,
+            ))
+            .child(model_chips)
+    } else {
+        model_chips
+    };
 
     let active_card = section_card(
         "Model",
