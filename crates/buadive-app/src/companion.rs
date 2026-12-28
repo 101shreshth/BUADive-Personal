@@ -3855,7 +3855,10 @@ pub fn render_headless_snap(out_path: &str, tab: ActiveTab, screen: &str) -> any
             (px_w, px_h),
             core.clear_color(),
         )
-        .srgb_blend(core.srgb_blend());
+        .srgb_blend(core.srgb_blend())
+        .fade_stops(core.fade_stops())
+        .font_smoothing(core.font_smoothing())
+        .spatial_nodes(core.spatial_nodes());
         painter
             .paint(&scene, &mut Target::with_stride(&mut bgra, px_w, px_h, stride))
             .map_err(|e| anyhow::anyhow!("Rune CpuPainter failed: {:?}", e))?;
