@@ -3,6 +3,8 @@ mod bot;
 mod search;
 mod agenda;
 mod local;
+#[cfg(test)]
+mod dive4_tests;
 pub mod arena;
 pub mod controller;
 pub mod executor;
