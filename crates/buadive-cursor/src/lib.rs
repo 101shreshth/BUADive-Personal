@@ -10,6 +10,7 @@ mod panel;
 #[cfg(target_os = "macos")]
 pub mod panel;
 pub mod screenshot;
+pub mod som;
 pub mod typography;
 
 pub use annotate::{clear_screen_annotations, show_screen_annotations, AnnotationItem};
@@ -23,12 +24,13 @@ pub use cv_watch::{
     wait_for_visual_transition_cancellable, CvTransitionReport, FrameDelta, LumaFrame,
 };
 pub use input::{
-    catmull_rom_resample, compute_eased_relative_steps, compute_relative_drag_steps, cursor_pos,
-    emergency_release_all_inputs, ensure_foreground_pointer_allowed, focus_window_by_hwnd,
-    foreground_window_rect, generate_arc_points, generate_ellipse_points, generate_star_points,
-    held_inputs_count, hold_key, hover_point, is_synthetic_escape_active, manage_window_hwnd,
-    mouse_click, mouse_drag, mouse_drag_cancellable, mouse_drag_drop, mouse_drag_ext,
-    mouse_draw_strokes, mouse_scroll, relative_move, send_hotkey, subdivide_polyline,
+    catmull_rom_resample, compute_eased_relative_steps, compute_relative_drag_steps,
+    confirm_dialog_hwnd, cursor_pos, emergency_release_all_inputs, ensure_foreground_pointer_allowed,
+    ensure_not_confirm_dialog, focus_window_by_hwnd, foreground_window_rect, generate_arc_points,
+    generate_ellipse_points, generate_star_points, held_inputs_count, hold_key, hover_point,
+    is_confirm_dialog_protected, is_synthetic_escape_active, manage_window_hwnd, mouse_click,
+    mouse_drag, mouse_drag_cancellable, mouse_drag_drop, mouse_drag_ext, mouse_draw_strokes,
+    mouse_scroll, relative_move, send_hotkey, set_confirm_dialog_hwnd, subdivide_polyline,
     type_unicode_text, BatchCursorScope, DragOptions, EaseCurve, MouseButton, WindowAction,
 };
 pub use lens::{
@@ -36,6 +38,11 @@ pub use lens::{
 };
 pub use overlay::{CursorAnimator, CursorState};
 pub use screenshot::{
-    capture_screenshot, capture_snippet, capture_snippet_sized, ScreenResolution, ScreenshotResult,
-    ScreenshotScope, SnippetResult,
+    capture_raw_bgra_frame, capture_screenshot, capture_screenshot_with_som, capture_snippet,
+    capture_snippet_sized, RawBgraFrame, ScreenResolution, ScreenshotResult, ScreenshotScope,
+    SnippetResult,
+};
+pub use som::{
+    apply_set_of_mark, candidates_to_number_annotations, format_som_legend, stamp_set_of_mark_jpeg,
+    stamp_set_of_mark_on_pixmap, SomCandidate, MAX_SOM_BADGES,
 };

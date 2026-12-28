@@ -9,10 +9,15 @@ pub mod executor;
 pub mod gate;
 pub mod harness;
 pub mod lens_flow;
+pub mod model_profile;
+pub mod numbers;
+pub mod plan_guard;
 pub mod prepare;
 pub mod prompt;
 pub mod sandbox;
+pub mod settle;
 pub mod task_record;
+pub mod tictactoe;
 pub mod verify;
 
 pub use arena::{run_dive_arena, ArenaReport, ArenaScenarioOutcome};

@@ -695,6 +695,7 @@ mod tests {
             has_focus: focused,
             is_enabled: true,
             runtime_id: vec![],
+            ..Default::default()
         }
     }
 

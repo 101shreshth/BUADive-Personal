@@ -201,6 +201,10 @@ fn default_readiness_ttl_secs() -> u64 {
     120
 }
 
+fn default_voice_idle_unload_secs() -> u64 {
+    300
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum VoiceFeedbackMode {
@@ -265,6 +269,9 @@ pub struct VoiceConfig {
     /// Optional spoken feedback mode (defaults to Silent)
     #[serde(default)]
     pub feedback_mode: VoiceFeedbackMode,
+    /// Automatically unload the local STT model from RAM after this many idle seconds (0 = never unload)
+    #[serde(default = "default_voice_idle_unload_secs")]
+    pub idle_unload_secs: u64,
 }
 
 /// Speech library, speech model and voice detector.
@@ -288,12 +295,14 @@ fn default_voice_paths() -> [String; 3] {
         let local_app_data = std::env::var("LOCALAPPDATA")
             .unwrap_or_else(|_| r"C:\Users\alish\AppData\Local".to_string());
         let pack = PathBuf::from(&local_app_data).join(r"BUADive-Computer\voice-0.6");
+        let cohere_pack = pack.join("cohere-transcribe-2.0-nano-Q4_K_M.gguf");
         let moonshine_pack = pack.join("moonshine-streaming-medium-Q8_0.gguf");
         let legacy_model = pack.join("nemotron-3.5-asr-streaming-0.6b-Q5_K_M.gguf");
         let vad = pack.join("silero_vad.onnx");
         let dll = pack.join("transcribe.dll");
         let pack_runtime = dll.is_file() && vad.is_file() && pack.join("onnxruntime.dll").is_file();
-        let installed = pack_runtime && (moonshine_pack.is_file() || legacy_model.is_file());
+        let installed =
+            pack_runtime && (cohere_pack.is_file() || moonshine_pack.is_file() || legacy_model.is_file());
         let candidates = [
             r"C:\AppsNew\LocalJarvis\.venv\Lib\site-packages\transcribe_cpp_native\_native\transcribe.dll".to_string(),
             r"C:\AppsNew\LocalJarvis\.runtime\verify\Lib\site-packages\transcribe_cpp_native\_native\transcribe.dll".to_string(),
@@ -304,14 +313,16 @@ fn default_voice_paths() -> [String; 3] {
             .find(|p| std::path::Path::new(p).is_file())
             .cloned()
             .unwrap_or_else(|| candidates[2].clone());
-        let stt_model_path = if let Some(ms) = find_moonshine_medium() {
+        let stt_model_path = if let Some(cohere) = find_cohere_2_nano() {
+            cohere
+        } else if let Some(ms) = find_moonshine_medium() {
             ms
         } else if let Some(q8) = find_handy_q8_nemotron() {
             q8
         } else if installed && legacy_model.is_file() {
             legacy_model.to_string_lossy().into_owned()
         } else {
-            r"C:\AppsNew\LocalJarvis\models\nemotron-3.5-asr-streaming-0.6b-Q5_K_M.gguf".to_string()
+            cohere_pack.to_string_lossy().into_owned()
         };
         [
             if pack_runtime { dll.to_string_lossy().into_owned() } else { transcribe_dll_path },
@@ -338,6 +349,7 @@ impl Default for VoiceConfig {
             speaker_filter_enabled: false,
             speaker_threshold: default_speaker_threshold(),
             feedback_mode: VoiceFeedbackMode::Silent,
+            idle_unload_secs: default_voice_idle_unload_secs(),
         }
     }
 }
@@ -346,20 +358,30 @@ impl Default for VoiceConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SpeechModel {
     #[default]
+    Cohere2Nano,
     Moonshine,
     GigaAm,
 }
 
 impl SpeechModel {
-    pub const ALL: [Self; 2] = [Self::Moonshine, Self::GigaAm];
+    pub const ALL: [Self; 3] = [Self::Cohere2Nano, Self::Moonshine, Self::GigaAm];
 
     pub fn from_path(path: &str) -> Self {
         let name = path.rsplit(['\\', '/']).next().unwrap_or(path).to_ascii_lowercase();
-        if name.contains("gigaam") { Self::GigaAm } else { Self::Moonshine }
+        if name.contains("cohere") {
+            Self::Cohere2Nano
+        } else if name.contains("gigaam") {
+            Self::GigaAm
+        } else if name.contains("moonshine") {
+            Self::Moonshine
+        } else {
+            Self::Cohere2Nano
+        }
     }
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::Cohere2Nano => "Cohere Transcribe 2 Nano",
             Self::Moonshine => "Moonshine Medium",
             Self::GigaAm => "GigaAM v4",
         }
@@ -367,29 +389,76 @@ impl SpeechModel {
 
     pub fn languages(self) -> &'static str {
         match self {
-            Self::Moonshine => "English",
-            Self::GigaAm => "Russian + English",
+            Self::Cohere2Nano => "Cohere 2 (14 lang)",
+            Self::Moonshine => "Moonshine (EN)",
+            Self::GigaAm => "GigaAM (RU+EN)",
+        }
+    }
+
+    pub fn quant_label(self) -> &'static str {
+        match self {
+            Self::Cohere2Nano => "Q4_K_M",
+            Self::Moonshine | Self::GigaAm => "Q8_0",
         }
     }
 
     pub fn file_name(self) -> &'static str {
         match self {
+            Self::Cohere2Nano => "cohere-transcribe-2.0-nano-Q4_K_M.gguf",
             Self::Moonshine => "moonshine-streaming-medium-Q8_0.gguf",
             Self::GigaAm => "gigaam-v4-e2e-rnnt-Q8_0.gguf",
         }
     }
 
     pub fn installed_path(self) -> Option<String> {
-        if self == Self::Moonshine {
-            return find_moonshine_medium();
+        match self {
+            Self::Cohere2Nano => find_cohere_2_nano(),
+            Self::Moonshine => find_moonshine_medium(),
+            Self::GigaAm => {
+                let base = crate::paths::local_data_root()?.join("BUADive-Computer");
+                ["models", "voice-0.6"]
+                    .iter()
+                    .map(|dir| base.join(dir).join(self.file_name()))
+                    .find(|p| p.is_file())
+                    .map(|p| p.to_string_lossy().into_owned())
+            }
         }
-        let base = crate::paths::local_data_root()?.join("BUADive-Computer");
-        ["models", "voice-0.6"]
-            .iter()
-            .map(|dir| base.join(dir).join(self.file_name()))
-            .find(|p| p.is_file())
-            .map(|p| p.to_string_lossy().into_owned())
     }
+}
+
+pub fn find_cohere_2_nano() -> Option<String> {
+    if let Some(local) = crate::paths::local_data_root() {
+        let base = local.join("BUADive-Computer");
+        for rel in [
+            "models/cohere-transcribe-2.0-nano-Q4_K_M.gguf",
+            "voice-0.6/cohere-transcribe-2.0-nano-Q4_K_M.gguf",
+            "models/cohere-transcribe-2.0-nano-Q8_0.gguf",
+            "voice-0.6/cohere-transcribe-2.0-nano-Q8_0.gguf",
+            r"models\cohere-transcribe-2.0-nano-Q5_K_M.gguf",
+            r"models\cohere-transcribe-2.0-nano-Q6_K.gguf",
+        ] {
+            let p = base.join(rel);
+            if p.is_file() {
+                return Some(p.to_string_lossy().into_owned());
+            }
+        }
+    }
+    let profile = std::env::var("USERPROFILE").ok()?;
+    let snapshots = PathBuf::from(profile)
+        .join(r".cache\huggingface\hub\models--handy-computer--cohere-transcribe-2.0-nano-gguf\snapshots");
+    let entries = std::fs::read_dir(snapshots).ok()?;
+    for entry in entries.flatten() {
+        for fname in [
+            "cohere-transcribe-2.0-nano-Q4_K_M.gguf",
+            "cohere-transcribe-2.0-nano-Q8_0.gguf",
+        ] {
+            let candidate = entry.path().join(fname);
+            if candidate.is_file() {
+                return Some(candidate.to_string_lossy().into_owned());
+            }
+        }
+    }
+    None
 }
 
 pub fn find_moonshine_medium() -> Option<String> {
@@ -502,9 +571,24 @@ pub struct AppConfig {
     /// Keep the notch off screen. Shortcuts, the tray icon and Esc keep working.
     #[serde(default)]
     pub hide_notch: bool,
-    /// Closing the companion window hides it and leaves BUA Dive running in the tray
-    #[serde(default)]
+    /// Closing the companion window hides it to the system tray and keeps the Dynamic Notch & hotkeys active
+    #[serde(default = "default_true")]
     pub close_to_tray: bool,
+    /// Launch BUA Dive quietly in the background (notch + tray) when Windows starts
+    #[serde(default)]
+    pub launch_at_startup: bool,
+    /// Apps excluded from UIA reads and screenshot capture for privacy (password managers, etc.)
+    #[serde(default = "default_excluded_apps")]
+    pub excluded_apps: Vec<String>,
+    /// Stamp crisp `#1..#48` Set-of-Mark badges onto model-bound screenshots for accurate picking
+    #[serde(default = "default_true")]
+    pub set_of_mark_enabled: bool,
+    /// Optional deep-model ID to escalate to for ONE recovery turn after repeated stuck/stale errors
+    #[serde(default)]
+    pub stuck_escalation_model: String,
+    /// Show a native un-bypassable Windows Confirm dialog before consequential actions
+    #[serde(default = "default_true")]
+    pub confirm_dialog_enabled: bool,
     pub hotkeys: HotkeyConfig,
     pub voice: VoiceConfig,
     pub byok: ByokConfig,
@@ -531,7 +615,12 @@ impl Default for AppConfig {
             network_health_monitoring: true,
             notch_mode: NotchMode::Compact,
             hide_notch: false,
-            close_to_tray: false,
+            close_to_tray: true,
+            launch_at_startup: false,
+            excluded_apps: default_excluded_apps(),
+            set_of_mark_enabled: true,
+            stuck_escalation_model: String::new(),
+            confirm_dialog_enabled: true,
             hotkeys: HotkeyConfig::default(),
             voice: VoiceConfig::default(),
             byok: ByokConfig::default(),
@@ -540,6 +629,10 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    pub fn is_app_excluded(&self, process_name: &str, window_title: &str) -> bool {
+        is_excluded_app(&self.excluded_apps, process_name, window_title)
+    }
+
     pub fn account(&self, kind: &ProviderKind) -> Option<&ProviderAccount> {
         self.accounts.iter().find(|a| &a.kind == kind && a.selected)
     }
@@ -603,16 +696,30 @@ impl AppConfig {
                 if cfg.voice.vad_silence_ms <= 512 {
                     cfg.voice.vad_silence_ms = 780;
                 }
-                // Auto-upgrade legacy Nemotron GGUF paths to Moonshine Streaming Medium (higher accuracy, 2x lighter & faster)
+                // Auto-upgrade legacy Nemotron GGUF paths to Cohere 2 Nano (or Moonshine)
                 let model_lower = cfg.voice.stt_model_path.to_ascii_lowercase();
                 if model_lower.contains("nemotron-3.5-asr-streaming") {
-                    if let Some(ms) = find_moonshine_medium() {
+                    if let Some(cohere) = find_cohere_2_nano() {
+                        cfg.voice.stt_model_path = cohere;
+                    } else if let Some(ms) = find_moonshine_medium() {
                         cfg.voice.stt_model_path = ms;
                     } else if model_lower.ends_with("q5_k_m.gguf") {
                         if let Some(q8) = find_handy_q8_nemotron() {
                             cfg.voice.stt_model_path = q8;
                         }
                     }
+                }
+                // Retire deleted OpenCode free model from saved Dive 2 configs so upgrading users
+                // don't immediately hit "model not found" or free-tier limits.
+                if let Some((m, _)) = cfg.default_models.get_mut(&ProviderKind::OpenCode) {
+                    if m.eq_ignore_ascii_case("opencode/glm-5.3-flash-free") {
+                        *m = "default".to_string();
+                    }
+                }
+                if cfg.provider == ProviderKind::OpenCode
+                    && cfg.model.eq_ignore_ascii_case("opencode/glm-5.3-flash-free")
+                {
+                    cfg.model = "default".to_string();
                 }
                 return cfg;
             }
@@ -752,17 +859,23 @@ mod tests {
     }
 
     #[test]
-    fn notch_and_tray_preferences_are_opt_in_and_survive_a_reload() {
-        // Configs written before these settings existed must still load, with both off.
+    fn notch_and_tray_preferences_are_independent_and_survive_a_reload() {
+        // Configs written before these settings existed must still load cleanly:
+        // close_to_tray defaults to true so closing keeps the Dynamic Notch & tray alive,
+        // while hide_notch and launch_at_startup default to false.
         let mut old = serde_json::to_value(AppConfig::default()).unwrap();
         let fields = old.as_object_mut().unwrap();
         assert!(fields.remove("hide_notch").is_some());
         assert!(fields.remove("close_to_tray").is_some());
+        assert!(fields.remove("launch_at_startup").is_some());
         let mut cfg: AppConfig = serde_json::from_value(old).unwrap();
         assert!(!cfg.hide_notch);
-        assert!(!cfg.close_to_tray);
+        assert!(cfg.close_to_tray);
+        assert!(!cfg.launch_at_startup);
+        assert_eq!(cfg.voice.idle_unload_secs, 300);
 
         cfg.hide_notch = true;
+        cfg.close_to_tray = false;
         let cfg: AppConfig = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
         assert!(cfg.hide_notch);
         assert!(!cfg.close_to_tray, "the two settings are independent");
@@ -773,7 +886,10 @@ mod tests {
         for model in SpeechModel::ALL {
             assert_eq!(SpeechModel::from_path(&format!(r"C:\gigaam\models\{}", model.file_name())), model);
         }
-        assert_eq!(SpeechModel::from_path("nemotron-3.5-asr-streaming-0.6b-Q8_0.gguf"), SpeechModel::Moonshine);
+        assert_eq!(
+            SpeechModel::from_path("nemotron-3.5-asr-streaming-0.6b-Q8_0.gguf"),
+            SpeechModel::Cohere2Nano
+        );
     }
 
     #[test]
@@ -782,4 +898,57 @@ mod tests {
             assert_eq!(ProviderKind::from_id(p.id()), Some(p.clone()));
         }
     }
+
+    #[test]
+    fn privacy_excluded_apps_block_password_managers_and_survive_old_configs() {
+        let mut old = serde_json::to_value(AppConfig::default()).unwrap();
+        assert!(old.as_object_mut().unwrap().remove("excluded_apps").is_some());
+        let cfg: AppConfig = serde_json::from_value(old).unwrap();
+        assert!(cfg.is_app_excluded("1Password.exe", "Personal Vault"));
+        assert!(cfg.is_app_excluded("Bitwarden.exe", ""));
+        assert!(cfg.is_app_excluded("KeePassXC.exe", "Passwords.kdbx"));
+        assert!(cfg.is_app_excluded("chrome.exe", "1Password — Unlock Vault"));
+        assert!(!cfg.is_app_excluded("chrome.exe", "YouTube"));
+        assert!(!cfg.is_app_excluded("CalculatorApp.exe", "Calculator"));
+    }
+}
+
+pub fn default_excluded_apps() -> Vec<String> {
+    vec![
+        "1password".into(),
+        "bitwarden".into(),
+        "keepass".into(),
+        "keepassxc".into(),
+        "lastpass".into(),
+        "dashlane".into(),
+        "protonpass".into(),
+    ]
+}
+
+/// Checks whether a window's process name or title matches any configured privacy exclusion entry.
+pub fn is_excluded_app(excluded: &[String], process_name: &str, window_title: &str) -> bool {
+    let proc_low = process_name
+        .trim()
+        .strip_suffix(".exe")
+        .or_else(|| process_name.trim().strip_suffix(".EXE"))
+        .unwrap_or(process_name.trim())
+        .to_ascii_lowercase();
+    let title_low = window_title.trim().to_ascii_lowercase();
+    for raw in excluded {
+        let entry = raw
+            .trim()
+            .strip_suffix(".exe")
+            .or_else(|| raw.trim().strip_suffix(".EXE"))
+            .unwrap_or(raw.trim())
+            .to_ascii_lowercase();
+        if entry.is_empty() {
+            continue;
+        }
+        if (!proc_low.is_empty() && (proc_low == entry || proc_low.contains(&entry)))
+            || (!title_low.is_empty() && title_low.contains(&entry))
+        {
+            return true;
+        }
+    }
+    false
 }

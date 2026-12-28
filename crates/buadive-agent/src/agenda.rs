@@ -25,6 +25,34 @@ pub(crate) enum Change {
     Finished,
 }
 
+/// Extracts the post-reversal tail from a mid-sentence self-reversal like
+/// `"Then on scratch that, open docs and write a story"`.
+pub(crate) fn strip_mid_sentence_reversal(raw_text: &str) -> Option<String> {
+    let raw = clean(raw_text);
+    let english = buadive_core::russian::interpret(&raw);
+    let text = english.as_deref().unwrap_or(&raw);
+    for marker in [
+        " scratch that",
+        " never mind",
+        " nevermind",
+        " forget that",
+        " cancel that",
+    ] {
+        if let Some(pos) = text.rfind(marker) {
+            let tail = text[pos + marker.len()..].trim_start_matches([' ', ',', '.', '?', '!']);
+            let tail = tail.strip_prefix("and ").unwrap_or(tail).trim();
+            if tail.is_empty() {
+                return Some(String::new());
+            }
+            if let Some(index) = raw_text.to_ascii_lowercase().rfind(tail) {
+                return Some(raw_text[index..].trim().to_owned());
+            }
+            return Some(tail.to_owned());
+        }
+    }
+    None
+}
+
 fn clean(s: &str) -> String {
     s.trim()
         .trim_end_matches(['.', '!', '?', ','])
@@ -218,28 +246,31 @@ pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
     }
     // Mid-sentence self-reversal during streaming speech, e.g.
     // "Open Notepad and actually scratch that, open Calculator and compute 25 * 4"
-    for marker in [
-        " scratch that",
-        " never mind",
-        " nevermind",
-        " forget that",
-        " cancel that",
-    ] {
-        if let Some(pos) = text.rfind(marker) {
-            let tail = text[pos + marker.len()..].trim_start_matches([' ', ',', '.']);
-            let tail = tail.strip_prefix("and ").unwrap_or(tail).trim();
-            if tail.is_empty() {
-                return Some(Change::Discard);
-            }
-            let mut next = ev.clone();
-            if let Some(index) = ev.text.to_ascii_lowercase().rfind(tail) {
-                next.text = ev.text[index..].trim().to_owned();
-            } else {
-                next.text = tail.to_owned();
-            }
-            next.word_count = next.text.split_whitespace().count();
-            return Some(Change::Replace(next));
+    // CRITICAL: If we ALREADY replaced onto the post-reversal clause during an earlier
+    // partial of this SAME utterance (`active` is already a prefix of `tail`), return None
+    // so subsequent 3-word partials smoothly extend the task instead of restarting every 1.5s!
+    if let Some(tail) = strip_mid_sentence_reversal(&ev.text) {
+        if tail.is_empty() {
+            return Some(Change::Discard);
         }
+        let same_live_utterance = !active.is_final
+            && active.session.is_some()
+            && active.session == ev.session
+            && active.utterance.is_some()
+            && active.utterance == ev.utterance;
+        if same_live_utterance {
+            let active_norm = clean(&active.text);
+            let tail_norm = clean(&tail);
+            if !active_norm.is_empty()
+                && (tail_norm == active_norm || tail_norm.starts_with(&active_norm))
+            {
+                return None;
+            }
+        }
+        let mut next = ev.clone();
+        next.text = tail;
+        next.word_count = next.text.split_whitespace().count();
+        return Some(Change::Replace(next));
     }
     if !active.is_final && active.session == ev.session && active.utterance == ev.utterance {
         return None;
@@ -460,5 +491,34 @@ mod tests {
             panic!("expected Replace after good-enough transition")
         };
         assert_eq!(ev2.text, "can you open my LinkedIn");
+    }
+
+    #[test]
+    fn mid_sentence_scratch_that_replaces_once_then_extends_without_restarting() {
+        let orig = SteerEvent::voice_partial("Then on scratch", "Then on scratch", 3)
+            .in_session(9)
+            .in_utterance(4);
+        let first_rev = SteerEvent::voice_partial(
+            "Then on scratch that, can you? Okay, can you?",
+            "that, can you? Okay, can you?",
+            9,
+        )
+        .in_session(9)
+        .in_utterance(4);
+        let Some(Change::Replace(active_after_rev)) = route(&orig, &first_rev) else {
+            panic!("first scratch-that partial should Replace once");
+        };
+        assert_eq!(active_after_rev.text, "can you? Okay, can you?");
+
+        // Subsequent 3-word partials of the SAME utterance must return None (extend in place),
+        // NOT Change::Replace again (which previously cancelled Docs launch for 12 seconds!).
+        let next_part = SteerEvent::voice_partial(
+            "Then on scratch that, can you? Okay, can you? Open docs and",
+            "Open docs and",
+            12,
+        )
+        .in_session(9)
+        .in_utterance(4);
+        assert!(route(&active_after_rev, &next_part).is_none());
     }
 }

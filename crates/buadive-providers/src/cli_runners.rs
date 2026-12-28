@@ -247,10 +247,19 @@ pub async fn run_cli_turn_with_opts(
                 }
             } else if matches!(kind, ProviderKind::OpenCode) {
                 if let Ok(evt) = serde_json::from_str::<Value>(line.trim()) {
-                    if evt.get("type").and_then(|v| v.as_str()) == Some("text") {
+                    let etype = evt.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                    if etype == "text" {
                         if let Some(txt) = evt.pointer("/part/text").and_then(|v| v.as_str()) {
                             raw_text.push_str(txt);
                         }
+                    } else if etype == "error" {
+                        let emsg = evt
+                            .pointer("/error/data/message")
+                            .or_else(|| evt.pointer("/error/message"))
+                            .or_else(|| evt.get("message"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("OpenCode CLI error");
+                        return Err(anyhow!("{emsg}"));
                     }
                 }
             } else {
@@ -435,6 +444,15 @@ pub async fn run_byok_turn(
     })
 }
 
+fn redact_secret(text: &str, secret: &str) -> String {
+    let s = secret.trim();
+    if s.len() >= 4 {
+        text.replace(s, "[REDACTED]")
+    } else {
+        text.to_string()
+    }
+}
+
 /// Validates a BYOK API key & optional custom Base URL live, returning latency and model info.
 pub async fn test_byok_connection(
     kind: &ProviderKind,
@@ -490,10 +508,10 @@ pub async fn test_byok_connection(
                     return Ok(format!("Connected · {}ms ({})", started.elapsed().as_millis(), ping_model));
                 }
                 let st2 = r2.status();
-                let txt2 = r2.text().await.unwrap_or_default();
+                let txt2 = redact_secret(&r2.text().await.unwrap_or_default(), key);
                 return Err(anyhow!("HTTP {} · {}", st2.as_u16(), txt2.chars().take(120).collect::<String>()));
             }
-            let body = resp.text().await.unwrap_or_default();
+            let body = redact_secret(&resp.text().await.unwrap_or_default(), key);
             Err(anyhow!("HTTP {} · {}", status.as_u16(), body.chars().take(120).collect::<String>()))
         }
         ProviderKind::AnthropicByok => {
@@ -528,7 +546,7 @@ pub async fn test_byok_connection(
                     count
                 ));
             }
-            let body = resp.text().await.unwrap_or_default();
+            let body = redact_secret(&resp.text().await.unwrap_or_default(), key);
             Err(anyhow!("HTTP {} · {}", status.as_u16(), body.chars().take(120).collect::<String>()))
         }
         ProviderKind::GeminiByok => {
@@ -559,9 +577,23 @@ pub async fn test_byok_connection(
                     count
                 ));
             }
-            let body = resp.text().await.unwrap_or_default();
+            let body = redact_secret(&resp.text().await.unwrap_or_default(), key);
             Err(anyhow!("HTTP {} · {}", status.as_u16(), body.chars().take(120).collect::<String>()))
         }
         _ => Err(anyhow!("API test is only for BYOK providers")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redacts_api_keys_from_error_bodies() {
+        let key = "AIzaSy-secret-key-1234";
+        let leaked = format!("Upstream rejected key {key} in request");
+        let clean = redact_secret(&leaked, key);
+        assert!(!clean.contains(key));
+        assert!(clean.contains("[REDACTED]"));
     }
 }

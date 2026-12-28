@@ -393,8 +393,8 @@ fn hit_test_expanded(st: &NotchWindowState, client_x: i32, client_y: i32) -> Not
     );
     let lx = client_x as f32 / st.scale.max(0.5);
     let ly = client_y as f32 / st.scale.max(0.5);
-    // Only show / hit-test the Stop button while a task is actively running!
-    if live.running {
+    // Always show / hit-test the Stop kill-switch button whenever a task is running OR mic is listening!
+    if live.running || listening {
         let (sx0, sy0, sx1, sy1) = stop_icon_bounds(st.anim_progress, compact);
         if lx >= sx0 && lx <= sx1 && ly >= sy0 && ly <= sy1 {
             return NotchHit::Stop;
@@ -443,6 +443,7 @@ fn handle_notch_click(hwnd: Window, x: i32, y: i32) {
                 let live = st.shared.harness.status();
                 let _ = buadive_cursor::emergency_release_all_inputs();
                 st.shared.hub.request_cancel();
+                st.shared.voice.stop_listening();
                 st.shared.harness.lens.clear();
                 st.expanded_row = None;
                 st.hovered_stop = false;
@@ -712,7 +713,8 @@ fn render_and_present(hwnd: Window) {
         .shared
         .harness
         .providers
-        .startup_status_for(&active_provider);
+        .startup_status_for(&active_provider)
+        .or_else(|| voice.reloading.then(|| "Loading speech model…".to_string()));
     let cli_booting = cli_startup.is_some() || live.activity == Activity::StartingCli;
     let compact_output_visible = is_compact_output_visible(
         &live.output_text,
@@ -775,7 +777,7 @@ fn render_and_present(hwnd: Window) {
         st.font_reg,
         st.font_bold,
     ) {
-        present(hwnd, &frame);
+        present(hwnd, &frame, st.scale);
     }
 }
 
@@ -1133,8 +1135,9 @@ fn paint_compact_notch(
         }
     }
 
-    // Show Stop button ONLY while a task is actively running — disappears immediately on cancel!
-    let text_right = if rows.running {
+    // Always show monochrome Stop kill-switch button whenever active (running, listening, or speaking)!
+    let stop_active = rows.running || rows.listening || rows.speaking;
+    let text_right = if stop_active {
         let stop_cx = lw - 20.0;
         let stop_cy = cy;
         if let Some(circle) = PathBuilder::from_circle(stop_cx, stop_cy, 10.0) {
@@ -1150,7 +1153,7 @@ fn paint_compact_notch(
         }
         let sq_color = if stop_flashing {
             Color::from_rgba8(16, 16, 18, alpha)
-        } else if hovered_stop || rows.running {
+        } else if hovered_stop || stop_active {
             Color::from_rgba8(250, 250, 252, alpha)
         } else {
             Color::from_rgba8(212, 212, 218, alpha)
@@ -1386,8 +1389,9 @@ fn paint_notch(
         }
     }
 
-    // Show monochrome Stop button ONLY while a task is actively running — disappears on cancel!
-    if rows.running {
+    // Always show monochrome Stop kill-switch button whenever active (running, listening, or speaking)!
+    let stop_active = rows.running || rows.listening || rows.speaking;
+    if stop_active {
         let stop_cx = lw - 22.0;
         let stop_cy = ROW1_Y0 + ROW1_H * 0.5;
         let stop_r = 10.5;
@@ -1444,7 +1448,7 @@ fn paint_notch(
     let phase = phase_owned.as_str();
     let face = bold.or(regular);
     let badge_w = 34. + buadive_cursor::typography::measure_text(phase, 11. * scale, face) / scale;
-    let badge_x = if rows.running { lw - 43. - badge_w } else { lw - 14. - badge_w };
+    let badge_x = if stop_active { lw - 43. - badge_w } else { lw - 14. - badge_w };
     if !phase.is_empty() {
         paint.set_color(Color::from_rgba8(239, 239, 241, alpha));
         let badge = rounded_rect(badge_x, 9.5, badge_w, 21., 7.)?;

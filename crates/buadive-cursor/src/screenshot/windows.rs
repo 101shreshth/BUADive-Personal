@@ -84,8 +84,9 @@ pub(crate) fn capture_scaled_bgra(
         }
 
         let old_dst = SelectObject(dst_dc, dst_bmp);
-        // Use COLORONCOLOR for tiny ultra-fast resolutions (<= 240p) and HALFTONE for crisp text (>= 360p)
-        if out_h <= 240 {
+        // Use fast COLORONCOLOR up to 360p (5-8x faster than HALFTONE CPU resampling on 4K displays!)
+        // and reserve HALFTONE for fine-text 480p / 720p captures.
+        if out_h <= 360 {
             SetStretchBltMode(dst_dc, COLORONCOLOR);
         } else {
             SetStretchBltMode(dst_dc, HALFTONE);

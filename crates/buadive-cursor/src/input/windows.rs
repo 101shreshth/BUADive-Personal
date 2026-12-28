@@ -41,7 +41,7 @@ pub(super) fn set_cursor_pos(x: i32, y: i32) {
     }
 }
 
-fn send_inputs(inputs: &[INPUT]) -> Result<()> {
+fn send_inputs_raw(inputs: &[INPUT]) -> Result<()> {
     if inputs.is_empty() {
         return Ok(());
     }
@@ -50,6 +50,11 @@ fn send_inputs(inputs: &[INPUT]) -> Result<()> {
         return Err(anyhow!("SendInput returned 0 (input may be blocked by UIPI/elevated window)"));
     }
     Ok(())
+}
+
+fn send_inputs(inputs: &[INPUT]) -> Result<()> {
+    super::ensure_not_confirm_dialog(0)?;
+    send_inputs_raw(inputs)
 }
 
 /// Resolve a point against the observed application (including same-process Chromium/Win32 popups
@@ -260,6 +265,7 @@ fn mouse_abs_input(x: i32, y: i32, extra_flags: windows::Win32::UI::Input::Keybo
 /// When called inside a `BatchCursorScope`, restore is deferred until the batch finishes so
 /// hover-scoped hotkeys (like Blender `X` / `Shift+A`) target the clicked panel reliably.
 pub fn mouse_click(window: isize, x: i32, y: i32, right: bool, double: bool) -> Result<()> {
+    super::ensure_not_confirm_dialog(window)?;
     let target = PointerTarget::at_with_shell(window, x, y, true)?;
     if window != 0 && !target.is_shell_surface {
         let _ = focus_window_by_hwnd(window);
@@ -534,7 +540,7 @@ pub(super) fn release(keys: &[u16], buttons: &[MouseButton]) {
     for &vk in keys.iter().rev() {
         inputs.push(vk_input(VIRTUAL_KEY(vk), true));
     }
-    let _ = send_inputs(&inputs);
+    let _ = send_inputs_raw(&inputs);
 }
 
 /// Bounded keyboard hold gesture (`duration_ms` clamped to `20..=5000` ms) with tracked
@@ -795,6 +801,7 @@ pub fn draw_paced(
 /// YouTube, Dia, Chrome), Electron, VS Code, and Blender scroll reliably even when the user's
 /// physical cursor is on another monitor, while atomically restoring the physical cursor!
 pub fn mouse_scroll(window: isize, (x, y): (i32, i32), direction: &str, ticks: i32) -> Result<()> {
+    super::ensure_not_confirm_dialog(window)?;
     let _target = PointerTarget::at(window, x, y)?;
     if window != 0 {
         let _ = focus_window_by_hwnd(window);
@@ -825,19 +832,19 @@ pub fn mouse_scroll(window: isize, (x, y): (i32, i32), direction: &str, ticks: i
             },
         },
     };
-    // Atomic single-syscall move -> wheel -> restore in <0.1ms so the user's physical mouse
-    // cursor never visibly jumps or gets pulled away while scrolling!
+    // Move to `(x, y)` and give Chromium/Edge/YouTube's compositor a brief 12ms hit-test
+    // settle before dispatching the wheel event so scrollable popups/dropdowns (e.g. YouTube
+    // Accounts menu, tax-site year pickers) receive the wheel instead of the background page,
+    // then restore the user's physical cursor immediately!
+    send_inputs(&[mouse_abs_input(x, y, Default::default())])?;
+    std::thread::sleep(Duration::from_millis(12));
+    send_inputs(&[wheel_input])?;
     if have_saved {
-        send_inputs(&[
-            mouse_abs_input(x, y, Default::default()),
-            wheel_input,
-            mouse_abs_input(saved.x, saved.y, Default::default()),
-        ])?;
+        std::thread::sleep(Duration::from_millis(10));
+        let _ = send_inputs(&[mouse_abs_input(saved.x, saved.y, Default::default())]);
         unsafe {
             let _ = SetCursorPos(saved.x, saved.y);
         }
-    } else {
-        send_inputs(&[mouse_abs_input(x, y, Default::default()), wheel_input])?;
     }
     Ok(())
 }

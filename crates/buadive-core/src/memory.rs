@@ -86,6 +86,29 @@ impl MemoryStore {
         Ok(())
     }
 
+    /// Clears all saved memory (`scratchpad.md`, `memory.md`, `session-log.md`,
+    /// `recent-tabs.json`, and all topic notes in `notes/`) and re-initializes clean headers.
+    pub fn clear_all(&self) -> Result<usize> {
+        let mut cleared = 0usize;
+        for name in ["scratchpad.md", "memory.md", "session-log.md", "recent-tabs.json"] {
+            let p = self.root.join(name);
+            if p.is_file() && fs::remove_file(&p).is_ok() {
+                cleared += 1;
+            }
+        }
+        let notes_dir = self.root.join("notes");
+        if let Ok(entries) = fs::read_dir(&notes_dir) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.is_file() && fs::remove_file(&p).is_ok() {
+                    cleared += 1;
+                }
+            }
+        }
+        self.ensure_initialized()?;
+        Ok(cleared)
+    }
+
     /// Saves or updates a Markdown entry in `scratchpad.md`, `memory.md`, or `notes/<key>.md`.
     pub fn save(&self, kind: &str, key: &str, content: &str) -> Result<String> {
         self.ensure_initialized()?;
@@ -709,6 +732,14 @@ mod tests {
         assert!(ctx2.contains("web.whatsapp.com"));
         assert!(ctx2.contains("(39) lofi music"));
         assert!(!ctx2.contains("BUA Dive"));
+
+        // Verify clear_all wipes scratchpad, long-term memory, session log, notes, and recent tabs!
+        store.save("note", "Project Ideas", "Some saved topic note").unwrap();
+        let cleared = store.clear_all().unwrap();
+        assert!(cleared >= 4);
+        assert!(store.search("Ahmad", 5).unwrap().is_empty());
+        assert!(store.recent_visits(3600, 10).is_empty());
+        assert!(store.compact_prompt_context(1600).trim().is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }

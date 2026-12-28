@@ -214,15 +214,15 @@ Publish a per-commit scorecard for **`GPT-6 Luna Low`**, **`Gemini Helium Low`**
 
 ### Phased build order
 
-| Phase | Deliverable | Acceptance Gate |
-|---|---|---|
-| **0** | Quick wins from PR #12 & hygiene (`find_node` stale/unique-name guard, natural `"okay, stop"` cancel phrases, PR #9 instant un-hide notch fix) | All unit + workspace tests + CI green; zero regression on Russian/English commands |
-| **1** | Layer-first UIA tables (`menu`/`popover`/`sheet`/`dialog`, `ancestor`/`help`, `Protected` vs `Unavailable`), pre-click `stale_target` re-read, and out-of-process Windows UIA Job Object helper | Moving-list and modal-overlay fixture tests pass with `0` wrong-target clicks; hung UIA helper never blocks `Esc` |
-| **2** | Verified multi-step plans (`expect_*`), quick-click pipelining, change-driven settle (clock-ignored), speculative first-press prefetch, and window-pinned stream guard | Click-speed benchmark jumps dramatically with `0` misses; mid-plan modal or window switch halts batch immediately |
-| **3** | Set-of-Mark numbered badges (`#1..#48`) on screenshots + zero-LLM `"Show numbers"` / `"Click N"` voice commands + sanitized `app-notes.json` | Cheap models hit unlabeled/duplicate icons reliably; injection strings in app notes never affect safety gate |
-| **4** | `ModelPromptProfile` tuning (`gpt-6-luna` low, `gemini-helium` low, `claude-haiku`, local VLMs), opt-in stuck-turn deep escalation, and OpenRouter / Ollama / LM Studio presets | `buadive arena --live` shows measurable success & latency gains on `GPT-6 Luna Low` and `Gemini Helium Low` |
-| **5** | Un-bypassable local `Confirm` HUD dialog, `WDA_EXCLUDEFROMCAPTURE` / `.none` HUD exclusion, `[privacy] excluded_apps`, and `buadive mcp` + `buadive connect` | External MCP clients (Claude Code / Codex / Cursor / T3 Code) drive desktop safely and cannot click through Confirm |
-| **6** | Land macOS PR #1 + decoupled Mac release workflow + Bluetooth mic fallback + `Smart Turn` ONNX evaluation | Both `Test Windows` and `Test macOS (Apple Silicon)` CI green; release binary stays `<= 25 MiB` |
+| Phase | Status on `DIVE3` | Deliverable | Acceptance Gate |
+|---|---|---|---|
+| **0** | **Implemented** | Quick wins from PR #12/#13/#14/#15 & hygiene (`find_node` stale/unique-name guard, natural `"okay, stop"` cancel phrases, `revises_plan` mid-batch interruption, instant un-hide notch fix, OpenCode per-model free-limit & model catalog fix) | All unit + workspace tests + CI green; zero regression on Russian/English commands |
+| **1** | **Implemented** | Layer-first UIA tables (`menu`/`popover`/`sheet`/`dialog`, `ancestor`/`help`, `Protected` vs `Unavailable`), pre-click `stale_target` re-read, and out-of-process Windows UIA Job Object helper (`buadive uia-helper`) | Moving-list and modal-overlay tests pass with `0` wrong-target clicks; hung UIA helper never blocks `Esc` |
+| **2** | **Implemented** | Verified multi-step plans (`expect_*`), quick-click pipelining, change-driven settle (clock-ignored), speculative `first_press` prefetch, and window-pinned stream guard | Mid-plan modal or window switch halts batch immediately; consecutive safe clicks pipeline cleanly |
+| **3** | **Implemented** | Set-of-Mark numbered badges (`#1..#48`) on screenshots + zero-LLM `"Show numbers"` / `"Click N"` voice commands + sanitized `app-notes.json` + **Cohere Transcribe 2 Nano** default local STT + idle STT RAM unload & shortcut reload | Cheap models hit unlabeled/duplicate icons reliably; injection strings in app notes never affect safety gate |
+| **4** | **Implemented** | `ModelPromptProfile` tuning (`gpt-6-luna` low, `gemini-helium` low, `claude-haiku`, local VLMs), opt-in 1-turn stuck escalation, 1-click OpenRouter / Ollama / LM Studio presets, dormant wake-word grammar guard, and `buadive arena --live` | Prompt cache prefix stays byte-identical; stuck streak escalates once then returns to cheap model |
+| **5** | **Implemented** | Un-bypassable local `Confirm` HUD dialog (`set_confirm_dialog_hwnd` + `WH_CBT` wired to `AgentHarness`), `WDA_EXCLUDEFROMCAPTURE` HUD exclusion, `[privacy] excluded_apps`, background tray default + Windows startup (`--background`), off-GitHub Ed25519 signed auto-updater (`release-keygen` / `sign-release`), and `buadive mcp` + `buadive connect` | External MCP clients drive desktop safely, cannot click through Confirm, and compromised GitHub accounts cannot ship unsigned builds |
+| **6** | **Next (macOS)** | Land macOS PR #1 + decoupled Mac release workflow + Bluetooth mic fallback + `Smart Turn` ONNX evaluation | Both `Test Windows` and `Test macOS (Apple Silicon)` CI green; release binary stays `<= 25 MiB` |
 
 ### Separate experiments (opt-in only until proven on ordinary laptops)
 

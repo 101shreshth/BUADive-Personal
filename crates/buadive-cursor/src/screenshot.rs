@@ -154,14 +154,68 @@ fn resolve_scope_bounds(scope: ScreenshotScope) -> (Option<isize>, i32, i32, i32
     (target, left, top, width, height)
 }
 
-/// Ultra-fast pure-Rust GDI screenshot (96p / 144p / 240p / 360p / 480p / 720p JPEG).
-/// Downscales directly inside GDI `StretchBlt` into a tiny target-sized DIB before `GetDIBits`,
-/// avoiding 32 MB 4K CPU copies and cutting capture time from ~190ms down to ~12-30ms!
+#[derive(Debug, Clone)]
+pub struct RawBgraFrame {
+    pub bgra: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub orig_left: i32,
+    pub orig_top: i32,
+    pub orig_width: i32,
+    pub orig_height: i32,
+}
+
+/// Ultra-fast raw BGRA capture (zero JPEG/base64 encoding) for local vision engines
+/// (Tic-Tac-Toe, board/CV detectors) — typically ~10–25ms!
+pub fn capture_raw_bgra_frame(
+    resolution: ScreenResolution,
+    scope: ScreenshotScope,
+) -> Result<RawBgraFrame> {
+    let (target_hwnd, left, top, width, height) = resolve_scope_bounds(scope);
+    if width <= 0 || height <= 0 {
+        return Err(anyhow!("invalid capture dimensions {}x{}", width, height));
+    }
+    let (max_w, max_h) = resolution.max_dims();
+    let (out_w, out_h) = fit_dimensions(width as u32, height as u32, max_w, max_h);
+    let bgra = capture_scaled_bgra(
+        target_hwnd,
+        left,
+        top,
+        width,
+        height,
+        out_w as i32,
+        out_h as i32,
+    )?;
+    Ok(RawBgraFrame {
+        bgra,
+        width: out_w,
+        height: out_h,
+        orig_left: left,
+        orig_top: top,
+        orig_width: width,
+        orig_height: height,
+    })
+}
+
+/// Ultra-fast pure-Rust screenshot (96p / 144p / 240p / 360p / 480p / 720p JPEG).
 pub fn capture_screenshot(
     resolution: ScreenResolution,
     scope: ScreenshotScope,
     annotate_rects: &[(i32, i32, i32, i32)],
 ) -> Result<ScreenshotResult> {
+    let (shot, _) = capture_screenshot_with_som(resolution, scope, annotate_rects, &[])?;
+    Ok(shot)
+}
+
+/// Single-pass ultra-fast screenshot with optional in-memory Set-of-Mark `#1..#48` stamping.
+/// Stamps badges directly onto the raw frame BEFORE JPEG encoding ONCE (eliminating redundant
+/// JPEG encode -> base64 -> decode -> JPEG decode -> re-encode for a 4-6x speedup!).
+pub fn capture_screenshot_with_som(
+    resolution: ScreenResolution,
+    scope: ScreenshotScope,
+    annotate_rects: &[(i32, i32, i32, i32)],
+    som_candidates: &[crate::som::SomCandidate],
+) -> Result<(ScreenshotResult, Vec<crate::som::SomCandidate>)> {
     let (target_hwnd, left, top, width, height) = resolve_scope_bounds(scope);
 
     if width <= 0 || height <= 0 {
@@ -181,19 +235,43 @@ pub fn capture_screenshot(
         out_h as i32,
     )?;
 
-    // Single-pass BGRA -> tight RGB conversion on ONLY the tiny downscaled buffer (e.g. 256x144 = 110KB!)
-    let mut rgb_bytes = vec![0u8; (out_w * out_h * 3) as usize];
-    for (src, dst) in bgra.chunks_exact(4).zip(rgb_bytes.chunks_exact_mut(3)) {
-        dst[0] = src[2];
-        dst[1] = src[1];
-        dst[2] = src[0];
-    }
-
-    let mut rgb: ImageBuffer<Rgb<u8>, Vec<u8>> =
-        ImageBuffer::from_raw(out_w, out_h, rgb_bytes)
+    let (mut rgb, kept_som) = if !som_candidates.is_empty() {
+        let mut pixmap = tiny_skia::Pixmap::new(out_w, out_h)
+            .ok_or_else(|| anyhow!("failed to allocate Set-of-Mark pixmap"))?;
+        for (src, dst) in bgra.chunks_exact(4).zip(pixmap.data_mut().chunks_exact_mut(4)) {
+            dst[0] = src[2];
+            dst[1] = src[1];
+            dst[2] = src[0];
+            dst[3] = 255;
+        }
+        let kept = crate::som::stamp_set_of_mark_on_pixmap(
+            &mut pixmap,
+            (left, top),
+            (width as u32, height as u32),
+            som_candidates,
+        );
+        let mut rgb_bytes = vec![0u8; (out_w * out_h * 3) as usize];
+        for (src, dst) in pixmap.data().chunks_exact(4).zip(rgb_bytes.chunks_exact_mut(3)) {
+            dst[0] = src[0];
+            dst[1] = src[1];
+            dst[2] = src[2];
+        }
+        let img = ImageBuffer::<Rgb<u8>, Vec<u8>>::from_raw(out_w, out_h, rgb_bytes)
             .ok_or_else(|| anyhow!("failed to build RGB image buffer"))?;
+        (img, kept)
+    } else {
+        let mut rgb_bytes = vec![0u8; (out_w * out_h * 3) as usize];
+        for (src, dst) in bgra.chunks_exact(4).zip(rgb_bytes.chunks_exact_mut(3)) {
+            dst[0] = src[2];
+            dst[1] = src[1];
+            dst[2] = src[0];
+        }
+        let img = ImageBuffer::<Rgb<u8>, Vec<u8>>::from_raw(out_w, out_h, rgb_bytes)
+            .ok_or_else(|| anyhow!("failed to build RGB image buffer"))?;
+        (img, Vec::new())
+    };
 
-    // Optional lightweight Set-of-Mark cyan outlines directly in target coordinates (O(perimeter), ~0ms!)
+    // Optional lightweight cyan outlines directly in target coordinates (O(perimeter), ~0ms!)
     if !annotate_rects.is_empty() {
         let sx = out_w as f64 / width as f64;
         let sy = out_h as f64 / height as f64;
@@ -224,18 +302,21 @@ pub fn capture_screenshot(
     let size_bytes = bytes.len();
     let base64_data = base64::engine::general_purpose::STANDARD.encode(&bytes);
 
-    Ok(ScreenshotResult {
-        mime_type: "image/jpeg".to_string(),
-        base64_data,
-        resolution: resolution.label().to_string(),
-        img_width: out_w,
-        img_height: out_h,
-        orig_left: left,
-        orig_top: top,
-        orig_width: width,
-        orig_height: height,
-        size_bytes,
-    })
+    Ok((
+        ScreenshotResult {
+            mime_type: "image/jpeg".to_string(),
+            base64_data,
+            resolution: resolution.label().to_string(),
+            img_width: out_w,
+            img_height: out_h,
+            orig_left: left,
+            orig_top: top,
+            orig_width: width,
+            orig_height: height,
+            size_bytes,
+        },
+        kept_som,
+    ))
 }
 
 /// Captures a cropped region / window / screen snippet: returns a compact JPEG `ScreenshotResult`

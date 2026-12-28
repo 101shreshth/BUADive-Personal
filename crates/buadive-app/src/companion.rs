@@ -111,6 +111,7 @@ pub struct AppDeps {
     pub quit_signal: Arc<AtomicBool>,
     pub instance: Arc<crate::instance::Instance>,
     pub new_session_signal: Arc<AtomicBool>,
+    pub start_in_background: bool,
 }
 
 pub struct CompanionState {
@@ -369,12 +370,10 @@ impl CompanionState {
                 ready: true,
                 listening: true,
                 mic_name: "Microphone (Brio 105)".into(),
-                backend_label: "Moonshine Medium Streaming (0.6.0)".into(),
-                partial_transcript: String::new(),
+                backend_label: "Cohere Transcribe 2 Nano (0.6.0)".into(),
                 last_heard: "open youtube and go to mrbeast".into(),
                 rms_level: 0.012,
-                waveform: [0.0; 16],
-                last_error: None,
+                ..Default::default()
             },
             input_devices: vec![
                 "Microphone (Brio 105)".into(),
@@ -663,11 +662,16 @@ impl CompanionState {
     fn install_voice(&mut self) {
         let (Some(deps), Some(handle)) = (self.deps.clone(), self.app_handle.clone()) else { return };
         if self.installing.is_some() { return; }
-        let runtime_ready = std::path::Path::new(&self.cfg_snapshot.voice.transcribe_dll_path).is_file()
-            && std::path::Path::new(&self.cfg_snapshot.voice.vad_model_path).is_file();
+        let model = self.speech_model;
+        let dll_path = std::path::Path::new(&self.cfg_snapshot.voice.transcribe_dll_path);
+        let vad_path = std::path::Path::new(&self.cfg_snapshot.voice.vad_model_path);
+        let dll_supports_cohere2 = self.cfg_snapshot.voice.transcribe_dll_path.contains("voice-0.6")
+            || self.voice_ui.backend_label.contains("0.6.");
+        let runtime_ready = dll_path.is_file()
+            && vad_path.is_file()
+            && (model != SpeechModel::Cohere2Nano || dll_supports_cohere2);
         self.installing = Some(0);
         self.setup_error = None;
-        let model = self.speech_model;
         deps.runtime.spawn(async move {
             let result = if runtime_ready {
                 let p = crate::install::download_model(model, |percent| {
@@ -805,7 +809,24 @@ impl CompanionState {
             let _ = buadive_cursor::emergency_release_all_inputs();
             deps.harness.lens.clear();
             deps.hub.request_cancel();
-            self.toast = Some("Stopped active task (mic still listening)".into());
+            deps.voice.stop_listening();
+            crate::notch::wake();
+            self.toast = Some("Stopped execution and muted microphone".into());
+        }
+    }
+
+    fn clear_memory(&mut self) {
+        let store = buadive_core::MemoryStore::new_default();
+        match store.clear_all() {
+            Ok(_) => {
+                if let Some(ref deps) = self.deps {
+                    deps.new_session_signal.store(true, Ordering::SeqCst);
+                }
+                self.toast = Some("Cleared saved memory, scratchpad, session log, and recent tabs".into());
+            }
+            Err(e) => {
+                self.toast = Some(format!("Could not clear memory: {e:#}"));
+            }
         }
     }
 
@@ -1019,9 +1040,20 @@ fn welcome(s: &CompanionState, page: usize, k: &Kit) -> El {
         1 => {
             center = center.child(crate::art::light(470., 1.))
                 .child(heading("Give your computer a voice command."))
-                .child(note("Speech is transcribed on this computer. Use the shortcut to toggle your microphone."))
+                .child(note("Speech is transcribed locally on this computer. Cohere Transcribe 2 Nano (14 languages) is the recommended default."))
                 .child(note("Commands and screen context go to your chosen model for planning."))
-                .child(el().h(12.))
+                .child(el().h(6.))
+                .child(
+                    SegmentedControl::new(
+                        &SpeechModel::ALL.map(SpeechModel::languages),
+                        SpeechModel::ALL.iter().position(|m| *m == s.speech_model),
+                    )
+                    .key("welcome-speech-model")
+                    .fit()
+                    .on_pick(|s: &mut CompanionState, idx: usize, _| s.choose_speech_model(SpeechModel::ALL[idx]))
+                    .build(k),
+                )
+                .child(el().h(6.))
                 .child(voice_setup(s, k))
                 .child(el().h(8.))
                 .child(next(if s.voice_ui.ready { "Continue" } else { "Continue with text" }, "voice-next", 2));
@@ -1107,6 +1139,30 @@ fn build_custom_titlebar(s: &CompanionState) -> El {
         el()
     };
 
+    let kill_switch = if s.live_status.running || s.voice_ui.listening {
+        row()
+            .key("titlebar-kill-switch")
+            .h(22.0)
+            .px(10.0)
+            .mr(8.0)
+            .gap(5.0)
+            .items_center()
+            .radius(6.0)
+            .fill(text_primary())
+            .hover(Color::srgb(0xD4D4D8))
+            .role("button")
+            .label("Stop execution and mic")
+            .on_press(|s: &mut CompanionState| s.stop_active())
+            .child(icon(&ICON_STOP, 10.5).color(bg_void()))
+            .child(
+                text("Stop")
+                    .font(inter_style(11.0, 650.0).lh(13.0))
+                    .color(bg_void()),
+            )
+    } else {
+        el()
+    };
+
     row()
         .key("custom-titlebar")
         .w_full()
@@ -1132,6 +1188,7 @@ fn build_custom_titlebar(s: &CompanionState) -> El {
                 .child(status_pill)
                 .child(el().grow(1.0)),
         )
+        .child(kill_switch)
         .child(
             win_btn("win-min", &ICON_WIN_MIN, bg_hover(), "Minimize")
                 .on_press(|_: &mut CompanionState, tx: &mut Tx| tx.minimize()),
@@ -1508,22 +1565,41 @@ fn build_sidebar(s: &CompanionState, k: &Kit) -> El {
                         .color(text_dim()),
                 )
                 .child(
-                    el()
-                        .key("new-session-btn")
-                        .px(6.0)
-                        .py(2.0)
-                        .radius(4.0)
-                        .hover(bg_hover())
-                        .on_press(|s: &mut CompanionState| {
-                            if let Some(ref d) = s.deps {
-                                d.new_session_signal.store(true, Ordering::SeqCst);
-                                s.toast = Some("Next command starts a fresh session (memory .md persists)".into());
-                            }
-                        })
+                    row()
+                        .gap(4.0)
+                        .items_center()
                         .child(
-                            text("+ New")
-                                .font(inter_style(10.0, 500.0).lh(12.0))
-                                .color(text_muted()),
+                            el()
+                                .key("clear-memory-sidebar-btn")
+                                .px(6.0)
+                                .py(2.0)
+                                .radius(4.0)
+                                .hover(bg_hover())
+                                .on_press(|s: &mut CompanionState| s.clear_memory())
+                                .child(
+                                    text("Clear")
+                                        .font(inter_style(10.0, 500.0).lh(12.0))
+                                        .color(text_dim()),
+                                ),
+                        )
+                        .child(
+                            el()
+                                .key("new-session-btn")
+                                .px(6.0)
+                                .py(2.0)
+                                .radius(4.0)
+                                .hover(bg_hover())
+                                .on_press(|s: &mut CompanionState| {
+                                    if let Some(ref d) = s.deps {
+                                        d.new_session_signal.store(true, Ordering::SeqCst);
+                                        s.toast = Some("Next command starts a fresh session (memory .md persists)".into());
+                                    }
+                                })
+                                .child(
+                                    text("+ New")
+                                        .font(inter_style(10.0, 500.0).lh(12.0))
+                                        .color(text_muted()),
+                                ),
                         ),
                 ),
         )
@@ -1935,7 +2011,30 @@ fn voice_setup(s: &CompanionState, k: &Kit) -> El {
                 .child(el().w(2.8 * p as f32).h(5.).radius(2.5).fill(text_primary())));
     }
     if s.voice_ui.ready && s.speech_installed {
-        return panel.child(field_label(&format!("{} is ready on this computer.", s.voice_ui.backend_label)));
+        panel = panel.child(field_label(&format!("{} is ready on this computer.", s.voice_ui.backend_label)));
+        // Give existing Dive 2 users on Moonshine a direct 1-click upgrade button to Cohere Transcribe 2 Nano!
+        if s.speech_model == SpeechModel::Moonshine && SpeechModel::Cohere2Nano.installed_path().is_none() {
+            let dll_ok = s.cfg_snapshot.voice.transcribe_dll_path.contains("voice-0.6")
+                || s.voice_ui.backend_label.contains("0.6.");
+            let runtime_ready = std::path::Path::new(&s.cfg_snapshot.voice.transcribe_dll_path).is_file()
+                && std::path::Path::new(&s.cfg_snapshot.voice.vad_model_path).is_file()
+                && dll_ok;
+            let mb = crate::install::download_mb(SpeechModel::Cohere2Nano, runtime_ready);
+            panel = panel
+                .child(
+                    Button::new(&format!("Upgrade to Cohere Transcribe 2 Nano  ·  {mb} MB"))
+                        .variant(ButtonVariant::Contrast)
+                        .control_size(ControlSize::Regular)
+                        .on_press(|s: &mut CompanionState| {
+                            s.choose_speech_model(SpeechModel::Cohere2Nano);
+                            s.install_voice();
+                        })
+                        .build(k)
+                        .key("upgrade-cohere2"),
+                )
+                .child(field_label("2x faster on CPU, half the English word errors of Moonshine, 14 languages."));
+        }
+        return panel;
     }
     if s.voice_ui.last_error.is_none() && (s.voice_ui.backend_label.starts_with("Initializing")
         || s.voice_ui.backend_label.starts_with("Loading")) {
@@ -1954,7 +2053,10 @@ fn voice_setup(s: &CompanionState, k: &Kit) -> El {
     panel.child(Button::new(&label)
         .variant(ButtonVariant::Contrast).control_size(ControlSize::Large)
         .on_press(|s: &mut CompanionState| s.install_voice()).build(k).key("install-voice"))
-        .child(field_label(&format!("{model} (Q8_0), Silero VAD and speech libraries")))
+        .child(field_label(&format!(
+            "{model} ({}), Silero VAD and speech libraries",
+            s.speech_model.quant_label()
+        )))
 }
 
 fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
@@ -2082,7 +2184,7 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
 
     // Quick-pick models for active provider (always populated from live catalog or fallback)
     let mut model_chips = row().w_full().flex_wrap().gap(6.0);
-    for m in provider_models.iter().take(14) {
+    for m in provider_models.iter().take(36) {
             let selected = s.cfg_snapshot.model == m.id;
             let mid = m.id.clone();
             let sup_effs = m.supported_efforts.clone();
@@ -2373,12 +2475,12 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                             .min_w(0.0)
                             .gap(2.0)
                             .child(
-                                text("Speech language")
+                                text("Speech model")
                                     .font(inter_style(13.0, 500.0).lh(16.0))
                                     .color(text_primary()),
                             )
                             .child(
-                                text("English uses Moonshine Medium. Russian + English uses GigaAM v4. Both run on this computer.")
+                                text("Cohere Transcribe 2 Nano (14 languages, recommended — ~2x faster & half the errors of Moonshine), Moonshine Medium (EN), or GigaAM v4 (RU+EN). All run locally.")
                                     .font(inter_style(11.5, 400.0).lh(15.0))
                                     .color(text_dim())
                                     .wrap(),
@@ -2412,7 +2514,50 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                     s.commit_config(true);
                 },
                 k,
-            )),
+            ))
+            .child(
+                row()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap(12.0)
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0)
+                            .gap(2.0)
+                            .child(
+                                text("Unload speech model when idle")
+                                    .font(inter_style(13.0, 500.0).lh(16.0))
+                                    .color(text_primary()),
+                            )
+                            .child(
+                                text("Frees local STT RAM after inactivity and reloads automatically when you press the shortcut.")
+                                    .font(inter_style(11.5, 400.0).lh(15.0))
+                                    .color(text_dim())
+                                    .wrap(),
+                            ),
+                    )
+                    .child({
+                        const IDLE_SECS: [u64; 5] = [0, 60, 300, 900, 1800];
+                        let idle_idx = IDLE_SECS
+                            .iter()
+                            .position(|&v| v == s.cfg_snapshot.voice.idle_unload_secs)
+                            .unwrap_or(2);
+                        SegmentedControl::new(&["Never", "1m", "5m", "15m", "30m"], Some(idle_idx))
+                            .key("seg-voice-idle-unload")
+                            .fit()
+                            .on_pick(|s: &mut CompanionState, idx: usize, _| {
+                                s.cfg_snapshot.voice.idle_unload_secs = IDLE_SECS[idx];
+                                s.commit_config(true);
+                                if let Some(ref deps) = s.deps {
+                                    deps.voice.reload(s.cfg_snapshot.voice.clone());
+                                }
+                            })
+                            .build(k)
+                    }),
+            ),
     );
 
     // Clean Controls card (NO BYOK keys here — BYOK lives in OpenAI / Anthropic / Gemini under Model!)
@@ -2478,12 +2623,36 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
             ))
             .child(toggle_row(
                 &format!("Close to {TRAY}"),
-                &format!("Closing the window keeps BUA Dive running. Right-click the {TRAY} icon to open or quit."),
+                &format!("Closing the window hides it to the {TRAY} while keeping the Dynamic Notch and shortcuts active."),
                 s.cfg_snapshot.close_to_tray,
                 "sw-close-tray",
                 |s: &mut CompanionState| {
                     s.cfg_snapshot.close_to_tray = !s.cfg_snapshot.close_to_tray;
                     s.commit_config(true);
+                },
+                k,
+            ))
+            .child(toggle_row(
+                "Start with Windows",
+                "Launch quietly in the background (notch + tray) when you sign in to Windows.",
+                s.cfg_snapshot.launch_at_startup,
+                "sw-launch-startup",
+                |s: &mut CompanionState| {
+                    let next = !s.cfg_snapshot.launch_at_startup;
+                    match crate::startup::set_launch_at_startup(next) {
+                        Ok(()) => {
+                            s.cfg_snapshot.launch_at_startup = next;
+                            s.commit_config(true);
+                            s.toast = Some(if next {
+                                "Will launch quietly in the background when Windows starts".into()
+                            } else {
+                                "Removed from Windows startup".into()
+                            });
+                        }
+                        Err(e) => {
+                            s.toast = Some(format!("Startup setting failed: {e:#}"));
+                        }
+                    }
                 },
                 k,
             ))
@@ -2545,6 +2714,28 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                 k,
             ))
             .child(toggle_row(
+                "Numbered screenshot badges (Set-of-Mark)",
+                "Stamp #1-#48 badges onto model fallback screenshots so fast models click accurately.",
+                s.cfg_snapshot.set_of_mark_enabled,
+                "sw-som",
+                |s: &mut CompanionState| {
+                    s.cfg_snapshot.set_of_mark_enabled = !s.cfg_snapshot.set_of_mark_enabled;
+                    s.commit_config(true);
+                },
+                k,
+            ))
+            .child(toggle_row(
+                "Bypass action permissions",
+                "Skip confirmation popups before sending, posting, commenting, or deleting. When off, a dark monotone popup asks by click or voice (\"Yes\" / \"No\").",
+                !s.cfg_snapshot.confirm_dialog_enabled,
+                "sw-confirm-dlg",
+                |s: &mut CompanionState| {
+                    s.cfg_snapshot.confirm_dialog_enabled = !s.cfg_snapshot.confirm_dialog_enabled;
+                    s.commit_config(true);
+                },
+                k,
+            ))
+            .child(toggle_row(
                 "Track network health",
                 "Detect weak or offline internet and distinguish it from slow AI providers.",
                 s.cfg_snapshot.network_health_monitoring,
@@ -2597,6 +2788,40 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                 },
                 k,
             ))
+            .child(
+                row()
+                    .w_full()
+                    .pt(8.0)
+                    .items_center()
+                    .justify_between()
+                    .gap(12.0)
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0)
+                            .gap(2.0)
+                            .child(
+                                text("Saved memory & history")
+                                    .font(inter_style(13.0, 500.0).lh(16.0))
+                                    .color(text_primary()),
+                            )
+                            .child(
+                                text("Wipe local scratchpad, long-term memory, recent tabs, and session logs, and start a fresh context.")
+                                    .font(inter_style(11.5, 400.0).lh(15.0))
+                                    .color(text_dim())
+                                    .wrap(),
+                            ),
+                    )
+                    .child(
+                        Button::new("Clear memory")
+                            .variant(ButtonVariant::Neutral)
+                            .control_size(ControlSize::Small)
+                            .on_press(|s: &mut CompanionState| s.clear_memory())
+                            .build(k)
+                            .key("btn-clear-memory"),
+                    ),
+            )
             .child(
                 row()
                     .w_full()
@@ -3134,6 +3359,41 @@ fn build_byok_config_section(s: &CompanionState, k: &Kit) -> El {
                         .child(url_input),
                 ),
         )
+        .child(if kind == ProviderKind::OpenAiByok {
+            let mut presets = row().w_full().flex_wrap().gap(6.0).items_center();
+            presets = presets.child(field_label("Presets:"));
+            for (label, url) in [
+                ("OpenAI", ""),
+                ("OpenRouter", "https://openrouter.ai/api/v1"),
+                ("Ollama (Local)", "http://127.0.0.1:11434/v1"),
+                ("LM Studio (Local)", "http://127.0.0.1:1234/v1"),
+            ] {
+                let active = s.openai_url_edit.text.trim().eq_ignore_ascii_case(url);
+                let target_url = url.to_string();
+                presets = presets.child(
+                    row()
+                        .key(format!("byok-preset-{label}"))
+                        .px(8.0)
+                        .py(4.0)
+                        .radius(5.0)
+                        .fill(if active { bg_hover() } else { bg_elevated() })
+                        .border(1.0, if active { text_primary().alpha(0.55) } else { border_subtle() })
+                        .hover(bg_hover())
+                        .on_press(move |s: &mut CompanionState| {
+                            s.openai_url_edit = TextEdit::new(&target_url);
+                            s.commit_config(true);
+                        })
+                        .child(
+                            text(label)
+                                .font(inter_style(11.0, if active { 600.0 } else { 400.0 }).lh(14.0))
+                                .color(if active { text_primary() } else { text_muted() }),
+                        ),
+                );
+            }
+            presets
+        } else {
+            row()
+        })
         .child(
             row()
                 .w_full()
@@ -3278,6 +3538,9 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
         .on_ready(move |_| {
             #[cfg(windows)]
             apply_window_icon_from_exe();
+            if ready_deps.start_in_background && crate::notch::tray_ready() {
+                ready_handle.hide();
+            }
             #[cfg(target_os = "macos")]
             crate::notch::attach(ready_handle.clone());
             if !welcome_marker().is_file() {

@@ -1,6 +1,6 @@
 use anyhow::{anyhow, Result};
 use parking_lot::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(windows)]
@@ -18,6 +18,7 @@ pub use platform::{
 
 static SYNTHETIC_POINTER_ACTIVE: AtomicBool = AtomicBool::new(false);
 static SYNTHETIC_ESCAPE_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+static CONFIRM_DIALOG_HWND: AtomicIsize = AtomicIsize::new(0);
 static BATCH_CURSOR_STATE: Mutex<Option<(usize, Option<(i32, i32)>)>> = Mutex::new(None);
 /// Global registry of every key and mouse button currently held by BUA Dive so emergency Stop,
 /// Esc, focus loss, timeout, or errors release ALL physical inputs in <1ms (DIVE2.md §Desktop).
@@ -49,6 +50,41 @@ fn untrack_button(btn: MouseButton) {
 /// Returns `(held_keys, held_mouse_buttons)` currently tracked as pressed by Dive.
 pub fn held_inputs_count() -> (usize, usize) {
     (HELD_KEYS.lock().len(), HELD_BUTTONS.lock().len())
+}
+
+/// Registers or clears the active native Confirm dialog handle (DIVE3 §3.5).
+/// While non-zero, synthetic mouse clicks, drags, scrolls, and keystrokes aimed at the
+/// Confirm dialog (or while it holds foreground focus) are rejected so the agent can NEVER
+/// click or press Enter on its own confirmation prompt.
+pub fn set_confirm_dialog_hwnd(hwnd: isize) {
+    CONFIRM_DIALOG_HWND.store(hwnd, Ordering::Release);
+}
+
+pub fn confirm_dialog_hwnd() -> isize {
+    CONFIRM_DIALOG_HWND.load(Ordering::Acquire)
+}
+
+pub fn is_confirm_dialog_protected(hwnd: isize) -> bool {
+    let active = CONFIRM_DIALOG_HWND.load(Ordering::Acquire);
+    active != 0 && hwnd == active
+}
+
+pub fn ensure_not_confirm_dialog(target_hwnd: isize) -> Result<()> {
+    let active = CONFIRM_DIALOG_HWND.load(Ordering::Acquire);
+    if active == 0 {
+        return Ok(());
+    }
+    if target_hwnd != 0 && target_hwnd == active {
+        return Err(anyhow!(
+            "Blocked: synthetic input cannot target BUA Dive's active Confirm dialog."
+        ));
+    }
+    if crate::screenshot::foreground_hwnd() == Some(active) {
+        return Err(anyhow!(
+            "Blocked: synthetic input paused while BUA Dive's Confirm dialog is awaiting human approval."
+        ));
+    }
+    Ok(())
 }
 
 /// Immediately releases EVERY key and mouse button Dive currently holds (<1 ms, never blocked

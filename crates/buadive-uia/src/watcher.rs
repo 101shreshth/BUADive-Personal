@@ -113,19 +113,28 @@ impl UiaEventWatcher {
                     // Coalesce burst of WinEvents over debounce window
                     let deadline = Instant::now() + debounce;
                     while Instant::now() < deadline {
+                        if shutdown_deb.load(Ordering::Relaxed) {
+                            break;
+                        }
                         let rem = deadline.saturating_duration_since(Instant::now());
                         if sig_rx.recv_timeout(rem).is_err() {
                             break;
                         }
                     }
 
-                    if !active_deb.load(Ordering::Relaxed) {
+                    if shutdown_deb.load(Ordering::Relaxed) || !active_deb.load(Ordering::Relaxed) {
                         continue;
                     }
 
                     // Take a bounded foreground UIA snapshot and emit only meaningful structural diffs
-                    // (ignore our own `buadive.exe` Companion UI updates so we never self-steer!)
-                    if let Ok(curr) = runtime.block_on(uia.capture_foreground(55, true)) {
+                    // (ignore our own Companion UI updates so we never self-steer!).
+                    let captured = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        runtime.block_on(uia.capture_foreground(55, true))
+                    }));
+                    let Ok(snap_res) = captured else {
+                        break;
+                    };
+                    if let Ok(curr) = snap_res {
                         if is_self_process(&curr.window.process_name) {
                             continue;
                         }

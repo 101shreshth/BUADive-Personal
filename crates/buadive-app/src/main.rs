@@ -2,10 +2,14 @@ mod dependencies;
 mod updates;
 mod package;
 mod art;
+mod confirm;
+mod connect;
 mod install;
 mod companion;
 mod instance;
+mod mcp;
 mod notch;
+mod startup;
 
 use anyhow::Result;
 use buadive_agent::{
@@ -41,7 +45,11 @@ struct Cli {
 #[derive(Subcommand)]
 enum Commands {
     /// Launch Dynamic Notch + Full Companion Observability App (default)
-    Gui,
+    Gui {
+        /// Start silently in the system tray with Dynamic Notch active (used for login startup)
+        #[arg(long)]
+        background: bool,
+    },
     /// Run a live desktop task and print the full observability trace + timings
     Run {
         goal: String,
@@ -94,17 +102,58 @@ enum Commands {
         #[arg(long)]
         effort: Option<String>,
     },
-    /// Run deterministic Dive Arena replay benchmark suite and check Dive 2 acceptance gates
+    /// Run deterministic Dive Arena replay benchmark suite and optional local Win32 sandbox fixture check
     Arena {
         #[arg(long, default_value_t = 15)]
         trials: usize,
+        /// Also run the real out-of-process Win32 accessible sandbox fixture suite
+        #[arg(long)]
+        live: bool,
     },
     /// Probe internet reachability & latency to distinguish weak Wi-Fi from slow AI providers
     NetCheck,
+    /// Internal: run the out-of-process UIA helper bound to a supervisor job
+    UiaHelper,
     /// Internal: run the out-of-process accessible sandbox target window
     SandboxWindow {
         #[arg(long)]
         state_file: String,
+    },
+    /// Run built-in MCP server (stdio by default, or `--http 127.0.0.1:8787` Streamable HTTP)
+    Mcp {
+        /// Optional Streamable HTTP bind address (e.g. `127.0.0.1:8787`); omits for stdio
+        #[arg(long, num_args = 0..=1, default_missing_value = "127.0.0.1:8787")]
+        http: Option<String>,
+    },
+    /// Register BUA Dive MCP server in Claude Code, Codex, Antigravity, Cursor, or OpenCode
+    Connect {
+        /// Target client: claude, codex, antigravity, cursor, opencode, or all
+        #[arg(default_value = "all")]
+        client: String,
+        /// Print config updates without writing to disk
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Generate an offline Ed25519 release signing keypair (keep the private key OFF GitHub!)
+    ReleaseKeygen {
+        /// Destination file for the PKCS#8 Ed25519 private key (outside the repo)
+        #[arg(long)]
+        out: String,
+    },
+    /// Sign a built Windows installer offline with your Ed25519 key to produce `BUA-Dive-Setup.exe.sig`
+    SignRelease {
+        /// Path to the offline PKCS#8 Ed25519 private key file
+        #[arg(long)]
+        key: String,
+        /// Exact GitHub release tag (e.g. `v3.0.0`)
+        #[arg(long)]
+        tag: String,
+        /// Path to the built installer (`target/release/BUA-Dive-Setup.exe`)
+        #[arg(long)]
+        file: String,
+        /// Optional output path for the `.sig` file (defaults to `<file>.sig`)
+        #[arg(long)]
+        out: Option<String>,
     },
     /// Render the Rune UI headlessly to a PNG screenshot for visual inspection
     Snap {
@@ -142,7 +191,7 @@ fn main() -> Result<()> {
         }
     }
     #[cfg(windows)]
-    if matches!(&cli.command, None | Some(Commands::Gui)) {
+    if matches!(&cli.command, None | Some(Commands::Gui { .. })) {
         // Explorer creates a private console for console-subsystem executables.
         // Keep CLI output and any terminal the user actually launched from.
         use windows::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
@@ -154,8 +203,8 @@ fn main() -> Result<()> {
         .enable_all()
         .build()?;
 
-    match cli.command.unwrap_or(Commands::Gui) {
-        Commands::Gui => run_gui(rt),
+    match cli.command.unwrap_or(Commands::Gui { background: false }) {
+        Commands::Gui { background } => run_gui(rt, background),
         Commands::Run {
             goal,
             provider,
@@ -188,10 +237,38 @@ fn main() -> Result<()> {
             model,
             effort,
         } => run_desktop_task(&rt, run_test_suite(mode, provider, model, effort)),
-        Commands::Arena { trials } => {
+        Commands::Arena { trials, live } => {
             let report = run_dive_arena(trials);
             println!("{}", report.to_markdown());
             anyhow::ensure!(report.all_gates_passed, "One or more Dive Arena gates failed");
+            if live {
+                println!("\n## Dive Arena Live Win32 Sandbox Fixtures\n");
+                let uia = UiaEngine::start()?;
+                let apps = AppCatalog::new_indexed();
+                let exec = ToolExecutor::new(uia, None, apps);
+                let harness = AgentHarness::new(
+                    ProviderEngine::new(),
+                    exec,
+                    TraceStore::new(),
+                    SteeringHub::new(),
+                );
+                let cfg = AppConfig::load();
+                let results = rt.block_on(run_sandbox_deterministic_tests(&harness, &cfg));
+                let mut all_ok = true;
+                for r in &results {
+                    println!(
+                        "- **[{}]** {} ({}ms) — {}",
+                        if r.passed { "PASS" } else { "FAIL" },
+                        r.name,
+                        r.duration_ms,
+                        r.details
+                    );
+                    if !r.passed {
+                        all_ok = false;
+                    }
+                }
+                anyhow::ensure!(all_ok, "One or more live Win32 sandbox fixture tests failed");
+            }
             Ok(())
         }
         Commands::NetCheck => rt.block_on(async {
@@ -206,7 +283,30 @@ fn main() -> Result<()> {
             }
             Ok(())
         }),
+        Commands::UiaHelper => rt.block_on(buadive_uia::run_uia_helper_stdio()),
         Commands::SandboxWindow { state_file } => run_sandbox_window_process(Path::new(&state_file)),
+        Commands::Mcp { http } => match http {
+            Some(addr) => rt.block_on(mcp::run_http_server(&addr)),
+            None => rt.block_on(mcp::run_stdio_server()),
+        },
+        Commands::Connect { client, dry_run } => connect::run_connect(&client, dry_run),
+        Commands::ReleaseKeygen { out } => {
+            let pub_hex = updates::generate_signing_keypair(Path::new(&out))?;
+            println!("Saved offline Ed25519 private key to {out}");
+            println!("Keep that private key OFF GitHub. Embed this public key in builds:");
+            println!("BUADIVE_RELEASE_PUBKEY={pub_hex}");
+            Ok(())
+        }
+        Commands::SignRelease { key, tag, file, out } => {
+            let (sig_path, sha) = updates::sign_release_file(
+                Path::new(&key),
+                &tag,
+                Path::new(&file),
+                out.as_deref().map(Path::new),
+            )?;
+            println!("Signed {} (sha256: {}) -> {}", file, sha, sig_path.display());
+            Ok(())
+        }
         Commands::Snap { out, tab } => {
             if tab == "notch" { return notch::preview(&out); }
             if tab == "annotations" { return buadive_cursor::annotate::preview(&out); }
@@ -253,7 +353,7 @@ fn run_desktop_task(
     rt.block_on(waiter)??
 }
 
-fn run_gui(rt: tokio::runtime::Runtime) -> Result<()> {
+fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()> {
     let Some(instance) = instance::claim(&AppConfig::config_path()).map(Arc::new) else {
         return Ok(());
     };
@@ -282,12 +382,38 @@ fn run_gui(rt: tokio::runtime::Runtime) -> Result<()> {
     if let Some(ref w) = watcher {
         executor = executor.with_uia_signal(w.change_signal());
     }
-    let mut harness = AgentHarness::new(providers.clone(), executor, traces, hub.clone());
+    let voice = VoiceEngine::start(cfg.read().voice.clone(), hub.clone());
+    let confirm_cfg = Arc::clone(&cfg);
+    let confirm_voice = voice.clone();
+    let confirm_hub = hub.clone();
+    let mut harness = AgentHarness::new(providers.clone(), executor, traces, hub.clone())
+        .with_confirm_handler(move |action, target, detail| {
+            // Respect live config toggle even if flipped mid-run via "Bypass all"
+            if !confirm_cfg.read().confirm_dialog_enabled {
+                return true;
+            }
+            match confirm::request_human_confirmation_live(
+                &confirm::ConfirmRequest {
+                    action: action.to_string(),
+                    target: target.to_string(),
+                    detail: detail.to_string(),
+                },
+                Some(confirm_voice.clone()),
+                Some(confirm_hub.clone()),
+            ) {
+                confirm::ConfirmOutcome::Approved => true,
+                confirm::ConfirmOutcome::BypassAll => {
+                    let mut c = confirm_cfg.write();
+                    c.confirm_dialog_enabled = false;
+                    let _ = c.save();
+                    true
+                }
+                confirm::ConfirmOutcome::Denied => false,
+            }
+        });
     if let Some(ref w) = watcher {
         harness = harness.with_dom_watch_flag(w.active_flag());
     }
-
-    let voice = VoiceEngine::start(cfg.read().voice.clone(), hub.clone());
     let installed_names: Vec<String> = apps
         .search(None, 200)
         .into_iter()
@@ -412,6 +538,7 @@ fn run_gui(rt: tokio::runtime::Runtime) -> Result<()> {
         quit_signal: quit,
         instance: Arc::clone(&instance),
         new_session_signal,
+        start_in_background,
     });
 
     companion::run_rune_companion(deps);
@@ -512,9 +639,7 @@ async fn run_cli_task(
     let outcome = harness
         .run_with_events(initial_event, cfg, None, None, &mut events)
         .await?;
-    if let Some(ref w) = watcher {
-        w.set_task_active(false);
-    }
+    drop(watcher);
 
     if let Some(run) = traces.get_run(&outcome.run_id) {
         let md = run.to_markdown();

@@ -160,6 +160,7 @@ type FnStreamReset = unsafe extern "C" fn(*mut c_void);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SttModelFamily {
+    CohereTranscribe2,
     MoonshineStreaming,
     ParakeetNemotron,
     GigaAm,
@@ -173,6 +174,8 @@ impl SttModelFamily {
             // On the first ~400 ms GigaAM guesses words such as "Okay." for Russian speech.
             // From 600 ms on it returns the start of the real word, and a full "Стоп".
             Self::GigaAm => 9_600,
+            // Wait 500 ms before the first Cohere 2 partial so clicks/breaths never trigger junk.
+            Self::CohereTranscribe2 => 8_000,
             _ => 0,
         }
     }
@@ -184,7 +187,16 @@ fn detect_model_family_and_label(model_path: &Path) -> (SttModelFamily, String) 
         .and_then(|s| s.to_str())
         .unwrap_or("Local STT");
     let lower = stem.to_ascii_lowercase();
-    if lower.contains("moonshine") {
+    if lower.contains("cohere") {
+        let label = if lower.contains("nano") {
+            "Cohere Transcribe 2 Nano"
+        } else if lower.contains("2.0") || lower.contains("2-") {
+            "Cohere Transcribe 2"
+        } else {
+            "Cohere Transcribe"
+        };
+        (SttModelFamily::CohereTranscribe2, label.to_string())
+    } else if lower.contains("moonshine") {
         let label = if lower.contains("medium") {
             "Moonshine Medium Streaming"
         } else if lower.contains("small") {
@@ -445,8 +457,12 @@ impl TranscribeEngine {
     }
 
     fn uses_windowed_run(&self) -> bool {
-        matches!(self.model_family, SttModelFamily::MoonshineStreaming | SttModelFamily::GigaAm)
-            && self.fn_run.is_some()
+        matches!(
+            self.model_family,
+            SttModelFamily::CohereTranscribe2
+                | SttModelFamily::MoonshineStreaming
+                | SttModelFamily::GigaAm
+        ) && self.fn_run.is_some()
             && self.fn_full_text.is_some()
     }
 
@@ -463,8 +479,13 @@ impl TranscribeEngine {
         unsafe {
             let mut run_params = std::mem::zeroed::<TranscribeRunParams>();
             (self.fn_run_params_init)(&mut run_params);
-            // GigaAM detects Russian and English itself.
-            if !matches!(self.model_family, SttModelFamily::MoonshineStreaming | SttModelFamily::GigaAm) {
+            // Cohere 2 (14 languages) and GigaAM (RU+EN) auto-detect spoken language when NULL.
+            if !matches!(
+                self.model_family,
+                SttModelFamily::CohereTranscribe2
+                    | SttModelFamily::MoonshineStreaming
+                    | SttModelFamily::GigaAm
+            ) {
                 run_params.language = self._lang_cstr.as_ptr();
             }
             let rc = fn_run(
@@ -526,7 +547,9 @@ impl TranscribeEngine {
                         stream_params.family = &pk_ext.ext as *const TranscribeExt;
                     }
                 }
-                SttModelFamily::GigaAm | SttModelFamily::Generic => {}
+                SttModelFamily::CohereTranscribe2
+                | SttModelFamily::GigaAm
+                | SttModelFamily::Generic => {}
             }
 
             let rc = (self.fn_stream_begin)(self.session, &run_params, &stream_params);
@@ -786,6 +809,8 @@ mod tests {
     #[test]
     fn model_family_comes_from_the_file_name() {
         for (file, family, label) in [
+            ("cohere-transcribe-2.0-nano-Q4_K_M.gguf", SttModelFamily::CohereTranscribe2, "Cohere Transcribe 2 Nano"),
+            ("cohere-transcribe-2.0-Q4_K_M.gguf", SttModelFamily::CohereTranscribe2, "Cohere Transcribe 2"),
             ("gigaam-v4-e2e-rnnt-Q8_0.gguf", SttModelFamily::GigaAm, "GigaAM v4"),
             ("moonshine-streaming-medium-Q8_0.gguf", SttModelFamily::MoonshineStreaming, "Moonshine Medium Streaming"),
         ] {

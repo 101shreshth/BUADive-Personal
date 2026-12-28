@@ -142,6 +142,9 @@ pub fn diagnose_provider_error(
     provider_name: &str,
     net: &NetworkSnapshot,
 ) -> (FailureDiagnosis, String) {
+    if raw.starts_with("OpenCode free-tier model ") {
+        return (FailureDiagnosis::QuotaExceeded, raw.to_string());
+    }
     if let Some(quota_msg) = detect_quota_or_rate_limit(raw, provider_name) {
         return (FailureDiagnosis::QuotaExceeded, quota_msg);
     }

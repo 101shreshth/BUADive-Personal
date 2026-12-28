@@ -3,7 +3,7 @@
 name: Publish BUA Dive for macOS
 on:
   workflow_run:
-    workflows: [Publish BUA Dive]
+    workflows: [Publish BUA Dive for Windows]
     types: [completed]
   workflow_dispatch:
 

@@ -1,10 +1,14 @@
 //! Windows UI Automation backend. Lives on the engine's worker thread.
 use super::{
-    is_browser_process, is_self_window, is_worth_showing, is_zero_uia_gpu_process,
-    rect_intersects_viewport, score_browser_tab_match, NodeFilter, UiaActionResult,
+    is_browser_process, is_document_or_download_node, is_self_window, is_worth_showing,
+    is_zero_uia_gpu_process, rect_intersects_viewport, score_browser_tab_match, NodeFilter,
+    UiaActionResult,
 };
 use crate::chromium::wake_chromium_accessibility;
-use crate::types::{BrowserTab, Rect, UiAction, UiNode, UiSnapshot, WindowInfo};
+use crate::types::{
+    verify_live_target, BrowserTab, Rect, TargetVerification, UiAction, UiLayer, UiNode,
+    UiSnapshot, WindowInfo,
+};
 use anyhow::{anyhow, Context, Result};
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
@@ -30,10 +34,11 @@ use windows::Win32::UI::Accessibility::{
     UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId, UIA_DataItemControlTypeId,
     UIA_DocumentControlTypeId, UIA_EditControlTypeId,
     UIA_ExpandCollapseExpandCollapseStatePropertyId, UIA_ExpandCollapsePatternId,
-    UIA_GroupControlTypeId, UIA_HasKeyboardFocusPropertyId, UIA_HyperlinkControlTypeId,
-    UIA_ImageControlTypeId, UIA_InvokePatternId, UIA_IsEnabledPropertyId,
-    UIA_IsExpandCollapsePatternAvailablePropertyId, UIA_IsInvokePatternAvailablePropertyId,
-    UIA_IsOffscreenPropertyId, UIA_IsScrollPatternAvailablePropertyId,
+    UIA_GroupControlTypeId, UIA_HasKeyboardFocusPropertyId, UIA_HelpTextPropertyId,
+    UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId, UIA_InvokePatternId,
+    UIA_IsEnabledPropertyId, UIA_IsExpandCollapsePatternAvailablePropertyId,
+    UIA_IsInvokePatternAvailablePropertyId, UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId,
+    UIA_IsScrollPatternAvailablePropertyId,
     UIA_IsSelectionItemPatternAvailablePropertyId, UIA_IsTogglePatternAvailablePropertyId,
     UIA_IsValuePatternAvailablePropertyId, UIA_LegacyIAccessiblePatternId, UIA_ListControlTypeId,
     UIA_ListItemControlTypeId, UIA_MenuBarControlTypeId, UIA_MenuControlTypeId,
@@ -183,6 +188,19 @@ impl Backend {
     pub fn scroll(&self, id: &str, direction: &str) -> Result<UiaActionResult> {
         exec_scroll(&self.element_cache, id, direction)
     }
+    pub fn verify_target(
+        &self,
+        id: &str,
+        expected_role: &str,
+        expected_name: &str,
+        expected_rect: Rect,
+    ) -> Result<TargetVerification> {
+        exec_verify_target(&self.element_cache, id, expected_role, expected_name, expected_rect)
+    }
+    pub fn foreground_window_info(&self) -> Result<WindowInfo> {
+        let hwnd = unsafe { GetForegroundWindow() };
+        Ok(window_info_from_hwnd(hwnd, true))
+    }
 }
 
 fn build_cache_request(automation: &IUIAutomation) -> Result<IUIAutomationCacheRequest> {
@@ -196,6 +214,8 @@ fn build_cache_request(automation: &IUIAutomation) -> Result<IUIAutomationCacheR
             UIA_BoundingRectanglePropertyId,
             UIA_IsEnabledPropertyId,
             UIA_IsOffscreenPropertyId,
+            UIA_IsPasswordPropertyId,
+            UIA_HelpTextPropertyId,
             UIA_HasKeyboardFocusPropertyId,
             UIA_ValueValuePropertyId,
             UIA_ToggleToggleStatePropertyId,
@@ -234,6 +254,7 @@ fn capture_window_snapshot(
             nodes: Vec::new(),
             captured_ms: start.elapsed().as_millis() as u64,
             is_sparse: true,
+            ..Default::default()
         });
     }
 
@@ -247,6 +268,7 @@ fn capture_window_snapshot(
             nodes: Vec::new(),
             captured_ms: start.elapsed().as_millis() as u64,
             is_sparse: true,
+            ..Default::default()
         });
     }
 
@@ -349,6 +371,38 @@ fn capture_window_snapshot(
         }
     }
 
+    // Guarantee visible document links & Download buttons on heavy web portals survive the 2400-element scan cap!
+    if hit_scan_cap && is_browser_process(&win_info.process_name) {
+        if let Ok(cond) = build_roles_condition(automation, &["link", "btn"]) {
+            if let Ok(cands) = unsafe { root.FindAllBuildCache(TreeScope_Subtree, &cond, cache_req) } {
+                let clen = unsafe { cands.Length().unwrap_or(0) }.min(400);
+                let mut rescued = 0usize;
+                for i in 0..clen {
+                    if rescued >= 20 {
+                        break;
+                    }
+                    let Ok(elem) = (unsafe { cands.GetElement(i) }) else {
+                        continue;
+                    };
+                    if let Some((node, rect)) = extract_node(&elem, idx, &win_info.rect) {
+                        if !is_document_or_download_node(&node) {
+                            continue;
+                        }
+                        let dup = nodes.iter().any(|n| {
+                            n.role == node.role && n.rect == node.rect && n.name == node.name
+                        });
+                        if !dup {
+                            element_cache.insert(node.id.clone(), (elem, rect));
+                            nodes.push(node);
+                            idx += 1;
+                            rescued += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let browser_tabs = if is_browser_process(&win_info.process_name) {
         collect_browser_tab_elements_from_root(
             automation,
@@ -371,6 +425,7 @@ fn capture_window_snapshot(
         nodes,
         captured_ms: start.elapsed().as_millis() as u64,
         is_sparse: interactive_count < 3,
+        ..Default::default()
     })
 }
 
@@ -436,7 +491,29 @@ fn extract_node(elem: &IUIAutomationElement, idx: usize, win_rect: &Rect) -> Opt
             actions.push(UiAction::Scroll);
         }
 
-        let value = get_cached_string(elem, UIA_ValueValuePropertyId).filter(|s| !s.is_empty());
+        let is_protected = get_cached_bool(elem, UIA_IsPasswordPropertyId)
+            || (role == "edit"
+                && (name.to_ascii_lowercase().contains("password")
+                    || automation_id.to_ascii_lowercase().contains("password")));
+        let help = get_cached_string(elem, UIA_HelpTextPropertyId).filter(|s| !s.is_empty());
+        let is_nested_modal_window = ctrl_type == UIA_WindowControlTypeId
+            && !name.is_empty()
+            && rect.height() > 64
+            && !win_rect.is_empty()
+            && (rect.width() < win_rect.width().saturating_sub(48)
+                || rect.height() < win_rect.height().saturating_sub(80));
+        let layer = if ctrl_type == UIA_MenuControlTypeId || ctrl_type == UIA_MenuItemControlTypeId {
+            Some(UiLayer::Menu)
+        } else if is_nested_modal_window {
+            Some(UiLayer::Dialog)
+        } else {
+            None
+        };
+        let value = if is_protected {
+            None
+        } else {
+            get_cached_string(elem, UIA_ValueValuePropertyId).filter(|s| !s.is_empty())
+        };
 
         let mut states = Vec::new();
         if !is_enabled {
@@ -478,9 +555,68 @@ fn extract_node(elem: &IUIAutomationElement, idx: usize, win_rect: &Rect) -> Opt
             actions,
             has_focus,
             is_enabled,
+            layer,
+            help,
+            is_protected,
             runtime_id: Vec::new(),
+            ..Default::default()
         };
         is_worth_showing(&node).then_some((node, rect))
+    }
+}
+
+fn exec_verify_target(
+    cache: &HashMap<String, (IUIAutomationElement, Rect)>,
+    id: &str,
+    expected_role: &str,
+    expected_name: &str,
+    expected_rect: Rect,
+) -> Result<TargetVerification> {
+    let Some((elem, _)) = cache.get(id) else {
+        return Ok(TargetVerification::NotCached);
+    };
+    unsafe {
+        let Ok(ct) = elem.CurrentControlType() else {
+            return Ok(TargetVerification::StaleTarget {
+                reason: format!("element '{}' is no longer alive in UIA", id),
+            });
+        };
+        let live_role = control_type_to_short_role(ct.0);
+        let live_name = elem
+            .CurrentName()
+            .map(|b| b.to_string())
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let live_enabled = elem.CurrentIsEnabled().map(|b| b.as_bool()).unwrap_or(true);
+        let live_offscreen = elem.CurrentIsOffscreen().map(|b| b.as_bool()).unwrap_or(false);
+        let live_rect = elem
+            .CurrentBoundingRectangle()
+            .map(|r| Rect {
+                left: r.left,
+                top: r.top,
+                right: r.right,
+                bottom: r.bottom,
+            })
+            .unwrap_or_default();
+        let is_protected = elem
+            .GetCurrentPropertyValue(UIA_IsPasswordPropertyId)
+            .ok()
+            .and_then(|v| bool::try_from(&v).ok())
+            .unwrap_or(false)
+            || (live_role == "edit" && live_name.to_ascii_lowercase().contains("password"));
+
+        Ok(verify_live_target(
+            expected_role,
+            expected_name,
+            expected_rect,
+            live_role,
+            &live_name,
+            live_rect,
+            live_enabled,
+            live_offscreen,
+            is_protected,
+        ))
     }
 }
 

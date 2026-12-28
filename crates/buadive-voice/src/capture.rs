@@ -19,6 +19,11 @@ use std::time::{Duration, Instant};
 pub struct VoiceUiState {
     pub ready: bool,
     pub listening: bool,
+    /// True when the local STT model was automatically unloaded after inactivity to free RAM.
+    /// Pressing the mic shortcut reloads it seamlessly on demand.
+    pub unloaded_idle: bool,
+    /// True during the brief ~500ms window while an unloaded STT model is reloading into RAM.
+    pub reloading: bool,
     pub mic_name: String,
     pub backend_label: String,
     pub partial_transcript: String,
@@ -85,6 +90,8 @@ pub struct VoiceEngine {
     tx: mpsc::Sender<VoiceCmd>,
     ui_state: Arc<RwLock<VoiceUiState>>,
     listening_flag: Arc<AtomicBool>,
+    confirm_intercept: Arc<AtomicBool>,
+    confirm_transcript: Arc<RwLock<String>>,
     corrector: ContextSpeechCorrector,
     speech_guard: SpeechFeedbackGuard,
 }
@@ -97,17 +104,31 @@ impl VoiceEngine {
             ..Default::default()
         }));
         let listening_flag = Arc::new(AtomicBool::new(false));
+        let confirm_intercept = Arc::new(AtomicBool::new(false));
+        let confirm_transcript = Arc::new(RwLock::new(String::new()));
         let corrector = ContextSpeechCorrector::new();
         let speech_guard = SpeechFeedbackGuard::new(cfg.feedback_mode);
 
         let ui_bg = Arc::clone(&ui_state);
         let flag_bg = Arc::clone(&listening_flag);
+        let confirm_flag_bg = Arc::clone(&confirm_intercept);
+        let confirm_text_bg = Arc::clone(&confirm_transcript);
         let corr_bg = corrector.clone();
         let guard_bg = speech_guard.clone();
         std::thread::Builder::new()
             .name("buadive-voice-worker".into())
             .spawn(move || {
-                run_voice_worker(cfg, hub, rx, ui_bg, flag_bg, corr_bg, guard_bg);
+                run_voice_worker(
+                    cfg,
+                    hub,
+                    rx,
+                    ui_bg,
+                    flag_bg,
+                    confirm_flag_bg,
+                    confirm_text_bg,
+                    corr_bg,
+                    guard_bg,
+                );
             })
             .ok();
 
@@ -115,9 +136,22 @@ impl VoiceEngine {
             tx,
             ui_state,
             listening_flag,
+            confirm_intercept,
+            confirm_transcript,
             corrector,
             speech_guard,
         }
+    }
+
+    /// Routes live STT transcripts into the human confirmation popup without sending
+    /// `"yes"` / `"no"` as a new agent task into `SteeringHub`.
+    pub fn set_confirm_intercept(&self, active: bool) {
+        self.confirm_transcript.write().clear();
+        self.confirm_intercept.store(active, Ordering::SeqCst);
+    }
+
+    pub fn confirm_transcript(&self) -> String {
+        self.confirm_transcript.read().clone()
     }
 
     pub fn corrector(&self) -> &ContextSpeechCorrector {
@@ -171,32 +205,46 @@ impl VoiceEngine {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_voice_worker(
     cfg: VoiceConfig,
     hub: SteeringHub,
     cmd_rx: mpsc::Receiver<VoiceCmd>,
     ui: Arc<RwLock<VoiceUiState>>,
     listening_flag: Arc<AtomicBool>,
+    confirm_intercept: Arc<AtomicBool>,
+    confirm_transcript: Arc<RwLock<String>>,
     corrector: ContextSpeechCorrector,
     speech_guard: SpeechFeedbackGuard,
 ) {
     let mut cfg = cfg;
     loop {
-        let Some(next) =
-            run_with_config(&cfg, &hub, &cmd_rx, &ui, &listening_flag, &corrector, &speech_guard)
-        else {
+        let Some(next) = run_with_config(
+            &cfg,
+            &hub,
+            &cmd_rx,
+            &ui,
+            &listening_flag,
+            &confirm_intercept,
+            &confirm_transcript,
+            &corrector,
+            &speech_guard,
+        ) else {
             break;
         };
         cfg = next;
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_with_config(
     cfg: &VoiceConfig,
     hub: &SteeringHub,
     cmd_rx: &mpsc::Receiver<VoiceCmd>,
     ui: &Arc<RwLock<VoiceUiState>>,
     listening_flag: &Arc<AtomicBool>,
+    confirm_intercept: &Arc<AtomicBool>,
+    confirm_transcript: &Arc<RwLock<String>>,
     corrector: &ContextSpeechCorrector,
     speech_guard: &SpeechFeedbackGuard,
 ) -> Option<VoiceConfig> {
@@ -208,6 +256,8 @@ fn run_with_config(
         profile,
     );
     let mut engine: Option<TranscribeEngine> = None;
+    let mut active_backend_label = String::new();
+    let mut unloaded_for_idle = false;
     if cfg.enabled {
         match TranscribeEngine::load(
             Path::new(&cfg.transcribe_dll_path),
@@ -218,8 +268,11 @@ fn run_with_config(
             Ok(eng) => {
                 let label = format!("{} (transcribe.cpp {})", eng.model_label(), eng.version());
                 tracing::info!("Local STT ready: {}", label);
+                active_backend_label = label.clone();
                 let mut st = ui.write();
                 st.ready = true;
+                st.unloaded_idle = false;
+                st.reloading = false;
                 st.backend_label = label;
                 st.last_error = None;
                 engine = Some(eng);
@@ -228,23 +281,28 @@ fn run_with_config(
                 tracing::warn!("Local STT unavailable (text steering still active): {e:#}");
                 let mut st = ui.write();
                 st.ready = false;
+                st.unloaded_idle = false;
+                st.reloading = false;
                 st.backend_label = "Text mode (local speech model unavailable)".into();
                 st.last_error = Some(format!("{e:#}"));
             }
         }
     } else {
         let mut st = ui.write();
+        st.unloaded_idle = false;
+        st.reloading = false;
         st.backend_label = "Voice disabled in settings".into();
     }
 
     let mut steerer = IncrementalWordSteerer::new(cfg.steer_word_stride);
-    let mut vad = VadEngine::load_or_fallback(
+    let mut vad: Option<VadEngine> = Some(VadEngine::load_or_fallback(
         Path::new(&cfg.vad_model_path),
         cfg.vad_silence_ms.clamp(380, 1100),
         32,
-    );
+    ));
 
     let mut selected_device: Option<String> = cfg.input_device.clone();
+    let mut idle_since = Instant::now();
 
     // Auto-start true always-listening mode as soon as local STT is ready!
     if engine.is_some() && cfg.always_listening {
@@ -253,13 +311,64 @@ fn run_with_config(
 
     loop {
         if listening_flag.load(Ordering::SeqCst) {
+            // If the STT model was unloaded during idle standby, reload it seamlessly on demand!
+            if engine.is_none() && unloaded_for_idle && cfg.enabled {
+                {
+                    let mut st = ui.write();
+                    st.reloading = true;
+                    st.backend_label = "Loading speech model…".into();
+                    st.last_error = None;
+                }
+                match TranscribeEngine::load(
+                    Path::new(&cfg.transcribe_dll_path),
+                    Path::new(&cfg.stt_model_path),
+                    cfg.n_threads,
+                    cfg.use_vulkan,
+                ) {
+                    Ok(eng) => {
+                        let label = format!("{} (transcribe.cpp {})", eng.model_label(), eng.version());
+                        tracing::info!("Reloaded local STT on shortcut wake: {}", label);
+                        active_backend_label = label.clone();
+                        engine = Some(eng);
+                        vad = Some(VadEngine::load_or_fallback(
+                            Path::new(&cfg.vad_model_path),
+                            cfg.vad_silence_ms.clamp(380, 1100),
+                            32,
+                        ));
+                        unloaded_for_idle = false;
+                        let mut st = ui.write();
+                        st.ready = true;
+                        st.unloaded_idle = false;
+                        st.reloading = false;
+                        st.backend_label = label;
+                    }
+                    Err(e) => {
+                        tracing::error!("Failed to reload STT model on wake: {e:#}");
+                        listening_flag.store(false, Ordering::SeqCst);
+                        let mut st = ui.write();
+                        st.ready = false;
+                        st.reloading = false;
+                        st.unloaded_idle = false;
+                        st.last_error = Some(format!("Speech reload failed: {e:#}"));
+                        continue;
+                    }
+                }
+            }
+
             let Some(ref mut stt) = engine else {
                 listening_flag.store(false, Ordering::SeqCst);
                 continue;
             };
+            let vad_ref = vad.get_or_insert_with(|| {
+                VadEngine::load_or_fallback(
+                    Path::new(&cfg.vad_model_path),
+                    cfg.vad_silence_ms.clamp(380, 1100),
+                    32,
+                )
+            });
 
             steerer.reset();
-            vad.reset();
+            vad_ref.reset();
             {
                 let mut st = ui.write();
                 st.listening = true;
@@ -270,10 +379,12 @@ fn run_with_config(
             let res = run_continuous_listening(
                 stt,
                 &mut steerer,
-                &mut vad,
+                vad_ref,
                 &hub,
                 &ui,
                 &listening_flag,
+                &confirm_intercept,
+                &confirm_transcript,
                 &cmd_rx,
                 &mut selected_device,
                 cfg.contextual_correction,
@@ -283,6 +394,7 @@ fn run_with_config(
             );
 
             stt.reset();
+            idle_since = Instant::now();
             match res {
                 Ok(ListenExit::Reload(cfg)) => return Some(cfg),
                 Ok(ListenExit::Shutdown) => {
@@ -320,12 +432,44 @@ fn run_with_config(
             continue;
         }
 
-        // Idle / muted: block on commands with 0% CPU usage
-        match cmd_rx.recv() {
+        // Idle / muted: block on commands with 0% CPU usage; if `idle_unload_secs > 0` and
+        // the STT model is still loaded in RAM, wake once when the timeout expires to free it!
+        let cmd_res = if cfg.idle_unload_secs > 0 && engine.is_some() {
+            let limit = Duration::from_secs(cfg.idle_unload_secs);
+            let remaining = limit.saturating_sub(idle_since.elapsed());
+            if remaining.is_zero() {
+                Err(mpsc::RecvTimeoutError::Timeout)
+            } else {
+                cmd_rx.recv_timeout(remaining)
+            }
+        } else {
+            cmd_rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+        };
+
+        match cmd_res {
             Ok(VoiceCmd::Reload(cfg)) => return Some(cfg),
-            Ok(VoiceCmd::Shutdown) | Err(_) => break,
+            Ok(VoiceCmd::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if engine.take().is_some() {
+                    vad = None;
+                    unloaded_for_idle = true;
+                    tracing::info!(
+                        "Unloaded local STT model after {}s of inactivity to save RAM (will reload on shortcut)",
+                        cfg.idle_unload_secs
+                    );
+                    let mut st = ui.write();
+                    st.ready = true;
+                    st.unloaded_idle = true;
+                    st.reloading = false;
+                    st.backend_label = if active_backend_label.is_empty() {
+                        "Standby (model unloaded to save RAM)".into()
+                    } else {
+                        format!("{} · Standby (unloaded)", active_backend_label)
+                    };
+                }
+            }
             Ok(VoiceCmd::StartListening) => {
-                if engine.is_some() {
+                if engine.is_some() || (unloaded_for_idle && cfg.enabled) {
                     listening_flag.store(true, Ordering::SeqCst);
                 } else {
                     listening_flag.store(false, Ordering::SeqCst);
@@ -335,6 +479,7 @@ fn run_with_config(
                 selected_device = dev;
             }
             Ok(VoiceCmd::StopListening) => {
+                idle_since = Instant::now();
                 listening_flag.store(false, Ordering::SeqCst);
                 let mut st = ui.write();
                 st.listening = false;
@@ -435,6 +580,8 @@ fn run_continuous_listening(
     hub: &SteeringHub,
     ui: &Arc<RwLock<VoiceUiState>>,
     listening_flag: &Arc<AtomicBool>,
+    confirm_intercept: &Arc<AtomicBool>,
+    confirm_transcript: &Arc<RwLock<String>>,
     cmd_rx: &mpsc::Receiver<VoiceCmd>,
     selected_device: &mut Option<String>,
     contextual_correction: bool,
@@ -576,8 +723,11 @@ fn run_continuous_listening(
                     last_partial = trimmed.to_string();
                     ui.write().partial_transcript = last_partial.clone();
 
-                    // Instant voice abort command while an agent task is running (bypasses speaker & echo filters)
-                    if is_cancel_command(&last_partial) {
+                    // While the confirmation card is waiting for a spoken Yes/No, route speech
+                    // exclusively to the confirm prompt without launching a separate agent task.
+                    if confirm_intercept.load(Ordering::Relaxed) {
+                        *confirm_transcript.write() = last_partial.clone();
+                    } else if is_cancel_command(&last_partial) {
                         tracing::info!("Voice cancel keyword detected: {:?}", last_partial);
                         hub.request_cancel();
                     } else if speech_guard.is_likely_self_echo(&last_partial, false) {
@@ -670,7 +820,16 @@ fn run_continuous_listening(
                     final_text.trim().to_string()
                 };
 
-                if !chosen_raw.is_empty() && !is_filler_noise(&chosen_raw) {
+                if confirm_intercept.load(Ordering::Relaxed) {
+                    if !chosen_raw.is_empty() {
+                        *confirm_transcript.write() = chosen_raw.clone();
+                        let mut st = ui.write();
+                        st.last_heard = chosen_raw;
+                        st.partial_transcript.clear();
+                    } else {
+                        ui.write().partial_transcript.clear();
+                    }
+                } else if !chosen_raw.is_empty() && !is_filler_noise(&chosen_raw) {
                     let is_stop = is_cancel_command(&chosen_raw);
                     let spk = speaker_verifier.verify(&utterance_pcm, is_stop);
                     let echo = speech_guard.is_likely_self_echo(&chosen_raw, is_stop);

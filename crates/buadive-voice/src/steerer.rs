@@ -405,6 +405,7 @@ fn is_complete_two_word_local(text: &str) -> bool {
                 | "calc"
                 | "notepad"
                 | "youtube"
+                | "docs"
                 | "gmail"
                 | "whatsapp"
                 | "github"
@@ -468,6 +469,7 @@ fn is_filler_word(clean: &str) -> bool {
             | "to"
             | "what"
             | "whats"
+            | "how"
             | "okay"
             | "ok"
             | "actually"
@@ -534,6 +536,78 @@ fn is_filler_word(clean: &str) -> bool {
             | "yo"
             | "wait"
     )
+}
+
+/// DIVE3 §3.4: Grammar-guarded dormant wake-word classifier (inspired by Benson).
+/// Distinguishes direct address (`"Dive, open YouTube"`, `"Hey Dive pause"`) from
+/// third-person side-talk (`"the Dive repo"`, `"this is Dive"`, `"about Dive"`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DormantWakeDecision {
+    /// Side talk or no wake word — remain dormant.
+    None,
+    /// Clear direct address with command payload ready to dispatch.
+    Direct { command: String },
+    /// Bare wake word alone (`"Dive"`, `"Hey Dive"`) — prompt/listen briefly without acting.
+    AmbiguousBare,
+}
+
+pub fn classify_dormant_wake(transcript: &str, wake_word: &str) -> DormantWakeDecision {
+    let wake = wake_word.trim().to_ascii_lowercase();
+    if wake.is_empty() {
+        return DormantWakeDecision::None;
+    }
+    let clean = transcript.trim().replace('’', "'");
+    if clean.is_empty() {
+        return DormantWakeDecision::None;
+    }
+    let low = clean.to_ascii_lowercase();
+    let tokens: Vec<&str> = low.split_whitespace().collect();
+    if tokens.is_empty() {
+        return DormantWakeDecision::None;
+    }
+
+    // Strip optional polite vocative greeting ONLY at the very start of the utterance
+    let mut start_idx = 0usize;
+    if matches!(tokens[0].trim_matches([',', '.', '!', '?']), "hey" | "ok" | "okay" | "yo" | "hi" | "hello") {
+        start_idx = 1;
+    }
+    let Some(candidate) = tokens.get(start_idx) else {
+        return DormantWakeDecision::None;
+    };
+    let cand_word = candidate.trim_matches([',', '.', '!', '?', ':', ';', '"', '\'']);
+    if cand_word != wake {
+        // Wake word mentioned mid-sentence (e.g. "open the Dive repo", "this is Dive") -> side talk!
+        return DormantWakeDecision::None;
+    }
+
+    // Bare wake word ("Dive", "Hey Dive.") -> AmbiguousBare
+    if start_idx + 1 >= tokens.len() {
+        return DormantWakeDecision::AmbiguousBare;
+    }
+
+    // Reject possessive or noun-compound side talk right after the wake word ("Dive's repo", "Dive repo is...")
+    let next_tok = tokens[start_idx + 1].trim_matches([',', '.', '!', '?']);
+    if candidate.ends_with("'s")
+        || matches!(
+            next_tok,
+            "is" | "was" | "has" | "repo" | "project" | "app" | "branch" | "code" | "version" | "build"
+        )
+    {
+        return DormantWakeDecision::None;
+    }
+
+    // Extract original-casing command payload after the wake token
+    let orig_tokens: Vec<&str> = clean.split_whitespace().collect();
+    let cmd = orig_tokens[start_idx + 1..]
+        .join(" ")
+        .trim_start_matches([',', ':', '-', ' '])
+        .trim()
+        .to_string();
+    if cmd.is_empty() {
+        DormantWakeDecision::AmbiguousBare
+    } else {
+        DormantWakeDecision::Direct { command: cmd }
+    }
 }
 
 #[cfg(test)]
@@ -734,5 +808,39 @@ mod tests {
         assert_eq!(s3.on_partial("Okay now built ", false), SteerDecision::None);
         let d_real = s3.on_partial("Okay now built two boxes ", false);
         assert!(matches!(d_real, SteerDecision::EmitPartial { .. }));
+    }
+
+    #[test]
+    fn dormant_wake_guard_distinguishes_direct_address_from_side_talk() {
+        assert_eq!(
+            classify_dormant_wake("Dive, open YouTube", "dive"),
+            DormantWakeDecision::Direct {
+                command: "open YouTube".into()
+            }
+        );
+        assert_eq!(
+            classify_dormant_wake("Hey Dive pause the video", "dive"),
+            DormantWakeDecision::Direct {
+                command: "pause the video".into()
+            }
+        );
+        assert_eq!(
+            classify_dormant_wake("Hey Dive.", "dive"),
+            DormantWakeDecision::AmbiguousBare
+        );
+        // Side talk & third-person references stay dormant!
+        for side in [
+            "push the Dive repo to GitHub",
+            "this is Dive running",
+            "Dive is really fast now",
+            "Dive branch has twenty commits",
+            "what about Dive",
+        ] {
+            assert_eq!(
+                classify_dormant_wake(side, "dive"),
+                DormantWakeDecision::None,
+                "should ignore side talk: {side}"
+            );
+        }
     }
 }

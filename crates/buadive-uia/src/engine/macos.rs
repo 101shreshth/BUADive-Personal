@@ -5,7 +5,10 @@ use super::{
     score_browser_tab_match, NodeFilter, UiaActionResult,
 };
 use crate::ax::{self, Element};
-use crate::types::{BrowserTab, Rect, UiAction, UiNode, UiSnapshot, WindowInfo};
+use crate::types::{
+    verify_live_target, BrowserTab, Rect, TargetVerification, UiAction, UiLayer, UiNode,
+    UiSnapshot, WindowInfo,
+};
 use anyhow::{anyhow, bail, Result};
 use objc2_application_services::{AXError, AXUIElement};
 use objc2_core_foundation::{
@@ -367,6 +370,14 @@ fn describe(el: &AXUIElement, raw: &Raw, id: usize) -> (UiNode, bool) {
         states.push(if open { "expanded" } else { "collapsed" });
     }
 
+    let layer = if matches!(raw.role.as_str(), "AXMenu" | "AXMenuItem") {
+        Some(UiLayer::Menu)
+    } else if raw.role == "AXSheet" {
+        Some(UiLayer::Dialog)
+    } else {
+        None
+    };
+
     let node = UiNode {
         id: format!("e{id}"),
         role: role.to_string(),
@@ -378,7 +389,11 @@ fn describe(el: &AXUIElement, raw: &Raw, id: usize) -> (UiNode, bool) {
         actions,
         has_focus: raw.focused,
         is_enabled: raw.enabled,
+        layer,
+        help: None,
+        is_protected: secure,
         runtime_id: Vec::new(),
+        ..Default::default()
     };
     let named = !node.name.is_empty();
     (node, named)
@@ -544,6 +559,7 @@ impl Backend {
             is_sparse: nodes.iter().filter(|n| n.is_interactive()).count() < 3,
             nodes,
             captured_ms: start.elapsed().as_millis() as u64,
+            ..Default::default()
         };
         let Some((mut win, element)) = target else {
             return Ok(done(WindowInfo::default(), Vec::new(), Vec::new()));
@@ -806,6 +822,47 @@ impl Backend {
     pub fn scroll(&self, id: &str, _direction: &str) -> Result<UiaActionResult> {
         let (_, center) = self.cached(id)?;
         Ok(done(false, format!("Direct scroll unavailable on {id}"), center))
+    }
+
+    pub fn verify_target(
+        &self,
+        id: &str,
+        expected_role: &str,
+        expected_name: &str,
+        expected_rect: Rect,
+    ) -> Result<TargetVerification> {
+        let Some((el, _)) = self.elements.get(id) else {
+            return Ok(TargetVerification::NotCached);
+        };
+        let Some(raw) = Raw::read(el, &self.attributes) else {
+            return Ok(TargetVerification::StaleTarget {
+                reason: format!("element '{id}' is no longer alive in Accessibility"),
+            });
+        };
+        let live_role = short_role(&raw.role, &raw.subrole);
+        let live_name = if raw.title.is_empty() {
+            raw.description.trim()
+        } else {
+            raw.title.trim()
+        };
+        let live_rect = raw.rect.unwrap_or_default();
+        let is_protected = raw.subrole == "AXSecureTextField"
+            || (live_role == "edit" && live_name.to_ascii_lowercase().contains("password"));
+        Ok(verify_live_target(
+            expected_role,
+            expected_name,
+            expected_rect,
+            live_role,
+            live_name,
+            live_rect,
+            raw.enabled,
+            live_rect.is_empty(),
+            is_protected,
+        ))
+    }
+
+    pub fn foreground_window_info(&self) -> Result<WindowInfo> {
+        Ok(foreground_window().unwrap_or_default())
     }
 }
 

@@ -323,6 +323,7 @@ mod tests {
             has_focus: false,
             is_enabled: true,
             runtime_id: vec![],
+            ..Default::default()
         }
     }
 

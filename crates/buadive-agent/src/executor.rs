@@ -1,10 +1,12 @@
 use anyhow::{anyhow, Result};
 use buadive_core::{AppConfig, MemoryStore, SteeringHub};
 use buadive_cursor::{
-    capture_cv_region, capture_screenshot, capture_snippet, capture_snippet_sized,
-    clear_screen_annotations, clipboard_read, clipboard_write_files, clipboard_write_image_file,
-    clipboard_write_text, emergency_release_all_inputs, ensure_foreground_pointer_allowed,
-    focus_window_by_hwnd, foreground_window_rect, generate_arc_points, generate_ellipse_points,
+    apply_set_of_mark, candidates_to_number_annotations, capture_cv_region, capture_screenshot,
+    capture_screenshot_with_som, capture_snippet, capture_snippet_sized, clear_screen_annotations,
+    clipboard_read,
+    clipboard_write_files, clipboard_write_image_file, clipboard_write_text,
+    emergency_release_all_inputs, ensure_foreground_pointer_allowed, focus_window_by_hwnd,
+    foreground_window_rect, format_som_legend, generate_arc_points, generate_ellipse_points,
     generate_star_points, hold_key, hover_point, manage_window_hwnd, mouse_click,
     mouse_drag_cancellable, mouse_scroll, relative_move, send_hotkey, show_screen_annotations,
     type_unicode_text, wait_for_visual_transition, wait_for_visual_transition_cancellable,
@@ -15,6 +17,7 @@ use buadive_cursor::input::{mouse_drag_drop_tracked, draw_paced};
 use buadive_providers::ChatImage;
 use buadive_uia::{BrowserTab, UiNode, UiSnapshot, UiaChangeSignal, UiaEngine, WindowInfo};
 use serde_json::Value;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
@@ -35,6 +38,7 @@ pub struct ToolExecutor {
     pub apps: AppCatalog,
     pub memory: MemoryStore,
     pub uia_signal: Option<UiaChangeSignal>,
+    pub numbers: Arc<crate::numbers::NumberOverlayStore>,
 }
 
 /// Short verbs for the notch and overlay. Never expose clipboard or typed content here.
@@ -69,6 +73,9 @@ pub(crate) fn action_label(tool: &str) -> &'static str {
         "screenshot" => "Capturing screen",
         "annotate_screen" | "highlight" => "Highlighting",
         "clear_annotations" => "Clearing highlights",
+        "show_numbers" => "Showing numbers",
+        "hide_numbers" => "Hiding numbers",
+        "click_number" => "Clicking number",
         "inspect" => "Reading controls",
         "wait" | "watch_dom" => "Watching for changes",
         "memory_save" => "Saving memory",
@@ -110,6 +117,7 @@ impl ToolExecutor {
             apps,
             memory: MemoryStore::new_default(),
             uia_signal: None,
+            numbers: Arc::new(crate::numbers::NumberOverlayStore::new()),
         }
     }
 
@@ -647,7 +655,20 @@ impl ToolExecutor {
                     _ => None,
                 };
 
-                let matched_node: Option<&UiNode> = last_snap.and_then(|s| s.find_node(id, name));
+                let mut matched_node: Option<&UiNode> = last_snap.and_then(|s| s.find_node(id, name));
+                let number_hit = if matched_node.is_none() {
+                    args.get("number")
+                        .and_then(|v| v.as_u64())
+                        .and_then(|n| self.numbers.resolve(n as usize))
+                } else {
+                    None
+                };
+                if matched_node.is_none() {
+                    if let Some((_, ref cand)) = number_hit {
+                        matched_node = last_snap.and_then(|s| s.find_node(Some(&cand.element_id), None));
+                    }
+                }
+                let explicit_xy = explicit_xy.or_else(|| number_hit.as_ref().map(|(_, c)| c.center()));
                 let target_label = matched_node
                     .map(|n| if !n.name.is_empty() { n.name.clone() } else { n.id.clone() })
                     .or_else(|| name.map(|s| s.to_string()))
@@ -679,6 +700,38 @@ impl ToolExecutor {
                 if aborted_by_user {
                     output = "Aborted by user override.".into();
                 } else if let Some(node) = matched_node {
+                    if node.is_protected {
+                        return Err(anyhow!(
+                            "Blocked: '{}' is a protected password field",
+                            node.name
+                        ));
+                    }
+                    // DIVE3 §3.1: Re-verify live UIA properties right before clicking so
+                    // moving/reordering lists or morphed destructive labels abort safely.
+                    let mut live_center = node.center();
+                    if let Ok(ver) = self
+                        .uia
+                        .verify_target(&node.id, &node.role, &node.name, node.rect)
+                        .await
+                    {
+                        match ver {
+                            buadive_uia::TargetVerification::Matched { center } => {
+                                live_center = center;
+                            }
+                            buadive_uia::TargetVerification::StaleTarget { reason } => {
+                                return Err(anyhow!(
+                                    "stale_target: {reason}; refresh controls before clicking"
+                                ));
+                            }
+                            buadive_uia::TargetVerification::ProtectedField { name } => {
+                                return Err(anyhow!(
+                                    "Blocked: '{}' is a protected password field",
+                                    name
+                                ));
+                            }
+                            buadive_uia::TargetVerification::NotCached => {}
+                        }
+                    }
                     // Chromium/Dia web apps (WhatsApp Web, Slack, Discord, Gmail) expose stub
                     // LegacyIAccessible.DoDefaultAction on `item`/`group`/`text`/`custom` rows
                     // that report S_OK without firing React onClick — use hardware mouse_click!
@@ -692,21 +745,30 @@ impl ToolExecutor {
                                 )
                         });
                     if !prefer_hw_click {
-                        // Prefer instant UIA pattern first, fall back cleanly to a targeted window message
+                        // Prefer instant UIA pattern first, fall back cleanly to a real hardware click.
+                        // CRITICAL: On Chromium/Electron React apps (T3 Code, VS Code, Dia, Chrome, Discord),
+                        // `LegacyIAccessible.DoDefaultAction` often returns S_OK without firing React's
+                        // pointer `onClick` (e.g. "Show full message") — always use verified `mouse_click`
+                        // whenever invoke only fell back to `LegacyIAccessible`!
+                        let is_chromium = last_snap
+                            .is_some_and(|s| is_chromium_or_browser(&s.window.process_name));
                         match self.uia.invoke(&node.id).await {
-                            Ok(res) if res.used_pattern => {
+                            Ok(res)
+                                if res.used_pattern
+                                    && !(is_chromium && res.message.contains("LegacyIAccessible")) =>
+                            {
                                 output = format!("{} (\"{}\")", res.message, node.name);
                             }
                             _ => {
                                 ensure_foreground_pointer_allowed(cfg.pointer_independent_mode, "click fallback")?;
-                                let (cx, cy) = node.center();
+                                let (cx, cy) = live_center;
                                 mouse_click(window, cx, cy, false, false)?;
                                 output = format!("Sent click to \"{}\" at ({},{})", node.name, cx, cy);
                             }
                         }
                     } else {
                         ensure_foreground_pointer_allowed(cfg.pointer_independent_mode, "pointer click")?;
-                        let (cx, cy) = node.center();
+                        let (cx, cy) = live_center;
                         mouse_click(window, cx, cy, right, double)?;
                         output = format!("Sent click to \"{}\" at ({},{})", node.name, cx, cy);
                     }
@@ -737,6 +799,12 @@ impl ToolExecutor {
 
                 let mut value_set = false;
                 if let Some(node) = matched_node {
+                    if node.is_protected {
+                        return Err(anyhow!(
+                            "Blocked: '{}' is a protected password field; enter credentials manually",
+                            node.name
+                        ));
+                    }
                     let (cx, cy) = node.center();
                     if cfg.animate_cursor {
                         if let Some(ref animator) = self.cursor {
@@ -920,47 +988,58 @@ impl ToolExecutor {
                     .unwrap_or("down");
                 let amount = args.get("amount").and_then(|v| v.as_i64()).unwrap_or(6) as i32;
                 let id = args.get("id").and_then(|v| v.as_str());
+                let name = args.get("name").and_then(|v| v.as_str());
+                let explicit_xy = args
+                    .get("x")
+                    .and_then(|v| v.as_i64())
+                    .zip(args.get("y").and_then(|v| v.as_i64()))
+                    .map(|(x, y)| (x as i32, y as i32));
                 summary = format!("Scrolling {}", dir);
                 if let Some(snap) = last_snap {
-                    let point = if id.is_some() {
-                        snap.find_node(id, None)
-                            .ok_or_else(|| anyhow!("Scroll target missing"))?
-                            .center()
-                    } else {
-                        snap.window.rect.center()
-                    };
+                    let (point, target_kind) =
+                        resolve_scroll_target_point(snap, id, name, explicit_xy)?;
                     cue(Some(point), &summary, false)?;
                     // Chromium/Electron UIA ScrollPattern frequently reports success without moving
                     // web scrollers (e.g. LinkedIn/YouTube/Dia). Use hardware SendInput wheel at target
                     // directly for browser/Electron hosts, and UIA ScrollPattern for native Win32 lists.
-                    let use_hw_wheel =
-                        id.is_none() || is_chromium_or_browser(&snap.window.process_name);
+                    let use_hw_wheel = id.is_none()
+                        || explicit_xy.is_some()
+                        || is_chromium_or_browser(&snap.window.process_name);
                     if !use_hw_wheel {
                         if let Some(elem_id) = id {
                             match self.uia.scroll(elem_id, dir).await {
                                 Ok(res) if res.used_pattern => output = res.message,
                                 _ => {
                                     mouse_scroll(window, point, dir, amount)?;
-                                    output = format!("Sent scroll {} x{}", dir, amount);
+                                    output = format!(
+                                        "Sent scroll {} x{} at ({},{}) [{}]",
+                                        dir, amount, point.0, point.1, target_kind
+                                    );
                                 }
                             }
                         } else {
                             mouse_scroll(window, point, dir, amount)?;
-                            output = format!("Sent scroll {} x{}", dir, amount);
+                            output = format!(
+                                "Sent scroll {} x{} at ({},{}) [{}]",
+                                dir, amount, point.0, point.1, target_kind
+                            );
                         }
                     } else {
                         mouse_scroll(window, point, dir, amount)?;
-                        output = format!("Sent scroll {} x{}", dir, amount);
+                        output = format!(
+                            "Sent scroll {} x{} at ({},{}) [{}]",
+                            dir, amount, point.0, point.1, target_kind
+                        );
                     }
-                } else if id.is_none() {
+                } else if id.is_none() && name.is_none() {
                     let (fg_hwnd, l, t, r, b) = foreground_window_rect()
                         .ok_or_else(|| anyhow!("Scroll requires an active foreground window"))?;
-                    let center = ((l + r) / 2, (t + b) / 2);
+                    let center = explicit_xy.unwrap_or(((l + r) / 2, (t + b) / 2));
                     cue(Some(center), &summary, false)?;
                     mouse_scroll(fg_hwnd, center, dir, amount)?;
-                    output = format!("Sent scroll {} x{}", dir, amount);
+                    output = format!("Sent scroll {} x{} at ({},{})", dir, amount, center.0, center.1);
                 } else {
-                    return Err(anyhow!("Scroll by element id requires an observed window"));
+                    return Err(anyhow!("Scroll by element id/name requires an observed window"));
                 }
                 need_dom_refresh = true;
                 settle_ms = 24;
@@ -1349,6 +1428,22 @@ impl ToolExecutor {
                     }
                 }
                 let active_snap = focused_snap.as_ref().or(last_snap);
+                if let Some(snap) = active_snap {
+                    if cfg.is_app_excluded(&snap.window.process_name, &snap.window.title) {
+                        return Err(anyhow!(
+                            "Blocked: '{}' is in privacy excluded_apps; snippet capture refused",
+                            snap.window.process_name
+                        ));
+                    }
+                }
+                if let Ok(fg) = self.uia.foreground_window_info().await {
+                    if cfg.is_app_excluded(&fg.process_name, &fg.title) {
+                        return Err(anyhow!(
+                            "Blocked: '{}' is in privacy excluded_apps; snippet capture refused",
+                            fg.process_name
+                        ));
+                    }
+                }
                 let scope = if let Some(reg) = parse_region_scope(args, active_snap) {
                     reg
                 } else if matches!(crop_mode.as_str(), "canvas" | "content" | "viewport") {
@@ -1436,8 +1531,122 @@ impl ToolExecutor {
 
             "clear_annotations" => {
                 clear_screen_annotations()?;
+                self.numbers.clear();
                 summary = "Cleared screen annotations".into();
                 output = "Cleared all on-screen highlights and drawings.".into();
+            }
+
+            "show_numbers" => {
+                let snap = match last_snap {
+                    Some(s) => s.clone(),
+                    None => self.uia.snapshot_foreground(90).await?,
+                };
+                if cfg.is_app_excluded(&snap.window.process_name, &snap.window.title) {
+                    return Err(anyhow!(
+                        "Blocked: '{}' is in privacy excluded_apps",
+                        snap.window.process_name
+                    ));
+                }
+                let cands = crate::numbers::build_som_candidates(&snap);
+                if cands.is_empty() {
+                    self.numbers.clear();
+                    summary = "No numbered controls found".into();
+                    output = "No interactive controls available to number on this window.".into();
+                } else {
+                    let anns = candidates_to_number_annotations(&cands);
+                    let count = show_screen_annotations(
+                        anns,
+                        crate::numbers::NUMBER_OVERLAY_TTL.as_millis() as u64,
+                        false,
+                    )?;
+                    self.numbers.set(snap.window.hwnd, cands.clone());
+                    summary = format!("Showing {} numbered controls", count);
+                    output = format!(
+                        "Displayed {} numbered badges (auto-clears in 20s). {}",
+                        count,
+                        format_som_legend(&cands)
+                    );
+                }
+            }
+
+            "hide_numbers" => {
+                self.numbers.clear();
+                let _ = clear_screen_annotations();
+                summary = "Hid control numbers".into();
+                output = "Cleared numbered control badges.".into();
+            }
+
+            "click_number" => {
+                let num = args
+                    .get("number")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| anyhow!("click_number requires a positive integer 'number'"))?
+                    as usize;
+                let Some((badge_hwnd, cand)) = self.numbers.resolve(num) else {
+                    self.numbers.clear();
+                    let _ = clear_screen_annotations();
+                    return Err(anyhow!(
+                        "Number #{num} is not active or has expired. Say 'Show numbers' first."
+                    ));
+                };
+                let (mut cx, mut cy) = cand.center();
+                let expected_rect = buadive_uia::Rect {
+                    left: cand.rect.0,
+                    top: cand.rect.1,
+                    right: cand.rect.2,
+                    bottom: cand.rect.3,
+                };
+                if let Ok(ver) = self
+                    .uia
+                    .verify_target(&cand.element_id, &cand.role, &cand.name, expected_rect)
+                    .await
+                {
+                    match ver {
+                        buadive_uia::TargetVerification::Matched { center } => {
+                            cx = center.0;
+                            cy = center.1;
+                        }
+                        buadive_uia::TargetVerification::StaleTarget { reason } => {
+                            self.numbers.clear();
+                            let _ = clear_screen_annotations();
+                            return Err(anyhow!(
+                                "stale_target for #{num}: {reason}; say 'Show numbers' to refresh"
+                            ));
+                        }
+                        buadive_uia::TargetVerification::ProtectedField { name } => {
+                            return Err(anyhow!(
+                                "Blocked: '{}' is a protected password field",
+                                name
+                            ));
+                        }
+                        buadive_uia::TargetVerification::NotCached => {}
+                    }
+                }
+                self.numbers.clear();
+                let _ = clear_screen_annotations();
+                summary = format!("Clicking #{} \"{}\"", num, short_label(&cand.name, 18));
+                cue(Some((cx, cy)), &summary, true)?;
+                let is_chromium = last_snap
+                    .is_some_and(|s| is_chromium_or_browser(&s.window.process_name));
+                match self.uia.invoke(&cand.element_id).await {
+                    Ok(res)
+                        if res.used_pattern
+                            && !(is_chromium && res.message.contains("LegacyIAccessible")) =>
+                    {
+                        output = format!("{} (#{} \"{}\")", res.message, num, cand.name);
+                    }
+                    _ => {
+                        ensure_foreground_pointer_allowed(
+                            cfg.pointer_independent_mode,
+                            "click_number",
+                        )?;
+                        let target_hwnd = if badge_hwnd != 0 { badge_hwnd } else { window };
+                        mouse_click(target_hwnd, cx, cy, false, false)?;
+                        output = format!("Clicked #{} \"{}\" at ({},{})", num, cand.name, cx, cy);
+                    }
+                }
+                need_dom_refresh = true;
+                settle_ms = 24;
             }
 
             "wait" | "watch_dom" => {
@@ -1531,6 +1740,22 @@ impl ToolExecutor {
                     .unwrap_or(false);
                 let save_path = args.get("save_path").and_then(|v| v.as_str());
                 let resolution = ScreenResolution::from_str_loose(res_str);
+                if let Some(snap) = last_snap {
+                    if cfg.is_app_excluded(&snap.window.process_name, &snap.window.title) {
+                        return Err(anyhow!(
+                            "Blocked: '{}' is in privacy excluded_apps; screenshot refused",
+                            snap.window.process_name
+                        ));
+                    }
+                }
+                if let Ok(fg) = self.uia.foreground_window_info().await {
+                    if cfg.is_app_excluded(&fg.process_name, &fg.title) {
+                        return Err(anyhow!(
+                            "Blocked: '{}' is in privacy excluded_apps; screenshot refused",
+                            fg.process_name
+                        ));
+                    }
+                }
                 let scope = if let Some(reg) = parse_region_scope(args, last_snap) {
                     reg
                 } else if scope_str.eq_ignore_ascii_case("screen") {
@@ -1539,7 +1764,19 @@ impl ToolExecutor {
                     ScreenshotScope::Window
                 };
 
-                let (shot, extra_note) = if copy_to_clipboard || save_path.is_some() {
+                let want_som = args
+                    .get("som")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(cfg.set_of_mark_enabled && !copy_to_clipboard && save_path.is_none());
+                let som_cands = if want_som {
+                    last_snap
+                        .map(crate::numbers::build_som_candidates)
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+
+                let (shot, extra_note, applied_som) = if copy_to_clipboard || save_path.is_some() {
                     let snip = capture_snippet(resolution, scope, copy_to_clipboard, save_path)?;
                     let mut notes = Vec::new();
                     if snip.copied_to_clipboard {
@@ -1548,7 +1785,14 @@ impl ToolExecutor {
                     if let Some(p) = snip.saved_path {
                         notes.push(format!("Saved PNG to {p}."));
                     }
-                    (snip.screenshot, notes.join(" "))
+                    let mut s = snip.screenshot;
+                    let applied = if !som_cands.is_empty() {
+                        apply_set_of_mark(&mut s, &som_cands, resolution.jpeg_quality())
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    (s, notes.join(" "), applied)
                 } else {
                     let boxes: Vec<(i32, i32, i32, i32)> = if annotate {
                         last_snap
@@ -1563,7 +1807,17 @@ impl ToolExecutor {
                     } else {
                         Vec::new()
                     };
-                    (capture_screenshot(resolution, scope, &boxes)?, String::new())
+                    let (s, applied) =
+                        capture_screenshot_with_som(resolution, scope, &boxes, &som_cands)?;
+                    (s, String::new(), applied)
+                };
+                let som_note = if !applied_som.is_empty() {
+                    if let Some(snap) = last_snap {
+                        self.numbers.set(snap.window.hwnd, applied_som.clone());
+                    }
+                    format!(" {}", format_som_legend(&applied_som))
+                } else {
+                    String::new()
                 };
                 summary = format!(
                     "Captured {} {} ({}KB)",
@@ -1572,7 +1826,7 @@ impl ToolExecutor {
                     (shot.size_bytes + 512) / 1024
                 );
                 output = format!(
-                    "Screenshot captured ({}, {}x{}, {} bytes). Screen origin=({},{}), original size={}x{}. To click a visual pixel (ix,iy) in this image, convert to screen coords: x = {} + ix*{}/{}, y = {} + iy*{}/{}.{}",
+                    "Screenshot captured ({}, {}x{}, {} bytes). Screen origin=({},{}), original size={}x{}. To click a visual pixel (ix,iy) in this image, convert to screen coords: x = {} + ix*{}/{}, y = {} + iy*{}/{}.{}{}",
                     shot.resolution,
                     shot.img_width,
                     shot.img_height,
@@ -1587,7 +1841,8 @@ impl ToolExecutor {
                     shot.orig_top,
                     shot.orig_height,
                     shot.img_height.max(1),
-                    if extra_note.is_empty() { String::new() } else { format!(" {extra_note}") }
+                    if extra_note.is_empty() { String::new() } else { format!(" {extra_note}") },
+                    som_note
                 );
                 cue(Some((shot.orig_left + shot.orig_width as i32 / 2,
                     shot.orig_top + shot.orig_height as i32 / 2)), action_label(tool), false)?;
@@ -1855,9 +2110,10 @@ impl ToolExecutor {
                     true
                 } else if let Some(prev) = last_snap {
                     match tool {
-                        "wait" => now.diff_from(prev).is_none(),
+                        "wait" => !crate::settle::has_meaningful_ui_change(prev, now),
                         "open_url" | "open_app" | "open_path" => {
-                            now.diff_from(prev).is_none() || channel_loading(now)
+                            !crate::settle::has_meaningful_ui_change(prev, now)
+                                || channel_loading(now)
                         }
                         "click" | "select" => {
                             let target = prev.find_node(args["id"].as_str(), args["name"].as_str());
@@ -1880,6 +2136,24 @@ impl ToolExecutor {
         } else {
             None
         };
+
+        let is_raw_xy_click = tool == "click"
+            && args.get("id").is_none()
+            && args.get("name").is_none()
+            && args.get("x").is_some()
+            && args.get("y").is_some();
+        if is_raw_xy_click && observe_after {
+            let dom_changed = new_snapshot
+                .as_ref()
+                .zip(last_snap)
+                .is_some_and(|(new, old)| new.diff_from(old).is_some());
+            let cv_unchanged = output.contains("CV: unchanged") || !output.contains("CV: screen changed");
+            if !dom_changed && cv_unchanged {
+                output.push_str(
+                    " [NO EFFECT — POSSIBLE STALE COORDS]: Clicking (x,y) produced zero visual or DOM change. Controls may have shifted after a filter/dropdown change or been covered by a popup — re-read live UIA IDs or capture a fresh 360p screenshot before clicking again.",
+                );
+            }
+        }
 
         Ok(ExecutedAction {
             tool: tool.to_string(),
@@ -3168,6 +3442,161 @@ fn eval_dom_watch_predicate(
     }
 }
 
+/// Picks the best screen `(x, y)` coordinate to receive a hardware scroll wheel event.
+/// When no explicit `id`/`name`/`(x, y)` is passed (including instant `"scroll down"` voice
+/// commands), automatically detects open popups/overlays/dropdowns (e.g. YouTube's right-anchored
+/// Accounts menu, year picker dropdowns, or scrollable modal lists) so the wheel scrolls the
+/// active popup instead of hitting the locked background page at `window.rect.center()`.
+pub(crate) fn resolve_scroll_target_point(
+    snap: &UiSnapshot,
+    id: Option<&str>,
+    name: Option<&str>,
+    explicit_xy: Option<(i32, i32)>,
+) -> Result<((i32, i32), &'static str)> {
+    if let Some(pt) = explicit_xy {
+        return Ok((pt, "coords"));
+    }
+    if id.is_some() || name.is_some() {
+        let node = snap
+            .find_node(id, name)
+            .ok_or_else(|| anyhow!("Scroll target missing"))?;
+        return Ok((node.center(), "element"));
+    }
+
+    let win = snap.window.rect;
+    let win_w = win.width().max(1);
+    let win_h = win.height().max(1);
+
+    // 1. Explicit floating overlay/popup menu or dialog (e.g. dropdown list, Accounts popover)
+    let overlay_nodes: Vec<&buadive_uia::UiNode> = snap
+        .nodes
+        .iter()
+        .filter(|n| {
+            matches!(
+                n.layer,
+                Some(buadive_uia::UiLayer::Menu | buadive_uia::UiLayer::Dialog | buadive_uia::UiLayer::Sheet)
+            ) && !n.rect.is_empty()
+                && n.rect.width() < (win_w * 85) / 100
+        })
+        .collect();
+    if let Some(container) = overlay_nodes
+        .iter()
+        .filter(|n| n.rect.height() >= 80 && n.rect.width() >= 90)
+        .max_by_key(|n| (n.actions.contains(&buadive_uia::UiAction::Scroll) as i32, n.rect.width() * n.rect.height()))
+    {
+        return Ok((container.center(), "overlay"));
+    }
+    if overlay_nodes.len() >= 3 {
+        let l = overlay_nodes.iter().map(|n| n.rect.left).min().unwrap_or(win.left);
+        let t = overlay_nodes.iter().map(|n| n.rect.top).min().unwrap_or(win.top);
+        let r = overlay_nodes.iter().map(|n| n.rect.right).max().unwrap_or(win.right);
+        let b = overlay_nodes.iter().map(|n| n.rect.bottom).max().unwrap_or(win.bottom);
+        if (b - t) >= 80 && (r - l) < (win_w * 75) / 100 {
+            return Ok((((l + r) / 2, (t + b) / 2), "overlay_menu"));
+        }
+    }
+
+    // 2. Narrow scrollable sub-container (dropdown list, Accounts scroller, modal pane)
+    let focused_pt = snap
+        .nodes
+        .iter()
+        .find(|n| n.has_focus && !n.rect.is_empty())
+        .map(|n| n.center());
+    let mut scroll_containers: Vec<(&buadive_uia::UiNode, i32)> = snap
+        .nodes
+        .iter()
+        .filter(|n| {
+            n.actions.contains(&buadive_uia::UiAction::Scroll)
+                && !n.rect.is_empty()
+                && n.rect.width() >= 100
+                && n.rect.height() >= 100
+                && n.rect.width() < (win_w * 78) / 100
+        })
+        .map(|n| {
+            let contains_focus = focused_pt.is_some_and(|(fx, fy)| {
+                fx >= n.rect.left && fx <= n.rect.right && fy >= n.rect.top && fy <= n.rect.bottom
+            });
+            let is_popup_role = matches!(n.role.as_str(), "list" | "menu" | "combo");
+            let score = (contains_focus as i32) * 1000
+                + (is_popup_role as i32) * 200
+                + (n.rect.height() * 100 / win_h);
+            (n, score)
+        })
+        .collect();
+    scroll_containers.sort_by_key(|(_, sc)| std::cmp::Reverse(*sc));
+    if let Some((best, _)) = scroll_containers.first() {
+        return Ok((best.center(), "scrollable_panel"));
+    }
+
+    // 3. Narrow floating vertical popup column (e.g. YouTube's right-anchored "Accounts" channel
+    //    switcher where Chromium exposes stacked `menu`/`item`/`link`/`btn` rows inside a ~320px
+    //    overlay without advertising `UiLayer::Menu` or `ScrollPattern`).
+    let top_chrome_cutoff = win.top + 92;
+    let popup_rows: Vec<&buadive_uia::UiNode> = snap
+        .nodes
+        .iter()
+        .filter(|n| {
+            matches!(n.role.as_str(), "menu" | "item" | "link" | "btn")
+                && !n.rect.is_empty()
+                && n.rect.top >= top_chrome_cutoff
+                && n.rect.width() >= 90
+                && n.rect.width() <= 460
+                && n.rect.height() >= 20
+                && n.rect.height() <= 110
+        })
+        .collect();
+    let mut best_cluster: Option<(usize, i32, i32, i32, i32, bool)> = None;
+    for anchor in &popup_rows {
+        let mut count = 0usize;
+        let mut l = anchor.rect.left;
+        let mut r = anchor.rect.right;
+        let mut t = anchor.rect.top;
+        let mut b = anchor.rect.bottom;
+        let mut has_focus_or_menu = anchor.has_focus || matches!(anchor.role.as_str(), "menu" | "item");
+        for other in &popup_rows {
+            if (other.rect.left - anchor.rect.left).abs() <= 48
+                && (other.rect.right - anchor.rect.right).abs() <= 64
+            {
+                count += 1;
+                l = l.min(other.rect.left);
+                r = r.max(other.rect.right);
+                t = t.min(other.rect.top);
+                b = b.max(other.rect.bottom);
+                has_focus_or_menu |= other.has_focus || matches!(other.role.as_str(), "menu" | "item");
+            }
+        }
+        let span_h = b - t;
+        let span_w = r - l;
+        // Prefer right/center-anchored popups (like YouTube Accounts on right side) over a fixed left nav bar,
+        // unless the cluster explicitly contains menu/item rows or focused elements.
+        let is_left_edge_sidebar = l <= win.left + 32 && !has_focus_or_menu;
+        if count >= 4 && span_h >= 160 && span_w <= 480 && !is_left_edge_sidebar {
+            let take = match best_cluster {
+                None => true,
+                Some((bc, _, _, _, _, bfm)) => (has_focus_or_menu, count) > (bfm, bc),
+            };
+            if take {
+                best_cluster = Some((count, l, t, r, b, has_focus_or_menu));
+            }
+        }
+    }
+    if let Some((_, l, t, r, b, _)) = best_cluster {
+        return Ok((((l + r) / 2, (t + b) / 2), "popup_column"));
+    }
+
+    // 4. Focused control inside a dropdown/list below the top bar
+    if let Some(foc) = snap.nodes.iter().find(|n| {
+        n.has_focus
+            && !n.rect.is_empty()
+            && n.rect.top > top_chrome_cutoff
+            && matches!(n.role.as_str(), "menu" | "list" | "item" | "combo")
+    }) {
+        return Ok((foc.center(), "focused_list"));
+    }
+
+    Ok((win.center(), "window_center"))
+}
+
 #[cfg(test)]
 mod tests {
     #[cfg(target_os = "macos")]
@@ -3327,6 +3756,7 @@ mod tests {
             has_focus: false,
             is_enabled: true,
             runtime_id: Vec::new(),
+            ..Default::default()
         });
         let ann = parse_annotation_args(
             &serde_json::json!({"id": "e18", "color": "green", "label": "setup.exe is here", "arrow": true}),
@@ -3353,6 +3783,7 @@ mod tests {
             has_focus: false,
             is_enabled: true,
             runtime_id: vec![],
+            ..Default::default()
         };
 
         let mut round = UiSnapshot::default();
@@ -3422,5 +3853,64 @@ mod tests {
         )
         .unwrap();
         assert!(eval_dom_watch_predicate(&spec_multi, &sf_snap, Some(&s1)).is_some());
+    }
+
+    #[test]
+    fn scroll_auto_targets_youtube_accounts_popup_and_dropdown_overlays() {
+        let mut snap = UiSnapshot::default();
+        snap.window = WindowInfo {
+            hwnd: 1,
+            title: "YouTube - Dia".into(),
+            process_name: "Dia.exe".into(),
+            rect: Rect { left: 0, top: 0, right: 1920, bottom: 1080 },
+            is_foreground: true,
+            ..Default::default()
+        };
+        // Simulate YouTube's right-anchored Accounts channel list popup (x=1420..1760)
+        for (i, label) in [
+            "Ali Sharjeel @AwesomeAliTV",
+            "GameSome @GameSomeTV",
+            "Calrunner @calrunnerr",
+            "Algorizz @Algorizz",
+            "Ideali @idealii",
+            "MinuteTale @MinuteTale.",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let top = 180 + (i as i32) * 68;
+            snap.nodes.push(buadive_uia::UiNode {
+                id: format!("e{}", i + 10),
+                role: "item".into(),
+                name: (*label).into(),
+                rect: Rect { left: 1420, top, right: 1760, bottom: top + 60 },
+                is_enabled: true,
+                ..Default::default()
+            });
+        }
+        let (pt, kind) = resolve_scroll_target_point(&snap, None, None, None).unwrap();
+        assert_eq!(kind, "popup_column");
+        assert!(pt.0 >= 1420 && pt.0 <= 1760, "expected scroll inside right popup, got {:?}", pt);
+        assert!(pt.1 >= 180 && pt.1 <= 620, "expected scroll vertically centered in popup, got {:?}", pt);
+
+        // Explicit (x, y) overrides auto-detection
+        let (xy_pt, xy_kind) = resolve_scroll_target_point(&snap, None, None, Some((300, 400))).unwrap();
+        assert_eq!((xy_pt, xy_kind), ((300, 400), "coords"));
+
+        // Explicit UiLayer::Menu dropdown overlay takes top priority
+        let mut dd = snap.clone();
+        dd.nodes.push(buadive_uia::UiNode {
+            id: "e50".into(),
+            role: "list".into(),
+            name: "Year".into(),
+            rect: Rect { left: 420, top: 240, right: 620, bottom: 520 },
+            layer: Some(buadive_uia::UiLayer::Menu),
+            actions: vec![buadive_uia::UiAction::Scroll],
+            is_enabled: true,
+            ..Default::default()
+        });
+        let (dd_pt, dd_kind) = resolve_scroll_target_point(&dd, None, None, None).unwrap();
+        assert_eq!(dd_kind, "overlay");
+        assert_eq!(dd_pt, (520, 380));
     }
 }

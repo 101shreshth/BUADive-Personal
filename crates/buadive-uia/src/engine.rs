@@ -1,4 +1,4 @@
-use crate::types::{BrowserTab, Rect, UiNode, UiSnapshot, WindowInfo};
+use crate::types::{BrowserTab, Rect, TargetVerification, UiNode, UiSnapshot, WindowInfo};
 use anyhow::{anyhow, Result};
 use std::collections::HashMap;
 use std::sync::mpsc;
@@ -105,6 +105,16 @@ enum UiaCommand {
         direction: String,
         reply: oneshot::Sender<Result<UiaActionResult>>,
     },
+    VerifyTarget {
+        element_id: String,
+        expected_role: String,
+        expected_name: String,
+        expected_rect: Rect,
+        reply: oneshot::Sender<Result<TargetVerification>>,
+    },
+    ForegroundWindow {
+        reply: oneshot::Sender<Result<WindowInfo>>,
+    },
 }
 
 /// Thread-safe handle to a dedicated accessibility worker (UI Automation or the macOS Accessibility API).
@@ -183,6 +193,23 @@ impl UiaEngine {
                         }
                         UiaCommand::Scroll { element_id, direction, reply } => {
                             let _ = reply.send(backend.scroll(&element_id, &direction));
+                        }
+                        UiaCommand::VerifyTarget {
+                            element_id,
+                            expected_role,
+                            expected_name,
+                            expected_rect,
+                            reply,
+                        } => {
+                            let _ = reply.send(backend.verify_target(
+                                &element_id,
+                                &expected_role,
+                                &expected_name,
+                                expected_rect,
+                            ));
+                        }
+                        UiaCommand::ForegroundWindow { reply } => {
+                            let _ = reply.send(backend.foreground_window_info());
                         }
                     }
                 }
@@ -420,6 +447,37 @@ impl UiaEngine {
             .map_err(|_| anyhow!("UIA worker disconnected"))?;
         Self::await_reply(rx, "scroll", Duration::from_millis(2500)).await
     }
+
+    /// Re-reads the live accessibility properties of `element_id` immediately before clicking so
+    /// moving lists, role swaps, or morphed destructive labels abort with `StaleTarget`.
+    pub async fn verify_target(
+        &self,
+        element_id: &str,
+        expected_role: &str,
+        expected_name: &str,
+        expected_rect: Rect,
+    ) -> Result<TargetVerification> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(UiaCommand::VerifyTarget {
+                element_id: element_id.to_string(),
+                expected_role: expected_role.to_string(),
+                expected_name: expected_name.to_string(),
+                expected_rect,
+                reply,
+            })
+            .map_err(|_| anyhow!("UIA worker disconnected"))?;
+        Self::await_reply(rx, "verify_target", Duration::from_millis(1200)).await
+    }
+
+    /// Lightweight `<1ms` foreground window identity check (for privacy exclusions & focus guards).
+    pub async fn foreground_window_info(&self) -> Result<WindowInfo> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(UiaCommand::ForegroundWindow { reply })
+            .map_err(|_| anyhow!("UIA worker disconnected"))?;
+        Self::await_reply(rx, "foreground_window_info", Duration::from_millis(1000)).await
+    }
 }
 
 /// Shares the node budget fairly, so long sidebars never crowd out the controls that matter.
@@ -434,10 +492,10 @@ struct NodeFilter {
 
 impl NodeFilter {
     fn new(max_nodes: usize) -> Self {
-        let reserve_for_compose = (max_nodes / 5).clamp(12, 18);
-        let reserve_for_controls = (max_nodes / 4).min(24);
+        let reserve_for_compose = (max_nodes / 6).clamp(10, 16);
+        let reserve_for_controls = (max_nodes / 5).min(20);
         Self {
-            max_list_items: (max_nodes / 5).max(12),
+            max_list_items: (max_nodes / 4).max(16),
             general_cap: max_nodes.saturating_sub(reserve_for_controls + reserve_for_compose),
             control_cap: max_nodes.saturating_sub(reserve_for_compose),
             item_count: 0,
@@ -447,14 +505,16 @@ impl NodeFilter {
     }
 
     fn admit(&mut self, node: &UiNode, nodes: &[UiNode]) -> bool {
+        let is_doc_or_dl = is_document_or_download_node(node);
         let is_compose_or_primary = node.has_focus
+            || is_doc_or_dl
             || matches!(node.role.as_str(), "edit" | "combo" | "doc")
             || (node.role == "btn" && is_primary_action_name(&node.name));
         let is_high_priority = is_compose_or_primary
-            || matches!(node.role.as_str(), "btn" | "chk" | "rad" | "slider");
+            || matches!(node.role.as_str(), "btn" | "link" | "chk" | "rad" | "slider");
 
-        // Reserve the final slots strictly for focused/compose/Send/Submit controls so a huge
-        // sidebar or conversation history NEVER crowds out the bottom input bar or Send button!
+        // Reserve the final slots for focused/compose/download/primary controls so browser
+        // chrome NEVER crowds out downloadable document links, Download buttons, or composers!
         if nodes.len() >= self.control_cap && !is_compose_or_primary {
             return false;
         }
@@ -491,12 +551,17 @@ impl NodeFilter {
             }
         }
 
-        // Cap repetitive identical chrome buttons ("Snooze thread" x 7, "Settle thread" x 7,
-        // "Action menu" x 8, "Not starred" x 10) so they never exhaust the UIA node budget!
-        if node.role == "btn" && !node.has_focus && !node.name.is_empty() && !is_primary_action_name(&node.name) {
+        // Cap repetitive identical chrome noise buttons ("Snooze thread" x 7, "Action menu" x 8),
+        // while NEVER truncating legitimate multi-row Download / Save / Export / Open buttons!
+        if node.role == "btn" && !node.has_focus && !node.name.is_empty() {
+            let max_repeat = if is_primary_action_name(&node.name) || is_doc_or_dl {
+                12
+            } else {
+                2
+            };
             let count = self.repeated_btn_names.entry(node.name.clone()).or_insert(0);
             *count += 1;
-            if *count > 2 {
+            if *count > max_repeat {
                 return false;
             }
         }
@@ -581,9 +646,43 @@ fn is_primary_action_name(name: &str) -> bool {
     [
         "send", "submit", "post", "reply", "comment", "compose", "search", "message", "save",
         "apply", "confirm", "continue", "play", "pause", "like", "share", "new ",
+        "download", "export", "open", "view", "attachment", "file",
     ]
     .iter()
     .any(|kw| low.contains(kw))
+}
+
+/// Identifies visible links, buttons, or list items representing downloadable files or documents
+/// so heavy browser chrome never crowds them out of the accessibility snapshot.
+pub(crate) fn is_document_or_download_node(node: &UiNode) -> bool {
+    if !matches!(node.role.as_str(), "link" | "btn" | "item" | "menu") {
+        return false;
+    }
+    let name_low = node.name.trim().to_ascii_lowercase();
+    let val_low = node
+        .value
+        .as_deref()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if name_low.is_empty() && val_low.is_empty() {
+        return false;
+    }
+    const EXTS: &[&str] = &[
+        ".pdf", ".docx", ".doc", ".xlsx", ".xls", ".pptx", ".ppt", ".csv", ".zip", ".tar", ".gz",
+        ".7z", ".rar", ".txt", ".rtf", ".odt", ".epub",
+    ];
+    if EXTS
+        .iter()
+        .any(|ext| name_low.contains(ext) || val_low.contains(ext))
+    {
+        return true;
+    }
+    const DOC_KEYWORDS: &[&str] = &[
+        "download", "export", "attachment", "document", "report", "invoice", "syllabus", "slides",
+        "worksheet", "handbook", "manual", "paper", "chapter",
+    ];
+    DOC_KEYWORDS.iter().any(|kw| name_low.contains(kw))
 }
 
 fn rect_intersects_viewport(rect: &Rect, win: &Rect) -> bool {
@@ -686,4 +785,37 @@ pub fn is_self_window(info: &WindowInfo) -> bool {
             | "buadive screen annotations"
             | "buadive dive lens"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn document_links_and_multiple_download_buttons_are_never_dropped_by_budget_rules() {
+        let make_node = |role: &str, name: &str, val: Option<&str>| UiNode {
+            id: "e1".into(),
+            role: role.into(),
+            name: name.into(),
+            value: val.map(|s| s.to_string()),
+            is_enabled: true,
+            ..Default::default()
+        };
+
+        assert!(is_primary_action_name("Download"));
+        assert!(is_primary_action_name("Download PDF"));
+        assert!(is_primary_action_name("Export as DOCX"));
+        assert!(is_document_or_download_node(&make_node(
+            "link",
+            "Q4 Financial Report.pdf",
+            Some("https://example.com/files/q4-report.pdf"),
+        )));
+        assert!(is_document_or_download_node(&make_node(
+            "link",
+            "Lecture 3 Notes",
+            Some("https://portal.edu/dl/lecture3.docx"),
+        )));
+        assert!(is_document_or_download_node(&make_node("btn", "Download", None)));
+        assert!(!is_document_or_download_node(&make_node("btn", "Snooze thread", None)));
+    }
 }
