@@ -6,7 +6,7 @@ use crate::codex_app::WarmCodexClient;
 use crate::readiness::{ReadinessCache, ReadinessKey};
 use crate::types::{ProviderCapabilities, TurnDelta, TurnRequest, TurnResponse};
 use anyhow::Result;
-use buadive_core::{ByokConfig, NetworkMonitor, ProviderKind, ReasoningEffort};
+use buadive_core::{AppConfig, ByokConfig, NetworkMonitor, ProviderKind, ReasoningEffort};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -254,16 +254,14 @@ impl ProviderEngine {
     /// when readiness is unknown or fails.
     pub async fn ensure_ready<F>(
         &self,
-        kind: &ProviderKind,
-        byok: &ByokConfig,
-        model: &str,
-        effort: ReasoningEffort,
+        cfg: &AppConfig,
         ttl: Duration,
         validate_reply: F,
     ) -> Result<(u64, bool), String>
     where
         F: Fn(&str) -> bool + Send + Sync,
     {
+        let (kind, byok, model, effort) = (&cfg.provider, cfg.api(), &cfg.model, cfg.reasoning_effort);
         if model.trim().is_empty() {
             return Err("No model selected. Choose a model in Settings.".into());
         }
@@ -271,20 +269,10 @@ impl ProviderEngine {
         let engine = self.clone();
         let kind_owned = kind.clone();
         let byok_owned = byok.clone();
-        let model_owned = model.to_string();
         self.readiness
             .check_coalesced(key, ttl, || async move {
                 let started = Instant::now();
-                let probe = TurnRequest {
-                    model: model_owned.clone(),
-                    effort,
-                    codex_fast: false,
-                    new_session: true,
-                    system_prompt: "No tools. Respond only to this connection check.".into(),
-                    prompt: r#"Connection check only. No actions. Return exactly {"done":"READY"}."#
-                        .into(),
-                    images: vec![],
-                };
+                let probe = readiness_request(cfg);
                 match tokio::time::timeout(
                     Duration::from_secs(18),
                     engine.send_turn(&kind_owned, &byok_owned, &probe, None),
@@ -771,10 +759,36 @@ fn is_acp_provider(kind: &ProviderKind) -> bool {
     )
 }
 
+fn readiness_request(cfg: &AppConfig) -> TurnRequest {
+    TurnRequest {
+        model: cfg.model.clone(),
+        effort: cfg.reasoning_effort,
+        codex_fast: cfg.codex_fast && cfg.provider == ProviderKind::Codex,
+        new_session: true,
+        system_prompt: "No tools. Respond only to this connection check.".into(),
+        prompt: r#"Connection check only. No actions. Return exactly {"done":"READY"}."#.into(),
+        images: vec![],
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn readiness_uses_the_selected_codex_tier_and_effort() {
+        let mut cfg = AppConfig::default();
+        cfg.provider = ProviderKind::Codex;
+        cfg.reasoning_effort = ReasoningEffort::Low;
+        assert!(!readiness_request(&cfg).codex_fast);
+        cfg.codex_fast = true;
+        let probe = readiness_request(&cfg);
+        assert!(probe.codex_fast);
+        assert_eq!(probe.effort, ReasoningEffort::Low);
+        cfg.provider = ProviderKind::Claude;
+        assert!(!readiness_request(&cfg).codex_fast);
+    }
 
     #[test]
     fn exposes_cli_startup_labels_and_raii_notifications() {

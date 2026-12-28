@@ -1348,14 +1348,7 @@ impl AgentHarness {
                             final_summary = "Cancelled by user.".into();
                             break;
                         }
-                        res = providers.ensure_ready(
-                            &cfg.provider,
-                            cfg.api(),
-                            &cfg.model,
-                            cfg.reasoning_effort,
-                            readiness_ttl,
-                            ready_reply,
-                        ) => res,
+                        res = providers.ensure_ready(&cfg, readiness_ttl, ready_reply) => res,
                     };
                     match result {
                         Ok((ms, cached)) => {

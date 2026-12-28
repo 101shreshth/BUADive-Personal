@@ -85,14 +85,7 @@ impl SessionPreparer {
             snap
         };
 
-        let ready_fut = providers.ensure_ready(
-            &cfg.provider,
-            cfg.api(),
-            &cfg.model,
-            cfg.reasoning_effort,
-            ttl,
-            validate_reply,
-        );
+        let ready_fut = providers.ensure_ready(cfg, ttl, validate_reply);
 
         let net_fut = async {
             if cfg.network_health_monitoring {
