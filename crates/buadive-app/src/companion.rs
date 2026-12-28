@@ -2389,9 +2389,7 @@ fn build_models_pane(s: &CompanionState, k: &Kit, #[cfg(target_os = "linux")] st
 
     let model_chips = {
         let mut options = col().w_full().gap(12.0);
-        let mut has_options = false;
         if s.cfg_snapshot.provider == ProviderKind::Codex {
-            has_options = true;
             options = options.child(toggle_row(
                 "Codex Fast mode",
                 "Request priority processing for supported models. Uses more credits. Off follows your CLI settings.",
@@ -2405,7 +2403,6 @@ fn build_models_pane(s: &CompanionState, k: &Kit, #[cfg(target_os = "linux")] st
             ));
         }
         if s.cfg_snapshot.provider.supports_cli_isolation() {
-            has_options = true;
             options = options.child(toggle_row(
                 "Skip CLI skills, MCP and hooks",
                 "Only in BUA Dive. Codex skips personal extensions. Claude Code uses Safe Mode. Your terminal settings stay unchanged.",
@@ -2419,11 +2416,42 @@ fn build_models_pane(s: &CompanionState, k: &Kit, #[cfg(target_os = "linux")] st
                 k,
             ));
         }
-        if has_options {
-            options.child(model_chips)
-        } else {
-            model_chips
-        }
+        let reflex_status = buadive_providers::discover_local_reflex().summary();
+        options = options
+            .child(toggle_row(
+                "Local Reflex (Dive-Reflex-0.6B CPU)",
+                &reflex_status,
+                s.cfg_snapshot.local_reflex_enabled,
+                "sw-local-reflex",
+                |s: &mut CompanionState| {
+                    s.cfg_snapshot.local_reflex_enabled = !s.cfg_snapshot.local_reflex_enabled;
+                    s.commit_config(true);
+                },
+                k,
+            ))
+            .child(toggle_row(
+                "Real-time mode",
+                "Instant 0 ms cursor glide and steps-first zero-preamble streaming for Skydive-speed control.",
+                s.cfg_snapshot.realtime_mode,
+                "sw-realtime-mode",
+                |s: &mut CompanionState| {
+                    s.cfg_snapshot.realtime_mode = !s.cfg_snapshot.realtime_mode;
+                    s.commit_config(true);
+                },
+                k,
+            ))
+            .child(toggle_row(
+                "Speculative thought navigation",
+                "Run safe reversible URL/tab switches from non-hedged cloud reasoning before the final JSON arrives.",
+                s.cfg_snapshot.speculative_thought_nav,
+                "sw-spec-thought-nav",
+                |s: &mut CompanionState| {
+                    s.cfg_snapshot.speculative_thought_nav = !s.cfg_snapshot.speculative_thought_nav;
+                    s.commit_config(true);
+                },
+                k,
+            ));
+        options.child(model_chips)
     };
 
     let active_card = section_card(
@@ -3640,6 +3668,9 @@ fn build_byok_config_section(s: &CompanionState, k: &Kit) -> El {
             presets = presets.child(field_label("Presets:"));
             for (label, url) in [
                 ("OpenAI", ""),
+                ("Groq (Fast)", "https://api.groq.com/openai/v1"),
+                ("Cerebras (Fast)", "https://api.cerebras.ai/v1"),
+                ("Fireworks", "https://api.fireworks.ai/inference/v1"),
                 ("OpenRouter", "https://openrouter.ai/api/v1"),
                 ("Ollama (Local)", "http://127.0.0.1:11434/v1"),
                 ("LM Studio (Local)", "http://127.0.0.1:1234/v1"),

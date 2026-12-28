@@ -174,6 +174,8 @@ pub struct AgentHarness {
     pub preparer: SessionPreparer,
     pub verifier: VerificationTracker,
     pub lens: DiveLensStore,
+    pub local_reflex: buadive_providers::LocalReflexClient,
+    pub observer: crate::observer::ObservationRing,
     pub context_sync: Option<Arc<dyn Fn(&str, Vec<String>) + Send + Sync>>,
     /// Optional native confirmation hook for consequential actions (e.g. un-bypassable Win32 Confirm dialog).
     pub confirm_handler: Option<Arc<dyn Fn(&str, &str, &str) -> bool + Send + Sync>>,
@@ -196,9 +198,15 @@ impl AgentHarness {
             preparer: SessionPreparer::new(),
             verifier: VerificationTracker::new(),
             lens: DiveLensStore::new(),
+            local_reflex: buadive_providers::LocalReflexClient::new(),
+            observer: crate::observer::ObservationRing::new(),
             context_sync: None,
             confirm_handler: None,
         }
+    }
+
+    pub async fn shutdown_local_reflex(&self) {
+        self.local_reflex.shutdown().await;
     }
 
     pub fn with_confirm_handler<F>(mut self, f: F) -> Self
@@ -620,6 +628,19 @@ impl AgentHarness {
         let mut final_summary = String::new();
         let mut steps_taken = 0usize;
         let mut committed_prefix = String::new();
+
+        let mut cfg = cfg;
+        if cfg.realtime_mode {
+            cfg.cursor_glide_ms = 0;
+        }
+        struct ObserverGuard(crate::observer::ObservationRing);
+        impl Drop for ObserverGuard {
+            fn drop(&mut self) {
+                self.0.set_active(false);
+            }
+        }
+        self.observer.set_active(true);
+        let _observer_guard = ObserverGuard(self.observer.clone());
 
         let account = cfg.account_id(&cfg.provider);
         let providers = self.providers.for_account(account).with_cli_isolation(cfg.cli_isolation_enabled());
@@ -2471,6 +2492,155 @@ impl AgentHarness {
             }
             turn_prompt.push_str("\nReply with ONE JSON object for the next action (or {\"done\":\"<verified summary>\"} only after the action actually succeeded):");
 
+            // Dive 5 Phase D5.2b — Tier 0.5 Local Sub-1B CPU Reflex Bridge (`Dive-Reflex-0.6B`).
+            // Executes routine voice/UIA actions offline on CPU (~80–180 ms, $0) and cleanly
+            // bridges visual or complex multi-step tasks (`find!` / `escalate!`) to ANY Cloud LLM.
+            if cfg.local_reflex_enabled
+                && pending_images.is_empty()
+                && !continuous_mode
+                && pinned_hwnd.is_none()
+                && buadive_providers::discover_local_reflex().is_ready()
+            {
+                if let Some(ref snap) = last_snap {
+                    self.observer.record(snap.clone());
+                    let dom_compact = snap.to_compact_prompt(40);
+                    match self
+                        .local_reflex
+                        .infer(&input.text, input.is_final, &recent_actions, &dom_compact)
+                        .await
+                    {
+                        Ok(reply) => {
+                            self.traces.update_attempt(&run_id, attempt_id, |s| {
+                                s.local_reflex_used = true;
+                                AttemptSpan::record_earliest(&mut s.first_complete_action_ms, reply.elapsed_ms);
+                            });
+                            self.traces.push_event(
+                                &run_id,
+                                TraceEvent::new(
+                                    step,
+                                    TraceEventKind::LocalDecision,
+                                    format!("Local Reflex ({} ms)", reply.elapsed_ms),
+                                    reply.raw_ril.clone(),
+                                ),
+                            );
+                            match reply.decision {
+                                buadive_providers::ReflexDecision::WaitSpeech if !input.is_final => {
+                                    break;
+                                }
+                                buadive_providers::ReflexDecision::Noop => {
+                                    final_success = true;
+                                    final_summary = "Ready".into();
+                                    break;
+                                }
+                                buadive_providers::ReflexDecision::Stop => {
+                                    self.hub.request_cancel();
+                                    final_summary = "Stopped".into();
+                                    break;
+                                }
+                                buadive_providers::ReflexDecision::Done(summary) => {
+                                    final_success = true;
+                                    final_summary = summary;
+                                    break;
+                                }
+                                buadive_providers::ReflexDecision::Actions { steps: reflex_steps, done_summary } => {
+                                    let mut all_ok = true;
+                                    let mut last_out = String::new();
+                                    for sa in reflex_steps {
+                                        if sa.is_consequential && cfg.confirm_dialog_enabled {
+                                            let approved = self.confirm_handler.as_ref().is_some_and(|h| {
+                                                h(&sa.step.tool, &sa.step.args.to_string(), &input.text)
+                                            });
+                                            if !approved {
+                                                all_ok = false;
+                                                final_summary = "Action cancelled by user".into();
+                                                break;
+                                            }
+                                        }
+                                        match self
+                                            .executor
+                                            .execute_observed(
+                                                &sa.step.tool,
+                                                &sa.step.args,
+                                                last_snap.as_ref(),
+                                                &cfg,
+                                                true,
+                                                Some(self.hub.clone()),
+                                            )
+                                            .await
+                                        {
+                                            Ok(exec) => {
+                                                steps_taken += 1;
+                                                last_out = exec.summary.clone();
+                                                recent_actions.push(format!("{} -> {}", sa.step.tool, exec.summary));
+                                                if let Some(ns) = exec.new_snapshot {
+                                                    self.observer.record(ns.clone());
+                                                    last_snap = Some(ns);
+                                                }
+                                            }
+                                            Err(err) => {
+                                                all_ok = false;
+                                                recovery_note = format!("[LOCAL REFLEX RETRY]: {err:#}");
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if all_ok {
+                                        final_success = true;
+                                        final_summary = done_summary.unwrap_or_else(|| {
+                                            if last_out.is_empty() { "Done".into() } else { last_out }
+                                        });
+                                        break;
+                                    }
+                                }
+                                buadive_providers::ReflexDecision::Confirm(sa) => {
+                                    let approved = !cfg.confirm_dialog_enabled
+                                        || self.confirm_handler.as_ref().is_some_and(|h| {
+                                            h(&sa.step.tool, &sa.step.args.to_string(), &input.text)
+                                        });
+                                    if approved {
+                                        if let Ok(exec) = self
+                                            .executor
+                                            .execute_observed(
+                                                &sa.step.tool,
+                                                &sa.step.args,
+                                                last_snap.as_ref(),
+                                                &cfg,
+                                                true,
+                                                Some(self.hub.clone()),
+                                            )
+                                            .await
+                                        {
+                                            steps_taken += 1;
+                                            final_success = true;
+                                            final_summary = exec.summary;
+                                            if let Some(ns) = exec.new_snapshot {
+                                                self.observer.record(ns);
+                                            }
+                                            break;
+                                        }
+                                    } else {
+                                        final_summary = "Cancelled consequential action".into();
+                                        break;
+                                    }
+                                }
+                                buadive_providers::ReflexDecision::FindVisual(target) => {
+                                    turn_prompt.push_str(&format!(
+                                        "\n[LOCAL REFLEX VISUAL TARGET]: Locate and act on \"{target}\" visually.\n"
+                                    ));
+                                }
+                                buadive_providers::ReflexDecision::Escalate { kind, reason } => {
+                                    tracing::debug!("Local Reflex escalated ({kind:?}): {reason}");
+                                }
+                                buadive_providers::ReflexDecision::WaitSpeech => {}
+                            }
+                        }
+                        Err(e) => {
+                            tracing::debug!("Local Reflex unavailable ({e:#}); routing directly to Cloud LLM");
+                        }
+                    }
+                }
+            }
+
             let cli_cold_turn = !providers.is_cli_warm(&cfg.provider).await;
             let cli_boot_turn_label = cli_cold_turn
                 .then(|| ProviderEngine::cli_startup_label(&cfg.provider))
@@ -2640,18 +2810,31 @@ impl AgentHarness {
             let directions = Arc::new(std::sync::atomic::AtomicBool::new(preflight.is_some()));
             #[cfg(target_os = "linux")]
             let directions_bg = Arc::clone(&directions);
+            let snap_for_spec = last_snap.clone();
+            let cursor_for_spec = self.executor.cursor.clone();
+            let spec_glide_ms = if cfg.realtime_mode { 0 } else { cfg.cursor_glide_ms.min(120) };
+            let allow_thought_nav = cfg.speculative_thought_nav && stream_enabled && pinned_hwnd.is_none();
+            let thought_nav_dedup: Arc<parking_lot::Mutex<Option<String>>> = Arc::new(parking_lot::Mutex::new(None));
+            let thought_nav_dedup_bg = Arc::clone(&thought_nav_dedup);
+            let no_think_expected = turn_effort == buadive_core::ReasoningEffort::None;
+            let step_for_stream = step;
             let stream_watcher = tokio::spawn(async move {
                 let mut json = String::new();
                 let mut answer = String::new();
                 let mut parser = if steps_first { StreamingActionParser::steps_first() } else { StreamingActionParser::new() };
+                let mut thought_spec = crate::thought_spec::ThoughtSpeculator::new(allow_thought_nav);
+                let mut thinking_start: Option<Instant> = None;
+                let mut thinking_chars: usize = 0;
+                let mut stall_logged = false;
                 let mut first_out = false;
                 let mut first_cmd = false;
                 while let Some(d) = delta_rx.recv().await {
                     if status_arc.read().activity == Activity::StartingCli {
                         status_arc.write().activity = Activity::Thinking;
                     }
-                    // A reasoning event can overlap a read-only focus check with generation.
-                    // No reasoning or incomplete output is ever interpreted as an action.
+                    // A reasoning event can overlap a read-only focus check with generation,
+                    // drive zero-risk cursor pre-glide (Tier A), and optionally dispatch
+                    // strictly reversible non-hedged navigation (Tier B).
                     #[cfg(target_os = "linux")]
                     if matches!(&d, TurnDelta::Thought(_)) && let Some(expected) = preflight.take() {
                         let valid = Arc::clone(&directions_bg);
@@ -2661,15 +2844,70 @@ impl AgentHarness {
                             }
                         });
                     }
+                    if let TurnDelta::Thought(ref th) = d {
+                        let t_start = *thinking_start.get_or_insert_with(Instant::now);
+                        thinking_chars = thinking_chars.saturating_add(th.len());
+                        let t_ms = t_start.elapsed().as_millis() as u64;
+                        if no_think_expected && !first_out && !stall_logged && t_ms > 1500 {
+                            stall_logged = true;
+                            traces_stream.update_attempt(&run_id_stream, stream_attempt_id, |s| {
+                                s.thinking_stall = true;
+                                s.thinking_ms = Some(t_ms);
+                                s.thinking_chars = thinking_chars;
+                            });
+                            traces_stream.push_event(
+                                &run_id_stream,
+                                TraceEvent::new(
+                                    step_for_stream,
+                                    TraceEventKind::StatusUpdate,
+                                    format!("Thinking stall in Off mode ({t_ms} ms)"),
+                                    "Provider emitted >1.5s of reasoning despite Effort=Off.",
+                                ),
+                            );
+                        }
+                        if !first_out {
+                            for hint in thought_spec.push_thought(th, snap_for_spec.as_ref()) {
+                                match hint {
+                                    crate::thought_spec::SpeculativeHint::PreGlide { name, x, y, .. } => {
+                                        if let Some(ref cur) = cursor_for_spec {
+                                            let lbl = if name.is_empty() {
+                                                "Targeting…".to_string()
+                                            } else {
+                                                format!("Looking at {name}…")
+                                            };
+                                            cur.glide_to(x, y, spec_glide_ms, lbl, false);
+                                            traces_stream.update_attempt(&run_id_stream, stream_attempt_id, |s| {
+                                                s.speculative_prefetches += 1;
+                                            });
+                                        }
+                                    }
+                                    crate::thought_spec::SpeculativeHint::ReversibleNav { dedup_key, step } => {
+                                        *thought_nav_dedup_bg.lock() = Some(dedup_key);
+                                        let _ = stream_act_tx.send(buadive_providers::StreamedAction {
+                                            seq: 9001,
+                                            step,
+                                            invalidates_elements: true,
+                                            is_consequential: false,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if let TurnDelta::Text(t) = d {
                         if !first_out && !t.trim().is_empty() {
                             first_out = true;
                             let ms = stream_started.elapsed().as_millis() as u64;
+                            let t_ms = thinking_start.map(|s| s.elapsed().as_millis() as u64);
                             traces_stream.update_metrics(&run_id_stream, |m| {
                                 m.first_output_ms.get_or_insert(ms);
                             });
                             traces_stream.update_attempt(&run_id_stream, stream_attempt_id, |s| {
                                 AttemptSpan::record_earliest(&mut s.first_token_ms, ms);
+                                if let Some(tm) = t_ms {
+                                    s.thinking_ms = Some(tm);
+                                    s.thinking_chars = thinking_chars;
+                                }
                             });
                         }
                         if stream_answer && answer.len() <= 16_384 {
@@ -2797,7 +3035,18 @@ impl AgentHarness {
                         {
                             continue;
                         }
-                        // Deduplicate identical consecutive streamed actions (e.g. duplicate switch_tab!)
+                        // Deduplicate identical consecutive streamed actions (e.g. duplicate switch_tab
+                        // or a reversible nav already dispatched speculatively from the thought stream!).
+                        if s_act.seq != 9001 {
+                            if let Some(dk) = crate::thought_spec::reversible_nav_dedup_key(
+                                &s_act.step.tool,
+                                &s_act.step.args,
+                            ) {
+                                if thought_nav_dedup.lock().as_deref() == Some(dk.as_str()) {
+                                    continue;
+                                }
+                            }
+                        }
                         let s_sig = format!("{}:{}", s_act.step.tool, s_act.step.args);
                         if !game_direction && last_streamed_sig.as_deref() == Some(s_sig.as_str()) {
                             continue;

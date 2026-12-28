@@ -71,6 +71,12 @@ enum Commands {
         /// Request Codex Fast mode for this run. May use more credits.
         #[arg(long)]
         fast: bool,
+        /// Enable Dive 5 Real-time mode (0 ms cursor glide, steps-first streaming, Effort=Off if unset).
+        #[arg(long)]
+        realtime: bool,
+        /// Enable Tier 0.5 Local Reflex (`Dive-Reflex-0.6B` CPU) before cloud LLM calls.
+        #[arg(long)]
+        local_reflex: bool,
         #[arg(long)]
         no_cursor: bool,
         /// Simulate a mid-flight 3-word voice steer after N milliseconds
@@ -97,6 +103,13 @@ enum Commands {
         wav: Option<String>,
         #[arg(long)]
         model: Option<String>,
+    },
+    /// Benchmark local sub-1B CPU reflex model (`Dive-Reflex-0.6B`) against the live foreground window
+    TestReflex {
+        goal: String,
+        /// Simulate mid-sentence partial speech instead of a final utterance
+        #[arg(long)]
+        partial: bool,
     },
     /// Probe the default microphone + 16 kHz resampler + VAD levels
     TestMic {
@@ -230,6 +243,8 @@ fn main() -> Result<()> {
             model,
             effort,
             fast,
+            realtime,
+            local_reflex,
             no_cursor,
             steer_after,
             steer_delay_ms,
@@ -240,6 +255,8 @@ fn main() -> Result<()> {
             model,
             effort,
             fast,
+            realtime,
+            local_reflex,
             no_cursor,
             steer_after,
             steer_delay_ms,
@@ -248,6 +265,7 @@ fn main() -> Result<()> {
         Commands::UiaDump { max_nodes } => rt.block_on(run_uia_dump(max_nodes)),
         Commands::Providers { discover } => rt.block_on(run_providers_probe(discover)),
         Commands::TestStt { wav, model } => run_test_stt(wav, model),
+        Commands::TestReflex { goal, partial } => rt.block_on(run_test_reflex(goal, partial)),
         Commands::TestMic { ms } => {
             println!("{}", buadive_voice::probe_microphone(ms)?);
             Ok(())
@@ -411,7 +429,7 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
         rt.handle().clone(),
     )
     .ok();
-    let mut executor = ToolExecutor::new(uia, cursor, apps.clone());
+    let mut executor = ToolExecutor::new(uia.clone(), cursor, apps.clone());
     if let Some(ref w) = watcher {
         executor = executor.with_uia_signal(w.change_signal());
     }
@@ -451,6 +469,8 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
         });
     if let Some(ref w) = watcher {
         harness = harness.with_dom_watch_flag(w.active_flag());
+        let _guard = rt.enter();
+        harness.observer.spawn_event_refresher(uia.clone(), w.change_signal());
     }
     let installed_names: Vec<String> = apps
         .search(None, 200)
@@ -598,6 +618,7 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
     app_control::spawn(&rt, &hub, voice.clone(), Arc::clone(&cfg), Arc::clone(&open_companion));
     notch::spawn_dynamic_notch(notch_shared)?;
 
+    let harness_shutdown = harness.clone();
     let deps = Arc::new(companion::AppDeps {
         harness,
         voice: voice.clone(),
@@ -618,7 +639,11 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
     instance.release();
     voice.shutdown();
     let _ = rt.block_on(async {
-        tokio::time::timeout(Duration::from_secs(3), providers.shutdown_all()).await
+        tokio::time::timeout(Duration::from_secs(3), async {
+            harness_shutdown.shutdown_local_reflex().await;
+            providers.shutdown_all().await;
+        })
+        .await
     });
     rt.shutdown_timeout(Duration::from_secs(1));
     let result = updates::finish();
@@ -635,6 +660,28 @@ fn enable_codex_fast(cfg: &mut AppConfig) -> Result<()> {
     Ok(())
 }
 
+async fn run_test_reflex(goal: String, partial: bool) -> Result<()> {
+    let status = buadive_providers::discover_local_reflex();
+    println!("Local Reflex status: {}", status.summary());
+    anyhow::ensure!(
+        status.is_ready(),
+        "Local Reflex not ready: {}",
+        status.summary()
+    );
+    let uia = UiaEngine::start()?;
+    let snap = uia.snapshot_foreground(60).await?;
+    let dom = snap.to_compact_prompt(40);
+    let client = buadive_providers::LocalReflexClient::new();
+    // Warm call #1 (loads model + populates system KV cache)
+    let r1 = client.infer(&goal, !partial, &[], &dom).await?;
+    println!("[Cold/Load]  {} ms | {} -> {:?}", r1.elapsed_ms, r1.raw_ril, r1.decision);
+    // Warm call #2 (measures true pinned-KV CPU turn latency!)
+    let r2 = client.infer(&goal, !partial, &[], &dom).await?;
+    println!("[Warm CPU]   {} ms | {} -> {:?}", r2.elapsed_ms, r2.raw_ril, r2.decision);
+    client.shutdown().await;
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_cli_task(
     goal: String,
@@ -642,6 +689,8 @@ async fn run_cli_task(
     model: Option<String>,
     effort: Option<String>,
     fast: bool,
+    realtime: bool,
+    local_reflex: bool,
     no_cursor: bool,
     steer_after: Option<String>,
     steer_delay_ms: u64,
@@ -653,6 +702,16 @@ async fn run_cli_task(
     }
     if fast {
         enable_codex_fast(&mut cfg)?;
+    }
+    if realtime {
+        cfg.realtime_mode = true;
+        cfg.cursor_glide_ms = 0;
+        if effort.is_none() {
+            cfg.reasoning_effort = ReasoningEffort::None;
+        }
+    }
+    if local_reflex {
+        cfg.local_reflex_enabled = true;
     }
     if let Some(m) = model {
         cfg.model = m;
