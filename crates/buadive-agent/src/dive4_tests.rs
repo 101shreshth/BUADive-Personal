@@ -690,3 +690,20 @@ fn d46_opt_in_flags_default_off_ril_escapes_draft_graphemes_focus_and_compaction
     assert!(!stale.is_fresh_for_generation(4));
     assert!(stale.is_fresh_for_generation(3));
 }
+
+#[test]
+fn competing_insights_scopes_wait_for_the_video_qualifier() {
+    use crate::controller::{decide, ControllerDecision};
+    use buadive_uia::{UiNode, UiSnapshot, UiLayer, Rect};
+    let menu = UiNode { id:"e34".into(), role:"menu".into(), name:"Insights".into(),
+        layer:Some(UiLayer::Menu), is_enabled:true, rect:Rect { left:1,top:1,right:100,bottom:40 }, ..Default::default() };
+    let card = UiNode { id:"e62".into(), role:"link".into(), name:"Go to video insights".into(),
+        value:Some("https://studio.youtube.com/video/abc/analytics/tab-overview".into()), layer:None, ..menu.clone() };
+    let snap = UiSnapshot { nodes:vec![menu, UiNode { name:"Latest video performance".into(), ..Default::default() }, card], ..Default::default() };
+    let partial = SteerEvent::voice_partial("Can you click insights?", "insights", 4);
+    assert!(matches!(decide(&partial, Some(&snap), None), ControllerDecision::WaitForSpeech {..}));
+    for (goal,id) in [("Can you click insights?", "e34"), ("Can you click insights for this latest performing video?", "e62")] {
+        let ev = SteerEvent::voice_final(goal,goal.split_whitespace().count());
+        assert!(matches!(decide(&ev, Some(&snap), None), ControllerDecision::ExecuteLocal {args,..} if args["id"] == id));
+    }
+}

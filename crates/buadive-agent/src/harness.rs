@@ -991,7 +991,9 @@ impl AgentHarness {
             // Wait locally for a missing object instead of sending an incomplete drawing
             // prompt and burning model turns inspecting an unchanged window.
             while matches!(input.source, SteerSource::VoiceFinal | SteerSource::VoicePartial)
-                && agenda::unfinished_request(&input.text) {
+                && (agenda::unfinished_request(&input.text)
+                    || (!input.is_final && last_snap.as_ref().is_some_and(|s|
+                        crate::local::competing_menu_scopes(&input.text, s)))) {
                 self.live_status.write().activity = Activity::Watching;
                 tokio::select! {
                     biased;
@@ -1003,7 +1005,14 @@ impl AgentHarness {
                         }
                         self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes);
                     }
-                    _ = tokio::time::sleep(std::time::Duration::from_millis(3000)) => break,
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(3000)) => {
+                        if !input.is_final && last_snap.as_ref().is_some_and(|s|
+                            crate::local::competing_menu_scopes(&input.text, s)) {
+                            final_summary = "Which of the matching controls should I open?".into();
+                            break 'planning;
+                        }
+                        break;
+                    },
                 }
             }
             let dom_len = dom_steers.len();
@@ -1214,7 +1223,8 @@ impl AgentHarness {
                     _ => {}
                 }
 
-                let prefix = pending_launch.filter(|(first, _)| input.extends(first));
+                let prefix = pending_launch.filter(|(first, _)| input.extends(first)
+                    && !agenda::revises_plan(first, &input));
                 let has_more = prefix.is_some();
                 let direct = prefix
                     .map(|(_, action)| action)

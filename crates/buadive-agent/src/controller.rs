@@ -176,7 +176,11 @@ pub fn decide_with_context(
         }
     }
     if let Some(s) = snap {
-        if let Some(menu_hit) = crate::local::click_unique_menu_link(&input.text, s) {
+        if !input.is_final && crate::local::competing_menu_scopes(&input.text, s) {
+            return ControllerDecision::WaitForSpeech { reason: "Multiple navigation scopes match this partial.".into() };
+        }
+        if let Some(menu_hit) = input.is_final.then(|| crate::local::latest_video_insights(&input.text, s)).flatten()
+            .or_else(|| crate::local::click_unique_menu_link(&input.text, s)) {
             return ControllerDecision::ExecuteLocal {
                 tool: menu_hit.tool,
                 args: menu_hit.args,

@@ -932,6 +932,36 @@ pub(crate) fn contextual_scroll_followup(
 /// Resolves a unique, enabled, safe menu link locally (D4.3 §2) — e.g. `"Click my profile."`
 /// or `"My profile"` or `"Open my profile"` matching `"Your profile"` inside an open menu
 /// with ZERO planner calls! Never matches consequential controls (`Sign out`, `Delete`, `Send`).
+pub(crate) fn competing_menu_scopes(goal: &str, snap: &UiSnapshot) -> bool {
+    let Some(hit) = click_unique_menu_link(goal, snap) else { return false };
+    let label = hit.args["name"].as_str().unwrap_or("").to_lowercase();
+    !label.is_empty() && snap.nodes.iter().any(|n| {
+        n.is_enabled && !n.rect.is_empty() && matches!(n.role.as_str(), "link" | "btn" | "menu" | "tab")
+            && !n.name.eq_ignore_ascii_case(&label)
+            && contains_phrase(&n.name.to_lowercase(), &label)
+    })
+}
+
+pub(crate) fn latest_video_insights(goal: &str, snap: &UiSnapshot) -> Option<LocalLaunch> {
+    let cmd = command(goal);
+    let target = cmd.strip_prefix("click ").or_else(|| cmd.strip_prefix("open "))
+        .or_else(|| cmd.strip_prefix("go to "))?;
+    if !matches!(target, "insights for this latest performing video" | "insights for this latest video"
+        | "insights for the latest video" | "insights for my latest video" | "latest video insights"
+        | "insights for this latest performance video" | "insights for the latest performing video") {
+        return None;
+    }
+    let header = snap.nodes.iter().position(|n| n.name.eq_ignore_ascii_case("Latest video performance"))?;
+    let mut links = snap.nodes.iter().enumerate().filter(|(_, n)| {
+        n.role == "link" && n.name.eq_ignore_ascii_case("Go to video insights") && n.is_enabled
+            && !n.is_protected && !n.rect.is_empty()
+            && n.value.as_deref().is_some_and(|v| v.starts_with("https://studio.youtube.com/video/") && v.contains("/analytics/"))
+    });
+    let (pos, link) = links.next()?;
+    if links.next().is_some() || pos <= header || pos - header > 20 { return None; }
+    Some(LocalLaunch { tool: "click", args: json!({"id":link.id,"name":link.name}), has_trailing_clause: false })
+}
+
 pub(crate) fn click_unique_menu_link(goal: &str, snap: &UiSnapshot) -> Option<LocalLaunch> {
     let cmd = command(goal);
     let raw = cmd
