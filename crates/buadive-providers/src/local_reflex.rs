@@ -175,6 +175,7 @@ impl LocalReflexClient {
         let threads = std::thread::available_parallelism()
             .map(|n| (n.get() / 2).clamp(2, 8))
             .unwrap_or(4);
+        let ngl = std::env::var("BUADIVE_LOCAL_NGL").unwrap_or_else(|_| "0".into());
 
         let mut cmd = Command::new(&exe);
         cmd.args([
@@ -193,7 +194,7 @@ impl LocalReflexClient {
             "--threads",
             &threads.to_string(),
             "-ngl",
-            "0",
+            &ngl,
             "--no-webui",
         ])
         .stdin(Stdio::null())

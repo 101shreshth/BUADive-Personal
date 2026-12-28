@@ -141,6 +141,7 @@ struct RunningOneJevServer {
     port: u16,
     model_path: PathBuf,
     has_vision: bool,
+    media_marker: String,
 }
 
 /// Persistent warm loopback `llama-server` driver for `OmniJev/OneJev-0.8B`.
@@ -174,7 +175,7 @@ impl OneJevClient {
         }
     }
 
-    async fn ensure_running(&self) -> Result<(u16, bool)> {
+    async fn ensure_running(&self) -> Result<(u16, bool, String)> {
         let status = discover_onejev();
         let model_path = status
             .model_path
@@ -186,7 +187,7 @@ impl OneJevClient {
         let mut guard = self.server.lock().await;
         if let Some(ref mut srv) = *guard {
             if srv.model_path == model_path && srv.child.try_wait().ok().flatten().is_none() {
-                return Ok((srv.port, srv.has_vision));
+                return Ok((srv.port, srv.has_vision, srv.media_marker.clone()));
             }
             let _ = srv.child.kill().await;
             *guard = None;
@@ -196,6 +197,7 @@ impl OneJevClient {
         let threads = std::thread::available_parallelism()
             .map(|n| (n.get() / 2).clamp(2, 8))
             .unwrap_or(4);
+        let ngl = std::env::var("BUADIVE_LOCAL_NGL").unwrap_or_else(|_| "0".into());
 
         let mut args = vec![
             "-m".to_string(),
@@ -213,7 +215,7 @@ impl OneJevClient {
             "--threads".into(),
             threads.to_string(),
             "-ngl".into(),
-            "0".into(),
+            ngl,
             "--no-webui".into(),
         ];
         let has_vision = if let Some(ref mm) = status.mmproj_path {
@@ -245,15 +247,25 @@ impl OneJevClient {
             port,
             model_path,
             has_vision,
+            media_marker: "<__media__>".into(),
         });
         drop(guard);
 
-        let health_url = format!("http://127.0.0.1:{port}/health");
+        let props_url = format!("http://127.0.0.1:{port}/props");
         let deadline = Instant::now() + Duration::from_secs(12);
         while Instant::now() < deadline {
-            if let Ok(r) = self.http.get(&health_url).send().await {
+            if let Ok(r) = self.http.get(&props_url).send().await {
                 if r.status().is_success() {
-                    return Ok((port, has_vision));
+                    let props: Value = r.json().await.unwrap_or(Value::Null);
+                    let marker = props
+                        .get("media_marker")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("<__media__>")
+                        .to_string();
+                    if let Some(ref mut srv) = *self.server.lock().await {
+                        srv.media_marker = marker.clone();
+                    }
+                    return Ok((port, has_vision, marker));
                 }
             }
             tokio::time::sleep(Duration::from_millis(75)).await;
@@ -265,12 +277,12 @@ impl OneJevClient {
     /// using OneJev-0.8B's exact `qev-labels-v2` prompt + cached prefix + single-token logprobs.
     /// Returns the exact same `{"answers": {...}}` JSON structure expected by `jev.rs`.
     pub async fn decide(&self, request: &Value, png_base64: Option<&str>) -> Result<Value> {
-        let (port, has_vision) = self.ensure_running().await?;
+        let (port, has_vision, media_marker) = self.ensure_running().await?;
         if png_base64.is_some() && !has_vision {
             return Err(anyhow!("OneJev-0.8B vision projector (mmproj) not installed"));
         }
 
-        let state_text = render_state(&request["state"], png_base64.is_some());
+        let state_text = render_state(&request["state"], png_base64.is_some(), &media_marker);
         let questions_obj = request["questions"]
             .as_object()
             .ok_or_else(|| anyhow!("missing questions object"))?;
@@ -319,7 +331,9 @@ impl OneJevClient {
                 .await
                 .context("OneJev /completion failed")?;
             if !resp.status().is_success() {
-                return Err(anyhow!("OneJev HTTP {}", resp.status()));
+                let status = resp.status();
+                let err_body = resp.text().await.unwrap_or_default();
+                return Err(anyhow!("OneJev HTTP {status}: {err_body}"));
             }
             let payload: Value = resp.json().await?;
             let probs = extract_slot_probs(&payload, q.labels.len())
@@ -410,18 +424,18 @@ fn make_prompt_field(prompt_str: &str, png_base64: Option<&str>) -> Value {
     }
 }
 
-pub fn render_state(state: &Value, has_image: bool) -> String {
+pub fn render_state(state: &Value, has_image: bool, media_marker: &str) -> String {
     let mut s = match state {
         Value::Null => String::new(),
         Value::String(txt) => txt.clone(),
         other => serde_json::to_string_pretty(other).unwrap_or_default(),
     };
     if has_image {
-        // llama-server replaces `<__media__>` with Qwen3.5 vision tokens via mmproj
+        // llama-server replaces its per-process `media_marker` nonce with Qwen3.5 vision tokens via mmproj
         if s.contains("<image:1>") {
-            s = s.replace("<image:1>", "<__media__>");
+            s = s.replace("<image:1>", media_marker);
         } else {
-            s = format!("<__media__>\n{s}");
+            s = format!("{media_marker}\n{s}");
         }
     }
     s
@@ -613,8 +627,8 @@ mod tests {
 
     #[test]
     fn renders_qev_v2_prompt_and_replaces_image_tag_for_llama_server() {
-        let st = render_state(&json!({"goal": "click save", "screen": "<image:1>"}), true);
-        assert!(st.contains("<__media__>"));
+        let st = render_state(&json!({"goal": "click save", "screen": "<image:1>"}), true, "<__media_test__>");
+        assert!(st.contains("<__media_test__>"));
         assert!(!st.contains("<image:1>"));
 
         let q = render_question(
