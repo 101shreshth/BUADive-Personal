@@ -3547,19 +3547,52 @@ pub(crate) fn resolve_scroll_target_point(
     name: Option<&str>,
     explicit_xy: Option<(i32, i32)>,
 ) -> Result<((i32, i32), &'static str)> {
+    resolve_scroll_target_detailed(snap, id, name, explicit_xy, false, None)
+        .map(|(pt, kind, _)| (pt, kind))
+}
+
+/// Extended D4.3 scroll target resolver that also returns the resolved panel bounding box,
+/// honors a recently verified scroll panel, and refuses to fall back to `window_center` when
+/// `require_panel_target` is true (e.g. `"scroll this list"` when the popup is unresolved).
+pub(crate) fn resolve_scroll_target_detailed(
+    snap: &UiSnapshot,
+    id: Option<&str>,
+    name: Option<&str>,
+    explicit_xy: Option<(i32, i32)>,
+    require_panel_target: bool,
+    verified_panel: Option<(buadive_uia::Rect, (i32, i32))>,
+) -> Result<((i32, i32), &'static str, buadive_uia::Rect)> {
     if let Some(pt) = explicit_xy {
-        return Ok((pt, "coords"));
+        let r = buadive_uia::Rect {
+            left: pt.0 - 160,
+            top: pt.1 - 160,
+            right: pt.0 + 160,
+            bottom: pt.1 + 160,
+        };
+        return Ok((pt, "coords", r));
     }
     if id.is_some() || name.is_some() {
         let node = snap
             .find_node(id, name)
             .ok_or_else(|| anyhow!("Scroll target missing"))?;
-        return Ok((node.center(), "element"));
+        return Ok((node.center(), "element", node.rect));
     }
 
     let win = snap.window.rect;
     let win_w = win.width().max(1);
     let win_h = win.height().max(1);
+
+    // 0. Recently verified panel for contextual follow-ups ("more down") when still inside window!
+    if let Some((vrect, vpt)) = verified_panel {
+        if !vrect.is_empty()
+            && vpt.0 >= win.left
+            && vpt.0 <= win.right
+            && vpt.1 >= win.top
+            && vpt.1 <= win.bottom
+        {
+            return Ok((vpt, "verified_panel", vrect));
+        }
+    }
 
     // 1. Explicit floating overlay/popup menu or dialog (e.g. dropdown list, Accounts popover)
     let overlay_nodes: Vec<&buadive_uia::UiNode> = snap
@@ -3576,9 +3609,15 @@ pub(crate) fn resolve_scroll_target_point(
     if let Some(container) = overlay_nodes
         .iter()
         .filter(|n| n.rect.height() >= 80 && n.rect.width() >= 90)
-        .max_by_key(|n| (n.actions.contains(&buadive_uia::UiAction::Scroll) as i32, n.rect.width() * n.rect.height()))
+        .max_by_key(|n| {
+            (
+                n.has_focus as i32,
+                n.actions.contains(&buadive_uia::UiAction::Scroll) as i32,
+                n.rect.width() * n.rect.height(),
+            )
+        })
     {
-        return Ok((container.center(), "overlay"));
+        return Ok((container.center(), "overlay", container.rect));
     }
     if overlay_nodes.len() >= 3 {
         let l = overlay_nodes.iter().map(|n| n.rect.left).min().unwrap_or(win.left);
@@ -3586,7 +3625,8 @@ pub(crate) fn resolve_scroll_target_point(
         let r = overlay_nodes.iter().map(|n| n.rect.right).max().unwrap_or(win.right);
         let b = overlay_nodes.iter().map(|n| n.rect.bottom).max().unwrap_or(win.bottom);
         if (b - t) >= 80 && (r - l) < (win_w * 75) / 100 {
-            return Ok((((l + r) / 2, (t + b) / 2), "overlay_menu"));
+            let rect = buadive_uia::Rect { left: l, top: t, right: r, bottom: b };
+            return Ok((rect.center(), "overlay_menu", rect));
         }
     }
 
@@ -3619,13 +3659,16 @@ pub(crate) fn resolve_scroll_target_point(
         .collect();
     scroll_containers.sort_by_key(|(_, sc)| std::cmp::Reverse(*sc));
     if let Some((best, _)) = scroll_containers.first() {
-        return Ok((best.center(), "scrollable_panel"));
+        return Ok((best.center(), "scrollable_panel", best.rect));
     }
 
-    // 3. Narrow floating vertical popup column (e.g. YouTube's right-anchored "Accounts" channel
-    //    switcher where Chromium exposes stacked `menu`/`item`/`link`/`btn` rows inside a ~320px
-    //    overlay without advertising `UiLayer::Menu` or `ScrollPattern`).
+    // 3. Narrow floating vertical popup column (e.g. YouTube's "Accounts" channel switcher where
+    //    Chromium exposes stacked `menu`/`item`/`link`/`btn` rows without advertising `UiLayer::Menu`
+    //    or `ScrollPattern`).
+    //    D4.3 CRITICAL: Keep `has_focus` STRICTLY above `menu_role` and `count` so a focused popup
+    //    ALWAYS beats a denser inset sidebar regardless of left/right monitor layout!
     let top_chrome_cutoff = win.top + 92;
+    let max_popup_w = ((win_w * 35) / 100).clamp(460, 720);
     let popup_rows: Vec<&buadive_uia::UiNode> = snap
         .nodes
         .iter()
@@ -3634,19 +3677,21 @@ pub(crate) fn resolve_scroll_target_point(
                 && !n.rect.is_empty()
                 && n.rect.top >= top_chrome_cutoff
                 && n.rect.width() >= 90
-                && n.rect.width() <= 460
+                && n.rect.width() <= max_popup_w
                 && n.rect.height() >= 20
-                && n.rect.height() <= 110
+                && n.rect.height() <= 140
         })
         .collect();
-    let mut best_cluster: Option<(usize, i32, i32, i32, i32, bool)> = None;
+    // (has_focus, has_menu_role, count, l, t, r, b)
+    let mut best_cluster: Option<(bool, bool, usize, i32, i32, i32, i32)> = None;
     for anchor in &popup_rows {
         let mut count = 0usize;
         let mut l = anchor.rect.left;
         let mut r = anchor.rect.right;
         let mut t = anchor.rect.top;
         let mut b = anchor.rect.bottom;
-        let mut has_focus_or_menu = anchor.has_focus || matches!(anchor.role.as_str(), "menu" | "item");
+        let mut has_focus = anchor.has_focus;
+        let mut has_menu_role = anchor.role == "menu";
         for other in &popup_rows {
             if (other.rect.left - anchor.rect.left).abs() <= 48
                 && (other.rect.right - anchor.rect.right).abs() <= 64
@@ -3656,26 +3701,29 @@ pub(crate) fn resolve_scroll_target_point(
                 r = r.max(other.rect.right);
                 t = t.min(other.rect.top);
                 b = b.max(other.rect.bottom);
-                has_focus_or_menu |= other.has_focus || matches!(other.role.as_str(), "menu" | "item");
+                has_focus |= other.has_focus;
+                has_menu_role |= other.role == "menu";
             }
         }
         let span_h = b - t;
         let span_w = r - l;
-        // Prefer right/center-anchored popups (like YouTube Accounts on right side) over a fixed left nav bar,
-        // unless the cluster explicitly contains menu/item rows or focused elements.
-        let is_left_edge_sidebar = l <= win.left + 32 && !has_focus_or_menu;
-        if count >= 4 && span_h >= 160 && span_w <= 480 && !is_left_edge_sidebar {
+        // Exclude unfocused flush-left navigation sidebars; focused columns are ALWAYS eligible
+        // even when mirrored onto the left side of the window!
+        let is_unfocused_left_edge = l <= win.left + 32 && !has_focus && !has_menu_role;
+        if count >= 4 && span_h >= 160 && span_w <= max_popup_w + 40 && !is_unfocused_left_edge {
+            let key = (has_focus, has_menu_role, count);
             let take = match best_cluster {
                 None => true,
-                Some((bc, _, _, _, _, bfm)) => (has_focus_or_menu, count) > (bfm, bc),
+                Some((bf, bm, bc, ..)) => key > (bf, bm, bc),
             };
             if take {
-                best_cluster = Some((count, l, t, r, b, has_focus_or_menu));
+                best_cluster = Some((has_focus, has_menu_role, count, l, t, r, b));
             }
         }
     }
-    if let Some((_, l, t, r, b, _)) = best_cluster {
-        return Ok((((l + r) / 2, (t + b) / 2), "popup_column"));
+    if let Some((_, _, _, l, t, r, b)) = best_cluster {
+        let rect = buadive_uia::Rect { left: l, top: t, right: r, bottom: b };
+        return Ok((rect.center(), "popup_column", rect));
     }
 
     // 4. Focused control inside a dropdown/list below the top bar
@@ -3685,10 +3733,16 @@ pub(crate) fn resolve_scroll_target_point(
             && n.rect.top > top_chrome_cutoff
             && matches!(n.role.as_str(), "menu" | "list" | "item" | "combo")
     }) {
-        return Ok((foc.center(), "focused_list"));
+        return Ok((foc.center(), "focused_list", foc.rect));
     }
 
-    Ok((win.center(), "window_center"))
+    if require_panel_target {
+        return Err(anyhow!(
+            "panel_unresolved: active list or popup could not be resolved; refusing to scroll window center"
+        ));
+    }
+
+    Ok((win.center(), "window_center", win))
 }
 
 #[cfg(test)]
