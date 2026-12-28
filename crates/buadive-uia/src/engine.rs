@@ -727,13 +727,30 @@ pub fn is_browser_process(process_name: &str) -> bool {
         ]
         .contains(&p.as_str());
     }
-    #[cfg(target_os = "linux")]
-    if p.contains("chromium") {
-        return true;
+    if cfg!(target_os = "linux") {
+        return matches!(p.trim_end_matches(".exe"),
+            "dia" | "chrome" | "google chrome" | "google-chrome" | "google-chrome-stable"
+            | "com.google.chrome" | "chromium" | "chromium-browser" | "org.chromium.chromium"
+            | "msedge" | "microsoft-edge" | "microsoft-edge-stable" | "arc"
+            | "brave" | "brave-browser" | "brave-browser-stable" | "com.brave.browser"
+            | "firefox" | "firefox-bin" | "firefox-esr" | "org.mozilla.firefox"
+            | "opera" | "vivaldi" | "vivaldi-bin" | "vivaldi-stable"
+            | "zen" | "zen-bin" | "zen-browser" | "app.zen_browser.zen");
     }
     ["dia", "chrome", "msedge", "arc", "brave", "firefox", "opera", "vivaldi", "zen"]
         .iter()
         .any(|k| p.contains(k))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn desktop_browser_executable_and_app_ids() {
+    for name in ["chromium-browser", "org.chromium.Chromium", "Zen", "app.zen_browser.zen", "google-chrome"] {
+        assert!(is_browser_process(name), "{name}");
+    }
+    for name in ["Obsidian", "Archive Manager", "Chromium WebView", "frozen"] {
+        assert!(!is_browser_process(name), "{name}");
+    }
 }
 
 pub fn score_browser_tab_match(tab_title: &str, queries: &[String]) -> usize {

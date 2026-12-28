@@ -22,6 +22,8 @@ use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
 pub struct ExecutedImageMeta {
+    #[cfg(target_os = "linux")]
+    pub(crate) progress_frame: Option<buadive_cursor::LumaFrame>,
     pub width: u32,
     pub height: u32,
     pub encode_ms: u64,
@@ -42,6 +44,9 @@ pub struct ExecutedAction {
     /// True only when real evidence confirmed an effect (DOM diff, CV change, watch hit, or direct read-only output).
     pub observed_effect: bool,
     pub cv_checked: bool,
+    /// Multi-frame visual transition on one window, distinct from a moving animation.
+    #[cfg(target_os = "linux")]
+    pub(crate) settled_visual_change: bool,
     pub uia_full_snapshots: usize,
     pub image_meta: Option<ExecutedImageMeta>,
     /// Resolved panel bounds and target point when `tool == "scroll"` (used by D4.3 panel verification).
@@ -60,6 +65,51 @@ pub struct ToolExecutor {
     pub memory: MemoryStore,
     pub uia_signal: Option<UiaChangeSignal>,
     pub numbers: Arc<crate::numbers::NumberOverlayStore>,
+}
+
+/// Linux only moves the overlay for an action with an actual screen target.
+/// A tool that hasn't specified a location can update the notch instead.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ToolCue {
+    Passive,
+    Keyboard,
+    Status,
+    Spatial,
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn tool_cue(tool: &str) -> ToolCue {
+    match tool {
+        "hotkey" | "hold_key" | "escape" | "press" | "press_key" | "keypress" | "key"
+        | "type_text" => ToolCue::Keyboard,
+        "click" | "click_number" | "toggle" | "select" | "expand" | "scroll"
+        | "drag" | "drag_drop" | "draw_strokes" | "highlight" | "annotate_screen" => ToolCue::Spatial,
+        "inspect" | "screenshot" | "snippet" | "wait" | "watch_dom" | "list_windows"
+        | "list_apps" | "list_files" | "read_file" | "memory_search" | "memory_read"
+        | "clipboard_read" => ToolCue::Passive,
+        _ => ToolCue::Status,
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_cursor_only_tracks_spatial_actions() {
+    for tool in [
+        "screenshot", "snippet", "inspect", "watch_dom", "wait", "read_file", "list_apps",
+        "list_windows", "memory_search", "clipboard_read",
+    ] {
+        assert_eq!(tool_cue(tool), ToolCue::Passive, "{tool}");
+    }
+    for tool in ["hotkey", "press", "hold_key", "key", "type_text", "press_key", "keypress", "escape"] {
+        assert_eq!(tool_cue(tool), ToolCue::Keyboard, "{tool}");
+    }
+    for tool in ["open_app", "open_url", "window_control", "clipboard_write", "unknown"] {
+        assert_eq!(tool_cue(tool), ToolCue::Status, "{tool}");
+    }
+    for tool in ["click", "toggle", "scroll", "highlight", "drag", "draw_strokes"] {
+        assert_eq!(tool_cue(tool), ToolCue::Spatial, "{tool}");
+    }
 }
 
 /// Short verbs for the notch and overlay. Never expose clipboard or typed content here.
@@ -197,6 +247,18 @@ impl ToolExecutor {
         #[cfg(target_os = "linux")]
         check_cancel()?;
         let started = Instant::now();
+        let cursor = self.cursor.as_ref().filter(|_| cfg.animate_cursor);
+        #[cfg(target_os = "linux")]
+        let cursor = {
+            // End the previous animation before capture, even if a wait has
+            // a pre-watch delay or cursor animation has just been disabled.
+            if cursor.is_none() || tool_cue(tool) != ToolCue::Spatial {
+                if let Some(c) = &self.cursor { c.hide(); }
+                None
+            } else {
+                cursor
+            }
+        };
         let mut attached_image: Option<ChatImage> = None;
         let mut image_meta: Option<ExecutedImageMeta> = None;
         let mut need_dom_refresh = false;
@@ -207,6 +269,8 @@ impl ToolExecutor {
         let mut aborted_by_user = false;
         let mut cv_checked = false;
         let mut cv_saw_change = false;
+        #[cfg(target_os = "linux")]
+        let mut settled_visual_change = false;
         let mut uia_full_snapshots = 0usize;
         let mut dom_watch_hit = false;
         let mut scroll_panel_rect: Option<buadive_uia::Rect> = None;
@@ -279,9 +343,14 @@ impl ToolExecutor {
         } else {
             None
         };
-        let cursor = self.cursor.as_ref().filter(|_| cfg.animate_cursor);
         let cue = |target: Option<(i32, i32)>, label: &str, ripple: bool| -> Result<()> {
             if let Some(c) = cursor {
+                #[cfg(target_os = "linux")]
+                let Some((x, y)) = target else {
+                    c.hide();
+                    return Ok(());
+                };
+                #[cfg(not(target_os = "linux"))]
                 let (x, y) = target.unwrap_or_else(|| action_anchor(last_snap));
                 anyhow::ensure!(c.glide_to(x, y, cfg.cursor_glide_ms, label, ripple), "Cancelled by user");
             }
@@ -292,16 +361,13 @@ impl ToolExecutor {
         // Cues for non-spatial tools also run on the zero-model-turn path.
         // Skip cursor glide on `wait` / `watch_dom` so passive waits add 0ms latency and never
         // stall between `cv_baseline` capture and visual-change polling!
+        #[cfg(not(target_os = "linux"))]
         if cursor.is_some() {
             match tool {
                 "open_app" | "open_url" | "switch_tab" | "open_path" | "list_windows" | "list_apps"
                 | "list_files" | "read_file" | "memory_search" | "memory_read" | "memory_save"
                 | "inspect" | "clear_annotations" | "app_control" => {
-                    if cfg!(target_os = "linux") && tool == "inspect" {
-                        if let Some(c) = cursor { c.hide(); }
-                    } else {
-                        cue(None, &action_caption(tool, args), false)?;
-                    }
+                    cue(None, &action_caption(tool, args), false)?;
                 }
                 "clipboard_read" | "clipboard_write" | "clipboard_copy_files" => {
                     cue(focus(), &action_caption(tool, args), false)?;
@@ -791,7 +857,14 @@ impl ToolExecutor {
                         anyhow::ensure!(window != 0, "No target window for independent click");
                         let point = buadive_uia::Rect { left: x, top: y, right: x, bottom: y };
                         hits = self.uia.query_region(window, point, 64).await?;
-                        matched_node = Some(independent_target(&hits, x, y)?);
+                        matched_node = independent_target(&hits, x, y)?;
+                        if matched_node.is_none() {
+                            anyhow::ensure!(id.is_none() && name.is_none() && args.get("number").is_none(),
+                                "Stale named target. Refresh controls before clicking.");
+                            anyhow::ensure!(!last_snap.is_some_and(|s| s.nodes.iter().any(|n|
+                                n.rect.contains_point(x,y) && (n.is_protected || (!n.is_enabled && n.is_interactive())))),
+                                "Protected or disabled target");
+                        }
                     }
                 }
                 let target_label = matched_node
@@ -805,10 +878,12 @@ impl ToolExecutor {
                     });
                 summary = format!("Clicking \"{}\"", short_label(&target_label, 20));
 
-                let coords = matched_node.map(|n| n.center()).or(explicit_xy);
+                let coords = matched_node
+                    .filter(|n| !cfg!(target_os = "linux") || !n.rect.is_empty())
+                    .map(|n| n.center()).or(explicit_xy);
                 if let Some((cx, cy)) = coords {
                     if cfg.animate_cursor {
-                        if let Some(ref animator) = self.cursor {
+                        if let Some(animator) = cursor {
                             let glide_ms = if observe_after {
                                 cfg.cursor_glide_ms
                             } else {
@@ -834,11 +909,12 @@ impl ToolExecutor {
                     // DIVE3 §3.1: Re-verify live UIA properties right before clicking so
                     // moving/reordering lists or morphed destructive labels abort safely.
                     let mut live_center = node.center();
-                    if let Ok(ver) = self
-                        .uia
-                        .verify_target(&node.id, &node.role, &node.name, node.rect)
-                        .await
-                    {
+                    let verification = self.uia.verify_target(&node.id, &node.role, &node.name, node.rect).await;
+                    #[cfg(target_os = "linux")]
+                    if linux_independent && matches!(&verification, Err(_) | Ok(buadive_uia::TargetVerification::NotCached)) {
+                        return Err(anyhow!("Stale accessibility target. Refresh controls before clicking."));
+                    }
+                    if let Ok(ver) = verification {
                         match ver {
                             buadive_uia::TargetVerification::Matched { center } => {
                                 live_center = center;
@@ -909,9 +985,23 @@ impl ToolExecutor {
                         output = format!("Sent click to \"{}\" at ({},{})", node.name, cx, cy);
                     }
                 } else if let Some((cx, cy)) = explicit_xy {
-                    ensure_foreground_pointer_allowed(cfg.pointer_independent_mode, "coordinate click")?;
-                    mouse_click(window, cx, cy, right, double)?;
-                    output = format!("Sent click to ({},{})", cx, cy);
+                    #[cfg(target_os = "linux")]
+                    let touch = linux_independent && !right && !double;
+                    #[cfg(not(target_os = "linux"))]
+                    let touch = false;
+                    if touch {
+                        #[cfg(target_os = "linux")]
+                        {
+                            let target = &last_snap.ok_or_else(|| anyhow!("No window for independent tap"))?.window;
+                            buadive_cursor::input::independent_tap(target, cx, cy, || check_cancel().is_err())
+                                .await.map_err(|e| anyhow!("No accessible control. Independent tap unavailable ({e}). Do not repeat blind clicks or search the page for a control."))?;
+                        }
+                        output = format!("Sent independent touch at ({cx},{cy}). Verify the result visually.");
+                    } else {
+                        ensure_foreground_pointer_allowed(cfg.pointer_independent_mode, "coordinate click")?;
+                        mouse_click(window, cx, cy, right, double)?;
+                        output = format!("Sent click to ({},{})", cx, cy);
+                    }
                 } else {
                     return Err(anyhow!(
                         "click target not found (id={:?}, name={:?}); check latest UIA IDs or pass (x,y)",
@@ -950,7 +1040,7 @@ impl ToolExecutor {
                     }
                     let (cx, cy) = node.center();
                     if cfg.animate_cursor {
-                        if let Some(ref animator) = self.cursor {
+                        if let Some(animator) = cursor.filter(|_| !cfg!(target_os = "linux") || !node.rect.is_empty()) {
                             let ok = animator.glide_to(cx, cy, cfg.cursor_glide_ms, "Typing", false);
                             if !ok {
                                 aborted_by_user = true;
@@ -1028,7 +1118,7 @@ impl ToolExecutor {
                 }
                 summary = format!("Toggling \"{}\"", short_label(&node.name, 20));
                 if !already_set && cfg.animate_cursor {
-                    if let Some(ref animator) = self.cursor {
+                    if let Some(animator) = cursor.filter(|_| !cfg!(target_os = "linux") || !node.rect.is_empty()) {
                         let (cx, cy) = node.center();
                         if !animator.glide_to(cx, cy, cfg.cursor_glide_ms, &summary, true) {
                             aborted_by_user = true;
@@ -1064,7 +1154,7 @@ impl ToolExecutor {
                     .and_then(|s| s.find_node(id, name))
                     .ok_or_else(|| anyhow!("select target not found"))?;
                 summary = format!("Selecting \"{}\"", short_label(&node.name, 20));
-                cue(Some(node.center()), &summary, true)?;
+                cue((!cfg!(target_os = "linux") || !node.rect.is_empty()).then(|| node.center()), &summary, true)?;
                 match self.uia.select(&node.id).await {
                     Ok(res) if res.used_pattern => output = res.message,
                     _ => {
@@ -1087,7 +1177,7 @@ impl ToolExecutor {
                     .and_then(|s| s.find_node(id, name))
                     .ok_or_else(|| anyhow!("expand target not found"))?;
                 summary = format!("{} \"{}\"", if expand { "Expanding" } else { "Collapsing" }, short_label(&node.name, 18));
-                cue(Some(node.center()), &summary, true)?;
+                cue((!cfg!(target_os = "linux") || !node.rect.is_empty()).then(|| node.center()), &summary, true)?;
                 match self.uia.expand(&node.id, expand).await {
                     Ok(res) if res.used_pattern => output = res.message,
                     _ => {
@@ -1675,11 +1765,14 @@ impl ToolExecutor {
                     shot.img_height.max(1),
                     extra.join(" ")
                 );
+                #[cfg(not(target_os = "linux"))]
                 cue(Some((shot.orig_left + shot.orig_width as i32 / 2,
                     shot.orig_top + shot.orig_height as i32 / 2)), action_label(tool), false)?;
                 if attach {
                     let b64_len = shot.base64_data.len() as u64;
                     image_meta = Some(ExecutedImageMeta {
+                        #[cfg(target_os = "linux")]
+                        progress_frame: shot.progress_frame,
                         width: shot.img_width,
                         height: shot.img_height,
                         encode_ms: cap_ms,
@@ -2042,11 +2135,14 @@ impl ToolExecutor {
                     if extra_note.is_empty() { String::new() } else { format!(" {extra_note}") },
                     som_note
                 );
+                #[cfg(not(target_os = "linux"))]
                 cue(Some((shot.orig_left + shot.orig_width as i32 / 2,
                     shot.orig_top + shot.orig_height as i32 / 2)), action_label(tool), false)?;
                 let cap_ms = cap_t0.elapsed().as_millis() as u64;
                 let b64_len = shot.base64_data.len() as u64;
                 image_meta = Some(ExecutedImageMeta {
+                    #[cfg(target_os = "linux")]
+                    progress_frame: shot.progress_frame,
                     width: shot.img_width,
                     height: shot.img_height,
                     encode_ms: cap_ms,
@@ -2212,6 +2308,12 @@ impl ToolExecutor {
             if let Some(ref rep) = cv_report {
                 cv_checked = true;
                 cv_saw_change = rep.changed;
+                #[cfg(target_os = "linux")]
+                {
+                    // A slow single-frame capture can be marked settled by the time cap.
+                    settled_visual_change = rep.changed && rep.settled
+                        && rep.frames_sampled >= 2 && !rep.window_switched;
+                }
                 output.push(' ');
                 output.push_str(&rep.summary_tag());
             }
@@ -2412,6 +2514,8 @@ impl ToolExecutor {
             observation_ms,
             observed_effect,
             cv_checked,
+            #[cfg(target_os = "linux")]
+            settled_visual_change,
             uia_full_snapshots,
             image_meta,
             scroll_panel_rect,
@@ -2761,7 +2865,7 @@ fn best_browser_window(windows: Vec<WindowInfo>) -> Option<WindowInfo> {
     windows.into_iter().filter(|w| {
         let title = w.title.trim().to_ascii_lowercase();
         let name = w.process_name.to_ascii_lowercase();
-        let browser = if cfg!(target_os = "macos") {
+        let browser = if cfg!(any(target_os = "macos", target_os = "linux")) {
             buadive_uia::is_browser_process(&name)
         } else {
             matches!(name.trim_end_matches(".exe"), "dia" | "chrome" | "chromium" | "msedge"
@@ -2777,6 +2881,9 @@ fn best_browser_window(windows: Vec<WindowInfo>) -> Option<WindowInfo> {
 
 fn is_chromium_or_browser(process_name: &str) -> bool {
     let p = process_name.to_ascii_lowercase();
+    if cfg!(target_os = "linux") && buadive_uia::is_browser_process(&p) {
+        return true;
+    }
     // VS Code's Mac process is only called "Code".
     if cfg!(target_os = "macos") && (p == "code" || buadive_uia::is_browser_process(process_name)) {
         return true;
@@ -3104,6 +3211,7 @@ pub(crate) fn parse_draw_strokes_args(args: &Value) -> Result<Vec<Vec<(i32, i32)
 }
 
 // Non-spatial actions appear near the upper-left of the active window, away from the notch.
+#[cfg(not(target_os = "linux"))]
 fn action_anchor(snap: Option<&UiSnapshot>) -> (i32, i32) {
     let bounds = snap.map(|s| &s.window).filter(|w| !w.is_minimized && !w.rect.is_empty())
         .map(|w| (w.rect.left, w.rect.top, w.rect.right, w.rect.bottom))
@@ -4326,17 +4434,17 @@ fn studio_rail_is_not_a_popup_and_document_center_avoids_chart() {
 }
 
 #[cfg(target_os = "linux")]
-fn independent_target(nodes: &[UiNode], x: i32, y: i32) -> Result<&UiNode> {
+fn independent_target(nodes: &[UiNode], x: i32, y: i32) -> Result<Option<&UiNode>> {
     use buadive_uia::UiAction;
     let mut candidates = nodes.iter().filter(|node| node.rect.contains_point(x, y)
         && (node.is_protected || node.role == "edit" || node.actions.iter().any(|a|
             matches!(a, UiAction::Invoke | UiAction::Select | UiAction::Toggle))));
-    let target = candidates.clone().min_by_key(|n| n.rect.area())
-        .ok_or_else(|| anyhow!("No accessible control under the agent cursor"))?;
-    anyhow::ensure!(target.is_enabled && !target.is_protected, "Protected or disabled target");
+    anyhow::ensure!(!candidates.clone().any(|n| !n.is_enabled || n.is_protected),
+        "Protected or disabled target");
+    let Some(target) = candidates.clone().min_by_key(|n| n.rect.area()) else { return Ok(None) };
     anyhow::ensure!(!candidates.any(|n| n.id != target.id && n.rect.area() == target.rect.area()),
         "Ambiguous controls under the agent cursor");
-    Ok(target)
+    Ok(Some(target))
 }
 
 #[test]
@@ -4348,8 +4456,8 @@ fn independent_click_respects_hit_bounds_and_protection() {
         ..Default::default()
     };
     let mut nodes = vec![button.clone()];
-    assert_eq!(independent_target(&nodes, 20, 30).unwrap().id, "button");
-    assert!(independent_target(&nodes, 9, 30).is_err());
+    assert_eq!(independent_target(&nodes, 20, 30).unwrap().unwrap().id, "button");
+    assert!(independent_target(&nodes, 9, 30).unwrap().is_none());
     nodes.push(UiNode { id: "other".into(), ..button });
     assert!(independent_target(&nodes, 20, 30).is_err());
     nodes[1].rect.right = 40;

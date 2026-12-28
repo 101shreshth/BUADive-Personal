@@ -62,10 +62,24 @@ from the desktop pointer. It uses AT-SPI actions for accessible controls and
 resolves coordinate clicks against live control bounds. Unscoped page scrolling
 uses Page Up and Page Down. The app can still change keyboard focus.
 
-Windows that expose only pixels may have no accessible target. Arbitrary drags,
-drawing, right clicks and hover gestures need the shared desktop pointer.
-Independent mode blocks those gestures. A compositor may still reposition its
-own pointer on workspace or focus changes.
+For a visual target with no accessible action, a single coordinate click can use
+a direct touchscreen contact on native Wayland windows in Hyprland. The worker
+uses libevdev, systemd-logind and existing write access to `/dev/uinput`. It never
+requests elevated access or changes device permissions. It checks the active
+unlocked seat, foreground window, position, display and overlapping surfaces.
+A touch can focus an app, and a webpage can handle touch differently from a mouse.
+The compositor may hide its mouse cursor during touch.
+
+This fallback is unavailable on XWayland, rotated displays and desktops without
+the required device access. Independent mode blocks unsupported gestures such
+as arbitrary drags, drawing, right clicks and hover. Keyboard input, inspections,
+screenshots and waits leave the agent cursor hidden.
+
+When playing a computer opponent on a canvas, BUA can locate a visible 8×8
+board in the window image and calculate square centers. Keyboard games can
+show progress without exposing accessible controls. A lightweight comparison
+of existing frames checks for visible changes following input. A passive screen
+capture alone cannot sustain a task.
 
 ## Navigation and stop controls
 

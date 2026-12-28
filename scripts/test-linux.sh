@@ -32,3 +32,5 @@ fixture=$!
 sleep 1
 cargo test --locked --workspace isolated_desktop_input_and_capture -- --ignored
 python3 scripts/test-linux-navigation.py
+python3 -IB scripts/test_linux_atspi.py
+python3 -IB scripts/test_linux_touch.py

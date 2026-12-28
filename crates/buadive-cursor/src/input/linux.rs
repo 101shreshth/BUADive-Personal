@@ -246,6 +246,26 @@ impl Drop for RestorePointer {
     }
 }
 
+/// A touch contact is independent of the Wayland mouse. Prepare may wait for
+/// hotplug. If this future is cancelled during that wait no input is dispatched.
+pub async fn independent_tap(
+    window: &buadive_uia::WindowInfo, x: i32, y: i32, cancelled: impl Fn() -> bool,
+) -> Result<()> {
+    use buadive_core::linux::Worker;
+    static TOUCH: Worker = Worker::new(include_str!("touch.py"), 4);
+    let r = window.rect;
+    ensure!(window.hwnd != 0 && window.is_foreground && !buadive_uia::is_self_window(window)
+        && r.contains_point(x, y), "Independent tap needs the active window");
+    require_access()?;
+    ensure!(!cancelled(), "Cancelled by user");
+    let request = json!(["prepare", window.hwnd, window.title,
+        [r.left, r.top, r.width(), r.height()], x, y]);
+    let ticket = tokio::task::spawn_blocking(move || TOUCH.call::<u64>(request)).await??;
+    require_access()?;
+    ensure!(!cancelled(), "Cancelled by user");
+    TOUCH.call(json!(["tap", ticket]))
+}
+
 pub fn window_tap(window: isize, x: i32, y: i32) -> Result<()> {
     if window == 0 || crate::screenshot::foreground_hwnd() != Some(window) {
         bail!("Target window changed before tap.");

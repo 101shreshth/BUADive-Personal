@@ -13,6 +13,9 @@ mod platform;
 #[path = "input/linux.rs"]
 mod platform;
 
+#[cfg(target_os = "linux")]
+pub use platform::independent_tap;
+
 pub use platform::{
     draw_paced, foreground_window_rect, hold_key, hover_point, manage_window_hwnd, mouse_click,
     mouse_drag_cancellable, mouse_drag_drop_tracked, mouse_scroll, relative_move, send_hotkey,

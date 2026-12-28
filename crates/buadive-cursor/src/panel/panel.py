@@ -37,6 +37,20 @@ if layer and layer.is_supported():
 else:
     layer = None
 surface = None
+# GLib wakes us for bytes in the pipe, not bytes already prefetched into
+# Python's buffer. Read exactly one message so a trailing hide always wakes us.
+stream = sys.stdin.buffer.raw
+
+
+def read_pixels(size):
+    data = bytearray(size)
+    remaining = memoryview(data)
+    while remaining:
+        n = stream.readinto(remaining)
+        if not n:
+            return None
+        remaining = remaining[n:]
+    return data
 
 
 def draw(_, cr):
@@ -49,7 +63,7 @@ def draw(_, cr):
 
 def frame(*_):
     global surface
-    line = sys.stdin.buffer.readline()
+    line = stream.readline()
     if not line:
         Gtk.main_quit()
         return False
@@ -58,8 +72,8 @@ def frame(*_):
         return True
     x, y, w, h, opacity = line.split()
     x, y, w, h = map(int, (x, y, w, h))
-    data = bytearray(sys.stdin.buffer.read(w * h * 4))
-    if len(data) != w * h * 4:
+    data = read_pixels(w * h * 4)
+    if data is None:
         Gtk.main_quit()
         return False
     data[::4], data[2::4] = data[2::4], data[::4]

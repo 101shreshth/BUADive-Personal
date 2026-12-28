@@ -85,7 +85,16 @@ impl LiveStatus {
             _ => Activity::Acting,
         };
         #[cfg(target_os = "linux")]
-        if tool == "inspect" {
+        if crate::executor::tool_cue(tool) == crate::executor::ToolCue::Keyboard {
+            self.action_flash = None;
+            self.tool_text.clear();
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        if crate::executor::tool_cue(tool) == crate::executor::ToolCue::Passive {
+            if self.activity != Activity::Watching {
+                self.activity = Activity::Reading;
+            }
             self.action_flash = None;
             self.tool_text.clear();
             return;
@@ -1980,22 +1989,50 @@ impl AgentHarness {
                     );
                 }
             }
+            #[cfg(target_os = "linux")]
+            let visual_board = last_snap.as_ref().filter(|s| is_chess_snap(s)
+                && s.window.is_foreground && !s.window.rect.is_empty()
+                && !cfg.is_app_excluded(&s.window.process_name, &s.window.title)
+                && !buadive_uia::is_self_window(&s.window))
+                .and_then(|s| {
+                    let r = s.window.rect;
+                    if buadive_cursor::foreground_window_rect()? != (s.window.hwnd, r.left, r.top, r.right, r.bottom) {
+                        return None;
+                    }
+                    if let Some(c) = &self.executor.cursor { c.hide(); }
+                    let frame = buadive_cursor::capture_raw_bgra_frame(
+                        buadive_cursor::ScreenResolution::P720, buadive_cursor::ScreenshotScope::Region {
+                            left:r.left, top:r.top, width:r.width(), height:r.height(),
+                        }).ok()?;
+                    crate::linux_board::detect(&frame)
+                });
+            #[cfg(not(target_os = "linux"))]
+            let visual_board: Option<buadive_uia::Rect> = None;
             if pending_images.is_empty() {
                 if let Some(ref snap) = last_snap {
                     let is_self = buadive_uia::is_self_process(&snap.window.process_name);
                     if !is_self && needs_canvas_vision(snap, &input.text, round) {
+                        #[cfg(target_os = "linux")]
+                        if let Some(c) = &self.executor.cursor { c.hide(); }
                         let is_paint_draw = snap.window.process_name.eq_ignore_ascii_case("mspaint.exe")
                             && drawing_request(&input.text);
                         let is_chess = is_chess_snap(snap);
-                        let res = if is_paint_draw || is_chess {
+                        let res = if cfg!(target_os = "linux") && (is_chess || keyboard_game(snap)) {
+                            if visual_board.is_some() && round > 1 {
+                                buadive_cursor::ScreenResolution::P480
+                            } else {
+                                buadive_cursor::ScreenResolution::P720
+                            }
+                        } else if is_paint_draw || is_chess {
                             buadive_cursor::ScreenResolution::P360
                         } else {
                             buadive_cursor::ScreenResolution::P240
                         };
                         // On Chess.com / Lichess, crop directly to the 8x8 square board so pieces
                         // are 2x sharper at half the JPEG size (~12KB 360x360) for lightning-fast moves!
-                        let scope = if is_chess {
-                            chess_board_rect(snap)
+                        // Keep the surrounding controls visible on first inspection.
+                        let scope = if is_chess && (!cfg!(target_os = "linux") || round > 1) {
+                            visual_board.or_else(|| chess_board_rect(snap))
                                 .map(|br| buadive_cursor::ScreenshotScope::Region {
                                     left: br.left,
                                     top: br.top,
@@ -2063,8 +2100,10 @@ impl AgentHarness {
                         auto_shot_note.push_str(&palette);
                     }
                 }
-                if let Some(chess_hint) = chess_board_hint(snap) {
+                if let Some(chess_hint) = visual_board.map(|r| board_hint(snap, r)).or_else(|| chess_board_hint(snap)) {
                     auto_shot_note.push_str(&chess_hint);
+                    #[cfg(target_os = "linux")]
+                    auto_shot_note.push_str("Verify orientation, active side and any blocking dialog. On an active computer board play directly at the square centers. Do not use page Find or leave a game to look for Play. Verify the move before continuing.\n");
                 }
                 if let Some(blender_hint) = blender_workspace_hint(snap) {
                     auto_shot_note.push_str(&blender_hint);
@@ -2081,7 +2120,11 @@ impl AgentHarness {
                 turn_prompt.push('\n');
             }
             if linux_independent {
-                turn_prompt.push_str("Use accessibility controls and keyboard shortcuts. The agent cursor cannot move the physical pointer. Avoid dragging, drawing and hover gestures.\n");
+                turn_prompt.push_str("Use named controls when available. For visual targets use click with screen x,y alone. Linux can use an independent touch tap on supported native Hyprland windows without moving the mouse. Avoid dragging, drawing and hover gestures. If a tap is unavailable, do not repeat it or guess using Tab, Enter or Find.\n");
+            }
+            #[cfg(target_os = "linux")]
+            if last_snap.as_ref().is_some_and(keyboard_game) {
+                turn_prompt.push_str("During active keyboard gameplay use short batches of game keys, then inspect the same playfield region to confirm the new board. Do not navigate away, search the page or restart a running game.\n");
             }
             if let Some(packet) = handoff_packet.take() {
                 turn_prompt.push_str(&packet);
@@ -2518,6 +2561,16 @@ impl AgentHarness {
                                     format!("Stream · {}", exec.summary), &exec.output).with_duration(exec.duration_ms));
                                 total_actions_count += 1;
                                 observation.note(&exec, &s_act.step.args);
+                                #[cfg(target_os = "linux")]
+                                if !exec.aborted_by_user {
+                                    let changed = exec.new_snapshot.as_ref().zip(last_snap.as_ref())
+                                        .is_some_and(|(new, old)| new.diff_from(old).is_some());
+                                    if progress.observe_linux(&s_act.step, &mut exec, changed) {
+                                        repeat_count = 0;
+                                        escalation.record_progress();
+                                    }
+                                }
+                                #[cfg(not(target_os = "linux"))]
                                 progress.observe(&s_act.step, exec.observed_effect);
                                 exec_total_ms += exec.duration_ms;
                                 observation_wait_ms += exec.observation_ms;
@@ -2549,6 +2602,8 @@ impl AgentHarness {
                                     last_snap = Some(s);
                                 }
                             } else if let Err(err) = streamed {
+                                #[cfg(target_os = "linux")]
+                                progress.input_failed(&s_act.step.tool);
                                 self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::Error,
                                     "Stream action failed", err.to_string())
                                     .with_duration(stream_started.elapsed().as_millis() as u64));
@@ -3080,6 +3135,8 @@ impl AgentHarness {
                         && should_visually_verify_missing_claim(&summary)
                     {
                         missing_visual_checks += 1;
+                        #[cfg(target_os = "linux")]
+                        if let Some(c) = &self.executor.cursor { c.hide(); }
                         if let Ok(deep) = self.executor.uia.snapshot_foreground(160).await {
                             last_snap = Some(deep);
                         }
@@ -3767,6 +3824,8 @@ impl AgentHarness {
                             && !in_static_canvas && pending_images.is_empty()
                             && crate::verify::can_crop_recheck(&planned.args, &input.text)
                         {
+                            #[cfg(target_os = "linux")]
+                            if let Some(c) = &self.executor.cursor { c.hide(); }
                             if let Some(snap) = last_snap.as_ref().filter(|s|
                                 !cfg.is_app_excluded(&s.window.process_name, &s.window.title)
                                 && buadive_cursor::foreground_window_rect().is_some_and(|w| w.0 == s.window.hwnd))
@@ -4116,7 +4175,16 @@ impl AgentHarness {
                                 );
                                 let changed = exec.new_snapshot.as_ref().zip(last_snap.as_ref())
                                     .is_some_and(|(new, old)| new.diff_from(old).is_some());
+                                #[cfg(target_os = "linux")]
+                                let made_progress = progress.observe_linux(&planned, &mut exec, changed);
+                                #[cfg(target_os = "linux")]
+                                if made_progress {
+                                    repeat_count = 0;
+                                    escalation.record_progress();
+                                }
+                                #[cfg(not(target_os = "linux"))]
                                 progress.observe(&planned, if exec.tool == "scroll" { exec.observed_effect } else { changed });
+                                #[cfg(not(target_os = "linux"))]
                                 if changed {
                                     escalation.record_progress();
                                 }
@@ -4256,6 +4324,8 @@ impl AgentHarness {
                                 }
                             }
                             Err(err) => {
+                                #[cfg(target_os = "linux")]
+                                progress.input_failed(&planned.tool);
                                 escalation.record_stuck(&cfg.stuck_escalation_model);
                                 self.live_status.write().action_flash = None;
                                 let emsg = format!("Error in {}: {err:#}", planned.tool);
@@ -5221,8 +5291,10 @@ fn chess_live_game_state(snap: &UiSnapshot) -> String {
 /// Dynamically computes exact screen pixel centers for all 64 squares (`a1..h8`) on Chess.com /
 /// Lichess directly from the live square board UIA bounding box (zero hardcoded screen coords!).
 fn chess_board_hint(snap: &UiSnapshot) -> Option<String> {
-    let board_rect = chess_board_rect(snap)?;
+    Some(board_hint(snap, chess_board_rect(snap)?))
+}
 
+fn board_hint(snap: &UiSnapshot, board_rect: buadive_uia::Rect) -> String {
     let w = board_rect.width() as f64;
     let h = board_rect.height() as f64;
     let files = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'];
@@ -5235,7 +5307,7 @@ fn chess_board_hint(snap: &UiSnapshot) -> Option<String> {
         ry.push(format!("{}={}", 8 - i, cy));
     }
     let state_line = chess_live_game_state(snap);
-    Some(format!(
+    format!(
         "EXACT CHESS BOARD COORDS (8x8 [{},{}..{},{}], play a move with [click(from_x,from_y), click(to_x,to_y), wait(until_change:true, delay_ms:450, ms:3500)]):\n- Files (x, White at bottom): {}\n- Ranks (y, White at bottom): {}\n(If Black is at bottom, reverse files h..a and ranks 1..8.)\n{}",
         board_rect.left,
         board_rect.top,
@@ -5244,7 +5316,7 @@ fn chess_board_hint(snap: &UiSnapshot) -> Option<String> {
         fx.join(" "),
         ry.join(" "),
         state_line
-    ))
+    )
 }
 
 /// Dynamically computes Blender's 3D Viewport and Scripting Text Editor centers from the live
@@ -5313,7 +5385,15 @@ pub(crate) fn is_canvas_app_snap(snap: &UiSnapshot) -> bool {
     .any(|k| title.contains(k) || proc.contains(k) || doc_url.contains(k))
 }
 
+fn keyboard_game(snap: &UiSnapshot) -> bool {
+    buadive_uia::is_browser_process(&snap.window.process_name)
+        && snap.window.title.to_ascii_lowercase().split(|c: char| !c.is_alphanumeric())
+            .any(|s| matches!(s, "tetris" | "tetrio"))
+}
+
 fn needs_canvas_vision(snap: &UiSnapshot, goal: &str, round: usize) -> bool {
+    #[cfg(target_os = "linux")]
+    if keyboard_game(snap) { return true; }
     let interactive_count = snap.nodes.iter().filter(|n| n.is_interactive()).count();
     if interactive_count <= 8 || is_canvas_app_snap(snap) {
         return true;
@@ -5340,17 +5420,85 @@ struct Progress {
     goal: String,
     idle: usize,
     recent: std::collections::VecDeque<u64>,
+    #[cfg(target_os = "linux")]
+    framing_granted: bool,
+    #[cfg(target_os = "linux")]
+    recovery_granted: bool,
+    #[cfg(target_os = "linux")]
+    input_since_capture: bool,
+    #[cfg(target_os = "linux")]
+    last_capture: Option<((u32, u32), buadive_cursor::LumaFrame)>,
 }
 
 impl Progress {
     fn stalled(&mut self, goal: &str) -> bool {
         if self.goal != goal {
-            self.goal = goal.into();
-            self.idle = 0;
-            self.recent.clear();
+            *self = Self { goal: goal.into(), ..Self::default() };
         }
         self.idle += 1;
         self.idle > 3
+    }
+
+    #[cfg(target_os = "linux")]
+    fn visual_input(tool: &str) -> bool {
+        matches!(tool, "click" | "hotkey" | "key" | "press" | "press_key" | "keypress" | "hold_key")
+    }
+
+    #[cfg(target_os = "linux")]
+    fn observe_linux(
+        &mut self, action: &PlannedStep, exec: &mut crate::executor::ExecutedAction, dom_changed: bool,
+    ) -> bool {
+        if exec.aborted_by_user {
+            return false;
+        }
+        let frame = exec.image_meta.as_mut().and_then(|meta| {
+            meta.progress_frame.take().map(|frame| ((meta.width, meta.height), frame))
+        });
+        // Scrolling has a stronger, panel-specific movement check.
+        let effect = if action.tool == "scroll" { exec.observed_effect } else { dom_changed };
+        self.observe_input(action, effect, exec.settled_visual_change, frame)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn observe_input(
+        &mut self, action: &PlannedStep, effect: bool, settled_pixels: bool,
+        capture: Option<((u32, u32), buadive_cursor::LumaFrame)>,
+    ) -> bool {
+        let input = Self::visual_input(&action.tool);
+        self.input_since_capture |= input;
+        // Keyboard batches often end in a screenshot with no per-key observation.
+        // Consume the input once so passive screenshots cannot sustain a task.
+        let visual = if let Some((size, frame)) = capture {
+            let changed = std::mem::take(&mut self.input_since_capture)
+                && self.last_capture.as_ref().is_some_and(|(prev_size, prev)| {
+                    if size != *prev_size || frame.hwnd == 0 || frame.hwnd != prev.hwnd || frame.bounds != prev.bounds {
+                        return false;
+                    }
+                    // Ignore desktop chrome and isolated blinking pixels, while
+                    // retaining small, high-contrast changes on a canvas.
+                    use buadive_cursor::cv_watch::{CV_H, CV_W};
+                    let body = CV_W * 5..CV_W * (CV_H - 2);
+                    frame.luma[body.clone()].iter().zip(&prev.luma[body])
+                        .filter(|(a, b)| a.abs_diff(**b) >= 32).take(6).count() == 6
+                });
+            self.last_capture = Some((size, frame));
+            changed
+        } else {
+            false
+        };
+        let changed = visual || (input && settled_pixels) || (effect && is_mutating_desktop_tool(&action.tool));
+        self.observe(action, changed);
+        changed
+    }
+
+    #[cfg(target_os = "linux")]
+    fn input_failed(&mut self, tool: &str) {
+        self.input_since_capture = false;
+        // Let the planner see the error once, without retrying the input here.
+        if Self::visual_input(tool) && self.idle == 3 && !self.recovery_granted {
+            self.recovery_granted = true;
+            self.idle -= 1;
+        }
     }
 
     fn observe(&mut self, action: &PlannedStep, changed: bool) {
@@ -5360,6 +5508,17 @@ impl Progress {
         action.args.hash(&mut h);
         let key = h.finish();
         let passive = matches!(action.tool.as_str(), "wait" | "watch_dom" | "inspect" | "screenshot" | "snippet");
+        #[cfg(target_os = "linux")]
+        if changed {
+            self.framing_granted = false;
+            self.recovery_granted = false;
+        } else if self.idle == 3 && !self.framing_granted && !self.recovery_granted
+            && matches!(action.tool.as_str(), "screenshot" | "snippet") && !self.recent.contains(&key)
+        {
+            // A new crop at the idle limit gets one chance to inform an input.
+            self.framing_granted = true;
+            self.idle -= 1;
+        }
         if changed || (!passive && action.tool != "scroll" && !self.recent.contains(&key)) {
             self.idle = 0;
         }
@@ -5381,6 +5540,84 @@ fn productive_tasks_continue_beyond_24_but_idle_plans_stop() {
     }
     assert!(progress.stalled("organize"));
     assert!(!progress.stalled("new request"));
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_progress_tests {
+    use super::*;
+    use buadive_cursor::cv_watch::{CV_H, CV_W, LumaFrame};
+
+    fn step(tool: &str) -> PlannedStep {
+        PlannedStep { tool: tool.into(), args: serde_json::json!({}) }
+    }
+
+    fn frame(x: usize) -> ((u32, u32), LumaFrame) {
+        let mut pixels = vec![0; CV_W * CV_H];
+        for y in 20..24 {
+            pixels[y * CV_W + x..y * CV_W + x + 3].fill(180);
+        }
+        ((640, 360), LumaFrame::from_luma(7, (40, 10, 640, 360), pixels))
+    }
+
+    #[test]
+    fn repeated_key_batches_with_visual_effect_survive_static_dom() {
+        let mut progress = Progress::default();
+        let (key, wait, shot) = (step("hotkey"), step("wait"), step("screenshot"));
+        assert!(!progress.stalled("play"));
+        progress.observe_input(&shot, false, false, Some(frame(20)));
+        for turn in 1..=140 {
+            assert!(!progress.stalled("play"));
+            for i in 1..=6 {
+                progress.observe_input(&key, false, false, None);
+                if turn % 2 == 0 && (i == 2 || i == 6) {
+                    progress.observe_input(&wait, false, true, None);
+                }
+            }
+            assert!(progress.observe_input(&shot, false, false, Some(frame(20 + turn % 30))));
+        }
+        for _ in 0..3 {
+            assert!(!progress.stalled("play"));
+            progress.observe_input(&key, false, false, None);
+            assert!(!progress.observe_input(&shot, false, false, Some(frame(40))));
+        }
+        assert!(progress.stalled("play"));
+    }
+
+    #[test]
+    fn passive_animation_and_changed_crop_do_not_reset_the_guard() {
+        let mut progress = Progress::default();
+        let shot = step("screenshot");
+        assert!(!progress.stalled("play"));
+        progress.observe_input(&shot, false, false, Some(frame(20)));
+        progress.observe_input(&step("hotkey"), false, false, None);
+        let mut moved = frame(40);
+        moved.1.bounds.0 += 8;
+        assert!(!progress.observe_input(&shot, false, false, Some(moved)));
+        for i in 0..3 {
+            assert!(!progress.stalled("play"));
+            assert!(!progress.observe_input(&step("wait"), true, true, None));
+            assert!(!progress.observe_input(&shot, false, false, Some(frame(20 + i))));
+        }
+        assert!(progress.stalled("play"));
+    }
+
+    #[test]
+    fn blocked_input_after_three_views_gets_one_recovery_turn() {
+        let mut progress = Progress::default();
+        for args in [
+            serde_json::json!({"scope":"window","resolution":"480p"}),
+            serde_json::json!({"region":[10,20,600,400],"resolution":"480p"}),
+            serde_json::json!({"region":[10,20,600,400],"resolution":"360p"}),
+        ] {
+            assert!(!progress.stalled("play"));
+            progress.observe_input(&PlannedStep { tool: "screenshot".into(), args }, false, false, Some(frame(20)));
+        }
+        assert!(!progress.stalled("play"));
+        progress.input_failed("click");
+        assert!(!progress.stalled("play"));
+        progress.input_failed("click");
+        assert!(progress.stalled("play"));
+    }
 }
 
 // Display only the short user-facing action plan in the response envelope.
@@ -5624,8 +5861,22 @@ mod tests {
         assert_eq!(live.output_text, "Opened");
         #[cfg(target_os = "linux")]
         {
-            live.begin_tool("inspect", &serde_json::Value::Null);
-            assert!(live.tool_text.is_empty() && live.action_flash.is_none());
+            for tool in ["hotkey", "press_key", "hold_key", "type_text"] {
+                live.begin_tool("click", &serde_json::Value::Null);
+                live.begin_tool(tool, &serde_json::json!({"keys":"space"}));
+                assert!(live.tool_text.is_empty() && live.action_flash.is_none(), "{tool}");
+            }
+            for tool in [
+                "inspect", "screenshot", "snippet", "wait", "watch_dom", "list_windows",
+                "list_apps", "list_files", "read_file", "memory_search", "memory_read", "clipboard_read",
+            ] {
+                live.begin_tool("click", &serde_json::Value::Null);
+                assert!(live.action_flash.is_some());
+                live.begin_tool(tool, &serde_json::Value::Null);
+                assert!(live.tool_text.is_empty() && live.action_flash.is_none(), "{tool}");
+                assert!(matches!(live.activity, Activity::Reading | Activity::Watching), "{tool}");
+                assert_eq!(live.output_text, "Opened");
+            }
         }
         live.begin_tool("screenshot", &serde_json::Value::Null);
         assert_eq!(live.activity, super::Activity::Reading);

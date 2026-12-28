@@ -2801,7 +2801,7 @@ fn build_models_pane(s: &CompanionState, k: &Kit, #[cfg(target_os = "linux")] st
             ))
             .child(toggle_row(
                 "Pointer-independent mode",
-                if cfg!(target_os = "linux") { "Never move the real cursor; explain if a gesture needs foreground pointer." } else { "Never move the real Windows cursor; explain if a gesture needs foreground pointer." },
+                if cfg!(target_os = "linux") { "Use accessible controls or independent touch taps on Hyprland. Block gestures that need your mouse." } else { "Never move the real Windows cursor; explain if a gesture needs foreground pointer." },
                 s.cfg_snapshot.pointer_independent_mode,
                 "sw-ptr-indep",
                 |s: &mut CompanionState| {
