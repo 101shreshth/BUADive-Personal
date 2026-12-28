@@ -2093,79 +2093,35 @@ fn voice_setup(s: &CompanionState, k: &Kit) -> El {
 }
 
 fn build_models_pane(s: &CompanionState, k: &Kit, stack: bool) -> El {
-    let header = row();
-    let header = header.flex_wrap().gap(8.);
-    let header = header
-        .w_full()
-        .items_center()
-        .justify_between()
-        .child(
-            col()
-                .gap(2.0)
-                .child(
-                    text("Settings")
-                        .font(inter_style(17.0, 600.0).lh(22.0))
-                        .color(text_primary()),
-                )
-                .child(
-                    text("Choose how BUA Dive works on this computer.")
-                        .font(inter_style(12.5, 400.0).lh(17.0))
-                        .color(text_muted()),
-                ),
-        )
-        .child(
-            row()
-                .gap(8.0)
-                .child(
-                    Button::new(if s.discovering_providers {
-                        "Discovering..."
-                    } else {
-                        "Refresh models"
-                    })
-                    .disabled(s.discovering_providers)
-                    .variant(ButtonVariant::Neutral)
-                    .control_size(ControlSize::Regular)
-                    .on_press(|s: &mut CompanionState| s.trigger_provider_discovery(true))
-                    .build(k)
-                    .key("btn-discover"),
-                )
-                .child(
-                    Button::new("Save")
-                        .variant(ButtonVariant::Contrast)
-                        .control_size(ControlSize::Regular)
-                        .on_press(|s: &mut CompanionState| s.commit_config(true))
-                        .build(k)
-                        .key("btn-save"),
-                ),
-        );
+    let inset = if stack { 16. } else { 32. };
+    let mut actions = row().gap(8.).items_center();
+    if matches!(s.settings_page, 0 | 3) {
+        actions = actions.child(Button::new(if s.discovering_providers { "Refreshing…" } else { "Refresh models" })
+            .disabled(s.discovering_providers).variant(ButtonVariant::GhostMuted)
+            .on_press(|s: &mut CompanionState| s.trigger_provider_discovery(true))
+            .build(k).key("btn-discover"));
+    }
+    actions = actions.child(Button::new("Save").variant(ButtonVariant::Contrast)
+        .control_size(ControlSize::Large)
+        .on_press(|s: &mut CompanionState| s.commit_config(true))
+        .build(k).key("btn-save"));
+    let header = row().w_full().items_center().justify_between().flex_wrap().gap(8.)
+        .child(text("Settings").font(inter_style(25., 590.).lh(32.)).color(text_primary()))
+        .child(actions);
 
-
-    col()
-        .grow(1.0)
-        .shrink()
-        .min_h(0.0)
-        .w_full()
-        .px(24.0)
-        .py(20.0)
-        .gap(16.0)
-        .scroll(ScrollSpec::default())
-        .child(header)
-        .child({
-            let pages = ["Model", "Voice", "Controls", "Providers", "Updates"];
-            if stack {
-                let mut tabs = row().w_full().flex_wrap().gap(5.);
-                for (idx, title) in pages.iter().enumerate() {
-                    let style = if s.settings_page == idx { ButtonVariant::Contrast } else { ButtonVariant::Neutral };
-                    tabs = tabs.child(Button::new(*title).variant(style).control_size(ControlSize::Small)
-                        .on_press(move |s: &mut CompanionState| s.settings_page = idx).build(k).key(format!("settings-page-{idx}")));
-                }
-                tabs
-            } else {
-                SegmentedControl::new(&pages, Some(s.settings_page))
-                    .key("settings-section").fit().on_pick(|s: &mut CompanionState, page, _| s.settings_page = page).build(k)
-            }
-        })
-        .child(match s.settings_page {
+    let mut tabs = row().key("settings-section").w_full().flex_wrap().gap(if stack { 2. } else { 10. })
+        .border_sides([0., 0., 1., 0.], border_subtle());
+    for (idx, label) in ["Model", "Voice", "Controls", "Providers", "Updates"].into_iter().enumerate() {
+        let active = s.settings_page == idx;
+        tabs = tabs.child(row().key(format!("settings-page-{idx}")).role("button").label(label)
+            .px(if stack { 7. } else { 10. }).h(39.).center()
+            .hover(text_primary().alpha(0.045))
+            .border_sides([0., 0., 2., 0.], if active { accent() } else { Color::TRANSPARENT })
+            .on_press(move |s: &mut CompanionState| s.settings_page = idx)
+            .child(text(label).font(inter_style(if stack { 12.5 } else { 14. }, if active { 560. } else { 450. }))
+                .color(if active { accent() } else { text_muted() })));
+    }
+    let page = match s.settings_page {
             1 => col().w_full().gap(16.).child(voice_settings(s, k, stack)).child(voice_setup(s,k))
                 .child(Button::new("Review setup").variant(ButtonVariant::GhostMuted)
                     .on_press(|s: &mut CompanionState| {s.intro_seconds = 3.; s.setup_page = Some(0);})
@@ -2185,8 +2141,14 @@ fn build_models_pane(s: &CompanionState, k: &Kit, stack: bool) -> El {
                         .build(k).key("check-updates"))))
             }
             _ => model_settings(s, k, stack),
-        })
-        .child(field_label(s.toast.as_deref().unwrap_or("")))
+        };
+    let body = col().key(format!("settings-content-{}", s.settings_page)).w_full()
+        .grow(1.).shrink().min_h(0.).scroll(ScrollSpec::default()).px(inset).py(20.)
+        .items_center().child(page.w_full().max_w(960.));
+    col().grow(1.).shrink().min_h(0.).w_full()
+        .child(col().px(inset).pt(12.).gap(12.).w_full().child(header).child(tabs))
+        .child(body)
+        .children(s.toast.as_ref().map(|t| field_label(t).px(inset).py(10.).truncate()))
 }
 
 fn model_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
