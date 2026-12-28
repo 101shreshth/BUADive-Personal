@@ -94,8 +94,8 @@ fn bg_surface() -> Color { Color::srgb(0x09090B) }
 fn bg_elevated() -> Color { Color::srgb(0x111113) }
 fn bg_hover() -> Color { Color::srgb(0x1C1C1F) }
 fn bg_code() -> Color { Color::srgb(0x040405) }
-fn border_subtle() -> Color { Color::srgb(0x232326) }
-fn border_strong() -> Color { Color::srgb(0x35353A) }
+fn border_subtle() -> Color { Color::srgb(0x1D1D20) }
+fn border_strong() -> Color { Color::srgb(0x303034) }
 fn text_primary() -> Color { Color::srgb(0xF4F4F5) }
 fn text_muted() -> Color { Color::srgb(0xB8B8C0) }
 fn text_dim() -> Color { Color::srgb(0x94949D) }
