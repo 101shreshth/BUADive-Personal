@@ -1623,7 +1623,7 @@ fn build_sidebar(s: &CompanionState, k: &Kit, blurred: bool) -> El {
                 .grow(1.0)
                 .shrink()
                 .min_h(0.0)
-                .scroll(ScrollSpec::default()),
+                .scroll(ScrollSpec::default()).clip_rounded(0.),
         )
         .child(footer)
 }
@@ -1689,7 +1689,7 @@ fn composer(s: &CompanionState, k: &Kit, stack: bool) -> El {
     let message = if s.live_status.running { Some(&s.live_status.status_text) }
         else if !s.voice_ui.partial_transcript.is_empty() { Some(&s.voice_ui.partial_transcript) }
         else { s.toast.as_ref() };
-    let mut panel = col().w_full().px(28.).pb(26.).pt(14.).gap(10.);
+    let mut panel = col().w_full().px(28.).pb(26.).pt(14.).gap(10.).fill(bg_void());
     if let Some(cli_boot) = s.cli_startup() {
         panel = panel.child(
             row()
@@ -1997,7 +1997,7 @@ fn build_timeline_pane(s: &CompanionState, k: &Kit, stack: bool) -> El {
             feed.key(format!("feed-{}-{}", run.run_id, s.details)).grow(1.0)
                 .shrink()
                 .min_h(0.0)
-                .scroll(ScrollSpec::default()),
+                .scroll(ScrollSpec::default()).clip_rounded(0.),
         )
 }
 
@@ -2150,7 +2150,7 @@ fn build_models_pane(s: &CompanionState, k: &Kit, stack: bool) -> El {
             _ => model_settings(s, k, stack, &mut overlays),
         };
     let body = col().key(format!("settings-content-{}", s.settings_page)).w_full()
-        .grow(1.).shrink().min_h(0.).scroll(ScrollSpec::default()).px(inset).py(20.)
+        .grow(1.).shrink().min_h(0.).scroll(ScrollSpec::default()).clip_rounded(0.).px(inset).py(20.)
         .items_center().child(page.w_full().max_w(960.));
     col().grow(1.).shrink().min_h(0.).w_full()
         .child(col().px(inset).pt(12.).gap(12.).w_full().child(header).child(tabs))
