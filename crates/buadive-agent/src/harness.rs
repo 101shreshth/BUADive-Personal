@@ -1663,7 +1663,8 @@ impl AgentHarness {
                                 continue;
                             }
                             final_success = true;
-                            verification_state = VerificationState::Verified;
+                            verification_state = if action.observed_effect { VerificationState::Verified }
+                                else { VerificationState::Executed };
                             final_summary = std::mem::take(&mut last_action_report);
                             if !pending.is_empty() {
                                 transition = Some(Change::Finished);
@@ -2368,7 +2369,8 @@ impl AgentHarness {
                                 )
                                 .with_tool(&s_act.step.tool, s_act.step.args.clone()),
                             );
-                            if let Ok(exec) = self
+                            let stream_started = Instant::now();
+                            let streamed = self
                                 .executor
                                 .execute_observed(
                                     &s_act.step.tool,
@@ -2378,8 +2380,12 @@ impl AgentHarness {
                                     true,
                                     Some(self.hub.clone()),
                                 )
-                                .await
-                            {
+                                .await;
+                            if let Ok(exec) = streamed {
+                                self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::ToolResult,
+                                    format!("Stream · {}", exec.summary), &exec.output).with_duration(exec.duration_ms));
+                                total_actions_count += 1;
+                                progress.observe(&s_act.step, exec.observed_effect);
                                 exec_total_ms += exec.duration_ms;
                                 observation_wait_ms += exec.observation_ms;
                                 full_uia_count += exec.uia_full_snapshots;
@@ -2403,8 +2409,16 @@ impl AgentHarness {
                                     self.record_snapshot_visit(&s);
                                     exec_gate.note_dom_refreshed();
                                     stream_guard.on_fresh_observation(s.window.hwnd);
+                                    let url = s.nodes.iter().find(|n| n.role == "doc").and_then(|n| n.value.as_deref());
+                                    task_record.observe_live_context(s.window.hwnd, None, url, Some(&s.window.title), None);
                                     last_snap = Some(s);
                                 }
+                            } else if let Err(err) = streamed {
+                                self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::Error,
+                                    "Stream action failed", err.to_string())
+                                    .with_duration(stream_started.elapsed().as_millis() as u64));
+                                streamed_batch_reports.push(format!("- {} failed: {err}. Refresh before retrying.", s_act.step.tool));
+                                plan_revised = true;
                             }
                         }
                     }

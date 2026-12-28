@@ -2267,9 +2267,7 @@ impl ToolExecutor {
             && (is_read_only_tool
                 || dom_watch_hit
                 || dom_changed
-                || cv_saw_change
-                || (!observe_after && !output.contains("NO EFFECT"))
-                || (last_snap.is_none() && new_snapshot.is_some()));
+                || cv_saw_change);
 
         Ok(ExecutedAction {
             tool: tool.to_string(),
