@@ -53,18 +53,27 @@ def main() -> None:
     ], cwd=WORK)
 
     print("=== STEP 2: FULL-PARAM BF16 SFT + GRPO ===", flush=True)
+    import torch
+    vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024**3) if torch.cuda.is_available() else 0
+    if vram_gb >= 38:
+        bs, ga = "32", "4"
+    elif vram_gb >= 20:
+        bs, ga = "16", "8"
+    else:
+        bs, ga = "8", "16"
+    print(f"[colab] Detected {vram_gb:.1f} GB VRAM -> batch_size={bs}, grad_accum={ga}", flush=True)
     train_cmd = [
         sys.executable, str(WORK / "train_reflex.py"),
         "--base-model", "Qwen/Qwen3-0.6B",
         "--data-dir", str(data_dir),
         "--out-dir", str(ckpt_dir),
         "--epochs", "2.0",
-        "--batch-size", "32",
-        "--grad-accum", "4",
+        "--batch-size", bs,
+        "--grad-accum", ga,
         "--lr", "5e-5",
         "--max-len", "768",
         "--run-grpo",
-        "--grpo-steps", "200",
+        "--grpo-steps", "160",
     ]
     if hf_token:
         train_cmd.extend(["--hf-repo", "alisharjeell/dive-reflex-0.6b"])
