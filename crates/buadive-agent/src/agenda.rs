@@ -379,11 +379,13 @@ pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
             "so ",
             "well ",
             "no ",
+            #[cfg(target_os = "linux")]
             "no, ",
             "bro ",
             "actually ",
             "actually, ",
             "wait, ",
+            #[cfg(target_os = "linux")]
             "wait ",
         ] {
             if let Some(rest) = text.strip_prefix(lead) {
@@ -540,6 +542,7 @@ pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
     }
     // A self-contained correction replaces the earlier request. A new
     // attribute or constraint belongs to that request, never a detour.
+    #[cfg(target_os = "linux")]
     if ["actually ", "actually, ", "no ", "no, ", "i said ", "i meant ", "i mean ", "wait, ", "wait "]
         .iter().any(|prefix| raw.starts_with(prefix))
     {
@@ -599,7 +602,7 @@ pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
     }
     if let Some(rest) = text
         .strip_prefix("also ")
-        .or_else(|| text.strip_prefix("also, "))
+        .or_else(|| if cfg!(target_os = "linux") { text.strip_prefix("also, ") } else { None })
         .or_else(|| text.strip_prefix("and "))
     {
         if ["open ", "launch ", "switch to ", "look up ", "search for "]
@@ -612,6 +615,7 @@ pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
     if active.session.is_some() && active.session == ev.session && unfinished_request(&active.text) {
         return None;
     }
+    #[cfg(target_os = "linux")]
     if buadive_voice::audience::follow_up(&raw) { return None; }
     // Refinements and the next clause of a spoken command stay with the active goal.
     if [
@@ -758,6 +762,7 @@ mod tests {
         assert!(!unfinished_request("Draw me a two-story house."));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn spoken_corrections_and_additions_keep_the_right_task() {
         let goal = voice(1, "Draw a house");

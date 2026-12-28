@@ -71,6 +71,7 @@ pub struct LiveStatus {
 
 impl LiveStatus {
     fn publish_reply(&mut self, text: &str) {
+        #[cfg(target_os = "linux")]
         if silent_voice_reply(text, false) {
             self.output_text.clear();
             self.draft_text.clear();
@@ -314,11 +315,14 @@ impl AgentHarness {
             let mut status = self.live_status.write();
             anyhow::ensure!(!status.running, "Another task is already active");
             self.hub.reset_for_run();
-            anyhow::ensure!(
-                input.queued_epoch.is_none_or(|epoch| epoch == self.hub.cancel_epoch()),
-                "Cancelled by user."
-            );
-            self.hub.set_task_active(true);
+            #[cfg(target_os = "linux")]
+            {
+                anyhow::ensure!(
+                    input.queued_epoch.is_none_or(|epoch| epoch == self.hub.cancel_epoch()),
+                    "Cancelled by user."
+                );
+                self.hub.set_task_active(true);
+            }
             status.running = true;
             status.activity = Activity::Reading;
             status.output_text.clear();
@@ -331,6 +335,7 @@ impl AgentHarness {
         // D4.0 attempt span is closed explicitly as `Incomplete` on ANY early return, error,
         // cancel, or unwind — the Notch Stop button and trace span can NEVER get stuck!
         struct RunActiveGuard {
+            #[cfg(target_os = "linux")]
             hub: SteeringHub,
             live_status: Arc<RwLock<LiveStatus>>,
             dom_watch_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
@@ -340,6 +345,7 @@ impl AgentHarness {
         }
         impl Drop for RunActiveGuard {
             fn drop(&mut self) {
+                #[cfg(target_os = "linux")]
                 self.hub.set_task_active(false);
                 let mut st = self.live_status.write();
                 st.running = false;
@@ -361,6 +367,7 @@ impl AgentHarness {
         }
         let guard_run_id: Arc<RwLock<Option<String>>> = Arc::new(RwLock::new(None));
         let _run_guard = RunActiveGuard {
+            #[cfg(target_os = "linux")]
             hub: self.hub.clone(),
             live_status: Arc::clone(&self.live_status),
             dom_watch_flag: self.dom_watch_flag.clone(),
@@ -592,7 +599,10 @@ impl AgentHarness {
         const MAX_VISUAL_VERIFY_PASSES: usize = 2;
         let mut final_success = false;
         let mut final_quiet = false;
+        #[cfg(target_os = "linux")]
         let mut silent = false;
+        #[cfg(not(target_os = "linux"))]
+        let silent = false;
         let mut final_summary = String::new();
         let mut steps_taken = 0usize;
         let mut committed_prefix = String::new();
@@ -837,8 +847,11 @@ impl AgentHarness {
                 precompact_launched = false;
                 final_success = false;
                 final_summary.clear();
-                silent = false;
-                final_quiet = false;
+                #[cfg(target_os = "linux")]
+                {
+                    silent = false;
+                    final_quiet = false;
+                }
                 if let Some(old) = restore {
                     input = old.input;
                     committed_prefix = old.prefix;
@@ -1582,6 +1595,7 @@ impl AgentHarness {
                     // trailing clause) don't need a 400-700ms post-action CV+UIA capture — finish in ~15-35ms!
                     // Race against live Stop or mid-action hard interruption (Discard/Replace/Interrupt)
                     // so interrupting even a 1.2s browser/app launch responds in <5ms!
+                    #[cfg(target_os = "linux")]
                     let started_on_partial = !input.is_final;
                     let mut local_steered_in_flight = false;
                     let local_started = Instant::now();
@@ -1608,6 +1622,7 @@ impl AgentHarness {
                                     break None;
                                 }
                                 Some(ev) = next_user_intent(steer_rx, &input) => {
+                                    #[cfg(target_os = "linux")]
                                     if consume_unchanged_end(&mut input, &ev) {
                                         continue;
                                     }
@@ -1743,9 +1758,15 @@ impl AgentHarness {
                                     PendingSpeechWake::LostStream => {}
                                 }
                             }
+                            #[cfg(not(target_os = "linux"))]
+                            let mut redirected = if verified_scroll {
+                                !crate::local::is_scroll_command(&input.text)
+                            } else { has_trailing || local_steered_in_flight || tool == "scroll" };
+                            #[cfg(target_os = "linux")]
                             let mut redirected = false;
                             while let Ok(ev) = steer_rx.try_recv() {
                                 if ev.is_user_intent() {
+                                    #[cfg(target_os = "linux")]
                                     if consume_unchanged_end(&mut input, &ev) {
                                         continue;
                                     }
@@ -1758,18 +1779,21 @@ impl AgentHarness {
                                     redirected = true;
                                 }
                             }
-                            // Partial launches conservatively assume more speech will follow.
-                            // Only retire that assumption if the finalized command is exactly
-                            // the single action we already performed.
-                            let confirmed_launch = started_on_partial && input.is_final && !has_more
-                                && !local_steered_in_flight && !redirected
-                                && crate::local::early_launch(&input, Some(&self.executor.apps))
-                                    .is_some_and(|a| !a.has_trailing_clause && a.tool == tool && a.args == args);
-                            redirected |= if verified_scroll {
-                                !crate::local::is_scroll_command(&input.text)
-                            } else {
-                                (has_trailing && !confirmed_launch) || local_steered_in_flight || tool == "scroll"
-                            };
+                            #[cfg(target_os = "linux")]
+                            {
+                                // Partial launches conservatively assume more speech will follow.
+                                // Only retire that assumption if the finalized command is exactly
+                                // the single action we already performed.
+                                let confirmed_launch = started_on_partial && input.is_final && !has_more
+                                    && !local_steered_in_flight && !redirected
+                                    && crate::local::early_launch(&input, Some(&self.executor.apps))
+                                        .is_some_and(|a| !a.has_trailing_clause && a.tool == tool && a.args == args);
+                                redirected |= if verified_scroll {
+                                    !crate::local::is_scroll_command(&input.text)
+                                } else {
+                                    (has_trailing && !confirmed_launch) || local_steered_in_flight || tool == "scroll"
+                                };
+                            }
                             if redirected {
                                 if last_snap.is_none() {
                                     last_snap = self.executor.uia.snapshot_foreground(90).await.ok();
@@ -2107,9 +2131,12 @@ impl AgentHarness {
 
             // Build compact prompt for this step
             let mut turn_prompt = String::with_capacity(2048);
-            let spoken = matches!(input.source, SteerSource::VoiceFinal | SteerSource::VoicePartial);
+            let spoken = cfg!(target_os = "linux")
+                && matches!(input.source, SteerSource::VoiceFinal | SteerSource::VoicePartial);
+            #[cfg(target_os = "linux")]
             let check_audience = spoken && input.is_final && round == 1
                 && !buadive_voice::audience::addressed(&input.text);
+            #[cfg(target_os = "linux")]
             if check_audience {
                 turn_prompt.push_str(r#"This is live microphone speech. Natural requests, corrections, extra details, and follow-ups to earlier tasks are for you even without a name. Only for clear background conversation or speech to someone else, return exactly {"ignore":true} without a message or tools.
 "#);
@@ -2332,11 +2359,12 @@ impl AgentHarness {
                 AttemptSpan::record_earliest(&mut s.planner_request_ms, planner_req_ms);
             });
             let turn_plan_rev = exec_gate.next_plan_revision();
-            // Do not publish a draft or dispatch speculative tools before a
-            // voice turn has resolved whether it was addressed to the agent.
             let stream_enabled = cfg.streaming_execution
-                && (!check_audience || buadive_voice::audience::direct_request(&input.text))
                 && ProviderEngine::capabilities(&cfg.provider).supports_streaming_actions;
+            // Do not dispatch speculative tools for ambiguous microphone speech.
+            #[cfg(target_os = "linux")]
+            let stream_enabled = stream_enabled
+                && (!check_audience || buadive_voice::audience::direct_request(&input.text));
             let (delta_tx, mut delta_rx) = mpsc::unbounded_channel::<TurnDelta>();
             let status_arc = Arc::clone(&self.live_status);
             let traces_stream = self.traces.clone();
@@ -2642,11 +2670,17 @@ impl AgentHarness {
                                 {
                                     continue;
                                 }
-                                let was_final = input.is_final;
-                                let unchanged_end = consume_unchanged_end(&mut input, &ev);
-                                if unchanged_end && (was_final || !input.is_final) {
-                                    continue;
-                                }
+                                #[cfg(target_os = "linux")]
+                                let unchanged_end = {
+                                    let was_final = input.is_final;
+                                    let end = consume_unchanged_end(&mut input, &ev);
+                                    if end && (was_final || !input.is_final) {
+                                        continue;
+                                    }
+                                    end
+                                };
+                                #[cfg(not(target_os = "linux"))]
+                                let unchanged_end = false;
                                 let correction = !unchanged_end && is_explicit_correction(&ev.text);
                                 let same_session = ev.session.is_some() && ev.session == input.session;
                                 if let Some(change) = agenda::route(&input, &ev) {
@@ -2885,6 +2919,7 @@ impl AgentHarness {
             }
             // Tool counts cover the entire run, including paused tasks. They
             // cannot determine whether this particular utterance needs a reply.
+            #[cfg(target_os = "linux")]
             if matches!(decision, AgentDecision::Ignore)
                 || matches!(&decision, AgentDecision::Done { summary, .. }
                     if silent_voice_reply(summary, spoken))
@@ -2904,6 +2939,7 @@ impl AgentHarness {
                 break;
             }
             match decision {
+                #[cfg(target_os = "linux")]
                 AgentDecision::Ignore => unreachable!("handled before dispatch"),
                 AgentDecision::Done { thought, summary, quiet } => {
                     if let Some(th) = thought {
@@ -3542,6 +3578,7 @@ impl AgentHarness {
                                 {
                                     continue;
                                 }
+                                #[cfg(target_os = "linux")]
                                 if consume_unchanged_end(&mut input, &ev) {
                                     continue;
                                 }
@@ -3716,6 +3753,7 @@ impl AgentHarness {
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("Completed.")
                                 .to_string();
+                            #[cfg(target_os = "linux")]
                             if silent_voice_reply(&final_summary, spoken) {
                                 silent = true;
                                 final_summary.clear();
@@ -3979,6 +4017,7 @@ impl AgentHarness {
                                         break None;
                                     }
                                     Some(ev) = next_user_intent(steer_rx, &input) => {
+                                        #[cfg(target_os = "linux")]
                                         if consume_unchanged_end(&mut input, &ev) {
                                             continue;
                                         }
@@ -4438,7 +4477,7 @@ impl AgentHarness {
             st.offline_retry = None;
             st.activity = Activity::Idle;
             if !final_success { st.action_flash = None; }
-            if silent || self.hub.is_cancelled() {
+            if silent || (cfg!(target_os = "linux") && self.hub.is_cancelled()) {
                 st.draft_text.clear();
                 st.thinking_text.clear();
                 st.output_text.clear();
@@ -4652,7 +4691,14 @@ impl AgentHarness {
             | SteerSource::TextPartial
             | SteerSource::TextFinal => {
                 // D4.1 §3: Unchanged UtteranceEnd marks speech final without duplicating goal/notes!
+                #[cfg(target_os = "linux")]
                 if consume_unchanged_end(input, ev) {
+                    return;
+                }
+                #[cfg(not(target_os = "linux"))]
+                if is_unchanged_end(ev) {
+                    input.is_final = true;
+                    input.revision = ev.revision.max(input.revision);
                     return;
                 }
                 // D4.2: Never append standalone courtesy acknowledgments ("Thank you.", "Nice")
@@ -4735,6 +4781,7 @@ fn confirms_partial(input: &SteerEvent, ev: &SteerEvent) -> bool {
 // ASR sends an explicit end even if the last partial was already exact. Keep
 // the accumulated goal (which may contain earlier clauses) and only seal it.
 // Ignore late confirmations for a different utterance.
+#[cfg(target_os = "linux")]
 fn consume_unchanged_end(input: &mut SteerEvent, ev: &SteerEvent) -> bool {
     if !is_unchanged_end(ev) {
         return false;
@@ -4752,7 +4799,12 @@ async fn next_user_intent(
 ) -> Option<SteerEvent> {
     loop {
         match rx.recv().await {
-            Ok(ev) if ev.is_user_intent() && (!is_unchanged_end(&ev) || confirms_partial(input, &ev)) => return Some(ev),
+            Ok(ev) if ev.is_user_intent() => {
+                if cfg!(target_os = "linux") && is_unchanged_end(&ev) && !confirms_partial(input, &ev) {
+                    continue;
+                }
+                return Some(ev);
+            }
             Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
             _ => {}
         }
@@ -4766,10 +4818,11 @@ fn apply_cumulative_voice_update(
 ) {
     let same_session = ev.session.is_some() && ev.session == input.session;
     let same_utterance = same_session && ev.utterance.is_some() && ev.utterance == input.utterance;
-    if is_explicit_correction(&ev.text)
-        && (matches!(agenda::route(input, ev), Some(Change::Replace(_)))
-            || !buadive_voice::audience::follow_up(&ev.text))
-    {
+    let replace = is_explicit_correction(&ev.text);
+    #[cfg(target_os = "linux")]
+    let replace = replace && (matches!(agenda::route(input, ev), Some(Change::Replace(_)))
+        || !buadive_voice::audience::follow_up(&ev.text));
+    if replace {
         committed_prefix.clear();
         *input = ev.clone();
         return;
@@ -4804,8 +4857,11 @@ fn is_explicit_correction(text: &str) -> bool {
     let lower = text.trim().to_ascii_lowercase();
     [
         "actually ",
+        #[cfg(target_os = "linux")]
         "actually, ",
+        #[cfg(target_os = "linux")]
         "i meant ",
+        #[cfg(target_os = "linux")]
         "i said ",
         "instead ",
         "never mind",
@@ -5596,6 +5652,7 @@ fn provider_limit(raw: &str, provider: &str) -> Option<String> {
     })
 }
 
+#[cfg(target_os = "linux")]
 fn silent_voice_reply(summary: &str, spoken: bool) -> bool {
     let line = summary.trim().trim_matches(['.', '!', '`', '*']).to_ascii_lowercase();
     // Older turns may still be present in a warm provider thread.
@@ -5603,6 +5660,7 @@ fn silent_voice_reply(summary: &str, spoken: bool) -> bool {
         "no action taken" | "no action needed" | "nothing to do"))
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn silent_voice_replies_do_not_hide_action_failures() {
     assert!(silent_voice_reply("IGNORE_SPEECH", true));
@@ -5783,6 +5841,7 @@ mod tests {
         assert_eq!(super::merge_voice_clauses("Can you draw a", "car like a Lamborghini"), "Can you draw a car like a Lamborghini");
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn unchanged_speech_seals_only_its_own_partial_without_replacing_the_goal() {
         let mut input = SteerEvent::voice_partial("Draw a house. And add a window", "And add a window", 7)
@@ -5808,6 +5867,7 @@ mod tests {
         assert!(consume_unchanged_end(&mut input, &end));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn immediate_correction_keeps_the_goal_and_updates_only_the_new_clause() {
         let mut input = SteerEvent::voice_final("Draw a house", 3).in_session(1).in_utterance(1);

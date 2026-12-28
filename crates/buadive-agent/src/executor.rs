@@ -182,11 +182,6 @@ impl ToolExecutor {
         &self, tool: &str, args: &Value, last_snap: Option<&UiSnapshot>, cfg: &AppConfig,
         observe_after: bool, cancel_hub: Option<SteeringHub>,
     ) -> Result<ExecutedAction> {
-        let check_cancel = || -> Result<()> {
-            anyhow::ensure!(!cancel_hub.as_ref().is_some_and(|hub| hub.is_cancelled()), "Cancelled by user");
-            Ok(())
-        };
-        check_cancel()?;
         let started = Instant::now();
         let mut attached_image: Option<ChatImage> = None;
         let mut image_meta: Option<ExecutedImageMeta> = None;
@@ -298,7 +293,6 @@ impl ToolExecutor {
             }
         }
         // Record exact monotonic offset right before the native tool operation runs (D4.0).
-        check_cancel()?;
         let dispatched_at_offset_ms = started.elapsed().as_millis() as u64;
         match tool {
             "open_url" => {
@@ -801,7 +795,6 @@ impl ToolExecutor {
                     // Chromium/Dia web apps (WhatsApp Web, Slack, Discord, Gmail) expose stub
                     // LegacyIAccessible.DoDefaultAction on `item`/`group`/`text`/`custom` rows
                     // that report S_OK without firing React onClick — use hardware mouse_click!
-                    check_cancel()?;
                     let prefer_hw_click = double
                         || right
                         || last_snap.is_some_and(|s| {
@@ -915,17 +908,14 @@ impl ToolExecutor {
                 if aborted_by_user {
                     output = "Aborted by user override.".into();
                 } else {
-                    check_cancel()?;
                     if clear && !value_set {
                         send_hotkey(SELECT_ALL)?;
                         if text.is_empty() { send_hotkey("backspace")?; }
                     }
                     if !value_set && !text.is_empty() {
-                        check_cancel()?;
                         type_unicode_text(text)?;
                     }
                     if press_enter {
-                        check_cancel()?;
                         send_hotkey("enter")?;
                     }
                     output = format!(

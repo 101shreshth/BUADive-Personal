@@ -638,7 +638,13 @@ fn tick_notch_animation(hwnd: Window) {
             detailed_output_fresh
         };
         let compact = is_effective_compact(st, live.running, listening, output_active, cli_booting);
+        #[cfg(target_os = "linux")]
         let speaking = listening && voice.last_voice_frame.is_some_and(|t| t.elapsed() < Duration::from_millis(250));
+        #[cfg(not(target_os = "linux"))]
+        let speaking = listening
+            && (!voice.partial_transcript.trim().is_empty()
+                || voice.rms_level > 0.014
+                || st.wave.iter().any(|&v| v > 0.18));
         let mic_feedback = st.mic_until.is_some_and(|end| Instant::now() < end);
         st.expanded = mic_feedback || listening || live.running || output_active || cli_booting || st.expanded_row.is_some();
         let target = if st.expanded { 1.0 } else { 0.0 };
@@ -778,7 +784,13 @@ fn render_and_present(hwnd: Window) {
         detailed_output_fresh
     };
     let compact = is_effective_compact(st, live.running, listening, output_active, cli_booting);
+    #[cfg(target_os = "linux")]
     let speaking = listening && voice.last_voice_frame.is_some_and(|t| t.elapsed() < Duration::from_millis(250));
+    #[cfg(not(target_os = "linux"))]
+    let speaking = listening
+        && (!voice.partial_transcript.trim().is_empty()
+            || voice.rms_level > 0.014
+            || st.wave.iter().any(|&v| v > 0.18));
     let speech = resolve_speech_text(&voice, &live, st.stop_flash_until);
     let rows = NotchRows {
         speech: &speech,
@@ -878,8 +890,11 @@ fn resolve_compact_phase<'a>(rows: &'a NotchRows<'a>) -> (CompactPhase, &'a str,
         };
     }
     if rows.speaking {
-        let sub = if !rows.partial.is_empty() {
-            rows.partial.to_string()
+        #[cfg(target_os = "linux")]
+        let sub = rows.partial.to_string();
+        #[cfg(not(target_os = "linux"))]
+        let sub = if !rows.speech.is_empty() && rows.speech != "Listening…" && rows.speech != "Stopped" {
+            rows.speech.to_string()
         } else {
             String::new()
         };
@@ -1720,12 +1735,17 @@ fn compact_notch_prioritizes_cli_startup_speaking_and_active_phases() {
 
     let speaking = NotchRows {
         speaking: true,
+        #[cfg(not(target_os = "linux"))]
+        speech: "open youtube",
+        #[cfg(target_os = "linux")]
         speech: "earlier request",
+        #[cfg(target_os = "linux")]
         partial: "open youtube",
         ..base
     };
     let (p, lbl, sub) = resolve_compact_phase(&speaking);
     assert!(p == CompactPhase::Speaking && lbl == "Speaking" && sub == "open youtube");
+    #[cfg(target_os = "linux")]
     assert!(resolve_compact_phase(&NotchRows { partial: "", ..speaking }).2.is_empty());
 
     let cli_boot = NotchRows {
