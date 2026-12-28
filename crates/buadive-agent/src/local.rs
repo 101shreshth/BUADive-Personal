@@ -841,7 +841,7 @@ pub fn early_launch(input: &buadive_core::SteerEvent, apps: Option<&AppCatalog>)
 /// Location questions point to an existing control or text. Preserve filenames and punctuation.
 pub(crate) fn location_query(goal: &str) -> Option<String> {
     let cmd = command(goal);
-    let mut q = ["show me where ", "show where ", "where exactly is ", "where is ",
+    let mut q = ["point where ", "point out where ", "show me where ", "show where ", "where exactly is ", "where is ",
         "where's ", "where’s ", "where can i find ", "where does it say ", "point out ",
         "point to ", "highlight ", "locate ", "find on screen "]
         .iter().find_map(|prefix| cmd.strip_prefix(prefix))?.trim();
@@ -849,11 +849,11 @@ pub(crate) fn location_query(goal: &str) -> Option<String> {
         " written", " located", " shown", " is", " appears"] {
         q = q.strip_suffix(suffix).unwrap_or(q).trim();
     }
-    for prefix in ["is ", "it says ", "it reads ", "i can find ", "the ", "file named ",
+    for prefix in ["is ", "it says ", "it reads ", "i can find ", "i can see ", "the ", "number of ", "file named ",
         "file called ", "file ", "words ", "word ", "phrase ", "text "] {
         q = q.strip_prefix(prefix).unwrap_or(q).trim();
     }
-    for suffix in [" file", " button", " link"] {
+    for suffix in [" on this repo", " on this repository", " file", " button", " link"] {
         q = q.strip_suffix(suffix).unwrap_or(q).trim();
     }
     let q = q.trim_matches(['"', '\'', '“', '”', '‘', '’']).trim();
@@ -870,6 +870,8 @@ fn contains_phrase(text: &str, q: &str) -> bool {
 
 pub(crate) fn point_out(goal: &str, snap: &UiSnapshot) -> Option<LocalLaunch> {
     let q = location_query(goal)?;
+    let repo_stars = q == "stars" && snap.nodes.iter().any(|n| n.role == "doc"
+        && n.value.as_deref().is_some_and(|v| v.starts_with("https://github.com/")));
     let mut best = 0;
     let mut hit = None;
     for node in &snap.nodes {
@@ -877,6 +879,10 @@ pub(crate) fn point_out(goal: &str, snap: &UiSnapshot) -> Option<LocalLaunch> {
             continue;
         }
         let mut score = 0;
+        if repo_stars && node.role == "btn" && ["star ", "unstar "].iter()
+            .any(|p| node.name.to_ascii_lowercase().starts_with(p)) && node.name.contains('/') {
+            score = 3;
+        }
         for field in [node.name.as_str(), node.value.as_deref().unwrap_or("")] {
             let text = field.trim().to_lowercase();
             if text == q {
@@ -1545,4 +1551,17 @@ fn corrections_only_strip_no_before_an_exact_wheel_request() {
     assert!(instant_scroll("no, go to top").is_none());
     assert!(instant_scroll("no, do not scroll down").is_none());
     assert_eq!(instant_scroll("scroll down this list").unwrap().1["require_panel"], true);
+}
+
+#[test]
+fn locate_real_spoken_metrics_without_clicking_them() {
+    use buadive_uia::{UiNode, Rect};
+    let q = "Uh, can you show me where I can see the number of contributions in the last year?";
+    assert_eq!(location_query(q).as_deref(), Some("contributions in the last year"));
+    let mut snap = UiSnapshot::default();
+    snap.nodes.push(UiNode {role:"doc".into(),value:Some("https://github.com/example/project".into()),..Default::default()});
+    snap.nodes.push(UiNode {role:"btn".into(),name:"Unstar example/project".into(),id:"e63".into(),
+        rect:Rect{left:0,top:0,right:100,bottom:25}, ..Default::default()});
+    let hit = point_out("Uh, can you point where I can see the number of stars on this repo?", &snap).unwrap();
+    assert_eq!((hit.tool,hit.args["id"].as_str()),("annotate_screen",Some("e63")));
 }

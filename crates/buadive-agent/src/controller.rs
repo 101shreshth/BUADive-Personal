@@ -198,6 +198,20 @@ pub fn decide_with_context(
                 candidates: vec![],
             };
         }
+        if input.is_final {
+            if let Some(query) = crate::local::location_query(&input.text) {
+                if query.len() >= 4 {
+                    return ControllerDecision::GatherEvidence {
+                        need: EvidenceNeed::TargetedUia {
+                            roles: vec!["text".into(), "link".into(), "btn".into(), "group".into()],
+                            name_hint: Some(query),
+                            reason: "Locate the requested label before asking for an image.".into(),
+                        },
+                        candidates: vec![],
+                    };
+                }
+            }
+        }
         if let Some((tool, args)) = crate::local::playback(&input.text, s) {
             return ControllerDecision::ExecuteLocal {
                 tool,

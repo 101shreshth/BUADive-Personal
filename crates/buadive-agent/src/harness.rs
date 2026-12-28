@@ -2495,8 +2495,9 @@ impl AgentHarness {
                                 // (e.g. "But can you open LinkedIn" / "Cool so can you go to chess.com")
                                 // before Turn 1 has executed anything, preempt the slow LLM call immediately!
                                 let preempt_for_local = last_action_report.is_empty()
-                                    && pinned_hwnd.is_none()
-                                    && crate::local::early_launch(&input, Some(&self.executor.apps)).is_some();
+                                    && streamed_batch_reports.is_empty() && pinned_hwnd.is_none()
+                                    && (crate::local::early_launch(&input, Some(&self.executor.apps)).is_some()
+                                        || (input.is_final && crate::local::location_query(&input.text).is_some()));
                                 if correction || restart_for_revision || obsolete_tiny_partial || preempt_for_local || (!ev.extends(&input) && !same_session && ev.text_changed) {
                                     // Publish generation before awaiting cancel so queued streamed actions fail!
                                     self.hub.bump_intent_generation();
