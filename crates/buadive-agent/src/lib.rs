@@ -1,5 +1,11 @@
 mod shapes;
 mod bot;
+#[cfg(target_os = "linux")]
+mod linux_board;
+#[cfg(target_os = "linux")]
+mod linux_blocks;
+#[cfg(target_os = "linux")]
+mod linux_gameplay;
 mod search;
 mod agenda;
 mod local;
