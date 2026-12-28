@@ -33,7 +33,7 @@ impl Layout {
             .clamp(0., 460.)
     }
 
-    pub fn home(self, s: &CompanionState, motion: bool) -> El {
+    pub fn home(self, s: &CompanionState, motion: bool, composer: El) -> El {
         let width = self.ribbon_width();
         let mut pane = col()
             .key("home")
@@ -43,7 +43,7 @@ impl Layout {
             .min_w(0.)
             .w_full()
             .center()
-            .gap(10.)
+            .gap(12.)
             .clip_rounded(0.);
         if width >= 100. {
             let wave = crate::art::light(width, 1.).key("home-ribbon");
@@ -65,20 +65,20 @@ impl Layout {
         let small = self.width < 430.;
         if self.height >= if self.stack { 188. } else { 146. } {
             pane = pane.child(
-                text("What can I do for you?")
+                text(if s.voice_ui.listening { "Listening…" } else { "What can I do for you?" })
                     .key("home-heading")
-                    .font(inter_style(if small { 20. } else { 25. }, 560.))
+                    .font(inter_style(if small { 23. } else { 31. }, 560.))
                     .color(text_primary())
                     .truncate(),
             );
-            if self.height > 240. {
+            if self.height > 275. {
                 let shortcut = &s.cfg_snapshot.hotkeys.toggle_notch;
                 let tip = if s.voice_ui.listening {
-                    "Listening…".to_owned()
+                    "Speak naturally or type below".to_owned()
                 } else if small {
                     format!("{shortcut} to speak")
                 } else {
-                    format!("Type below or press {shortcut} to speak.")
+                    format!("Type a task or press {} to speak", shortcut.replace('+', " + "))
                 };
                 let mut hint = row().key("home-hint").h(19.).gap(7.).items_center();
                 if s.voice_ui.listening {
@@ -109,10 +109,10 @@ impl Layout {
                     }
                     hint = hint.child(meter);
                 }
-                pane = pane.child(hint.child(field_label(&tip).truncate()));
+                pane = pane.child(hint.child(text(tip).font(inter_style(14., 430.).lh(19.)).color(text_muted()).truncate()));
             }
         }
-        pane
+        pane.child(composer.max_w(736.))
     }
 }
 

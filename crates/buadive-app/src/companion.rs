@@ -1449,13 +1449,13 @@ pub fn view(s: &CompanionState, _cx: &mut Cx<CompanionState>) -> El {
     }
     content = content.child(match s.tab {
         ActiveTab::Timeline => {
-            let history = if s.runs.is_empty() || (s.fresh_session && !s.live_status.running) {
-                layout.home(s, !_cx.is_reduced_motion() && _cx.window_focused())
+            let input = composer(s, &k, layout.stack);
+            if s.runs.is_empty() || (s.fresh_session && !s.live_status.running) {
+                layout.home(s, !_cx.is_reduced_motion() && _cx.window_focused(), input)
             } else {
-                build_timeline_pane(s, &k)
-            };
-            col().w_full().grow(1.).shrink().min_h(0.)
-                .child(history).child(composer(s, &k, layout.stack))
+                col().w_full().grow(1.).shrink().min_h(0.)
+                    .child(build_timeline_pane(s, &k)).child(input)
+            }
         }
         ActiveTab::Models => build_models_pane(s, &k, layout.stack),
         ActiveTab::Tests => build_timeline_pane(s, &k),
