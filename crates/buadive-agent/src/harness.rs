@@ -71,6 +71,13 @@ pub struct LiveStatus {
 
 impl LiveStatus {
     fn publish_reply(&mut self, text: &str) {
+        if silent_voice_reply(text, false) {
+            self.output_text.clear();
+            self.draft_text.clear();
+            self.output_updated_at = None;
+            self.output_quiet = true;
+            return;
+        }
         self.output_text = text.to_owned();
         self.output_clock = chrono::Local::now().format("%H:%M:%S").to_string();
         self.output_updated_at = Some(Instant::now());
@@ -311,6 +318,7 @@ impl AgentHarness {
                 input.queued_epoch.is_none_or(|epoch| epoch == self.hub.cancel_epoch()),
                 "Cancelled by user."
             );
+            self.hub.set_task_active(true);
             status.running = true;
             status.activity = Activity::Reading;
             status.output_text.clear();
@@ -323,6 +331,7 @@ impl AgentHarness {
         // D4.0 attempt span is closed explicitly as `Incomplete` on ANY early return, error,
         // cancel, or unwind — the Notch Stop button and trace span can NEVER get stuck!
         struct RunActiveGuard {
+            hub: SteeringHub,
             live_status: Arc<RwLock<LiveStatus>>,
             dom_watch_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
             traces: TraceStore,
@@ -331,6 +340,7 @@ impl AgentHarness {
         }
         impl Drop for RunActiveGuard {
             fn drop(&mut self) {
+                self.hub.set_task_active(false);
                 let mut st = self.live_status.write();
                 st.running = false;
                 st.draft_text.clear();
@@ -351,6 +361,7 @@ impl AgentHarness {
         }
         let guard_run_id: Arc<RwLock<Option<String>>> = Arc::new(RwLock::new(None));
         let _run_guard = RunActiveGuard {
+            hub: self.hub.clone(),
             live_status: Arc::clone(&self.live_status),
             dom_watch_flag: self.dom_watch_flag.clone(),
             traces: self.traces.clone(),
@@ -737,7 +748,10 @@ impl AgentHarness {
                     }
                     Change::Discard | Change::Finished => {
                         let finished = matches!(change, Change::Finished);
-                        if final_success {
+                        if silent {
+                            // Restore the paused task without publishing or saving a reply.
+                            final_summary.clear();
+                        } else if final_success {
                             prior_history.push(SessionTurn { goal: input.text.clone(), summary: final_summary.clone() });
                             total_history_turns += 1;
                             self.executor.memory.append_session_turn(&input.text, &final_summary);
@@ -759,6 +773,7 @@ impl AgentHarness {
                             break;
                         }
                         let Some(old) = next_restore else {
+                            if silent { break; }
                             if finished {
                                 self.traces.push_event(
                                     &run_id,
@@ -822,6 +837,8 @@ impl AgentHarness {
                 precompact_launched = false;
                 final_success = false;
                 final_summary.clear();
+                silent = false;
+                final_quiet = false;
                 if let Some(old) = restore {
                     input = old.input;
                     committed_prefix = old.prefix;
@@ -1045,7 +1062,7 @@ impl AgentHarness {
                 tokio::select! {
                     biased;
                     _ = self.hub.cancelled() => continue 'planning,
-                    Some(ev) = next_user_intent(steer_rx) => {
+                    Some(ev) = next_user_intent(steer_rx, &input) => {
                         if let Some(change) = agenda::route(&input, &ev) {
                             transition = Some(change);
                             continue 'planning;
@@ -1565,6 +1582,7 @@ impl AgentHarness {
                     // trailing clause) don't need a 400-700ms post-action CV+UIA capture — finish in ~15-35ms!
                     // Race against live Stop or mid-action hard interruption (Discard/Replace/Interrupt)
                     // so interrupting even a 1.2s browser/app launch responds in <5ms!
+                    let started_on_partial = !input.is_final;
                     let mut local_steered_in_flight = false;
                     let local_started = Instant::now();
                     let local_res = {
@@ -1589,7 +1607,10 @@ impl AgentHarness {
                                     final_summary = "Cancelled by user.".into();
                                     break None;
                                 }
-                                Some(ev) = next_user_intent(steer_rx) => {
+                                Some(ev) = next_user_intent(steer_rx, &input) => {
+                                    if consume_unchanged_end(&mut input, &ev) {
+                                        continue;
+                                    }
                                     if let Some(change) = agenda::route(&input, &ev) {
                                         let _ = emergency_release_all_inputs();
                                         transition = Some(change);
@@ -1709,7 +1730,7 @@ impl AgentHarness {
                             // Motion has already happened. Wait for the rest of this utterance
                             // locally rather than asking the planner to perform it again.
                             if verified_scroll && !input.is_final && !local_steered_in_flight {
-                                match await_pending_speech_or_cancel(steer_rx, &self.hub, Duration::from_millis(1600)).await {
+                                match await_pending_speech_or_cancel(steer_rx, &input, &self.hub, Duration::from_millis(1600)).await {
                                     PendingSpeechWake::Cancelled => continue 'planning,
                                     PendingSpeechWake::Event(ev) => {
                                         if let Some(change) = agenda::route(&input, &ev) {
@@ -1722,11 +1743,12 @@ impl AgentHarness {
                                     PendingSpeechWake::LostStream => {}
                                 }
                             }
-                            let mut redirected = if verified_scroll {
-                                !crate::local::is_scroll_command(&input.text)
-                            } else { has_trailing || local_steered_in_flight || tool == "scroll" };
+                            let mut redirected = false;
                             while let Ok(ev) = steer_rx.try_recv() {
                                 if ev.is_user_intent() {
+                                    if consume_unchanged_end(&mut input, &ev) {
+                                        continue;
+                                    }
                                     if let Some(change) = agenda::route(&input, &ev) {
                                         transition = Some(change);
                                         continue 'planning;
@@ -1736,6 +1758,18 @@ impl AgentHarness {
                                     redirected = true;
                                 }
                             }
+                            // Partial launches conservatively assume more speech will follow.
+                            // Only retire that assumption if the finalized command is exactly
+                            // the single action we already performed.
+                            let confirmed_launch = started_on_partial && input.is_final && !has_more
+                                && !local_steered_in_flight && !redirected
+                                && crate::local::early_launch(&input, Some(&self.executor.apps))
+                                    .is_some_and(|a| !a.has_trailing_clause && a.tool == tool && a.args == args);
+                            redirected |= if verified_scroll {
+                                !crate::local::is_scroll_command(&input.text)
+                            } else {
+                                (has_trailing && !confirmed_launch) || local_steered_in_flight || tool == "scroll"
+                            };
                             if redirected {
                                 if last_snap.is_none() {
                                     last_snap = self.executor.uia.snapshot_foreground(90).await.ok();
@@ -1863,7 +1897,7 @@ impl AgentHarness {
                             final_summary = "Cancelled by user.".into();
                             break;
                         }
-                        Some(ev) = next_user_intent(steer_rx) => {
+                        Some(ev) = next_user_intent(steer_rx, &input) => {
                             bot_game = None;
                             last_snap = None;
                             if let Some(ref flag) = self.dom_watch_flag {
@@ -2074,10 +2108,10 @@ impl AgentHarness {
             // Build compact prompt for this step
             let mut turn_prompt = String::with_capacity(2048);
             let spoken = matches!(input.source, SteerSource::VoiceFinal | SteerSource::VoicePartial);
-            if spoken && round == 1 {
-                turn_prompt.push_str(r#"This is live microphone speech. Decide who is being addressed before acting.
-Treat natural requests, follow-ups and direct greetings to Skydive or BUA Dive as addressed to you.
-For background conversation, quoted instructions, or speech directed to someone else, return only {"quiet":true,"done":"IGNORE_SPEECH"}. Do not inspect, act or acknowledge it.
+            let check_audience = spoken && input.is_final && round == 1
+                && !buadive_voice::audience::addressed(&input.text);
+            if check_audience {
+                turn_prompt.push_str(r#"This is live microphone speech. Natural requests, corrections, extra details, and follow-ups to earlier tasks are for you even without a name. Only for clear background conversation or speech to someone else, return exactly {"ignore":true} without a message or tools.
 "#);
             }
             if let Some(tag) = observation.for_prompt() {
@@ -2300,8 +2334,8 @@ For background conversation, quoted instructions, or speech directed to someone 
             let turn_plan_rev = exec_gate.next_plan_revision();
             // Do not publish a draft or dispatch speculative tools before a
             // voice turn has resolved whether it was addressed to the agent.
-            let check_audience = spoken && round == 1 && !buadive_voice::audience::addressed(&input.text);
-            let stream_enabled = cfg.streaming_execution && !check_audience
+            let stream_enabled = cfg.streaming_execution
+                && (!check_audience || buadive_voice::audience::direct_request(&input.text))
                 && ProviderEngine::capabilities(&cfg.provider).supports_streaming_actions;
             let (delta_tx, mut delta_rx) = mpsc::unbounded_channel::<TurnDelta>();
             let status_arc = Arc::clone(&self.live_status);
@@ -2311,7 +2345,7 @@ For background conversation, quoted instructions, or speech directed to someone 
             let stream_attempt_id = attempt_id;
             status_arc.write().draft_text.clear();
             // Only stream answers that will not be held back for more speech or a game still in play.
-            let stream_answer = !check_audience && cfg.shows_answers_on_screen() && input.is_final && !continuous_mode
+            let stream_answer = !spoken && cfg.shows_answers_on_screen() && input.is_final && !continuous_mode
                 && !last_snap.as_ref().is_some_and(|s| should_reject_premature_chess_done(s, &input.text));
             let (stream_act_tx, mut stream_act_rx) = mpsc::unbounded_channel::<buadive_providers::StreamedAction>();
             let stream_watcher = tokio::spawn(async move {
@@ -2608,7 +2642,12 @@ For background conversation, quoted instructions, or speech directed to someone 
                                 {
                                     continue;
                                 }
-                                let correction = is_explicit_correction(&ev.text);
+                                let was_final = input.is_final;
+                                let unchanged_end = consume_unchanged_end(&mut input, &ev);
+                                if unchanged_end && (was_final || !input.is_final) {
+                                    continue;
+                                }
+                                let correction = !unchanged_end && is_explicit_correction(&ev.text);
                                 let same_session = ev.session.is_some() && ev.session == input.session;
                                 if let Some(change) = agenda::route(&input, &ev) {
                                     // D4.1 §4: Publish latest intent generation BEFORE awaiting provider cancel!
@@ -2623,8 +2662,12 @@ For background conversation, quoted instructions, or speech directed to someone 
                                     self.hub.bump_intent_generation();
                                 }
                                 plan_revised |= revised_now;
-                                self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes);
-                                interrupted_by_steer = Some(input.clone());
+                                // An end marker can unlock a final-only local command. It
+                                // must never invalidate a usable answer or replay a tool.
+                                if !unchanged_end {
+                                    self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes);
+                                    interrupted_by_steer = Some(input.clone());
+                                }
                                 // Streamed actions already ran, so keep this turn and its reports.
                                 let restart_for_revision = plan_revised && streamed_batch_reports.is_empty();
                                 let obsolete_tiny_partial = !turn_started_final
@@ -2840,16 +2883,29 @@ For background conversation, quoted instructions, or speech directed to someone 
                     "Requesting drawing geometry", &recovery_note));
                 continue;
             }
+            // Tool counts cover the entire run, including paused tasks. They
+            // cannot determine whether this particular utterance needs a reply.
+            if matches!(decision, AgentDecision::Ignore)
+                || matches!(&decision, AgentDecision::Done { summary, .. }
+                    if silent_voice_reply(summary, spoken))
+            {
+                if !spoken {
+                    final_summary = "No response received for the typed request.".into();
+                    break;
+                }
+                silent = true;
+                final_success = true;
+                final_quiet = true;
+                final_summary.clear();
+                if !pending.is_empty() {
+                    transition = Some(Change::Discard);
+                    continue 'planning;
+                }
+                break;
+            }
             match decision {
+                AgentDecision::Ignore => unreachable!("handled before dispatch"),
                 AgentDecision::Done { thought, summary, quiet } => {
-                    if spoken && model_executed_actions == 0 && local_actions_count == 0
-                        && streamed_actions_count == 0 && silent_voice_reply(&summary)
-                    {
-                        silent = true;
-                        final_success = true;
-                        final_quiet = true;
-                        break;
-                    }
                     if let Some(th) = thought {
                         self.traces.push_event(
                             &run_id,
@@ -2908,6 +2964,7 @@ For background conversation, quoted instructions, or speech directed to someone 
                     if !input.is_final {
                         match await_pending_speech_or_cancel(
                             steer_rx,
+                            &input,
                             &self.hub,
                             std::time::Duration::from_millis(1500),
                         )
@@ -2924,8 +2981,7 @@ For background conversation, quoted instructions, or speech directed to someone 
                                         transition = Some(change);
                                         continue 'planning;
                                     }
-                                    let was_unchanged_end = !ev.text_changed
-                                        || ev.signal == buadive_core::SteerSignal::UtteranceEnd;
+                                    let was_unchanged_end = is_unchanged_end(&ev);
                                     self.apply_steer_event(
                                         &run_id,
                                         step,
@@ -2987,7 +3043,7 @@ For background conversation, quoted instructions, or speech directed to someone 
                         let watched = tokio::select! {
                             biased;
                             _ = self.hub.cancelled() => continue,
-                            Some(ev) = next_user_intent(steer_rx) => {
+                            Some(ev) = next_user_intent(steer_rx, &input) => {
                                 transition = agenda::route(&input, &ev);
                                 if transition.is_none() {
                                     self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes);
@@ -3188,6 +3244,7 @@ For background conversation, quoted instructions, or speech directed to someone 
                     if !input.is_final {
                         match await_pending_speech_or_cancel(
                             steer_rx,
+                            &input,
                             &self.hub,
                             std::time::Duration::from_millis(1500),
                         )
@@ -3485,6 +3542,9 @@ For background conversation, quoted instructions, or speech directed to someone 
                                 {
                                     continue;
                                 }
+                                if consume_unchanged_end(&mut input, &ev) {
+                                    continue;
+                                }
                                 if is_explicit_correction(&ev.text) {
                                     hard_redirect = true;
                                     self.hub.bump_intent_generation();
@@ -3656,6 +3716,17 @@ For background conversation, quoted instructions, or speech directed to someone 
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("Completed.")
                                 .to_string();
+                            if silent_voice_reply(&final_summary, spoken) {
+                                silent = true;
+                                final_summary.clear();
+                                final_success = true;
+                                final_quiet = true;
+                                if !pending.is_empty() {
+                                    transition = Some(Change::Discard);
+                                    continue 'planning;
+                                }
+                                break 'planning;
+                            }
                             // Reject hallucinated 0-action `done` on cheap low-reasoning models when
                             // the user explicitly asked for interactive UI actions (click/scroll/type/
                             // draw/paste/copy) and the model has executed ZERO desktop actions yet.
@@ -3907,7 +3978,10 @@ For background conversation, quoted instructions, or speech directed to someone 
                                         final_summary = "Cancelled by user.".into();
                                         break None;
                                     }
-                                    Some(ev) = next_user_intent(steer_rx) => {
+                                    Some(ev) = next_user_intent(steer_rx, &input) => {
+                                        if consume_unchanged_end(&mut input, &ev) {
+                                            continue;
+                                        }
                                         if is_watch_tool {
                                             transition = agenda::route(&input, &ev);
                                             if transition.is_none() {
@@ -4578,9 +4652,7 @@ For background conversation, quoted instructions, or speech directed to someone 
             | SteerSource::TextPartial
             | SteerSource::TextFinal => {
                 // D4.1 §3: Unchanged UtteranceEnd marks speech final without duplicating goal/notes!
-                if !ev.text_changed || ev.signal == buadive_core::SteerSignal::UtteranceEnd {
-                    input.is_final = true;
-                    input.revision = ev.revision.max(input.revision);
+                if consume_unchanged_end(input, ev) {
                     return;
                 }
                 // D4.2: Never append standalone courtesy acknowledgments ("Thank you.", "Nice")
@@ -4636,13 +4708,14 @@ enum PendingSpeechWake {
 
 async fn await_pending_speech_or_cancel(
     rx: &mut tokio::sync::broadcast::Receiver<SteerEvent>,
+    input: &SteerEvent,
     hub: &SteeringHub,
     timeout: Duration,
 ) -> PendingSpeechWake {
     tokio::select! {
         biased;
         _ = hub.cancelled() => PendingSpeechWake::Cancelled,
-        ev = next_user_intent(rx) => match ev {
+        ev = next_user_intent(rx, input) => match ev {
             Some(e) => PendingSpeechWake::Event(e),
             None => PendingSpeechWake::LostStream,
         },
@@ -4650,10 +4723,36 @@ async fn await_pending_speech_or_cancel(
     }
 }
 
-async fn next_user_intent(rx: &mut tokio::sync::broadcast::Receiver<SteerEvent>) -> Option<SteerEvent> {
+fn is_unchanged_end(ev: &SteerEvent) -> bool {
+    !ev.text_changed || ev.signal == buadive_core::SteerSignal::UtteranceEnd
+}
+
+fn confirms_partial(input: &SteerEvent, ev: &SteerEvent) -> bool {
+    !input.is_final && ev.is_final && input.session == ev.session
+        && input.utterance == ev.utterance && !agenda::is_stale_revision(input, ev)
+}
+
+// ASR sends an explicit end even if the last partial was already exact. Keep
+// the accumulated goal (which may contain earlier clauses) and only seal it.
+// Ignore late confirmations for a different utterance.
+fn consume_unchanged_end(input: &mut SteerEvent, ev: &SteerEvent) -> bool {
+    if !is_unchanged_end(ev) {
+        return false;
+    }
+    if confirms_partial(input, ev) {
+        input.is_final = true;
+        input.revision = input.revision.max(ev.revision);
+    }
+    true
+}
+
+async fn next_user_intent(
+    rx: &mut tokio::sync::broadcast::Receiver<SteerEvent>,
+    input: &SteerEvent,
+) -> Option<SteerEvent> {
     loop {
         match rx.recv().await {
-            Ok(ev) if ev.is_user_intent() => return Some(ev),
+            Ok(ev) if ev.is_user_intent() && (!is_unchanged_end(&ev) || confirms_partial(input, &ev)) => return Some(ev),
             Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
             _ => {}
         }
@@ -4667,7 +4766,10 @@ fn apply_cumulative_voice_update(
 ) {
     let same_session = ev.session.is_some() && ev.session == input.session;
     let same_utterance = same_session && ev.utterance.is_some() && ev.utterance == input.utterance;
-    if is_explicit_correction(&ev.text) {
+    if is_explicit_correction(&ev.text)
+        && (matches!(agenda::route(input, ev), Some(Change::Replace(_)))
+            || !buadive_voice::audience::follow_up(&ev.text))
+    {
         committed_prefix.clear();
         *input = ev.clone();
         return;
@@ -4702,6 +4804,9 @@ fn is_explicit_correction(text: &str) -> bool {
     let lower = text.trim().to_ascii_lowercase();
     [
         "actually ",
+        "actually, ",
+        "i meant ",
+        "i said ",
         "instead ",
         "never mind",
         "nevermind",
@@ -5491,16 +5596,18 @@ fn provider_limit(raw: &str, provider: &str) -> Option<String> {
     })
 }
 
-fn silent_voice_reply(summary: &str) -> bool {
-    matches!(summary.trim().trim_end_matches(['.', '!']).to_ascii_lowercase().as_str(),
-        "ignore_speech" | "no action taken" | "no action needed" | "nothing to do")
+fn silent_voice_reply(summary: &str, spoken: bool) -> bool {
+    let line = summary.trim().trim_matches(['.', '!', '`', '*']).to_ascii_lowercase();
+    // Older turns may still be present in a warm provider thread.
+    line == "ignore_speech" || (spoken && matches!(line.as_str(),
+        "no action taken" | "no action needed" | "nothing to do"))
 }
 
 #[test]
 fn silent_voice_replies_do_not_hide_action_failures() {
-    assert!(silent_voice_reply("IGNORE_SPEECH"));
-    assert!(silent_voice_reply("No action taken."));
-    assert!(!silent_voice_reply("No action taken. Access denied."));
+    assert!(silent_voice_reply("IGNORE_SPEECH", true));
+    assert!(silent_voice_reply("No action taken.", true));
+    assert!(!silent_voice_reply("No action taken. Access denied.", true));
 }
 
 fn is_placeholder_done(summary: &str) -> bool {
@@ -5674,6 +5781,42 @@ mod tests {
     #[test]
     fn join_voice_noun_phrase_across_silence() {
         assert_eq!(super::merge_voice_clauses("Can you draw a", "car like a Lamborghini"), "Can you draw a car like a Lamborghini");
+    }
+
+    #[test]
+    fn unchanged_speech_seals_only_its_own_partial_without_replacing_the_goal() {
+        let mut input = SteerEvent::voice_partial("Draw a house. And add a window", "And add a window", 7)
+            .in_session(4).in_utterance(2).with_revision(3);
+        let end = SteerEvent::utterance_end("And add a window", 4, 4)
+            .in_session(4).in_utterance(2);
+        for stale in [
+            end.clone().in_utterance(1),
+            end.clone().in_session(5).in_utterance(2),
+            end.clone().with_revision(1),
+        ] {
+            assert!(consume_unchanged_end(&mut input, &stale));
+            assert!(!input.is_final);
+        }
+        let updated = SteerEvent::voice_final("And add a window upstairs", 5)
+            .in_session(4).in_utterance(2).with_revision(4);
+        assert!(!consume_unchanged_end(&mut input, &updated));
+        assert!(!input.is_final);
+        assert!(consume_unchanged_end(&mut input, &end));
+        assert!(input.is_final);
+        assert_eq!(input.revision, 4);
+        assert_eq!(input.text, "Draw a house. And add a window");
+        assert!(consume_unchanged_end(&mut input, &end));
+    }
+
+    #[test]
+    fn immediate_correction_keeps_the_goal_and_updates_only_the_new_clause() {
+        let mut input = SteerEvent::voice_final("Draw a house", 3).in_session(1).in_utterance(1);
+        let mut prefix = String::new();
+        let part = SteerEvent::voice_partial("Actually, make it", "make it", 3).in_session(1).in_utterance(2);
+        apply_cumulative_voice_update(&mut input, &mut prefix, &part);
+        let end = SteerEvent::voice_final("Actually, make it red", 4).in_session(1).in_utterance(2);
+        apply_cumulative_voice_update(&mut input, &mut prefix, &end);
+        assert_eq!(input.text, "Draw a house. Actually, make it red");
     }
 
     #[test]

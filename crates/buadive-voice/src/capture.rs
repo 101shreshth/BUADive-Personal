@@ -28,6 +28,8 @@ pub struct VoiceUiState {
     pub backend_label: String,
     pub partial_transcript: String,
     pub last_heard: String,
+    /// Only actual VAD frames refresh the indicator, never background RMS.
+    pub last_voice_frame: Option<Instant>,
     pub rms_level: f32,
     pub waveform: [f32; 16],
     pub last_error: Option<String>,
@@ -741,6 +743,7 @@ fn run_continuous_listening(
 
             {
                 let mut st = ui.write();
+                if voiced { st.last_voice_frame = Some(Instant::now()); }
                 st.rms_level = rms;
                 st.waveform.rotate_left(1);
                 st.waveform[15] = (rms * 32.0).clamp(0.06, 1.0);
@@ -799,8 +802,8 @@ fn run_continuous_listening(
                 let trimmed = text.trim();
                 if !trimmed.is_empty() && trimmed != last_partial {
                     last_partial = trimmed.to_string();
-                    let addressed = crate::audience::addressed(trimmed);
-                    if addressed {
+                    let steering = crate::audience::can_steer_early(trimmed, hub.task_active());
+                    if steering || crate::audience::addressed(trimmed) {
                         ui.write().partial_transcript = last_partial.clone();
                     }
 
@@ -808,14 +811,14 @@ fn run_continuous_listening(
                     // exclusively to the confirm prompt without launching a separate agent task.
                     if confirm_intercept.load(Ordering::Relaxed) {
                         *confirm_transcript.write() = last_partial.clone();
-                    } else if is_cancel_command(&last_partial) {
+                    } else if is_immediate_stop(&last_partial) {
                         if speech_epoch == hub.cancel_epoch() {
                             tracing::info!("Voice cancel keyword detected");
                             hub.request_cancel();
                         }
                     } else if speech_guard.is_likely_self_echo(&last_partial, false) {
                         // Ignore our own spoken playback echo
-                    } else if !crate::audience::can_steer_early(trimmed)
+                    } else if !steering
                         || speaker_verifier.requires_verification() || speech_epoch != hub.cancel_epoch() {
                         // Never launch a partial command from ambient conversation.
                     } else {
@@ -837,7 +840,7 @@ fn run_continuous_listening(
                         };
                         loop {
                             let (decision, signal) =
-                                steerer.on_partial_adaptive(&steerer_input, false);
+                                steerer.on_partial_adaptive(&steerer_input, crate::audience::addressed(trimmed));
                             match decision {
                                 SteerDecision::Stop { .. } => {
                                     hub.request_cancel();
@@ -881,6 +884,15 @@ fn run_continuous_listening(
                                     word_count,
                                     ..
                                 } => {
+                                    // A stride can cut a valid longer hypothesis down to
+                                    // just the name and an unstable word. Re-evaluate the
+                                    // actual dispatched text before the planner sees it.
+                                    if crate::audience::addressed(trimmed)
+                                        && !crate::audience::can_steer_early(&full, false)
+                                    {
+                                        steerer.reset();
+                                        break;
+                                    }
                                     tracing::info!(
                                         "Voice steer ({} words, {:?}, rev={}): full={:?} delta={:?}",
                                         word_count,
@@ -919,7 +931,15 @@ fn run_continuous_listening(
 
             // Wall-clock gaps between recognizer updates are not pauses. On a
             // loaded CPU, several voiced frames can share the same transcript.
-            let vad_done = ended || quiet_frames >= silence_limit;
+            // Thirteen consecutive silent 32 ms frames. Keep the configured
+            // pause for dictation, incomplete commands and in-flight changes.
+            // Still run the normal speaker, audience, echo and epoch checks.
+            let navigation_done = quiet_frames == 13 && silence_limit == 780 / 32
+                && !confirm_intercept.load(Ordering::Relaxed) && !hub.task_active()
+                && !steerer.has_started() && stt.decoded_through_pause()
+                && !crate::audience::side_conversation(&last_partial)
+                && hub.accepts_short_pause(&last_partial);
+            let vad_done = ended || quiet_frames >= silence_limit || navigation_done;
             let max_len = speech_frames >= 900;
             if vad_done || max_len {
                 let final_text = stt.finalize().unwrap_or_else(|_| last_partial.clone());
@@ -1015,6 +1035,22 @@ fn run_continuous_listening(
     Ok(exit_reason)
 }
 
+fn is_immediate_stop(text: &str) -> bool {
+    // A provisional "wait" or "never mind" can introduce a correction.
+    // Cancelling the utterance here would discard everything after it.
+    let clean = text.trim().trim_end_matches(['.', '!', '?', ',']).to_lowercase();
+    !matches!(clean.as_str(), "wait" | "hold on" | "hold up" | "never mind" | "nevermind"
+        | "cancel that" | "forget it" | "dont do that" | "don't do that")
+        && is_cancel_command(text)
+}
+
+#[test]
+fn wait_for_a_possible_correction_but_stop_immediately() {
+    assert!(!is_immediate_stop("Wait,"));
+    assert!(!is_immediate_stop("Never mind."));
+    assert!(is_immediate_stop("Skydive, stop!"));
+}
+
 fn is_cancel_command(text: &str) -> bool {
     let clean: String = text
         .chars()
@@ -1036,7 +1072,7 @@ fn is_cancel_command(text: &str) -> bool {
     }
     let command = command.strip_suffix(" please").unwrap_or(command);
     matches!(command, "stop" | "cancel" | "abort" | "stop now" | "cancel that" | "stop it" | "stop that" | "stop this"
-        | "never mind" | "nevermind" | "forget it"
+        | "never mind" | "nevermind" | "forget it" | "lets stop"
         | "cancel all" | "stop everything" | "stop doing that" | "stop right now"
         | "dont do that" | "dont do it" | "do not do that" | "dont click" | "dont send it"
         | "i said stop" | "stop stop" | "stop stop stop" | "stop drawing" | "stop typing" | "stop clicking" | "cancel it" | "cancel this")

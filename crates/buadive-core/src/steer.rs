@@ -417,6 +417,8 @@ pub struct SteeringHub {
     intent_generation: Arc<AtomicU64>,
     cancel_notify: Arc<Notify>,
     paused_flag: Arc<AtomicBool>,
+    task_active: Arc<AtomicBool>,
+    short_pause: Option<fn(&str) -> bool>,
 }
 
 impl Default for SteeringHub {
@@ -437,6 +439,8 @@ impl SteeringHub {
             intent_generation: Arc::new(AtomicU64::new(0)),
             cancel_notify: Arc::new(Notify::new()),
             paused_flag: Arc::new(AtomicBool::new(false)),
+            task_active: Arc::new(AtomicBool::new(false)),
+            short_pause: None,
         }
     }
 
@@ -457,6 +461,25 @@ impl SteeringHub {
     /// Returns false when nothing is listening, as in a command-line run without the app window.
     pub fn send_app_commands(&self, commands: &[AppCommand]) -> bool {
         commands.iter().all(|command| self.app_tx.send(*command).is_ok())
+    }
+
+    pub fn set_task_active(&self, active: bool) {
+        self.task_active.store(active, Ordering::Release);
+    }
+
+    pub fn task_active(&self) -> bool {
+        self.task_active.load(Ordering::Acquire) && !self.is_cancelled()
+    }
+
+    /// Let the voice worker consult the same parser as the desktop controller,
+    /// without depending on the agent crate or executing an action.
+    pub fn with_short_pause(mut self, eligible: fn(&str) -> bool) -> Self {
+        self.short_pause = Some(eligible);
+        self
+    }
+
+    pub fn accepts_short_pause(&self, text: &str) -> bool {
+        self.short_pause.is_some_and(|eligible| eligible(text))
     }
 
     pub fn reset_for_run(&self) {

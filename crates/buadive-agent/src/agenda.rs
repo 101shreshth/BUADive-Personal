@@ -379,10 +379,12 @@ pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
             "so ",
             "well ",
             "no ",
+            "no, ",
             "bro ",
             "actually ",
             "actually, ",
             "wait, ",
+            "wait ",
         ] {
             if let Some(rest) = text.strip_prefix(lead) {
                 text = rest.trim_start_matches([' ', ',']);
@@ -536,6 +538,22 @@ pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
     if !active.is_final && active.session == ev.session && active.utterance == ev.utterance {
         return None;
     }
+    // A self-contained correction replaces the earlier request. A new
+    // attribute or constraint belongs to that request, never a detour.
+    if ["actually ", "actually, ", "no ", "no, ", "i said ", "i meant ", "i mean ", "wait, ", "wait "]
+        .iter().any(|prefix| raw.starts_with(prefix))
+    {
+        let request = ["i said ", "i meant ", "i mean "].iter()
+            .find_map(|prefix| text.strip_prefix(prefix)).unwrap_or(text);
+        if ["open ", "launch ", "switch ", "go to ", "close ", "find ", "search ", "navigate "]
+            .iter().any(|verb| request.starts_with(verb))
+        {
+            return Some(Change::Replace(ev.clone()));
+        }
+        if !text.ends_with(" instead") && !raw.starts_with("no, not ") {
+            return None;
+        }
+    }
     // A second utterance requests another wheel action. Its final is still the same occurrence.
     if active.session.is_some() && active.session == ev.session && active.utterance.is_some()
         && ev.utterance > active.utterance && crate::local::is_scroll_command(&active.text)
@@ -581,6 +599,7 @@ pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
     }
     if let Some(rest) = text
         .strip_prefix("also ")
+        .or_else(|| text.strip_prefix("also, "))
         .or_else(|| text.strip_prefix("and "))
     {
         if ["open ", "launch ", "switch to ", "look up ", "search for "]
@@ -593,6 +612,7 @@ pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
     if active.session.is_some() && active.session == ev.session && unfinished_request(&active.text) {
         return None;
     }
+    if buadive_voice::audience::follow_up(&raw) { return None; }
     // Refinements and the next clause of a spoken command stay with the active goal.
     if [
         "and ",
@@ -736,6 +756,18 @@ mod tests {
         assert!(!unfinished_request("Draw a Lamborghini"));
         assert!(route(&voice(1, "Draw me a..."), &voice(2, "Two-story house.")).is_none());
         assert!(!unfinished_request("Draw me a two-story house."));
+    }
+
+    #[test]
+    fn spoken_corrections_and_additions_keep_the_right_task() {
+        let goal = voice(1, "Draw a house");
+        for text in ["Actually, make it blue", "I said red", "Also, give it a roof", "And, add a window"] {
+            assert!(route(&goal, &voice(2, text)).is_none(), "{text}");
+        }
+        for correction in ["Actually, open a terminal", "No, open Firefox", "Wait, switch to workspace 2"] {
+            assert!(matches!(route(&goal, &voice(2, correction)), Some(Change::Replace(_))));
+        }
+        assert!(matches!(route(&goal, &voice(2,"Also, open a terminal")), Some(Change::Interrupt(_))));
     }
 
     #[test]

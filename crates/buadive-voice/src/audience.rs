@@ -14,9 +14,62 @@ pub fn addressed(raw: &str) -> bool {
     payload(&words(raw)).is_some()
 }
 
-pub fn can_steer_early(raw: &str) -> bool {
-    // One tentative word after the name can still be a misdecoded Stop.
-    payload(&words(raw)).is_some_and(|s| s.split_whitespace().count() >= 2)
+pub fn follow_up(raw: &str) -> bool {
+    let line = words(raw);
+    [
+        "actually ",
+        "i meant ",
+        "i mean ",
+        "i said ",
+        "no ",
+        "wait ",
+        "rather ",
+        "instead ",
+        "also ",
+        "then ",
+        "and ",
+        "but ",
+        "with ",
+        "plus ",
+        "except ",
+        "one more thing ",
+        "make it ",
+        "make that ",
+        "change it ",
+        "use ",
+        "add ",
+    ]
+    .iter()
+    .any(|prefix| line.starts_with(prefix))
+}
+
+pub fn can_steer_early(raw: &str, active: bool) -> bool {
+    let line = words(raw);
+    if let Some(request) = payload(&line) {
+        return request.split_whitespace().count() >= 2;
+    }
+    active
+        && !side_conversation(raw)
+        && (follow_up(raw)
+            || imperative(&line)
+            || ["can you ", "could you ", "please "]
+                .iter()
+                .any(|prefix| line.starts_with(prefix)))
+}
+
+fn imperative(line: &str) -> bool {
+    [
+        "open ", "launch ", "switch ", "go to ", "search ", "find ", "show ", "close ", "click ",
+        "scroll ", "move ", "resize ", "draw ", "type ", "press ",
+    ]
+    .iter()
+    .any(|prefix| line.starts_with(prefix))
+}
+
+/// A clear imperative can stream the first planned action. Ambiguous speech
+/// waits for the full audience decision, even during a conversation.
+pub fn direct_request(raw: &str) -> bool {
+    imperative(&words(raw)) && !side_conversation(raw)
 }
 
 fn payload(clean: &str) -> Option<&str> {
@@ -31,7 +84,11 @@ fn payload(clean: &str) -> Option<&str> {
         .iter()
         .find_map(|name| {
             let tail = rest.strip_prefix(name)?;
-            if tail.is_empty() { Some("") } else { tail.strip_prefix(' ') }
+            if tail.is_empty() {
+                Some("")
+            } else {
+                tail.strip_prefix(' ')
+            }
         })
 }
 
@@ -41,9 +98,25 @@ pub fn side_conversation(raw: &str) -> bool {
     }
     let text = words(raw);
     let mut line = text.as_str();
-    while let Some(tail) = ["uh ", "um ", "yeah ", "well ", "so ", "like "]
-        .iter()
-        .find_map(|prefix| line.strip_prefix(prefix))
+    while let Some(tail) = [
+        "uh ",
+        "um ",
+        "yeah ",
+        "well ",
+        "so ",
+        "like ",
+        "and ",
+        "but ",
+        "then ",
+        "actually ",
+        "also ",
+        "no ",
+        "wait ",
+        "okay ",
+        "ok ",
+    ]
+    .iter()
+    .find_map(|prefix| line.strip_prefix(prefix))
     {
         line = tail;
     }
@@ -56,7 +129,6 @@ pub fn side_conversation(raw: &str) -> bool {
                 .is_some_and(|s| s.starts_with(' '))
     };
     if [
-        "i said",
         "i was saying",
         "i told",
         "he said",
@@ -92,6 +164,9 @@ pub fn side_conversation(raw: &str) -> bool {
     .any(|s| starts(s))
     {
         return true;
+    }
+    if follow_up(raw) {
+        return false;
     }
     // Do not mistake a noun in dictated text or a search string for an addressee.
     let Some((first, rest)) = line.split_once(' ') else {
@@ -172,12 +247,16 @@ mod tests {
         for s in [
             "Hey Sam, open the window",
             "I told him to click send",
+            "And I told him to open mail",
+            "No, Mom, can you pass me the salt?",
+            "Actually, he said close it",
             "Sarah, could you open Firefox?",
             "Yeah, she said close it",
             "Can you pass me the salt?",
             "Dad, look at that",
         ] {
             assert!(side_conversation(s), "{s}");
+            assert!(!can_steer_early(s, true), "{s}");
         }
         for s in [
             "Can you open Firefox?",
@@ -193,11 +272,26 @@ mod tests {
         ] {
             assert!(!side_conversation(s), "{s}");
         }
+        for text in [
+            "Actually, make it blue",
+            "I said red",
+            "Also, open mail",
+            "and add a header",
+            "No, the second one",
+            "With, uh, two tabs",
+            "Open the first link",
+        ] {
+            assert!(can_steer_early(text, true), "{text}");
+        }
+        assert!(!can_steer_early("I told him to open mail", true));
+        assert!(direct_request("Draw me a two-story house."));
+        assert!(!direct_request("Could you grab my bag?"));
+        assert!(!direct_request("I told him to scroll down."));
         assert!(addressed("Uh, hey Sky Dive!"));
         assert!(!addressed("We talked about Skydive"));
-        assert!(!can_steer_early("Okay, Skydive. Star."));
-        assert!(!can_steer_early("Hey Sky Dive, stop"));
-        assert!(!can_steer_early("Open the first link"));
-        assert!(can_steer_early("Hey Skydive, open Firefox"));
+        assert!(!can_steer_early("Okay, Skydive. Star.", true));
+        assert!(!can_steer_early("Hey Sky Dive, stop", true));
+        assert!(!can_steer_early("Open the first link", false));
+        assert!(can_steer_early("Hey Skydive, open Firefox", false));
     }
 }

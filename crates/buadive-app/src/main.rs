@@ -384,7 +384,10 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
     if let Some(ref w) = watcher {
         executor = executor.with_uia_signal(w.change_signal());
     }
-    let voice = VoiceEngine::start(cfg.read().voice.clone(), hub.clone());
+    let voice = VoiceEngine::start(
+        cfg.read().voice.clone(),
+        hub.clone().with_short_pause(buadive_agent::controller::short_navigation_request),
+    );
     let confirm_cfg = Arc::clone(&cfg);
     let confirm_voice = voice.clone();
     let confirm_hub = hub.clone();

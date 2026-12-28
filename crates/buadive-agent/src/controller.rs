@@ -83,6 +83,25 @@ pub enum CandidateIntent {
     Toggle,
 }
 
+/// Only complete, reversible navigation commands may use a shorter end pause.
+/// In particular, keep the full pause for free text, window moves and shortcuts.
+pub fn short_navigation_request(text: &str) -> bool {
+    match crate::local::launch_with_catalog_state(text, true, None) {
+        Some(("scroll", _)) => true,
+        Some(("window_control", args)) => matches!(args["action"].as_str(),
+            Some("workspace" | "previous_workspace" | "next_workspace" | "launcher")),
+        _ => false,
+    }
+}
+
+#[test]
+fn short_pauses_are_limited_to_complete_navigation() {
+    assert!(short_navigation_request("Scroll down."));
+    for text in ["Scroll", "I told him to scroll down", "Scroll down and click send", "Close tab", "Type hello"] {
+        assert!(!short_navigation_request(text), "{text}");
+    }
+}
+
 /// Evaluates the current utterance + live UIA snapshot deterministically in <0.2ms.
 pub fn decide(
     input: &SteerEvent,

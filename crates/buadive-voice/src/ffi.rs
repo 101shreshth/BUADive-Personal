@@ -214,8 +214,8 @@ impl SttModelFamily {
         }
     }
 
-    /// New samples to collect before the next partial. Qwen3 is the slowest model, so on a slower PC
-    /// it waits for 1.5x as much audio as the last decode took. Otherwise partials would fall behind.
+    /// Cohere and Qwen3 wait for at least 1.5x as much new audio as the previous
+    /// decode took, so synchronous partials don't build up a backlog on slower CPUs.
     fn decode_cadence(self, window_len: usize, last_decode: Duration) -> usize {
         let base = if window_len <= 48_000 {
             6_720 // 420ms @ 16kHz
@@ -224,7 +224,7 @@ impl SttModelFamily {
         } else {
             16_000 // 1000ms @ 16kHz
         };
-        if self == Self::Qwen3Asr {
+        if matches!(self, Self::Qwen3Asr | Self::CohereTranscribe2) {
             base.max((last_decode.as_secs_f64() * 1.5 * 16_000.0) as usize)
         } else {
             base
@@ -295,19 +295,67 @@ struct MoonshineWindowedStream {
     preroll_pcm: Vec<f32>,
     voiced_samples: usize,
     quiet_samples: usize,
+    last_voiced_end: usize,
     last_decoded_len: usize,
     last_decode: Duration,
 }
 
 impl MoonshineWindowedStream {
+    // Let Cohere decode the last word during the existing VAD wait. Keep all
+    // samples until the utterance ends in case the speaker continues.
+    const COHERE_TAIL: usize = 5_120; // 320 ms at 16 kHz
+
     fn reset(&mut self) {
         self.committed.clear();
+        self.clear_window();
+    }
+
+    fn clear_window(&mut self) {
         self.active_text.clear();
         self.window_pcm.clear();
         self.preroll_pcm.clear();
         self.voiced_samples = 0;
         self.quiet_samples = 0;
+        self.last_voiced_end = 0;
         self.last_decoded_len = 0;
+        self.last_decode = Duration::ZERO;
+    }
+
+    fn append_frame(&mut self, samples: &[f32], voiced: bool) {
+        self.window_pcm.extend_from_slice(samples);
+        if voiced {
+            self.voiced_samples += samples.len();
+            // Even soft voiced audio invalidates an earlier tail decode. The
+            // RMS-based breath detector alone cannot establish that here.
+            self.last_voiced_end = self.window_pcm.len();
+        }
+        let energy = samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32;
+        if !voiced || energy.sqrt() < 0.0020 {
+            self.quiet_samples += samples.len();
+        } else {
+            self.quiet_samples = 0;
+        }
+    }
+
+    fn has_decoded_tail(&self, family: SttModelFamily) -> bool {
+        family == SttModelFamily::CohereTranscribe2
+            && self.last_decoded_len >= self.last_voiced_end + Self::COHERE_TAIL
+            && !self.active_text.is_empty()
+    }
+
+    fn partial_due(&self, family: SttModelFamily) -> bool {
+        let len = self.window_pcm.len();
+        if self.voiced_samples < 5_120 || len < family.first_decode_len() {
+            return false;
+        }
+        if family == SttModelFamily::CohereTranscribe2 {
+            let tail_end = self.last_voiced_end + Self::COHERE_TAIL;
+            if len >= tail_end {
+                // Try once per pause. An empty result still gets a full decode at finalize.
+                return self.last_decoded_len < tail_end;
+            }
+        }
+        len.saturating_sub(self.last_decoded_len) >= family.decode_cadence(len, self.last_decode)
     }
 
     fn combined_text(&self) -> String {
@@ -657,25 +705,16 @@ impl TranscribeEngine {
                 }
             }
 
-            self.moonshine_window.window_pcm.extend_from_slice(samples_16k);
-            let frame_rms = {
-                let e: f32 = samples_16k.iter().map(|s| s * s).sum::<f32>() / samples_16k.len() as f32;
-                e.sqrt()
-            };
-            if voiced {
-                self.moonshine_window.voiced_samples += samples_16k.len();
-            }
-            // Track natural clause/breath dips (either Silero unvoiced OR near-silence RMS)
-            // so mid-utterance commits land cleanly between phrases instead of slicing a word in half.
-            if !voiced || frame_rms < 0.0020 {
-                self.moonshine_window.quiet_samples += samples_16k.len();
-            } else {
-                self.moonshine_window.quiet_samples = 0;
-            }
+            self.moonshine_window.append_frame(samples_16k, voiced);
 
             let cur_len = self.moonshine_window.window_pcm.len();
             let voiced_len = self.moonshine_window.voiced_samples;
-            let quiet_len = self.moonshine_window.quiet_samples;
+            let quiet_len = if self.model_family == SttModelFamily::CohereTranscribe2 {
+                // A quiet correction after a pause is still part of the window.
+                cur_len - self.moonshine_window.last_voiced_end
+            } else {
+                self.moonshine_window.quiet_samples
+            };
 
             // Commit cleanly on natural breath pauses:
             // - >=224ms dip after >=3.2s of audio, OR
@@ -684,27 +723,28 @@ impl TranscribeEngine {
             let pause_commit = (cur_len >= 51_200 && voiced_len >= 16_000 && quiet_len >= 3_584)
                 || (cur_len >= 96_000 && voiced_len >= 32_000 && quiet_len >= 2_048);
             let hard_commit = cur_len >= self.model_family.max_window_len();
+            // Padding alone can push a completed phrase past the clause threshold.
+            // Keep the entire window available for a correction without re-decoding it.
+            let cached_tail = self.moonshine_window.has_decoded_tail(self.model_family);
+            if !hard_commit && cached_tail {
+                return Ok(self.moonshine_window.combined_text());
+            }
             if pause_commit || hard_commit {
-                let pcm = std::mem::take(&mut self.moonshine_window.window_pcm);
-                let decoded = self.run_oneshot(&pcm)?;
+                let decoded = if cached_tail {
+                    std::mem::take(&mut self.moonshine_window.active_text)
+                } else {
+                    let pcm = std::mem::take(&mut self.moonshine_window.window_pcm);
+                    self.run_oneshot(&pcm)?
+                };
                 if !decoded.is_empty() {
                     self.moonshine_window.committed =
                         join_clauses(&self.moonshine_window.committed, &decoded);
                 }
-                self.moonshine_window.active_text.clear();
-                self.moonshine_window.preroll_pcm.clear();
-                self.moonshine_window.voiced_samples = 0;
-                self.moonshine_window.quiet_samples = 0;
-                self.moonshine_window.last_decoded_len = 0;
+                self.moonshine_window.clear_window();
                 return Ok(self.moonshine_window.committed.clone());
             }
 
-            // Incremental mid-clause partial decode: ultra-fast 420ms cadence during the first
-            // 3s of speech so 3-word mid-sentence actions trigger WHILE the user is still speaking,
-            // scaling to 700ms (3-5s) and 1000ms (>5s) to stay well faster than real-time on CPU.
-            let cadence = self.model_family.decode_cadence(cur_len, self.moonshine_window.last_decode);
-            let since_last = cur_len.saturating_sub(self.moonshine_window.last_decoded_len);
-            if voiced_len >= 5_120 && cur_len >= self.model_family.first_decode_len() && since_last >= cadence {
+            if self.moonshine_window.partial_due(self.model_family) {
                 let pcm = self.moonshine_window.window_pcm.clone();
                 let started = Instant::now();
                 let decoded = self.run_oneshot(&pcm)?;
@@ -733,6 +773,15 @@ impl TranscribeEngine {
         }
     }
 
+    /// A cadence partial may lag the user's last word. Only a decode that
+    /// includes the speech tail is suitable for a shorter endpoint.
+    pub(crate) fn decoded_through_pause(&self) -> bool {
+        let w = &self.moonshine_window;
+        self.model_family == SttModelFamily::CohereTranscribe2
+            && (w.has_decoded_tail(self.model_family)
+                || (w.window_pcm.is_empty() && !w.committed.is_empty()))
+    }
+
     pub fn finalize(&mut self) -> Result<String> {
         if !self.stream_active {
             return Ok(String::new());
@@ -741,6 +790,7 @@ impl TranscribeEngine {
             let cur_len = self.moonshine_window.window_pcm.len();
             if self.moonshine_window.voiced_samples >= 3_200
                 && cur_len > self.moonshine_window.last_decoded_len
+                && !self.moonshine_window.has_decoded_tail(self.model_family)
             {
                 let pcm = std::mem::take(&mut self.moonshine_window.window_pcm);
                 if let Ok(decoded) = self.run_oneshot(&pcm) {
@@ -896,15 +946,63 @@ mod tests {
     }
 
     #[test]
-    fn only_qwen3_slows_its_partials_to_match_the_decoder() {
+    fn cohere_and_qwen3_slow_their_partials_to_match_the_decoder() {
         let (fast, slow) = (Duration::from_millis(100), Duration::from_secs(1));
-        for family in [SttModelFamily::Qwen3Asr, SttModelFamily::MoonshineStreaming] {
+        for family in [SttModelFamily::Qwen3Asr, SttModelFamily::CohereTranscribe2, SttModelFamily::MoonshineStreaming] {
             for (window, expected) in [(48_000, 6_720), (80_000, 11_200), (80_001, 16_000)] {
                 assert_eq!(family.decode_cadence(window, fast), expected, "{family:?}");
             }
         }
         assert_eq!(SttModelFamily::Qwen3Asr.decode_cadence(48_000, slow), 24_000);
+        assert_eq!(SttModelFamily::CohereTranscribe2.decode_cadence(48_000, slow), 24_000);
         assert_eq!(SttModelFamily::MoonshineStreaming.decode_cadence(48_000, slow), 6_720);
+    }
+
+    #[test]
+    fn cohere_decodes_once_during_silence_and_keeps_audio_for_corrections() {
+        let family = SttModelFamily::CohereTranscribe2;
+        let mut window = MoonshineWindowedStream::default();
+        window.append_frame(&vec![0.05; 44_032], true);
+        window.last_decoded_len = window.window_pcm.len();
+        window.active_text = "workspace".into();
+        window.last_decode = Duration::from_secs(1);
+        window.append_frame(&[0.0; 4_608], false);
+        assert!(!window.partial_due(family));
+        assert!(!window.has_decoded_tail(family));
+        window.append_frame(&[0.0; 512], false);
+        assert!(window.partial_due(family));
+        window.last_decoded_len = window.window_pcm.len();
+        window.active_text = "workspace two".into();
+        window.append_frame(&[0.0; 4_096], false);
+        assert!(window.window_pcm.len() >= 51_200);
+        assert!(window.has_decoded_tail(family));
+        assert!(!window.partial_due(family));
+        assert!(!window.has_decoded_tail(SttModelFamily::MoonshineStreaming));
+
+        // Even a very soft voiced correction invalidates the previous result.
+        window.append_frame(&[0.0001; 512], true);
+        assert!(!window.has_decoded_tail(family));
+        assert_eq!(window.window_pcm.len(), 53_760);
+        window.append_frame(&[0.0; 5_120], false);
+        assert!(window.partial_due(family));
+        assert!(!window.has_decoded_tail(family));
+    }
+
+    #[test]
+    fn cohere_never_reuses_an_empty_decode_or_delays_the_next_utterance() {
+        let family = SttModelFamily::CohereTranscribe2;
+        let mut window = MoonshineWindowedStream::default();
+        window.append_frame(&[0.1; 8_192], true);
+        window.append_frame(&[0.0; 5_120], false);
+        window.last_decoded_len = window.window_pcm.len();
+        window.last_decode = Duration::from_secs(1);
+        window.append_frame(&[0.0; 512], false);
+        assert!(!window.has_decoded_tail(family));
+        assert!(!window.partial_due(family));
+        window.reset();
+        window.append_frame(&[0.1; 8_192], true);
+        assert!(window.partial_due(family));
+        assert!(!window.has_decoded_tail(family));
     }
 
     #[test]
