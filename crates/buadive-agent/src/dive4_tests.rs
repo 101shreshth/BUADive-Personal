@@ -546,3 +546,84 @@ fn d44_delayed_toggle_yields_one_click_analytics_verifies_locally_and_dedup_bloc
     assert!(dedup.should_send("acct-1", 1002, 0xABCD), "new DOM context may resend");
     assert!(!dedup.can_reuse_crop_for_account("acct-1", "acct-2"));
 }
+
+#[test]
+fn d45_streaming_dispatches_safe_bound_actions_before_eof_holds_risky_ones_and_never_replays() {
+    use crate::fixture::{Dive4Fixture, FixtureScene};
+    use crate::plan_guard::{is_safe_early_stream_action, WindowPinnedStreamGuard};
+    use buadive_providers::{PlannedStep, StreamParseEvent, StreamingActionParser};
+    use serde_json::json;
+
+    let fx_prof = Dive4Fixture::new(FixtureScene::ProfileMenuOpen);
+    let snap_prof = fx_prof.snapshot();
+
+    // 1. Safe bound link ("Your profile") and scroll are eligible for early streaming;
+    //    "Sign out", raw (x,y) click, toggle, typing, and window close are strictly HELD!
+    let safe_profile = PlannedStep {
+        tool: "click".into(),
+        args: json!({"id": "g1e1", "name": "Your profile"}),
+    };
+    let sign_out = PlannedStep {
+        tool: "click".into(),
+        args: json!({"id": "g1e3", "name": "Sign out"}),
+    };
+    let raw_xy = PlannedStep {
+        tool: "click".into(),
+        args: json!({"x": 500, "y": 400}),
+    };
+    let safe_scroll = PlannedStep {
+        tool: "scroll".into(),
+        args: json!({"direction": "down", "amount": 6}),
+    };
+    assert!(is_safe_early_stream_action(&safe_profile, Some(&snap_prof)));
+    assert!(is_safe_early_stream_action(&safe_scroll, Some(&snap_prof)));
+    assert!(!is_safe_early_stream_action(&sign_out, Some(&snap_prof)));
+    assert!(!is_safe_early_stream_action(&raw_xy, Some(&snap_prof)));
+
+    // 2. Split chunks across records: seq 1 dispatches BEFORE final envelope closes,
+    //    then full-envelope replay of seq 1 is rejected as duplicate by ExecutionGate,
+    //    and a navigation step raises WindowPinnedStreamGuard holding dependent clicks!
+    let mut parser = StreamingActionParser::new();
+    let mut gate = ExecutionGate::new();
+    let rev = gate.next_plan_revision();
+    let mut pin_guard = WindowPinnedStreamGuard::new(snap_prof.window.hwnd);
+
+    assert!(parser
+        .push_chunk(r#"{"steps":[{"tool":"scroll","args":{"direc"#)
+        .is_empty());
+    let chunk2 = parser.push_chunk(
+        r#"tion":"down","amount":5}},{"tool":"open_url","args":{"url":"https://github.com/fixture"}}"#,
+    );
+    assert_eq!(chunk2.len(), 2);
+    let StreamParseEvent::Action(a1) = &chunk2[0] else {
+        panic!("expected streamed scroll");
+    };
+    let StreamParseEvent::Action(a2) = &chunk2[1] else {
+        panic!("expected streamed open_url");
+    };
+    let key1 = ActionKey {
+        run_id: "r-stream".into(),
+        plan_revision: rev,
+        seq: a1.seq,
+    };
+    assert_eq!(
+        gate.check_and_commit(&DispatchCheck {
+            key: key1.clone(),
+            action_cancel_generation: 0,
+            current_cancel_generation: 0,
+            action_dom_generation: 0,
+            provider_ready: true,
+            tool: &a1.step.tool,
+            args: &a1.step.args,
+            bound_window: None,
+            current_window: None,
+            consequential_authorized: false,
+        }),
+        GateVerdict::Allow
+    );
+    pin_guard.note_dispatched(&a2.step);
+    // Dependent click after navigation MUST be held until fresh DOM observation!
+    assert!(pin_guard.should_hold_stream_step(&safe_profile));
+    // Replaying seq 1 when the envelope closes MUST be rejected!
+    assert!(gate.already_executed(&key1));
+}
