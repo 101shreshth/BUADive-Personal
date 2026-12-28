@@ -3415,44 +3415,6 @@ impl AgentHarness {
                                             }
                                         }
                                     }
-                                    if cfg.confirm_dialog_enabled
-                                        && pinned_hwnd.is_none()
-                                        && buadive_providers::is_consequential_step(&planned.tool, &planned.args)
-                                    {
-                                        if let Some(ref handler) = self.confirm_handler {
-                                            let h = Arc::clone(handler);
-                                            let action_lbl = crate::executor::action_caption(&planned.tool, &planned.args);
-                                            let win_title = last_snap
-                                                .as_ref()
-                                                .map(|s| s.window.title.clone())
-                                                .unwrap_or_default();
-                                            let detail = planned.args.to_string();
-                                            let approved = tokio::task::spawn_blocking(move || {
-                                                h(&action_lbl, &win_title, &detail)
-                                            })
-                                            .await
-                                            .unwrap_or(false);
-                                            if !approved {
-                                                verification_state = VerificationState::Blocked;
-                                                final_success = false;
-                                                final_summary = format!(
-                                                    "Blocked consequential action '{}' — denied in Confirm dialog.",
-                                                    planned.tool
-                                                );
-                                                self.traces.push_event(
-                                                    &run_id,
-                                                    TraceEvent::new(
-                                                        step,
-                                                        TraceEventKind::LocalDecision,
-                                                        "Confirm dialog denied",
-                                                        &final_summary,
-                                                    ),
-                                                );
-                                                aborted = true;
-                                                break;
-                                            }
-                                        }
-                                    }
                                 }
                                 GateVerdict::RejectStaleGeneration { .. }
                                 | GateVerdict::RejectStaleIntentGeneration { .. } => {
@@ -3811,6 +3773,50 @@ impl AgentHarness {
                                     } else {
                                         view = Some((key,frame));
                                     }
+                                }
+                            }
+                        }
+                        // Ask only now that the arguments are final, so the dialog names the control
+                        // that will really be clicked.
+                        let approval = if cfg.confirm_dialog_enabled && pinned_hwnd.is_none() {
+                            self.executor.approval_label(&planned.tool, &planned.args, last_snap.as_ref())
+                        } else {
+                            None
+                        };
+                        if let Some(label) = approval {
+                            if let Some(ref handler) = self.confirm_handler {
+                                let h = Arc::clone(handler);
+                                let mut shown = planned.args.clone();
+                                shown["name"] = label.into();
+                                let action_lbl = crate::executor::action_caption(&planned.tool, &shown);
+                                let win_title = last_snap
+                                    .as_ref()
+                                    .map(|s| s.window.title.clone())
+                                    .unwrap_or_default();
+                                let detail = shown.to_string();
+                                let approved = tokio::task::spawn_blocking(move || {
+                                    h(&action_lbl, &win_title, &detail)
+                                })
+                                .await
+                                .unwrap_or(false);
+                                if !approved {
+                                    verification_state = VerificationState::Blocked;
+                                    final_success = false;
+                                    final_summary = format!(
+                                        "Blocked consequential action '{}' — denied in Confirm dialog.",
+                                        planned.tool
+                                    );
+                                    self.traces.push_event(
+                                        &run_id,
+                                        TraceEvent::new(
+                                            step,
+                                            TraceEventKind::LocalDecision,
+                                            "Confirm dialog denied",
+                                            &final_summary,
+                                        ),
+                                    );
+                                    aborted = true;
+                                    break;
                                 }
                             }
                         }
@@ -5277,7 +5283,7 @@ fn excalidraw_canvas_hint(snap: &UiSnapshot) -> Option<String> {
     ))
 }
 
-fn is_canvas_app_snap(snap: &UiSnapshot) -> bool {
+pub(crate) fn is_canvas_app_snap(snap: &UiSnapshot) -> bool {
     let title = snap.window.title.to_ascii_lowercase();
     let proc = snap.window.process_name.to_ascii_lowercase();
     let doc_url = snap

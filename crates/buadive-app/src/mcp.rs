@@ -215,11 +215,14 @@ async fn dispatch_tool_call(
                     );
                 }
             }
-            if cfg.confirm_dialog_enabled
-                && buadive_providers::is_consequential_step(tool, &tool_args)
-            {
+            let approval = if cfg.confirm_dialog_enabled {
+                executor.approval_label(tool, &tool_args, snap.as_ref())
+            } else {
+                None
+            };
+            if let Some(label) = approval {
                 let req = crate::confirm::ConfirmRequest {
-                    action: format!("MCP · {tool}"),
+                    action: format!("MCP · {tool} \"{label}\""),
                     target: snap
                         .as_ref()
                         .map(|s| s.window.title.clone())

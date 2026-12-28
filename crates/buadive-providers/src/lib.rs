@@ -18,7 +18,8 @@ pub use engine::ProviderEngine;
 pub use readiness::{ReadinessCache, ReadinessKey};
 pub use ril::RilStreamParser;
 pub use stream_parser::{
-    is_allowed_tool, is_consequential_step, is_navigation_tool, is_reversible_early_stream_tool,
+    is_allowed_tool, is_consequential_label, is_consequential_step, is_message_field,
+    is_navigation_tool, is_reversible_early_stream_tool,
     validate_tool_schema, StreamParseEvent, StreamedAction, StreamingActionParser,
 };
 pub use types::{

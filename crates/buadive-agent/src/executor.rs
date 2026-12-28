@@ -161,6 +161,13 @@ impl ToolExecutor {
         self
     }
 
+    /// What the user must approve before `execute` runs this action: the label of a control that
+    /// sends, publishes, buys or deletes, or a note that the control has none.
+    pub fn approval_label(&self, tool: &str, args: &Value, last_snap: Option<&UiSnapshot>) -> Option<String> {
+        let number = args.get("number").and_then(|v| v.as_u64()).and_then(|n| self.numbers.resolve(n as usize));
+        crate::consent::approval_label(tool, args, last_snap, number.as_ref().map(|(_, badge)| badge))
+    }
+
     pub async fn execute(
         &self,
         tool: &str,
@@ -2484,7 +2491,7 @@ impl ToolExecutor {
     }
 }
 
-fn extract_hotkey_string(args: &Value) -> String {
+pub(crate) fn extract_hotkey_string(args: &Value) -> String {
     let val = args
         .get("keys")
         .or_else(|| args.get("key"))

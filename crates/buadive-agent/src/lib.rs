@@ -6,6 +6,7 @@ mod local;
 #[cfg(test)]
 mod dive4_tests;
 pub mod arena;
+mod consent;
 pub mod controller;
 pub mod draft_stream;
 pub mod executor;
