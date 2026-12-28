@@ -78,18 +78,19 @@ static ICON_WIN_CLOSE: Icon = Icon {
     body: r#"<path d="M4.2 4.2L11.8 11.8M11.8 4.2L4.2 11.8" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/>"#,
 };
 
-// Extra-dark pure black canvas with a slightly lighter charcoal sidebar.
-fn bg_void() -> Color { Color::srgb(0x000000) }
-fn bg_sidebar() -> Color { Color::srgb(0x0C0C0E) }
-fn bg_surface() -> Color { Color::srgb(0x09090B) }
-fn bg_elevated() -> Color { Color::srgb(0x141417) }
-fn bg_hover() -> Color { Color::srgb(0x1E1E22) }
-fn bg_code() -> Color { Color::srgb(0x050507) }
-fn border_subtle() -> Color { Color::srgb(0x1B1B1F) }
-fn border_strong() -> Color { Color::srgb(0x2C2C32) }
-fn text_primary() -> Color { Color::srgb(0xFAFAFA) }
-fn text_muted() -> Color { Color::srgb(0xA4A4AC) }
-fn text_dim() -> Color { Color::srgb(0x73737C) }
+// Companion palette. The overlay owns its own colours and text metrics.
+fn bg_void() -> Color { Color::srgb(0x101115) }
+fn bg_sidebar() -> Color { Color::srgb(0x191B23) }
+fn bg_surface() -> Color { Color::srgb(0x17181E) }
+fn bg_elevated() -> Color { Color::srgb(0x21232B) }
+fn bg_hover() -> Color { Color::srgb(0x2A2D37) }
+fn bg_code() -> Color { Color::srgb(0x111217) }
+fn border_subtle() -> Color { Color::srgb(0x292B34) }
+fn border_strong() -> Color { Color::srgb(0x3C404D) }
+fn text_primary() -> Color { Color::srgb(0xF3F4FA) }
+fn text_muted() -> Color { Color::srgb(0xBCC0CE) }
+fn text_dim() -> Color { Color::srgb(0x969BAC) }
+fn accent() -> Color { Color::srgb(0xA7BCFF) }
 
 fn logo(size: f32) -> El {
     static IMAGE: std::sync::OnceLock<rune::Pixels> = std::sync::OnceLock::new();
@@ -1070,7 +1071,7 @@ fn inter_style(size: f32, weight: f32) -> TextStyle {
     TextStyle::new(size, weight).tracking(size * buadive_cursor::typography::TRACKING)
 }
 
-fn zinc_kit() -> Kit {
+fn companion_kit() -> Kit {
     let mut k = rune_theme_opencode::kit(true).clone();
     let ty = &mut k.ty;
     for style in [&mut ty.ui, &mut ty.ui_medium, &mut ty.ui_compact, &mut ty.small,
@@ -1086,21 +1087,21 @@ fn zinc_kit() -> Kit {
     k.c.layer_03 = bg_hover();
     k.c.layer_04 = Color::srgb(0x303033);
     k.c.bg_button_neutral = bg_elevated();
-    k.c.bg_contrast = Color::srgb(0xFAFAFA);
+    k.c.bg_contrast = accent();
     k.c.text_contrast = Color::srgb(0x0A0A0A);
     k.c.icon_contrast = Color::srgb(0x0A0A0A);
-    k.c.border_muted = Color::srgb(0x202022);
+    k.c.border_muted = border_subtle();
     k.c.border_base = border_subtle();
     k.c.border_strong = border_strong();
-    k.c.border_focus = text_primary();
+    k.c.border_focus = accent();
     k.c.text_base = text_primary();
     k.c.text_muted = text_muted();
     k.c.text_faint = text_dim();
-    k.c.bg_accent = text_primary();
-    k.c.text_accent = text_primary();
+    k.c.bg_accent = accent();
+    k.c.text_accent = accent();
     k.c.icon_base = text_primary();
     k.c.icon_muted = text_muted();
-    k.c.icon_accent = text_primary();
+    k.c.icon_accent = accent();
     k
 }
 
@@ -1405,7 +1406,7 @@ fn speech_model_banner(s: &CompanionState, k: &Kit) -> Option<El> {
 }
 
 pub fn view(s: &CompanionState, _cx: &mut Cx<CompanionState>) -> El {
-    let k = zinc_kit();
+    let k = companion_kit();
 
     #[cfg(target_os = "linux")]
     let layout = linux::Layout::new(_cx.window_size());
