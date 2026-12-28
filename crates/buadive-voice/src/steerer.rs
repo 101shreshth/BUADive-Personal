@@ -154,7 +154,7 @@ impl IncrementalWordSteerer {
         // Strip leading conversational filler before checking control phrases so a partial
         // never spawns a zombie discard fragment onto the task stack.
         let lower = trimmed.to_ascii_lowercase().replace('’', "'");
-        let lower = buadive_core::russian::interpret(&lower).unwrap_or(lower);
+        let lower = buadive_core::to_english(&lower).unwrap_or(lower);
         let mut command = lower.as_str();
         loop {
             let before = command;
@@ -341,7 +341,7 @@ pub fn classify_speech_signal(raw: &str) -> SteerSignal {
         .trim_end_matches(['.', '!', '?', ','])
         .to_ascii_lowercase()
         .replace('’', "'");
-    let clean = buadive_core::russian::interpret(&clean).unwrap_or(clean);
+    let clean = buadive_core::to_english(&clean).unwrap_or(clean);
     let text = clean.strip_prefix("please ").unwrap_or(&clean).trim();
 
     if matches!(
@@ -753,6 +753,25 @@ mod tests {
         // The model still gets the original words.
         assert!(matches!(s.on_partial("Нарисуй дом с красной ", false),
             SteerDecision::EmitPartial { full, .. } if full == "Нарисуй дом с"));
+    }
+
+    #[test]
+    fn indonesian_stop_phrases_follow_the_same_policy() {
+        for (text, signal) in [
+            ("Berhenti.", SteerSignal::Stop),
+            ("Batal", SteerSignal::Stop),
+            ("Hentikan semuanya!", SteerSignal::Stop),
+            ("Tunggu dulu", SteerSignal::Hold),
+            ("Jangan tutup jendela ini", SteerSignal::Speech),
+            ("Berhenti berlangganan channel ini", SteerSignal::Speech),
+        ] {
+            assert_eq!(classify_speech_signal(text), signal, "{text}");
+        }
+        let mut s = IncrementalWordSteerer::new(3);
+        assert_eq!(s.on_partial("Batalkan tugas sebelumnya, ", false), SteerDecision::None);
+        // The model gets the user's own words, including "jangan".
+        assert!(matches!(s.on_partial("Jangan tutup jendela ini ", false),
+            SteerDecision::EmitPartial { full, .. } if full == "Jangan tutup jendela"));
     }
 
     #[test]

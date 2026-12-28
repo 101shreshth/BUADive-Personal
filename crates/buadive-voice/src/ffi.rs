@@ -2,8 +2,10 @@ use anyhow::{anyhow, Context, Result};
 use libloading::Library;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 pub const TRANSCRIBE_OK: c_int = 0;
+pub const TRANSCRIBE_ERR_OUTPUT_REPETITION: c_int = 19;
 pub const TRANSCRIBE_BACKEND_AUTO: c_int = 0;
 pub const TRANSCRIBE_BACKEND_CPU: c_int = 1;
 pub const TRANSCRIBE_BACKEND_VULKAN: c_int = 3;
@@ -164,6 +166,7 @@ enum SttModelFamily {
     MoonshineStreaming,
     ParakeetNemotron,
     GigaAm,
+    Qwen3Asr,
     Generic,
 }
 
@@ -176,7 +179,55 @@ impl SttModelFamily {
             Self::GigaAm => 9_600,
             // Wait 500 ms before the first Cohere 2 partial so clicks/breaths never trigger junk.
             Self::CohereTranscribe2 => 8_000,
+            // Below about a second Qwen3 turns Indonesian speech into unrelated words.
+            Self::Qwen3Asr => 16_000,
             _ => 0,
+        }
+    }
+
+    /// Has no usable streaming mode here, so partials come from repeated `transcribe_run()` calls.
+    fn is_windowed(self) -> bool {
+        matches!(self, Self::CohereTranscribe2 | Self::MoonshineStreaming | Self::GigaAm | Self::Qwen3Asr)
+    }
+
+    /// Moonshine is English-only and GigaAM detects its two languages itself. Both reject a language tag.
+    /// Cohere 2 detects its 14 languages when there is none.
+    /// Qwen3 accepts one, but with "id" it translates some English speech into Indonesian.
+    fn language(self) -> Option<&'static CStr> {
+        match self {
+            Self::CohereTranscribe2 | Self::MoonshineStreaming | Self::GigaAm | Self::Qwen3Asr => None,
+            Self::ParakeetNemotron | Self::Generic => Some(c"en"),
+        }
+    }
+
+    /// When output starts looping, the engine drops the repeats and keeps the text before them.
+    /// Qwen3 does this now and then on real speech, and losing the whole window would be worse.
+    fn has_transcript(self, status: c_int) -> bool {
+        status == TRANSCRIBE_OK || (self == Self::Qwen3Asr && status == TRANSCRIBE_ERR_OUTPUT_REPETITION)
+    }
+
+    /// Longest window to decode in one go. Qwen3 needs over a second for 12 s of audio even on a fast CPU.
+    fn max_window_len(self) -> usize {
+        match self {
+            Self::Qwen3Asr => 128_000,
+            _ => 192_000,
+        }
+    }
+
+    /// New samples to collect before the next partial. Qwen3 is the slowest model, so on a slower PC
+    /// it waits for 1.5x as much audio as the last decode took. Otherwise partials would fall behind.
+    fn decode_cadence(self, window_len: usize, last_decode: Duration) -> usize {
+        let base = if window_len <= 48_000 {
+            6_720 // 420ms @ 16kHz
+        } else if window_len <= 80_000 {
+            11_200 // 700ms @ 16kHz
+        } else {
+            16_000 // 1000ms @ 16kHz
+        };
+        if self == Self::Qwen3Asr {
+            base.max((last_decode.as_secs_f64() * 1.5 * 16_000.0) as usize)
+        } else {
+            base
         }
     }
 }
@@ -210,6 +261,8 @@ fn detect_model_family_and_label(model_path: &Path) -> (SttModelFamily, String) 
     } else if lower.contains("gigaam") {
         let label = if lower.contains("v4") { "GigaAM v4" } else { "GigaAM" };
         (SttModelFamily::GigaAm, label.to_string())
+    } else if lower.contains("qwen3-asr") {
+        (SttModelFamily::Qwen3Asr, "Qwen3-ASR".to_string())
     } else if lower.contains("nemotron") {
         (
             SttModelFamily::ParakeetNemotron,
@@ -225,9 +278,9 @@ fn detect_model_family_and_label(model_path: &Path) -> (SttModelFamily, String) 
     }
 }
 
-/// Bounded sliding-window incremental decoder for Moonshine Streaming and GigaAM GGUF.
+/// Bounded sliding-window incremental decoder for Moonshine Streaming, GigaAM and Qwen3-ASR GGUF.
 ///
-/// GigaAM has no streaming mode at all, so repeated `transcribe_run()` is the only way to get partials.
+/// GigaAM and Qwen3-ASR have no streaming mode in transcribe.cpp, so repeated `transcribe_run()` is the only way to get partials.
 ///
 /// `transcribe.cpp 0.6.0`'s `stream_feed()` re-runs the full Moonshine encoder on every
 /// `feed()` call (~0.5x real-time on CPU), whereas `transcribe_run()` runs at ~7–8x real-time!
@@ -243,6 +296,7 @@ struct MoonshineWindowedStream {
     voiced_samples: usize,
     quiet_samples: usize,
     last_decoded_len: usize,
+    last_decode: Duration,
 }
 
 impl MoonshineWindowedStream {
@@ -304,7 +358,6 @@ pub struct TranscribeEngine {
     fn_stream_finalize: FnStreamFinalize,
     fn_stream_get_text: FnStreamGetText,
     fn_stream_reset: FnStreamReset,
-    _lang_cstr: CString,
     stream_active: bool,
     moonshine_window: MoonshineWindowedStream,
 }
@@ -441,7 +494,6 @@ impl TranscribeEngine {
                 fn_stream_finalize,
                 fn_stream_get_text,
                 fn_stream_reset,
-                _lang_cstr: CString::new("en").unwrap(),
                 stream_active: false,
                 moonshine_window: MoonshineWindowedStream::default(),
             })
@@ -456,13 +508,15 @@ impl TranscribeEngine {
         &self.model_label
     }
 
+    /// Fuzzy name matching only knows which English words to leave alone, so it could turn an
+    /// Indonesian word into a similar app name.
+    pub fn allows_fuzzy_names(&self) -> bool {
+        self.model_family != SttModelFamily::Qwen3Asr
+    }
+
     fn uses_windowed_run(&self) -> bool {
-        matches!(
-            self.model_family,
-            SttModelFamily::CohereTranscribe2
-                | SttModelFamily::MoonshineStreaming
-                | SttModelFamily::GigaAm
-        ) && self.fn_run.is_some()
+        self.model_family.is_windowed()
+            && self.fn_run.is_some()
             && self.fn_full_text.is_some()
     }
 
@@ -479,14 +533,8 @@ impl TranscribeEngine {
         unsafe {
             let mut run_params = std::mem::zeroed::<TranscribeRunParams>();
             (self.fn_run_params_init)(&mut run_params);
-            // Cohere 2 (14 languages) and GigaAM (RU+EN) auto-detect spoken language when NULL.
-            if !matches!(
-                self.model_family,
-                SttModelFamily::CohereTranscribe2
-                    | SttModelFamily::MoonshineStreaming
-                    | SttModelFamily::GigaAm
-            ) {
-                run_params.language = self._lang_cstr.as_ptr();
+            if let Some(language) = self.model_family.language() {
+                run_params.language = language.as_ptr();
             }
             let rc = fn_run(
                 self.session,
@@ -494,7 +542,7 @@ impl TranscribeEngine {
                 samples_16k.len() as c_int,
                 &run_params,
             );
-            if rc != TRANSCRIBE_OK {
+            if !self.model_family.has_transcript(rc) {
                 return Err(anyhow!(
                     "transcribe_run failed: {}",
                     status_to_str(self.fn_status_string, rc)
@@ -520,9 +568,8 @@ impl TranscribeEngine {
         unsafe {
             let mut run_params = std::mem::zeroed::<TranscribeRunParams>();
             (self.fn_run_params_init)(&mut run_params);
-            // Moonshine Streaming is English-only and rejects explicit language tags; leave default NULL for it.
-            if self.model_family != SttModelFamily::MoonshineStreaming {
-                run_params.language = self._lang_cstr.as_ptr();
+            if let Some(language) = self.model_family.language() {
+                run_params.language = language.as_ptr();
             }
 
             let mut stream_params = std::mem::zeroed::<TranscribeStreamParams>();
@@ -549,6 +596,7 @@ impl TranscribeEngine {
                 }
                 SttModelFamily::CohereTranscribe2
                 | SttModelFamily::GigaAm
+                | SttModelFamily::Qwen3Asr
                 | SttModelFamily::Generic => {}
             }
 
@@ -632,10 +680,10 @@ impl TranscribeEngine {
             // Commit cleanly on natural breath pauses:
             // - >=224ms dip after >=3.2s of audio, OR
             // - >=128ms dip once window >=6.0s (eagerly seeks the nearest word boundary), OR
-            // - hard cap at 12.0s if speaking nonstop without any pause.
+            // - hard cap at 12.0s (8.0s for Qwen3) if speaking nonstop without any pause.
             let pause_commit = (cur_len >= 51_200 && voiced_len >= 16_000 && quiet_len >= 3_584)
                 || (cur_len >= 96_000 && voiced_len >= 32_000 && quiet_len >= 2_048);
-            let hard_commit = cur_len >= 192_000;
+            let hard_commit = cur_len >= self.model_family.max_window_len();
             if pause_commit || hard_commit {
                 let pcm = std::mem::take(&mut self.moonshine_window.window_pcm);
                 let decoded = self.run_oneshot(&pcm)?;
@@ -654,17 +702,13 @@ impl TranscribeEngine {
             // Incremental mid-clause partial decode: ultra-fast 420ms cadence during the first
             // 3s of speech so 3-word mid-sentence actions trigger WHILE the user is still speaking,
             // scaling to 700ms (3-5s) and 1000ms (>5s) to stay well faster than real-time on CPU.
-            let cadence = if cur_len <= 48_000 {
-                6_720 // 420ms @ 16kHz
-            } else if cur_len <= 80_000 {
-                11_200 // 700ms @ 16kHz
-            } else {
-                16_000 // 1000ms @ 16kHz
-            };
+            let cadence = self.model_family.decode_cadence(cur_len, self.moonshine_window.last_decode);
             let since_last = cur_len.saturating_sub(self.moonshine_window.last_decoded_len);
             if voiced_len >= 5_120 && cur_len >= self.model_family.first_decode_len() && since_last >= cadence {
                 let pcm = self.moonshine_window.window_pcm.clone();
+                let started = Instant::now();
                 let decoded = self.run_oneshot(&pcm)?;
+                self.moonshine_window.last_decode = started.elapsed();
                 self.moonshine_window.active_text = decoded;
                 self.moonshine_window.last_decoded_len = cur_len;
             }
@@ -812,10 +856,55 @@ mod tests {
             ("cohere-transcribe-2.0-nano-Q4_K_M.gguf", SttModelFamily::CohereTranscribe2, "Cohere Transcribe 2 Nano"),
             ("cohere-transcribe-2.0-Q4_K_M.gguf", SttModelFamily::CohereTranscribe2, "Cohere Transcribe 2"),
             ("gigaam-v4-e2e-rnnt-Q8_0.gguf", SttModelFamily::GigaAm, "GigaAM v4"),
+            ("Qwen3-ASR-0.6B-Q4_K_M.gguf", SttModelFamily::Qwen3Asr, "Qwen3-ASR"),
             ("moonshine-streaming-medium-Q8_0.gguf", SttModelFamily::MoonshineStreaming, "Moonshine Medium Streaming"),
         ] {
             assert_eq!(detect_model_family_and_label(Path::new(file)), (family, label.to_string()));
         }
+    }
+
+    #[test]
+    fn qwen3_detects_the_language_and_decodes_short_windows() {
+        let qwen = SttModelFamily::Qwen3Asr;
+        assert!(qwen.is_windowed());
+        assert_eq!(qwen.language(), None, "a fixed language makes it translate");
+        assert_eq!(qwen.first_decode_len(), 16_000);
+        assert_eq!(qwen.max_window_len(), 128_000);
+    }
+
+    #[test]
+    fn only_qwen3_keeps_the_text_before_a_loop() {
+        let (qwen, moonshine) = (SttModelFamily::Qwen3Asr, SttModelFamily::MoonshineStreaming);
+        assert!(qwen.has_transcript(TRANSCRIBE_OK) && moonshine.has_transcript(TRANSCRIBE_OK));
+        assert!(qwen.has_transcript(TRANSCRIBE_ERR_OUTPUT_REPETITION));
+        assert!(!moonshine.has_transcript(TRANSCRIBE_ERR_OUTPUT_REPETITION));
+        assert!(!qwen.has_transcript(TRANSCRIBE_ERR_OUTPUT_REPETITION - 1));
+    }
+
+    #[test]
+    fn the_other_models_keep_their_language_and_window() {
+        for (family, windowed, language) in [
+            (SttModelFamily::CohereTranscribe2, true, None),
+            (SttModelFamily::MoonshineStreaming, true, None),
+            (SttModelFamily::GigaAm, true, None),
+            (SttModelFamily::ParakeetNemotron, false, Some(c"en")),
+            (SttModelFamily::Generic, false, Some(c"en")),
+        ] {
+            assert_eq!((family.is_windowed(), family.language()), (windowed, language), "{family:?}");
+            assert_eq!(family.max_window_len(), 192_000, "{family:?}");
+        }
+    }
+
+    #[test]
+    fn only_qwen3_slows_its_partials_to_match_the_decoder() {
+        let (fast, slow) = (Duration::from_millis(100), Duration::from_secs(1));
+        for family in [SttModelFamily::Qwen3Asr, SttModelFamily::MoonshineStreaming] {
+            for (window, expected) in [(48_000, 6_720), (80_000, 11_200), (80_001, 16_000)] {
+                assert_eq!(family.decode_cadence(window, fast), expected, "{family:?}");
+            }
+        }
+        assert_eq!(SttModelFamily::Qwen3Asr.decode_cadence(48_000, slow), 24_000);
+        assert_eq!(SttModelFamily::MoonshineStreaming.decode_cadence(48_000, slow), 6_720);
     }
 
     #[test]

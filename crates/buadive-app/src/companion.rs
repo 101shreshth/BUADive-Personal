@@ -2463,16 +2463,11 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
             )
             .child(mic_chips)
             .child(
-                row()
+                col()
                     .w_full()
-                    .items_center()
-                    .justify_between()
-                    .gap(12.0)
+                    .gap(8.0)
                     .child(
                         col()
-                            .grow(1.0)
-                            .shrink()
-                            .min_w(0.0)
                             .gap(2.0)
                             .child(
                                 text("Speech model")
@@ -2480,7 +2475,7 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                                     .color(text_primary()),
                             )
                             .child(
-                                text("Cohere Transcribe 2 Nano (14 languages, recommended — ~2x faster & half the errors of Moonshine), Moonshine Medium (EN), or GigaAM v4 (RU+EN). All run locally.")
+                                text("Cohere Transcribe 2 Nano (14 languages, recommended — ~2x faster & half the errors of Moonshine), Moonshine Medium (EN), GigaAM v4 (RU+EN), or Qwen3-ASR (ID+EN). All run locally.")
                                     .font(inter_style(11.5, 400.0).lh(15.0))
                                     .color(text_dim())
                                     .wrap(),

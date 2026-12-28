@@ -91,6 +91,11 @@ impl ContextSpeechCorrector {
     }
 
     pub fn correct(&self, raw: &str) -> CorrectionOutcome {
+        self.correct_with(raw, true)
+    }
+
+    /// `fuzzy_names: false` keeps the fixed brand spellings but skips guessing at similar app names.
+    pub fn correct_with(&self, raw: &str, fuzzy_names: bool) -> CorrectionOutcome {
         let original = raw.trim().to_string();
         if original.is_empty() {
             return CorrectionOutcome {
@@ -105,7 +110,7 @@ impl ContextSpeechCorrector {
         if ["password", "passcode", "api key", "secret", "otp", "pin code", "verification code"]
             .iter()
             .any(|kw| low_full.contains(kw))
-            || ["пароль", "пин-код", "код подтверждения", "секретный код"]
+            || ["пароль", "пин-код", "код подтверждения", "секретный код", "kata sandi", "kode verifikasi"]
                 .iter()
                 .any(|kw| original.to_lowercase().contains(kw))
         {
@@ -141,7 +146,7 @@ impl ContextSpeechCorrector {
         // 2. Context-aware fuzzy matching against visible UIA labels / active window / custom vocab
         let ctx_snapshot = self.ctx.read().clone();
         let candidates = build_context_vocabulary(&ctx_snapshot);
-        if !candidates.is_empty() {
+        if fuzzy_names && !candidates.is_empty() {
             working = apply_context_vocab(&working, &candidates, &mut applied);
         }
 
@@ -280,6 +285,10 @@ fn protected_payload_start(s: &str) -> usize {
         "ответь ",
         "Скажи ",
         "скажи ",
+        "ketik ",
+        "tulis ",
+        "balas ",
+        "katakan ",
     ] {
         if let Some(pos) = find_word_boundary_marker(&low, marker) {
             earliest = earliest.min(pos + marker.len());
@@ -484,6 +493,19 @@ mod tests {
         let c3 = corr.correct("Enter my password x cali draw");
         assert!(!c3.was_modified());
         assert_eq!(c3.corrected, c3.raw_transcript);
+    }
+
+    #[test]
+    fn indonesian_words_and_dictation_stay_verbatim() {
+        let c = ContextSpeechCorrector::new();
+        c.set_installed_apps(vec!["Kalendar".into()]);
+        // "kalender" is the Indonesian word, one letter away from the app name.
+        assert_eq!(c.correct("Buka kalender").corrected, "Buka Kalendar");
+        assert_eq!(c.correct_with("Buka kalender", false).corrected, "Buka kalender");
+        assert_eq!(c.correct_with("Buka you tube", false).corrected, "Buka YouTube");
+        for text in ["Ketik saya suka you tube", "Balas git hub sudah siap", "Kata sandi saya git hub"] {
+            assert_eq!(c.correct_with(text, false).corrected, text);
+        }
     }
 
     #[test]

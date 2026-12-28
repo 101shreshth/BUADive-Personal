@@ -604,7 +604,9 @@ fn run_continuous_listening(
     );
     ui.write().mic_name = dev_name;
 
-    let (pcm_tx, pcm_rx) = mpsc::sync_channel::<Vec<f32>>(128);
+    // Audio arrives in chunks of about 10 ms and is dropped once this is full. Qwen3 can take seconds
+    // to decode a long window on a slow CPU, so keep about 10 s.
+    let (pcm_tx, pcm_rx) = mpsc::sync_channel::<Vec<f32>>(1024);
     let stream = build_resampled_input_stream(&device, &stream_cfg, sample_fmt, pcm_tx)?;
     stream.play()?;
 
@@ -624,6 +626,7 @@ fn run_continuous_listening(
     let mut quiet_frames = 0usize;
     let mut exit_reason = ListenExit::Muted;
     let silence_limit = vad.silence_limit_frames();
+    let fuzzy_names = stt.allows_fuzzy_names();
 
     while listening_flag.load(Ordering::SeqCst) {
         let mut switch_now = false;
@@ -736,7 +739,7 @@ fn run_continuous_listening(
                         // Discard the rest of an utterance interrupted by Stop.
                     } else {
                         let corrected_out = if contextual_correction {
-                            corrector.correct(&last_partial)
+                            corrector.correct_with(&last_partial, fuzzy_names)
                         } else {
                             crate::corrector::CorrectionOutcome {
                                 raw_transcript: last_partial.clone(),
@@ -834,7 +837,7 @@ fn run_continuous_listening(
                     let spk = speaker_verifier.verify(&utterance_pcm, is_stop);
                     let echo = speech_guard.is_likely_self_echo(&chosen_raw, is_stop);
                     let corr = if contextual_correction {
-                        corrector.correct(&chosen_raw)
+                        corrector.correct_with(&chosen_raw, fuzzy_names)
                     } else {
                         crate::corrector::CorrectionOutcome {
                             raw_transcript: chosen_raw.clone(),
@@ -907,7 +910,9 @@ fn is_cancel_command(text: &str) -> bool {
         .collect::<String>()
         .trim()
         .to_ascii_lowercase();
-    let clean = buadive_core::russian::command(&clean).unwrap_or(clean);
+    let clean = buadive_core::russian::command(&clean)
+        .or_else(|| buadive_core::indonesian::command(text).map(Into::into))
+        .unwrap_or(clean);
     let mut command = clean.as_str();
     while let Some(rest) = ["okay ", "ok ", "hey ", "no ", "wait ", "please ", "just "].iter().find_map(|p| command.strip_prefix(p)) {
         command = rest.trim_start();
@@ -923,6 +928,16 @@ fn natural_stop_phrases_cancel_but_other_uses_of_stop_do_not() {
         assert!(is_cancel_command(text), "{text}");
     }
     for text in ["Stop the music", "Don't stop", "Open the bus stop page", "Okay"] {
+        assert!(!is_cancel_command(text), "{text}");
+    }
+}
+
+#[test]
+fn indonesian_stop_words_cancel_but_requests_that_contain_them_do_not() {
+    for text in ["Berhenti.", "Berhenti, berhenti!", "Oke, stop dulu.", "Tolong hentikan", "Batal."] {
+        assert!(is_cancel_command(text), "{text}");
+    }
+    for text in ["Jangan berhenti", "Jangan tutup jendela", "Batalkan", "Batalkan pesanan ini", "Berhenti berlangganan", "Tunggu"] {
         assert!(!is_cancel_command(text), "{text}");
     }
 }

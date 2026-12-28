@@ -240,7 +240,8 @@ impl TaskRecord {
         if matches!(
             low.as_str(),
             "stop" | "cancel" | "wait" | "pause" | "pause it" | "wait, pause it" | "what's left" | "whats left" | "scratch that" | "never mind"
-        ) {
+        ) || buadive_core::indonesian::command(body).is_some()
+        {
             return false;
         }
         let exact = body.trim_matches(['"', '\'', '“', '”', '‘', '’']).trim().to_string();
@@ -725,6 +726,10 @@ mod tests {
 
         // Bind selected video & pause, then user says "Good video." -> fills exact draft slot!
         rec.bind_target(10, "Dia.exe", "Niko Omilana - YouTube", "Niko Omilana: Most Popular Video");
+        // A cancel phrase must never become the comment text.
+        for text in ["Scratch that.", "Batalkan.", "Gak jadi deh"] {
+            assert!(!rec.try_fill_pending_draft(&SteerEvent::voice_final(text, 1)), "{text}");
+        }
         let u2 = SteerEvent::voice_final("Good video.", 2).in_session(1).in_utterance(2);
         assert!(rec.try_fill_pending_draft(&u2));
         assert_eq!(rec.draft.as_ref().unwrap().text.as_deref(), Some("Good video."));

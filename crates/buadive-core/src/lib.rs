@@ -1,5 +1,6 @@
 pub mod app_notes;
 pub mod config;
+pub mod indonesian;
 pub mod memory;
 pub mod network;
 pub mod paths;
@@ -24,3 +25,8 @@ pub use trace::{
 };
 
 pub use uuid::Uuid;
+
+/// The English phrase the local matchers know for a Russian or Indonesian one.
+pub fn to_english(raw: &str) -> Option<String> {
+    russian::interpret(raw).or_else(|| indonesian::command(raw).map(Into::into))
+}
