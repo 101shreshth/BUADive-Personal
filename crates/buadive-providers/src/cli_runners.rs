@@ -339,6 +339,7 @@ pub async fn run_byok_turn(
         .build()?;
 
     let raw_text = match kind {
+        ProviderKind::FreebuffByok => crate::freebuff::send(byok, req, &[]).await?.0,
         ProviderKind::OpenAiByok => {
             if byok.openai_api_key.trim().is_empty() {
                 return Err(anyhow!("OpenAI API key is empty — set it in Settings"));
@@ -577,6 +578,10 @@ pub async fn test_byok_connection(
             }
             let body = redact_secret(&resp.text().await.unwrap_or_default(), key);
             Err(anyhow!("HTTP {} · {}", status.as_u16(), body.chars().take(120).collect::<String>()))
+        }
+        ProviderKind::FreebuffByok => {
+            crate::freebuff::probe(byok, model).await?;
+            Ok(format!("Connected · {}ms", started.elapsed().as_millis()))
         }
         ProviderKind::GeminiByok => {
             let key = byok.gemini_api_key.trim();

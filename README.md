@@ -90,6 +90,19 @@ The design keeps the model’s job small. It chooses a target and a sequence of 
 
 The [provider layer](crates/buadive-providers/src) keeps persistent warm sessions running for Antigravity (`agy acp`), Codex (`codex app-server`), Claude Code (`claude -p --input-format stream-json --output-format stream-json`), OpenCode (`opencode acp`), Cursor, Kiro, and streaming HTTP/2 BYOK API clients.
 
+### Freebuff via the Codebuff SDK
+
+This optional provider requires **separate Codebuff API credits**. Freebuff limits its free allowance to [official clients](https://github.com/CodebuffAI/freebuff/pull/1611). BUA Dive does not use a Freebuff CLI login.
+
+1. Install Node.js 22 or newer and run this command in a shell or PowerShell.
+
+   ```sh
+   npm install --prefix "$HOME/.buadive/freebuff" --ignore-scripts --no-audit --no-fund @codebuff/sdk@0.10.7
+   ```
+
+2. Select **Freebuff (Codebuff SDK)** in model settings and enter a [Codebuff API key](https://www.codebuff.com/api-keys). **Test API** sends a short model request that may incur a charge.
+3. Start a task. Each turn sends the planner instructions, recent text history and current screenshots to Codebuff. The [SDK](https://github.com/CodebuffAI/freebuff/blob/main/sdk/README.md) runs in a separate Node process without project files or tools. BUA Dive waits for the complete reply before acting.
+
 ### Zero-stall background pre-compaction
 
 Long sessions roll over to a fresh provider context every 10 turns so turn #50 stays just as fast as turn #1. At **turn 7 of 10 (70% full)**, BUA Dive spawns two non-blocking background jobs while the main agent keeps acting uninterrupted:

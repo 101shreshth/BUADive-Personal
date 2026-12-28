@@ -16,6 +16,7 @@ pub enum ProviderKind {
     OpenAiByok,
     AnthropicByok,
     GeminiByok,
+    FreebuffByok,
 }
 
 impl ProviderKind {
@@ -45,6 +46,7 @@ impl ProviderKind {
             ProviderKind::OpenAiByok,
             ProviderKind::AnthropicByok,
             ProviderKind::GeminiByok,
+            ProviderKind::FreebuffByok,
         ]
     }
 
@@ -61,6 +63,7 @@ impl ProviderKind {
             ProviderKind::OpenAiByok => "openai-byok",
             ProviderKind::AnthropicByok => "anthropic-byok",
             ProviderKind::GeminiByok => "gemini-byok",
+            ProviderKind::FreebuffByok => "freebuff-byok",
         }
     }
 
@@ -77,6 +80,7 @@ impl ProviderKind {
             ProviderKind::OpenAiByok => "OpenAI (BYOK)",
             ProviderKind::AnthropicByok => "Anthropic (BYOK)",
             ProviderKind::GeminiByok => "Gemini (BYOK)",
+            ProviderKind::FreebuffByok => "Freebuff (Codebuff SDK)",
         }
     }
 
@@ -93,6 +97,7 @@ impl ProviderKind {
             ProviderKind::OpenAiByok => "OpenAI",
             ProviderKind::AnthropicByok => "Anthropic",
             ProviderKind::GeminiByok => "Gemini",
+            ProviderKind::FreebuffByok => "Freebuff",
         }
     }
 
@@ -108,6 +113,7 @@ impl ProviderKind {
             "pi" => Some(ProviderKind::Pi),
             "openai" | "openai-byok" => Some(ProviderKind::OpenAiByok),
             "anthropic" | "anthropic-byok" => Some(ProviderKind::AnthropicByok),
+            "freebuff" | "freebuff-byok" => Some(ProviderKind::FreebuffByok),
             "gemini" | "gemini-byok" => Some(ProviderKind::GeminiByok),
             _ => None,
         }
@@ -116,7 +122,7 @@ impl ProviderKind {
     pub fn is_byok(&self) -> bool {
         matches!(
             self,
-            ProviderKind::OpenAiByok | ProviderKind::AnthropicByok | ProviderKind::GeminiByok
+            ProviderKind::OpenAiByok | ProviderKind::AnthropicByok | ProviderKind::GeminiByok | ProviderKind::FreebuffByok
         )
     }
 
@@ -540,6 +546,8 @@ pub struct ByokConfig {
     pub anthropic_base_url: String,
     #[serde(default)]
     pub gemini_api_key: String,
+    #[serde(default)]
+    pub freebuff_api_key: String,
     #[serde(default)]
     pub gemini_base_url: String,
 }
