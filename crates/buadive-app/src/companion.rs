@@ -3367,26 +3367,14 @@ fn build_tests_pane(s: &CompanionState, k: &Kit) -> El {
 }
 
 fn section_card(title: &str, content: El) -> El {
-    col()
-        .w_full()
-        .px(16.0)
-        .py(16.0)
-        .gap(12.0)
-        .radius(10.0)
-        .fill(bg_surface())
-        .border(1.0, border_subtle())
-        .child(
-            text(title.to_string())
-                .font(inter_style(13.0, 600.0).lh(17.0))
-                .color(text_primary()),
-        )
+    col().w_full().gap(13.).px(19.).py(18.).radius(14.)
+        .fill(bg_surface()).border(1., border_subtle())
+        .child(text(title.to_owned()).font(inter_style(16., 570.).lh(22.)).color(text_primary()))
         .child(content)
 }
 
 fn field_label(label: &str) -> El {
-    text(label.to_string())
-        .font(inter_style(11.5, 500.0).lh(14.0))
-        .color(text_muted())
+    text(label.to_owned()).font(inter_style(13., 460.).lh(18.)).color(text_muted()).wrap()
 }
 
 fn pill_badge(label: &str, color: Color) -> El {
@@ -3407,39 +3395,14 @@ fn toggle_row(
     on_toggle: impl Fn(&mut CompanionState) + 'static,
     k: &Kit,
 ) -> El {
-    row()
-        .w_full()
-        .py(4.0)
-        .items_center()
-        .justify_between()
-        .gap(12.0)
-        .child(
-            col()
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .gap(2.0)
-                .child(
-                    text(title.to_string())
-                        .font(inter_style(13.0, 500.0).lh(16.0))
-                        .color(text_primary()),
-                )
-                .child(
-                    {
-                        let detail = text(subtitle.to_string()).font(inter_style(11.5, 400.0).lh(15.0)).color(text_dim());
-                        detail.w_full().wrap()
-                    },
-                ),
-        )
-        .child(
-            Switch::new(checked)
-                .key(key)
-                .label(title)
-                .hide_label()
-                .track_on_color(Color::srgb(0x777780))
-                .on_toggle(on_toggle)
-                .build(k),
-        )
+    row().w_full().py(6.).items_center().justify_between().gap(18.)
+        .child(col().grow(1.).shrink().min_w(0.).gap(4.)
+            .child(text(title.to_owned()).w_full().wrap()
+                .font(inter_style(14., 510.).lh(19.)).color(text_primary()))
+            .child(text(subtitle.to_owned()).w_full().wrap()
+                .font(inter_style(12.5, 420.).lh(18.)).color(text_dim())))
+        .child(Switch::new(checked).key(key).label(title).hide_label()
+            .track_on_color(Color::srgb(0x587DDE)).on_toggle(on_toggle).build(k))
 }
 
 fn truncate(s: &str, max: usize) -> String {
