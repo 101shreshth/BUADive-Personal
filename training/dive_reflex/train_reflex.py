@@ -296,7 +296,7 @@ def main() -> None:
         gradient_accumulation_steps=args.grad_accum,
         learning_rate=args.lr,
         lr_scheduler_type="cosine",
-        warmup_ratio=0.05,
+        warmup_steps=25,
         weight_decay=0.01,
         bf16=True,
         gradient_checkpointing=True,
@@ -332,22 +332,41 @@ def main() -> None:
 
     best_dir = final_sft
     if args.run_grpo:
-        del model, trainer
-        torch.cuda.empty_cache()
-        grpo_rows = load_jsonl(args.data_dir / "grpo_hard.jsonl")
-        grpo_dir = run_verifiable_grpo(final_sft, grpo_rows, args.out_dir / "grpo", max_steps=args.grpo_steps)
-        grpo_model = AutoModelForCausalLM.from_pretrained(grpo_dir, torch_dtype=torch.bfloat16, device_map="auto")
-        grpo_metrics = evaluate_model(grpo_model, tokenizer, val_rows, max_eval=800)
-        print("[GRPO METRICS]", json.dumps(grpo_metrics, indent=2))
-        (args.out_dir / "grpo_metrics.json").write_text(json.dumps(grpo_metrics, indent=2))
-        if grpo_metrics["mean_reward"] >= sft_metrics["mean_reward"]:
-            best_dir = grpo_dir
-            print("[train_reflex] GRPO improved mean reward — selecting GRPO checkpoint!")
-        else:
-            print("[train_reflex] Keeping SFT checkpoint as best.")
+        try:
+            del model, trainer
+            torch.cuda.empty_cache()
+            grpo_rows = load_jsonl(args.data_dir / "grpo_hard.jsonl")
+            grpo_dir = run_verifiable_grpo(final_sft, grpo_rows, args.out_dir / "grpo", max_steps=args.grpo_steps)
+            grpo_model = AutoModelForCausalLM.from_pretrained(grpo_dir, torch_dtype=torch.bfloat16, device_map="auto")
+            grpo_metrics = evaluate_model(grpo_model, tokenizer, val_rows, max_eval=800)
+            print("[GRPO METRICS]", json.dumps(grpo_metrics, indent=2), flush=True)
+            (args.out_dir / "grpo_metrics.json").write_text(json.dumps(grpo_metrics, indent=2))
+            if grpo_metrics["mean_reward"] >= sft_metrics["mean_reward"]:
+                best_dir = grpo_dir
+                print("[train_reflex] GRPO improved mean reward — selecting GRPO checkpoint!", flush=True)
+            else:
+                print("[train_reflex] Keeping SFT checkpoint as best.", flush=True)
+        except Exception as e:
+            import traceback
+            print(f"[train_reflex] WARN: Stage-2 GRPO skipped due to error (SFT checkpoint preserved): {e}", flush=True)
+            traceback.print_exc()
 
     (args.out_dir / "BEST_MODEL_PATH.txt").write_text(str(best_dir))
-    print(f"[train_reflex] Finished in {(time.time()-t0)/60:.1f} min. Best model: {best_dir}")
+    print(f"[train_reflex] Finished in {(time.time()-t0)/60:.1f} min. Best model: {best_dir}", flush=True)
+
+    if args.hf_repo:
+        try:
+            from huggingface_hub import HfApi
+            api = HfApi()
+            api.create_repo(args.hf_repo, exist_ok=True, private=False)
+            api.upload_folder(folder_path=str(best_dir), repo_id=args.hf_repo)
+            for mf in ("sft_metrics.json", "grpo_metrics.json"):
+                mp = args.out_dir / mf
+                if mp.exists():
+                    api.upload_file(path_or_fileobj=str(mp), path_in_repo=mf, repo_id=args.hf_repo)
+            print(f"[train_reflex] Uploaded HF model to https://huggingface.co/{args.hf_repo}", flush=True)
+        except Exception as e:
+            print(f"[train_reflex] WARN: HF model upload failed (will still export GGUF): {e}", flush=True)
 
     if args.hf_repo:
         from huggingface_hub import HfApi

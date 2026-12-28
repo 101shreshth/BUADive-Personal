@@ -695,17 +695,29 @@ def load_hf_mind2web_samples(max_samples: int, seed: int) -> list[dict]:
 
     records: list[dict] = []
     rng = random.Random(seed)
+    # Try text-only Mind2Web first (100x faster, zero giant PNG screenshots!).
+    # Only fall back to Multimodal-Mind2Web with screenshot column stripped.
     candidates = [
-        ("osunlp/Multimodal-Mind2Web", "train"),
-        ("osunlp/Mind2Web", "train"),
+        ("osunlp/Mind2Web", "train", None),
+        ("osunlp/Multimodal-Mind2Web", "train", ["confirmed_task", "operation", "pos_candidates", "neg_candidates", "website"]),
     ]
-    for repo, split in candidates:
+    for repo, split, cols in candidates:
         try:
-            print(f"[build_dataset] Streaming real web DOM samples from {repo} ({split})...")
-            ds = load_dataset(repo, split=split, streaming=True)
+            print(f"[build_dataset] Streaming real web DOM samples from {repo} ({split})...", flush=True)
+            load_kw = {"split": split, "streaming": True}
+            if cols is not None:
+                load_kw["columns"] = cols
+            try:
+                ds = load_dataset(repo, **load_kw)
+            except TypeError:
+                ds = load_dataset(repo, split=split, streaming=True)
+                if "screenshot" in (getattr(ds, "column_names", None) or []):
+                    ds = ds.remove_columns(["screenshot"])
             for row in ds:
                 if len(records) >= max_samples:
                     break
+                if len(records) > 0 and len(records) % 2500 == 0:
+                    print(f"[build_dataset]   Mind2Web streamed {len(records)}/{max_samples}...", flush=True)
                 task = (row.get("confirmed_task") or row.get("task") or "").strip()
                 op = row.get("operation") or {}
                 if isinstance(op, str):

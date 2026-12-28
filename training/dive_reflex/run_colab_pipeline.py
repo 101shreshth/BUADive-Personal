@@ -26,11 +26,15 @@ def main() -> None:
     run(["nvidia-smi"])
 
     print("=== INSTALL PYTHON DEPS ===", flush=True)
-    run([
-        sys.executable, "-m", "pip", "install", "-q", "-U",
-        "transformers>=4.51.0", "datasets>=3.0.0", "accelerate>=1.0.0",
-        "trl>=0.16.0", "huggingface_hub>=0.28.0", "sentencepiece", "gguf",
-    ])
+    try:
+        import datasets, gguf, huggingface_hub, sentencepiece, transformers, trl  # noqa: F401
+        print(f"[colab] Core deps already installed (transformers={transformers.__version__}, trl={trl.__version__})", flush=True)
+    except Exception:
+        run([
+            sys.executable, "-m", "pip", "install", "-q", "-U",
+            "transformers>=4.51.0", "datasets>=3.0.0", "accelerate>=1.0.0",
+            "trl>=0.16.0", "huggingface_hub>=0.28.0", "sentencepiece", "gguf",
+        ])
 
     hf_token = os.environ.get("HF_TOKEN", "").strip()
     if hf_token:
