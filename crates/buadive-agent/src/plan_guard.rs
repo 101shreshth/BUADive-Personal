@@ -62,8 +62,81 @@ fn norm_loose(s: &str) -> String {
         .to_ascii_lowercase()
 }
 
+/// Detects newly appeared browser Downloads flyouts (Edge, Chrome, Brave, Dia) that pop up
+/// over the right/top of the page after a file download click and occlude adjacent icons.
+pub fn has_browser_downloads_popup(snap: &UiSnapshot) -> bool {
+    if !buadive_uia::is_browser_process(&snap.window.process_name) {
+        return false;
+    }
+    snap.nodes.iter().any(|n| {
+        let low = n.name.trim().to_ascii_lowercase();
+        let is_popup_phrase = matches!(
+            low.as_str(),
+            "recent download history"
+                | "downloads hub"
+                | "open file"
+                | "show in folder"
+                | "see more downloads"
+                | "keep"
+                | "keep file"
+        ) || (low.starts_with("open ") && low.ends_with(".pdf"))
+            || low.contains("downloads popup")
+            || low.contains("recent downloads");
+        let is_downloads_overlay = low == "downloads"
+            && matches!(n.layer, Some(UiLayer::Dialog | UiLayer::Sheet | UiLayer::Menu))
+            || (low == "downloads" && matches!(n.role.as_str(), "win" | "pane" | "group" | "dialog"));
+        is_popup_phrase || is_downloads_overlay
+    })
+}
+
+/// True when clicking `step` can trigger a file download flyout, open a dropdown/menu,
+/// or hit an unlabeled/coordinate browser icon that must be observed before continuing a batch.
+pub fn is_download_or_popup_trigger(step: &PlannedStep, snap: Option<&UiSnapshot>) -> bool {
+    if step.tool != "click" {
+        return false;
+    }
+    let is_browser = snap.is_some_and(|s| buadive_uia::is_browser_process(&s.window.process_name));
+    let id = step.args.get("id").and_then(|v| v.as_str());
+    let name = step.args.get("name").and_then(|v| v.as_str());
+    let has_xy_only = id.is_none() && name.is_none() && step.args.get("x").is_some();
+    if is_browser && has_xy_only {
+        return true;
+    }
+    const TRIGGER_KWS: &[&str] = &[
+        "download", "baixar", "export", "pdf", "save", "salvar", "arquivo", "anexo", "dropdown",
+        "select", "selecionar", "menu", "year", "ano",
+    ];
+    if let Some(n) = name {
+        let low = n.to_ascii_lowercase();
+        if TRIGGER_KWS.iter().any(|kw| low.contains(kw)) {
+            return true;
+        }
+    }
+    if let Some(s) = snap {
+        if let Some(node) = s.find_node(id, name) {
+            if matches!(node.role.as_str(), "combo" | "menu") {
+                return true;
+            }
+            let nlow = node.name.trim().to_ascii_lowercase();
+            let hlow = node.help.as_deref().unwrap_or("").to_ascii_lowercase();
+            if TRIGGER_KWS
+                .iter()
+                .any(|kw| nlow.contains(kw) || hlow.contains(kw))
+            {
+                return true;
+            }
+            // Unnamed icon buttons/links inside a browser (e.g. small table download icons)
+            if is_browser && nlow.is_empty() && matches!(node.role.as_str(), "btn" | "link" | "img")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Evaluates whether a multi-step plan should continue after `step` executed.
-/// Halts immediately if a new modal/dialog appeared unexpectedly or an inline assertion failed.
+/// Halts immediately if a new modal/dialog/Downloads flyout appeared unexpectedly or an assertion failed.
 pub fn verify_step_postcondition(
     step: &PlannedStep,
     before: Option<&UiSnapshot>,
@@ -83,6 +156,29 @@ pub fn verify_step_postcondition(
     if !had_dialog && has_dialog && !is_final_step {
         return PlanStepVerdict::Halt {
             reason: "unexpected dialog or sheet appeared mid-plan".into(),
+        };
+    }
+
+    let had_downloads = before.is_some_and(has_browser_downloads_popup);
+    let has_downloads = has_browser_downloads_popup(after);
+    if !had_downloads && has_downloads && !is_final_step {
+        return PlanStepVerdict::Halt {
+            reason: "browser Downloads popup appeared over the page — press Escape to dismiss it and re-inspect live positions before clicking remaining icons".into(),
+        };
+    }
+
+    let had_menu = before.is_some_and(|s| {
+        s.nodes
+            .iter()
+            .any(|n| matches!(n.layer, Some(UiLayer::Menu)))
+    });
+    let has_menu = after
+        .nodes
+        .iter()
+        .any(|n| matches!(n.layer, Some(UiLayer::Menu)));
+    if !had_menu && has_menu && !is_final_step && step.tool == "click" {
+        return PlanStepVerdict::Halt {
+            reason: "dropdown/menu popup opened mid-plan — inspect its visible options (and scroll up/down inside it if needed) before acting".into(),
         };
     }
 
@@ -184,6 +280,11 @@ pub fn can_quick_click_next(
     if is_consequential_step(&current.tool, &current.args)
         || is_consequential_step(&next.tool, &next.args)
     {
+        return false;
+    }
+    // Never quick-click past a download icon, dropdown, or unnamed browser icon —
+    // Edge/Chrome Downloads flyouts or shifting table rows can cover the next click!
+    if is_download_or_popup_trigger(current, active_window) {
         return false;
     }
     if let Some(snap) = active_window {
@@ -434,5 +535,34 @@ mod tests {
         // Tie returns None
         let tie_snap = mk_snap(vec![btn("e1", "Open File", None), btn("e2", "Open Folder", None)], "App");
         assert!(guess_first_press("Open", &tie_snap).is_none());
+    }
+
+    #[test]
+    fn halts_batch_when_browser_downloads_popup_or_dropdown_appears_and_blocks_download_quick_click() {
+        let mut before = mk_snap(vec![btn("e1", "Download PDF", None), btn("e2", "Download PDF", None)], "Tax Portal - Edge");
+        before.window.process_name = "msedge.exe".into();
+
+        // Download icon clicks must NEVER skip post-action observation via quick-click!
+        let dl1 = PlannedStep { tool: "click".into(), args: json!({"id": "e1", "name": "Download PDF"}) };
+        let dl2 = PlannedStep { tool: "click".into(), args: json!({"id": "e2", "name": "Download PDF"}) };
+        assert!(is_download_or_popup_trigger(&dl1, Some(&before)));
+        assert!(!can_quick_click_next(&dl1, &dl2, Some(&before)));
+
+        // When Edge's Downloads flyout pops up mid-batch, halt remaining steps immediately!
+        let mut after_dl = before.clone();
+        after_dl.nodes.push(btn("e99", "Open file", None));
+        assert!(has_browser_downloads_popup(&after_dl));
+        assert!(matches!(
+            verify_step_postcondition(&dl1, Some(&before), &after_dl, false),
+            PlanStepVerdict::Halt { ref reason } if reason.contains("Downloads popup")
+        ));
+
+        // Opening a dropdown menu mid-batch also halts so the agent sees & scrolls live options
+        let mut after_menu = before.clone();
+        after_menu.nodes.push(btn("e50", "2022", Some(UiLayer::Menu)));
+        assert!(matches!(
+            verify_step_postcondition(&dl1, Some(&before), &after_menu, false),
+            PlanStepVerdict::Halt { ref reason } if reason.contains("dropdown/menu")
+        ));
     }
 }

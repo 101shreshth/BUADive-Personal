@@ -988,47 +988,58 @@ impl ToolExecutor {
                     .unwrap_or("down");
                 let amount = args.get("amount").and_then(|v| v.as_i64()).unwrap_or(6) as i32;
                 let id = args.get("id").and_then(|v| v.as_str());
+                let name = args.get("name").and_then(|v| v.as_str());
+                let explicit_xy = args
+                    .get("x")
+                    .and_then(|v| v.as_i64())
+                    .zip(args.get("y").and_then(|v| v.as_i64()))
+                    .map(|(x, y)| (x as i32, y as i32));
                 summary = format!("Scrolling {}", dir);
                 if let Some(snap) = last_snap {
-                    let point = if id.is_some() {
-                        snap.find_node(id, None)
-                            .ok_or_else(|| anyhow!("Scroll target missing"))?
-                            .center()
-                    } else {
-                        snap.window.rect.center()
-                    };
+                    let (point, target_kind) =
+                        resolve_scroll_target_point(snap, id, name, explicit_xy)?;
                     cue(Some(point), &summary, false)?;
                     // Chromium/Electron UIA ScrollPattern frequently reports success without moving
                     // web scrollers (e.g. LinkedIn/YouTube/Dia). Use hardware SendInput wheel at target
                     // directly for browser/Electron hosts, and UIA ScrollPattern for native Win32 lists.
-                    let use_hw_wheel =
-                        id.is_none() || is_chromium_or_browser(&snap.window.process_name);
+                    let use_hw_wheel = id.is_none()
+                        || explicit_xy.is_some()
+                        || is_chromium_or_browser(&snap.window.process_name);
                     if !use_hw_wheel {
                         if let Some(elem_id) = id {
                             match self.uia.scroll(elem_id, dir).await {
                                 Ok(res) if res.used_pattern => output = res.message,
                                 _ => {
                                     mouse_scroll(window, point, dir, amount)?;
-                                    output = format!("Sent scroll {} x{}", dir, amount);
+                                    output = format!(
+                                        "Sent scroll {} x{} at ({},{}) [{}]",
+                                        dir, amount, point.0, point.1, target_kind
+                                    );
                                 }
                             }
                         } else {
                             mouse_scroll(window, point, dir, amount)?;
-                            output = format!("Sent scroll {} x{}", dir, amount);
+                            output = format!(
+                                "Sent scroll {} x{} at ({},{}) [{}]",
+                                dir, amount, point.0, point.1, target_kind
+                            );
                         }
                     } else {
                         mouse_scroll(window, point, dir, amount)?;
-                        output = format!("Sent scroll {} x{}", dir, amount);
+                        output = format!(
+                            "Sent scroll {} x{} at ({},{}) [{}]",
+                            dir, amount, point.0, point.1, target_kind
+                        );
                     }
-                } else if id.is_none() {
+                } else if id.is_none() && name.is_none() {
                     let (fg_hwnd, l, t, r, b) = foreground_window_rect()
                         .ok_or_else(|| anyhow!("Scroll requires an active foreground window"))?;
-                    let center = ((l + r) / 2, (t + b) / 2);
+                    let center = explicit_xy.unwrap_or(((l + r) / 2, (t + b) / 2));
                     cue(Some(center), &summary, false)?;
                     mouse_scroll(fg_hwnd, center, dir, amount)?;
-                    output = format!("Sent scroll {} x{}", dir, amount);
+                    output = format!("Sent scroll {} x{} at ({},{})", dir, amount, center.0, center.1);
                 } else {
-                    return Err(anyhow!("Scroll by element id requires an observed window"));
+                    return Err(anyhow!("Scroll by element id/name requires an observed window"));
                 }
                 need_dom_refresh = true;
                 settle_ms = 24;
@@ -2125,6 +2136,24 @@ impl ToolExecutor {
         } else {
             None
         };
+
+        let is_raw_xy_click = tool == "click"
+            && args.get("id").is_none()
+            && args.get("name").is_none()
+            && args.get("x").is_some()
+            && args.get("y").is_some();
+        if is_raw_xy_click && observe_after {
+            let dom_changed = new_snapshot
+                .as_ref()
+                .zip(last_snap)
+                .is_some_and(|(new, old)| new.diff_from(old).is_some());
+            let cv_unchanged = output.contains("CV: unchanged") || !output.contains("CV: screen changed");
+            if !dom_changed && cv_unchanged {
+                output.push_str(
+                    " [NO EFFECT — POSSIBLE STALE COORDS]: Clicking (x,y) produced zero visual or DOM change. Controls may have shifted after a filter/dropdown change or been covered by a popup — re-read live UIA IDs or capture a fresh 360p screenshot before clicking again.",
+                );
+            }
+        }
 
         Ok(ExecutedAction {
             tool: tool.to_string(),
@@ -3413,6 +3442,161 @@ fn eval_dom_watch_predicate(
     }
 }
 
+/// Picks the best screen `(x, y)` coordinate to receive a hardware scroll wheel event.
+/// When no explicit `id`/`name`/`(x, y)` is passed (including instant `"scroll down"` voice
+/// commands), automatically detects open popups/overlays/dropdowns (e.g. YouTube's right-anchored
+/// Accounts menu, year picker dropdowns, or scrollable modal lists) so the wheel scrolls the
+/// active popup instead of hitting the locked background page at `window.rect.center()`.
+pub(crate) fn resolve_scroll_target_point(
+    snap: &UiSnapshot,
+    id: Option<&str>,
+    name: Option<&str>,
+    explicit_xy: Option<(i32, i32)>,
+) -> Result<((i32, i32), &'static str)> {
+    if let Some(pt) = explicit_xy {
+        return Ok((pt, "coords"));
+    }
+    if id.is_some() || name.is_some() {
+        let node = snap
+            .find_node(id, name)
+            .ok_or_else(|| anyhow!("Scroll target missing"))?;
+        return Ok((node.center(), "element"));
+    }
+
+    let win = snap.window.rect;
+    let win_w = win.width().max(1);
+    let win_h = win.height().max(1);
+
+    // 1. Explicit floating overlay/popup menu or dialog (e.g. dropdown list, Accounts popover)
+    let overlay_nodes: Vec<&buadive_uia::UiNode> = snap
+        .nodes
+        .iter()
+        .filter(|n| {
+            matches!(
+                n.layer,
+                Some(buadive_uia::UiLayer::Menu | buadive_uia::UiLayer::Dialog | buadive_uia::UiLayer::Sheet)
+            ) && !n.rect.is_empty()
+                && n.rect.width() < (win_w * 85) / 100
+        })
+        .collect();
+    if let Some(container) = overlay_nodes
+        .iter()
+        .filter(|n| n.rect.height() >= 80 && n.rect.width() >= 90)
+        .max_by_key(|n| (n.actions.contains(&buadive_uia::UiAction::Scroll) as i32, n.rect.width() * n.rect.height()))
+    {
+        return Ok((container.center(), "overlay"));
+    }
+    if overlay_nodes.len() >= 3 {
+        let l = overlay_nodes.iter().map(|n| n.rect.left).min().unwrap_or(win.left);
+        let t = overlay_nodes.iter().map(|n| n.rect.top).min().unwrap_or(win.top);
+        let r = overlay_nodes.iter().map(|n| n.rect.right).max().unwrap_or(win.right);
+        let b = overlay_nodes.iter().map(|n| n.rect.bottom).max().unwrap_or(win.bottom);
+        if (b - t) >= 80 && (r - l) < (win_w * 75) / 100 {
+            return Ok((((l + r) / 2, (t + b) / 2), "overlay_menu"));
+        }
+    }
+
+    // 2. Narrow scrollable sub-container (dropdown list, Accounts scroller, modal pane)
+    let focused_pt = snap
+        .nodes
+        .iter()
+        .find(|n| n.has_focus && !n.rect.is_empty())
+        .map(|n| n.center());
+    let mut scroll_containers: Vec<(&buadive_uia::UiNode, i32)> = snap
+        .nodes
+        .iter()
+        .filter(|n| {
+            n.actions.contains(&buadive_uia::UiAction::Scroll)
+                && !n.rect.is_empty()
+                && n.rect.width() >= 100
+                && n.rect.height() >= 100
+                && n.rect.width() < (win_w * 78) / 100
+        })
+        .map(|n| {
+            let contains_focus = focused_pt.is_some_and(|(fx, fy)| {
+                fx >= n.rect.left && fx <= n.rect.right && fy >= n.rect.top && fy <= n.rect.bottom
+            });
+            let is_popup_role = matches!(n.role.as_str(), "list" | "menu" | "combo");
+            let score = (contains_focus as i32) * 1000
+                + (is_popup_role as i32) * 200
+                + (n.rect.height() * 100 / win_h);
+            (n, score)
+        })
+        .collect();
+    scroll_containers.sort_by_key(|(_, sc)| std::cmp::Reverse(*sc));
+    if let Some((best, _)) = scroll_containers.first() {
+        return Ok((best.center(), "scrollable_panel"));
+    }
+
+    // 3. Narrow floating vertical popup column (e.g. YouTube's right-anchored "Accounts" channel
+    //    switcher where Chromium exposes stacked `menu`/`item`/`link`/`btn` rows inside a ~320px
+    //    overlay without advertising `UiLayer::Menu` or `ScrollPattern`).
+    let top_chrome_cutoff = win.top + 92;
+    let popup_rows: Vec<&buadive_uia::UiNode> = snap
+        .nodes
+        .iter()
+        .filter(|n| {
+            matches!(n.role.as_str(), "menu" | "item" | "link" | "btn")
+                && !n.rect.is_empty()
+                && n.rect.top >= top_chrome_cutoff
+                && n.rect.width() >= 90
+                && n.rect.width() <= 460
+                && n.rect.height() >= 20
+                && n.rect.height() <= 110
+        })
+        .collect();
+    let mut best_cluster: Option<(usize, i32, i32, i32, i32, bool)> = None;
+    for anchor in &popup_rows {
+        let mut count = 0usize;
+        let mut l = anchor.rect.left;
+        let mut r = anchor.rect.right;
+        let mut t = anchor.rect.top;
+        let mut b = anchor.rect.bottom;
+        let mut has_focus_or_menu = anchor.has_focus || matches!(anchor.role.as_str(), "menu" | "item");
+        for other in &popup_rows {
+            if (other.rect.left - anchor.rect.left).abs() <= 48
+                && (other.rect.right - anchor.rect.right).abs() <= 64
+            {
+                count += 1;
+                l = l.min(other.rect.left);
+                r = r.max(other.rect.right);
+                t = t.min(other.rect.top);
+                b = b.max(other.rect.bottom);
+                has_focus_or_menu |= other.has_focus || matches!(other.role.as_str(), "menu" | "item");
+            }
+        }
+        let span_h = b - t;
+        let span_w = r - l;
+        // Prefer right/center-anchored popups (like YouTube Accounts on right side) over a fixed left nav bar,
+        // unless the cluster explicitly contains menu/item rows or focused elements.
+        let is_left_edge_sidebar = l <= win.left + 32 && !has_focus_or_menu;
+        if count >= 4 && span_h >= 160 && span_w <= 480 && !is_left_edge_sidebar {
+            let take = match best_cluster {
+                None => true,
+                Some((bc, _, _, _, _, bfm)) => (has_focus_or_menu, count) > (bfm, bc),
+            };
+            if take {
+                best_cluster = Some((count, l, t, r, b, has_focus_or_menu));
+            }
+        }
+    }
+    if let Some((_, l, t, r, b, _)) = best_cluster {
+        return Ok((((l + r) / 2, (t + b) / 2), "popup_column"));
+    }
+
+    // 4. Focused control inside a dropdown/list below the top bar
+    if let Some(foc) = snap.nodes.iter().find(|n| {
+        n.has_focus
+            && !n.rect.is_empty()
+            && n.rect.top > top_chrome_cutoff
+            && matches!(n.role.as_str(), "menu" | "list" | "item" | "combo")
+    }) {
+        return Ok((foc.center(), "focused_list"));
+    }
+
+    Ok((win.center(), "window_center"))
+}
+
 #[cfg(test)]
 mod tests {
     #[cfg(target_os = "macos")]
@@ -3669,5 +3853,64 @@ mod tests {
         )
         .unwrap();
         assert!(eval_dom_watch_predicate(&spec_multi, &sf_snap, Some(&s1)).is_some());
+    }
+
+    #[test]
+    fn scroll_auto_targets_youtube_accounts_popup_and_dropdown_overlays() {
+        let mut snap = UiSnapshot::default();
+        snap.window = WindowInfo {
+            hwnd: 1,
+            title: "YouTube - Dia".into(),
+            process_name: "Dia.exe".into(),
+            rect: Rect { left: 0, top: 0, right: 1920, bottom: 1080 },
+            is_foreground: true,
+            ..Default::default()
+        };
+        // Simulate YouTube's right-anchored Accounts channel list popup (x=1420..1760)
+        for (i, label) in [
+            "Ali Sharjeel @AwesomeAliTV",
+            "GameSome @GameSomeTV",
+            "Calrunner @calrunnerr",
+            "Algorizz @Algorizz",
+            "Ideali @idealii",
+            "MinuteTale @MinuteTale.",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let top = 180 + (i as i32) * 68;
+            snap.nodes.push(buadive_uia::UiNode {
+                id: format!("e{}", i + 10),
+                role: "item".into(),
+                name: (*label).into(),
+                rect: Rect { left: 1420, top, right: 1760, bottom: top + 60 },
+                is_enabled: true,
+                ..Default::default()
+            });
+        }
+        let (pt, kind) = resolve_scroll_target_point(&snap, None, None, None).unwrap();
+        assert_eq!(kind, "popup_column");
+        assert!(pt.0 >= 1420 && pt.0 <= 1760, "expected scroll inside right popup, got {:?}", pt);
+        assert!(pt.1 >= 180 && pt.1 <= 620, "expected scroll vertically centered in popup, got {:?}", pt);
+
+        // Explicit (x, y) overrides auto-detection
+        let (xy_pt, xy_kind) = resolve_scroll_target_point(&snap, None, None, Some((300, 400))).unwrap();
+        assert_eq!((xy_pt, xy_kind), ((300, 400), "coords"));
+
+        // Explicit UiLayer::Menu dropdown overlay takes top priority
+        let mut dd = snap.clone();
+        dd.nodes.push(buadive_uia::UiNode {
+            id: "e50".into(),
+            role: "list".into(),
+            name: "Year".into(),
+            rect: Rect { left: 420, top: 240, right: 620, bottom: 520 },
+            layer: Some(buadive_uia::UiLayer::Menu),
+            actions: vec![buadive_uia::UiAction::Scroll],
+            is_enabled: true,
+            ..Default::default()
+        });
+        let (dd_pt, dd_kind) = resolve_scroll_target_point(&dd, None, None, None).unwrap();
+        assert_eq!(dd_kind, "overlay");
+        assert_eq!(dd_pt, (520, 380));
     }
 }

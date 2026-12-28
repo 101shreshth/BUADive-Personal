@@ -1322,6 +1322,12 @@ impl AgentHarness {
                     }
                     self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::ToolCall,
                         format!("Local · {tool}"), "").with_tool(tool, args.clone()));
+                    // For local `scroll`, capture a quick foreground UIA snapshot if we don't have one
+                    // so `resolve_scroll_target_point` automatically hits open popups/dropdowns (e.g.
+                    // YouTube Accounts menu) instead of the locked background window center!
+                    if tool == "scroll" && last_snap.is_none() && pinned_hwnd.is_none() {
+                        last_snap = self.executor.uia.snapshot_foreground(90).await.ok();
+                    }
                     // Standalone local mini-actions (scroll, pause/play, hotkey, direct click with no
                     // trailing clause) don't need a 400-700ms post-action CV+UIA capture — finish in ~15-35ms!
                     // Race against live Stop or mid-action hard interruption (Discard/Replace/Interrupt)
@@ -2735,6 +2741,15 @@ impl AgentHarness {
                                 {
                                     return true;
                                 }
+                                if crate::plan_guard::is_download_or_popup_trigger(
+                                    &batch_steps[i],
+                                    pre_batch_snap.as_ref(),
+                                ) {
+                                    // Never skip post-action observation on download icons, dropdowns,
+                                    // or raw browser (x,y) clicks — a Downloads flyout or layout shift
+                                    // can cover or move the next click immediately!
+                                    return true;
+                                }
                                 if crate::plan_guard::can_quick_click_next(
                                     &batch_steps[i],
                                     next,
@@ -3350,6 +3365,25 @@ impl AgentHarness {
                                 progress.observe(&planned, changed);
                                 if changed {
                                     escalation.record_progress();
+                                }
+                                let is_filter_or_dropdown_change = changed
+                                    && (matches!(planned.tool.as_str(), "select" | "expand")
+                                        || (planned.tool == "click"
+                                            && last_snap
+                                                .as_ref()
+                                                .and_then(|s| {
+                                                    s.find_node(
+                                                        planned.args.get("id").and_then(|v| v.as_str()),
+                                                        planned.args.get("name").and_then(|v| v.as_str()),
+                                                    )
+                                                })
+                                                .is_some_and(|n| {
+                                                    matches!(n.role.as_str(), "combo" | "menu" | "item" | "tab")
+                                                })));
+                                if is_filter_or_dropdown_change {
+                                    batch_reports.push(
+                                        "- [LAYOUT CHANGED]: Dropdown/filter changed — do NOT reuse old (x,y) click coordinates from earlier turns; re-read fresh UIA IDs/positions (or take a 360p screenshot) for shifted icons!".into(),
+                                    );
                                 }
                                 batch_reports.push(format!("- {}: {}", exec.tool, exec.output));
                                 recent_actions.push(format!("{}: {}", exec.summary, exec.output.chars().take(120).collect::<String>()));
