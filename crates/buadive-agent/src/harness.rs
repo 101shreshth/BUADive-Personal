@@ -494,7 +494,7 @@ impl AgentHarness {
         let mut targeted_uia_count = 0usize;
         let mut local_cv_checks = 0usize;
         let mut observation_wait_ms = 0u64;
-        let mut action_seq_counter = 0u64;
+        let mut observation = LastObservation::default();
         let mut image_dedup = crate::verify::ImageDeduplicator::new();
         let account_scope_key = format!(
             "{}:{:?}",
@@ -775,6 +775,7 @@ impl AgentHarness {
                     }
                 }
                 pending_images.clear();
+                observation.latest = None;
                 queued_view = None;
                 verification_frame = false;
                 parse_failures = 0;
@@ -1502,7 +1503,7 @@ impl AgentHarness {
                         }
                         let d_ms = started.elapsed().as_millis() as u64;
                         self.traces.update_metrics(&run_id, |m| {
-                            m.record_earliest_dispatch(d_ms);
+                            m.first_dispatch_ms.get_or_insert(d_ms);
                             m.started_before_speech_end |= started_before_speech_end;
                         });
                         self.traces.update_attempt(&run_id, attempt_id, |s| {
@@ -1526,6 +1527,7 @@ impl AgentHarness {
                     // Race against live Stop or mid-action hard interruption (Discard/Replace/Interrupt)
                     // so interrupting even a 1.2s browser/app launch responds in <5ms!
                     let mut local_steered_in_flight = false;
+                    let local_started = Instant::now();
                     let local_res = {
                         let local_exec_fut = self.executor.execute_observed(
                             tool,
@@ -1578,6 +1580,7 @@ impl AgentHarness {
                     match local_res {
                         Ok(mut action) => {
                             track_scroll(&mut task_record, &mut action, last_snap.as_ref(), &args, exec_gate.dom_generation());
+                            observation.note(&action, &args);
                             exec_total_ms += action.duration_ms;
                             observation_wait_ms += action.observation_ms;
                             full_uia_count += action.uia_full_snapshots;
@@ -1587,7 +1590,7 @@ impl AgentHarness {
                             if action.observed_effect && !first_effect_recorded {
                                 first_effect_recorded = true;
                                 let eff_ms = started.elapsed().as_millis() as u64;
-                                self.traces.update_metrics(&run_id, |m| m.record_earliest_effect(eff_ms));
+                                self.traces.update_metrics(&run_id, |m| { m.first_effect_ms.get_or_insert(eff_ms); });
                                 self.traces.update_attempt(&run_id, attempt_id, |s| {
                                     AttemptSpan::record_earliest(&mut s.first_effect_ms, eff_ms);
                                 });
@@ -1699,7 +1702,7 @@ impl AgentHarness {
                         Err(e) => {
                             self.live_status.write().action_flash = None;
                             self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::Error,
-                                "Local action failed", e.to_string()));
+                                "Local action failed", e.to_string()).with_duration(local_started.elapsed().as_millis() as u64));
                             last_snap = self.executor.uia.snapshot_foreground(90).await.ok();
                             if last_snap.is_some() { exec_gate.note_dom_refreshed(); }
                         }
@@ -2010,6 +2013,10 @@ impl AgentHarness {
 
             // Build compact prompt for this step
             let mut turn_prompt = String::with_capacity(2048);
+            if let Some(tag) = observation.for_prompt() {
+                turn_prompt.push_str(&tag);
+                turn_prompt.push('\n');
+            }
             if let Some(packet) = handoff_packet.take() {
                 turn_prompt.push_str(&packet);
                 turn_prompt.push('\n');
@@ -2397,7 +2404,7 @@ impl AgentHarness {
                             if !first_dispatch_recorded {
                                 first_dispatch_recorded = true;
                                 let d_ms = started.elapsed().as_millis() as u64;
-                                self.traces.update_metrics(&run_id, |m| m.record_earliest_dispatch(d_ms));
+                                self.traces.update_metrics(&run_id, |m| { m.first_dispatch_ms.get_or_insert(d_ms); });
                                 self.traces.update_attempt(&run_id, attempt_id, |s| {
                                     AttemptSpan::record_earliest(&mut s.gate_decision_ms, d_ms);
                                     AttemptSpan::record_earliest(&mut s.native_input_ms, d_ms);
@@ -2431,6 +2438,7 @@ impl AgentHarness {
                                 self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::ToolResult,
                                     format!("Stream · {}", exec.summary), &exec.output).with_duration(exec.duration_ms));
                                 total_actions_count += 1;
+                                observation.note(&exec, &s_act.step.args);
                                 progress.observe(&s_act.step, exec.observed_effect);
                                 exec_total_ms += exec.duration_ms;
                                 observation_wait_ms += exec.observation_ms;
@@ -2446,7 +2454,7 @@ impl AgentHarness {
                                 if exec.observed_effect && !first_effect_recorded {
                                     first_effect_recorded = true;
                                     let e_ms = started.elapsed().as_millis() as u64;
-                                    self.traces.update_metrics(&run_id, |m| m.record_earliest_effect(e_ms));
+                                    self.traces.update_metrics(&run_id, |m| { m.first_effect_ms.get_or_insert(e_ms); });
                                     self.traces.update_attempt(&run_id, attempt_id, |s| {
                                         AttemptSpan::record_earliest(&mut s.first_effect_ms, e_ms);
                                     });
@@ -3763,7 +3771,7 @@ impl AgentHarness {
                         if !first_dispatch_recorded {
                             first_dispatch_recorded = true;
                             let d_ms = started.elapsed().as_millis() as u64;
-                            self.traces.update_metrics(&run_id, |m| m.record_earliest_dispatch(d_ms));
+                            self.traces.update_metrics(&run_id, |m| { m.first_dispatch_ms.get_or_insert(d_ms); });
                             self.traces.update_attempt(&run_id, attempt_id, |s| {
                                 AttemptSpan::record_earliest(&mut s.gate_decision_ms, d_ms);
                                 AttemptSpan::record_earliest(&mut s.native_input_ms, d_ms);
@@ -3771,6 +3779,7 @@ impl AgentHarness {
                         }
                         let observe_after = step_needs_observe[idx];
                         let is_watch_tool = matches!(planned.tool.as_str(), "wait" | "watch_dom");
+                        let action_started = Instant::now();
                         let exec_res = {
                             let exec_fut = self.executor.execute_observed(
                                 &planned.tool,
@@ -3836,6 +3845,7 @@ impl AgentHarness {
                             Ok(mut exec) => {
                                 track_scroll(&mut task_record, &mut exec, last_snap.as_ref(), &planned.args,
                                     exec_gate.dom_generation());
+                                observation.note(&exec, &planned.args);
                                 exec_total_ms += exec.duration_ms;
                                 observation_wait_ms += exec.observation_ms;
                                 full_uia_count += exec.uia_full_snapshots;
@@ -3850,7 +3860,7 @@ impl AgentHarness {
                                 if exec.observed_effect && !first_effect_recorded {
                                     first_effect_recorded = true;
                                     let e_ms = started.elapsed().as_millis() as u64;
-                                    self.traces.update_metrics(&run_id, |m| m.record_earliest_effect(e_ms));
+                                    self.traces.update_metrics(&run_id, |m| { m.first_effect_ms.get_or_insert(e_ms); });
                                     self.traces.update_attempt(&run_id, attempt_id, |s| {
                                         AttemptSpan::record_earliest(&mut s.first_effect_ms, e_ms);
                                     });
@@ -4022,29 +4032,7 @@ impl AgentHarness {
                                         "- [LAYOUT CHANGED]: Dropdown/filter changed — do NOT reuse old (x,y) click coordinates from earlier turns; re-read fresh UIA IDs/positions (or take a 360p screenshot) for shifted icons!".into(),
                                     );
                                 }
-                                action_seq_counter += 1;
-                                let obs_dt_ms = exec.duration_ms.saturating_sub(exec.dispatched_at_offset_ms);
-                                let obs_state = if exec.observed_effect {
-                                    VerificationState::Verified
-                                } else {
-                                    VerificationState::Checking
-                                };
-                                let obs_tag = crate::verify::ActionObservationTag {
-                                    action_id: action_seq_counter,
-                                    tool: exec.tool.clone(),
-                                    target: planned
-                                        .args
-                                        .get("name")
-                                        .or_else(|| planned.args.get("id"))
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("")
-                                        .to_string(),
-                                    dt_ms: obs_dt_ms,
-                                    expected: String::new(),
-                                    state: obs_state,
-                                }
-                                .format_prompt_tag();
-                                batch_reports.push(format!("- {}: {} {}", exec.tool, exec.output, obs_tag));
+                                batch_reports.push(format!("- {}: {}", exec.tool, exec.output));
                                 recent_actions.push(format!("{}: {}", exec.summary, exec.output.chars().take(120).collect::<String>()));
                                 total_actions_count += 1;
                                 if recent_actions.len() > 10 {
@@ -4165,7 +4153,8 @@ impl AgentHarness {
                                 let emsg = format!("Error in {}: {err:#}", planned.tool);
                                 self.traces.push_event(
                                     &run_id,
-                                    TraceEvent::new(step, TraceEventKind::Error, "Tool Error", &emsg),
+                                    TraceEvent::new(step, TraceEventKind::Error, "Tool Error", &emsg)
+                                        .with_duration(action_started.elapsed().as_millis() as u64),
                                 );
                                 batch_reports.push(format!("- {} ERROR: {err:#}", planned.tool));
                                 if verify_passes > 0 && last_snap.as_ref().is_some_and(is_canvas_app_snap) {
@@ -6067,4 +6056,41 @@ fn only_retarget_a_stationary_popup_after_a_miss_outside_it() {
     let mut next = scene.clone();
     next.window.hwnd += 1;
     assert!(!should_retarget_scroll(Some(&scene),Some(&next),Some((700,450)),Some(scene.window.rect)));
+}
+
+#[derive(Default)]
+struct LastObservation {
+    seq: u64,
+    latest: Option<(Instant, crate::verify::ActionObservationTag)>,
+}
+
+impl LastObservation {
+    fn note(&mut self, action: &crate::executor::ExecutedAction, args: &serde_json::Value) {
+        if !is_mutating_desktop_tool(&action.tool) || action.aborted_by_user { return; }
+        self.seq += 1;
+        let expected = match action.tool.as_str() {
+            "scroll" => "panel rows move",
+            "toggle" => "requested state",
+            "open_url" | "switch_tab" => "destination document",
+            "type_text" => "editor content changes",
+            "click" => "target reacts",
+            _ => "visible effect",
+        };
+        let tag = crate::verify::ActionObservationTag {
+            action_id:self.seq, tool:action.tool.clone(),
+            target:args.get("name").or_else(|| args.get("id")).and_then(|v| v.as_str())
+                .unwrap_or("").chars().take(64).collect(),
+            dt_ms:action.duration_ms.saturating_sub(action.dispatched_at_offset_ms),
+            expected:expected.into(),
+            state:if action.observed_effect { VerificationState::Verified } else { VerificationState::Checking },
+        };
+        self.latest = Some((Instant::now(),tag));
+    }
+
+    fn for_prompt(&self) -> Option<String> {
+        let (observed,tag) = self.latest.as_ref()?;
+        let mut tag = tag.clone();
+        tag.dt_ms = tag.dt_ms.saturating_add(observed.elapsed().as_millis() as u64);
+        Some(tag.format_prompt_tag())
+    }
 }
