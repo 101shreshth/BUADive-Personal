@@ -2493,8 +2493,10 @@ impl AgentHarness {
             turn_prompt.push_str("\nReply with ONE JSON object for the next action (or {\"done\":\"<verified summary>\"} only after the action actually succeeded):");
 
             // Dive 5 Phase D5.2b — Tier 0.5 Local Sub-1B CPU Reflex Bridge (`Dive-Reflex-0.6B`).
-            // Executes routine voice/UIA actions offline on CPU (~80–180 ms, $0) and cleanly
-            // bridges visual or complex multi-step tasks (`find!` / `escalate!`) to ANY Cloud LLM.
+            // Strictly gated by `reflex_guard`: pre-bypasses complex/conversational/self-window
+            // turns in 0 ms and deterministically verifies every returned action is grounded in
+            // both user speech AND live interactive UIA controls; ANY ungrounded output escalates
+            // cleanly to the configured Cloud LLM without touching the screen!
             if cfg.local_reflex_enabled
                 && pending_images.is_empty()
                 && !continuous_mode
@@ -2503,139 +2505,188 @@ impl AgentHarness {
             {
                 if let Some(ref snap) = last_snap {
                     self.observer.record(snap.clone());
-                    let dom_compact = snap.to_compact_prompt(40);
-                    match self
-                        .local_reflex
-                        .infer(&input.text, input.is_final, &recent_actions, &dom_compact)
-                        .await
-                    {
-                        Ok(reply) => {
-                            self.traces.update_attempt(&run_id, attempt_id, |s| {
-                                s.local_reflex_used = true;
-                                AttemptSpan::record_earliest(&mut s.first_complete_action_ms, reply.elapsed_ms);
-                            });
+                    match crate::reflex_guard::should_attempt_local_reflex(
+                        &input.text,
+                        input.is_final,
+                        snap,
+                        steps_taken,
+                    ) {
+                        Err(why) => {
                             self.traces.push_event(
                                 &run_id,
                                 TraceEvent::new(
                                     step,
                                     TraceEventKind::LocalDecision,
-                                    format!("Local Reflex ({} ms)", reply.elapsed_ms),
-                                    reply.raw_ril.clone(),
+                                    "Local Reflex bypassed -> Cloud LLM",
+                                    why,
                                 ),
                             );
-                            match reply.decision {
-                                buadive_providers::ReflexDecision::WaitSpeech if !input.is_final => {
-                                    break;
-                                }
-                                buadive_providers::ReflexDecision::Noop => {
-                                    final_success = true;
-                                    final_summary = "Ready".into();
-                                    break;
-                                }
-                                buadive_providers::ReflexDecision::Stop => {
-                                    self.hub.request_cancel();
-                                    final_summary = "Stopped".into();
-                                    break;
-                                }
-                                buadive_providers::ReflexDecision::Done(summary) => {
-                                    final_success = true;
-                                    final_summary = summary;
-                                    break;
-                                }
-                                buadive_providers::ReflexDecision::Actions { steps: reflex_steps, done_summary } => {
-                                    let mut all_ok = true;
-                                    let mut last_out = String::new();
-                                    for sa in reflex_steps {
-                                        if sa.is_consequential && cfg.confirm_dialog_enabled {
-                                            let approved = self.confirm_handler.as_ref().is_some_and(|h| {
-                                                h(&sa.step.tool, &sa.step.args.to_string(), &input.text)
-                                            });
-                                            if !approved {
-                                                all_ok = false;
-                                                final_summary = "Action cancelled by user".into();
+                        }
+                        Ok(()) => {
+                            let dom_compact = crate::reflex_guard::build_reflex_dom(snap, &input.text, 16);
+                            let reflex_res = tokio::time::timeout(
+                                Duration::from_millis(900),
+                                self.local_reflex.infer(&input.text, input.is_final, &recent_actions, &dom_compact),
+                            )
+                            .await;
+                            match reflex_res {
+                                Ok(Ok(reply)) => {
+                                    if let Err(reject_reason) = crate::reflex_guard::validate_reflex_decision(
+                                        &reply.decision,
+                                        &input.text,
+                                        input.is_final,
+                                        snap,
+                                    ) {
+                                        self.traces.push_event(
+                                            &run_id,
+                                            TraceEvent::new(
+                                                step,
+                                                TraceEventKind::LocalDecision,
+                                                format!("Local Reflex rejected ({} ms) -> Cloud LLM", reply.elapsed_ms),
+                                                format!("{} | reason: {reject_reason}", reply.raw_ril),
+                                            ),
+                                        );
+                                    } else {
+                                        self.traces.update_attempt(&run_id, attempt_id, |s| {
+                                            s.local_reflex_used = true;
+                                            AttemptSpan::record_earliest(&mut s.first_complete_action_ms, reply.elapsed_ms);
+                                        });
+                                        self.traces.push_event(
+                                            &run_id,
+                                            TraceEvent::new(
+                                                step,
+                                                TraceEventKind::LocalDecision,
+                                                format!("Local Reflex ({} ms)", reply.elapsed_ms),
+                                                reply.raw_ril.clone(),
+                                            ),
+                                        );
+                                        match reply.decision {
+                                            buadive_providers::ReflexDecision::WaitSpeech if !input.is_final => {
                                                 break;
                                             }
-                                        }
-                                        match self
-                                            .executor
-                                            .execute_observed(
-                                                &sa.step.tool,
-                                                &sa.step.args,
-                                                last_snap.as_ref(),
-                                                &cfg,
-                                                true,
-                                                Some(self.hub.clone()),
-                                            )
-                                            .await
-                                        {
-                                            Ok(exec) => {
-                                                steps_taken += 1;
-                                                last_out = exec.summary.clone();
-                                                recent_actions.push(format!("{} -> {}", sa.step.tool, exec.summary));
-                                                if let Some(ns) = exec.new_snapshot {
-                                                    self.observer.record(ns.clone());
-                                                    last_snap = Some(ns);
+                                            buadive_providers::ReflexDecision::Noop => {
+                                                final_success = true;
+                                                final_summary = "Ready".into();
+                                                break;
+                                            }
+                                            buadive_providers::ReflexDecision::Stop => {
+                                                self.hub.request_cancel();
+                                                final_summary = "Stopped".into();
+                                                break;
+                                            }
+                                            buadive_providers::ReflexDecision::Done(summary) => {
+                                                final_success = true;
+                                                final_summary = summary;
+                                                break;
+                                            }
+                                            buadive_providers::ReflexDecision::Actions { steps: reflex_steps, done_summary } => {
+                                                let mut all_ok = true;
+                                                let mut last_out = String::new();
+                                                for sa in reflex_steps {
+                                                    if sa.is_consequential && cfg.confirm_dialog_enabled {
+                                                        let approved = self.confirm_handler.as_ref().is_some_and(|h| {
+                                                            h(&sa.step.tool, &sa.step.args.to_string(), &input.text)
+                                                        });
+                                                        if !approved {
+                                                            all_ok = false;
+                                                            final_summary = "Action cancelled by user".into();
+                                                            break;
+                                                        }
+                                                    }
+                                                    match self
+                                                        .executor
+                                                        .execute_observed(
+                                                            &sa.step.tool,
+                                                            &sa.step.args,
+                                                            last_snap.as_ref(),
+                                                            &cfg,
+                                                            true,
+                                                            Some(self.hub.clone()),
+                                                        )
+                                                        .await
+                                                    {
+                                                        Ok(exec) => {
+                                                            steps_taken += 1;
+                                                            last_out = exec.summary.clone();
+                                                            recent_actions.push(format!("{} -> {}", sa.step.tool, exec.summary));
+                                                            if let Some(ns) = exec.new_snapshot {
+                                                                self.observer.record(ns.clone());
+                                                                last_snap = Some(ns);
+                                                            }
+                                                        }
+                                                        Err(err) => {
+                                                            all_ok = false;
+                                                            recovery_note = format!("[LOCAL REFLEX RETRY]: {err:#}");
+                                                            break;
+                                                        }
+                                                    }
+                                                }
+                                                if all_ok {
+                                                    final_success = true;
+                                                    final_summary = done_summary.unwrap_or_else(|| {
+                                                        if last_out.is_empty() { "Done".into() } else { last_out }
+                                                    });
+                                                    break;
                                                 }
                                             }
-                                            Err(err) => {
-                                                all_ok = false;
-                                                recovery_note = format!("[LOCAL REFLEX RETRY]: {err:#}");
-                                                break;
+                                            buadive_providers::ReflexDecision::Confirm(sa) => {
+                                                let approved = !cfg.confirm_dialog_enabled
+                                                    || self.confirm_handler.as_ref().is_some_and(|h| {
+                                                        h(&sa.step.tool, &sa.step.args.to_string(), &input.text)
+                                                    });
+                                                if approved {
+                                                    if let Ok(exec) = self
+                                                        .executor
+                                                        .execute_observed(
+                                                            &sa.step.tool,
+                                                            &sa.step.args,
+                                                            last_snap.as_ref(),
+                                                            &cfg,
+                                                            true,
+                                                            Some(self.hub.clone()),
+                                                        )
+                                                        .await
+                                                    {
+                                                        steps_taken += 1;
+                                                        final_success = true;
+                                                        final_summary = exec.summary;
+                                                        if let Some(ns) = exec.new_snapshot {
+                                                            self.observer.record(ns);
+                                                        }
+                                                        break;
+                                                    }
+                                                } else {
+                                                    final_summary = "Cancelled consequential action".into();
+                                                    break;
+                                                }
                                             }
+                                            buadive_providers::ReflexDecision::FindVisual(target) => {
+                                                turn_prompt.push_str(&format!(
+                                                    "\n[LOCAL REFLEX VISUAL TARGET]: Locate and act on \"{target}\" visually.\n"
+                                                ));
+                                            }
+                                            buadive_providers::ReflexDecision::Escalate { kind, reason } => {
+                                                tracing::debug!("Local Reflex escalated ({kind:?}): {reason}");
+                                            }
+                                            buadive_providers::ReflexDecision::WaitSpeech => {}
                                         }
                                     }
-                                    if all_ok {
-                                        final_success = true;
-                                        final_summary = done_summary.unwrap_or_else(|| {
-                                            if last_out.is_empty() { "Done".into() } else { last_out }
-                                        });
-                                        break;
-                                    }
                                 }
-                                buadive_providers::ReflexDecision::Confirm(sa) => {
-                                    let approved = !cfg.confirm_dialog_enabled
-                                        || self.confirm_handler.as_ref().is_some_and(|h| {
-                                            h(&sa.step.tool, &sa.step.args.to_string(), &input.text)
-                                        });
-                                    if approved {
-                                        if let Ok(exec) = self
-                                            .executor
-                                            .execute_observed(
-                                                &sa.step.tool,
-                                                &sa.step.args,
-                                                last_snap.as_ref(),
-                                                &cfg,
-                                                true,
-                                                Some(self.hub.clone()),
-                                            )
-                                            .await
-                                        {
-                                            steps_taken += 1;
-                                            final_success = true;
-                                            final_summary = exec.summary;
-                                            if let Some(ns) = exec.new_snapshot {
-                                                self.observer.record(ns);
-                                            }
-                                            break;
-                                        }
-                                    } else {
-                                        final_summary = "Cancelled consequential action".into();
-                                        break;
-                                    }
+                                Ok(Err(e)) => {
+                                    tracing::debug!("Local Reflex unavailable ({e:#}); routing directly to Cloud LLM");
                                 }
-                                buadive_providers::ReflexDecision::FindVisual(target) => {
-                                    turn_prompt.push_str(&format!(
-                                        "\n[LOCAL REFLEX VISUAL TARGET]: Locate and act on \"{target}\" visually.\n"
-                                    ));
+                                Err(_) => {
+                                    self.traces.push_event(
+                                        &run_id,
+                                        TraceEvent::new(
+                                            step,
+                                            TraceEventKind::LocalDecision,
+                                            "Local Reflex timed out (>900 ms) -> Cloud LLM",
+                                            "Escalated immediately to avoid blocking fast Cloud LLM.",
+                                        ),
+                                    );
                                 }
-                                buadive_providers::ReflexDecision::Escalate { kind, reason } => {
-                                    tracing::debug!("Local Reflex escalated ({kind:?}): {reason}");
-                                }
-                                buadive_providers::ReflexDecision::WaitSpeech => {}
                             }
-                        }
-                        Err(e) => {
-                            tracing::debug!("Local Reflex unavailable ({e:#}); routing directly to Cloud LLM");
                         }
                     }
                 }

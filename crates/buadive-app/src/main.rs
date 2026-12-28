@@ -499,6 +499,16 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
 
     // Pre-warm active ACP provider + standby configured session in background for 0ms first-turn setup!
     let warm_cfg = cfg.read().clone();
+    let reflex_warm = harness.local_reflex.clone();
+    if warm_cfg.local_reflex_enabled && buadive_providers::discover_local_reflex().is_ready() {
+        rt.spawn(async move {
+            if let Err(e) = reflex_warm.warm_up().await {
+                tracing::debug!("Local Reflex background warm-up skipped: {e:#}");
+            } else {
+                tracing::info!("Local Reflex (Dive-Reflex-0.6B) warm and KV-pinned");
+            }
+        });
+    }
     let providers_warm = providers
         .for_account(warm_cfg.account_id(&warm_cfg.provider))
         .with_cli_isolation(warm_cfg.cli_isolation_enabled());

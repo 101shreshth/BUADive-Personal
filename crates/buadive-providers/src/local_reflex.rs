@@ -278,6 +278,25 @@ impl LocalReflexClient {
         })
     }
 
+    /// Pre-warms the local `llama-server` and pins the system prompt KV cache in the background
+    /// so the first real turn doesn't pay a 1.5s model-load cold start.
+    pub async fn warm_up(&self) -> Result<()> {
+        let port = self.ensure_running().await?;
+        let sys_prefix = format!("<|im_start|>system\n{REFLEX_SYSTEM_PROMPT}<|im_end|>\n");
+        let _ = self
+            .http
+            .post(format!("http://127.0.0.1:{port}/completion"))
+            .json(&json!({
+                "prompt": sys_prefix,
+                "n_predict": 0,
+                "cache_prompt": true,
+                "id_slot": 0
+            }))
+            .send()
+            .await;
+        Ok(())
+    }
+
     pub async fn shutdown(&self) {
         if let Some(mut srv) = self.server.lock().await.take() {
             let _ = srv.child.kill().await;
