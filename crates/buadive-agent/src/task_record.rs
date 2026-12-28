@@ -171,19 +171,11 @@ impl VerifiedScrollTarget {
     }
 
     pub fn matches_context(&self, hwnd: isize, doc_url: Option<&str>, now_ms: u64, ttl_ms: u64) -> bool {
-        if self.hwnd != 0 && hwnd != 0 && self.hwnd != hwnd {
+        if self.hwnd != hwnd || now_ms < self.verified_at_ms || now_ms - self.verified_at_ms > ttl_ms {
             return false;
         }
-        if now_ms.saturating_sub(self.verified_at_ms) > ttl_ms {
-            return false;
-        }
-        if let (Some(bound), Some(live)) = (self.document_url.as_deref(), doc_url) {
-            if !bound.trim().is_empty()
-                && !live.trim().is_empty()
-                && !bound.trim().eq_ignore_ascii_case(live.trim())
-            {
-                return false;
-            }
+        if let Some(bound) = self.document_url.as_deref().filter(|u| !u.trim().is_empty()) {
+            return doc_url == Some(bound);
         }
         true
     }

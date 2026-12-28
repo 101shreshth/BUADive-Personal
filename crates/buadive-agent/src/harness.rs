@@ -1431,6 +1431,27 @@ impl AgentHarness {
                     let tool = launch.tool;
                     let args = launch.args;
                     let has_trailing = has_more || launch.has_trailing_clause;
+                    // Resolve the wheel surface before committing a dispatch. On an interrupted
+                    // menu task a 110ms miss used to discard the popup and scroll the page.
+                    if tool == "scroll" && last_snap.is_none() {
+                        full_uia_count += 1;
+                        last_snap = tokio::select! {
+                            biased;
+                            _ = self.hub.cancelled() => continue 'planning,
+                            res = tokio::time::timeout(Duration::from_millis(800),
+                                self.executor.uia.snapshot_foreground(90)) => res.ok().and_then(Result::ok),
+                        };
+                        if last_snap.is_some() { exec_gate.note_dom_refreshed(); }
+                        if !steer_rx.is_empty() && last_snap.is_some() {
+                            round = round.saturating_sub(1);
+                            continue 'planning;
+                        }
+                        if last_snap.is_none() {
+                            final_summary = "Could not locate the active scroll surface. No wheel input sent.".into();
+                            verification_state = VerificationState::Blocked;
+                            break;
+                        }
+                    }
                     let local_intent_gen = self.hub.intent_generation();
                     let local_rev = exec_gate.next_plan_revision();
                     let local_key = ActionKey {
@@ -1484,27 +1505,6 @@ impl AgentHarness {
                     }
                     self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::ToolCall,
                         format!("Local · {tool}"), "").with_tool(tool, args.clone()));
-                    // For local `scroll`, attempt a strictly bounded (110ms) foreground UIA snapshot
-                    // if we don't have one yet so `resolve_scroll_target_point` hits open popups/dropdowns
-                    // (e.g. YouTube Accounts menu) without ever stalling instant scroll latency!
-                    if tool == "scroll" && last_snap.is_none() && pinned_hwnd.is_none() {
-                        last_snap = tokio::time::timeout(
-                            std::time::Duration::from_millis(110),
-                            self.executor.uia.snapshot_foreground(60),
-                        )
-                        .await
-                        .ok()
-                        .and_then(|r| r.ok());
-                        // D4.1 §4: Re-check intent & cancel generation AFTER blocking lookup!
-                        if self.hub.is_cancelled()
-                            || exec_gate.check_intent_generation(
-                                local_intent_gen,
-                                self.hub.intent_generation(),
-                            ) != GateVerdict::Allow
-                        {
-                            continue;
-                        }
-                    }
                     // Standalone local mini-actions (scroll, pause/play, hotkey, direct click with no
                     // trailing clause) don't need a 400-700ms post-action CV+UIA capture — finish in ~15-35ms!
                     // Race against live Stop or mid-action hard interruption (Discard/Replace/Interrupt)
@@ -1600,8 +1600,26 @@ impl AgentHarness {
                                 final_summary = "Cancelled by user.".into();
                                 break;
                             }
-                            let mut redirected = has_trailing || local_steered_in_flight
-                                || (tool == "scroll" && !action.observed_effect);
+                            let verified_scroll = tool == "scroll" && action.observed_effect;
+                            // Motion has already happened. Wait for the rest of this utterance
+                            // locally rather than asking the planner to perform it again.
+                            if verified_scroll && !input.is_final && !local_steered_in_flight {
+                                match await_pending_speech_or_cancel(steer_rx, &self.hub, Duration::from_millis(1600)).await {
+                                    PendingSpeechWake::Cancelled => continue 'planning,
+                                    PendingSpeechWake::Event(ev) => {
+                                        if let Some(change) = agenda::route(&input, &ev) {
+                                            transition = Some(change);
+                                            continue 'planning;
+                                        }
+                                        self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes);
+                                        task_record.ingest_utterance(&input);
+                                    }
+                                    PendingSpeechWake::LostStream => {}
+                                }
+                            }
+                            let mut redirected = if verified_scroll {
+                                !crate::local::is_scroll_command(&input.text)
+                            } else { has_trailing || local_steered_in_flight || tool == "scroll" };
                             while let Ok(ev) = steer_rx.try_recv() {
                                 if ev.is_user_intent() {
                                     if let Some(change) = agenda::route(&input, &ev) {
