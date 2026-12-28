@@ -634,7 +634,12 @@ impl CompanionState {
 
     fn restart_for_update(&mut self) {
         if let (Some(deps), Some(app)) = (&self.deps, &self.app_handle) {
-            if deps.harness.status().running || deps.voice.is_listening() || self.test_running || self.connecting.is_some() || self.installing.is_some() {return;}
+            if deps.harness.status().running || deps.voice.is_listening() || self.test_running || self.connecting.is_some() || self.installing.is_some() {
+                tracing::info!("restart_for_update skipped: busy");
+                return;
+            }
+            tracing::info!("restart_for_update: requesting orderly quit to apply staged update");
+            self.update_status = "Installing update and restarting…".into();
             crate::updates::restart();
             app.quit();
         }
@@ -3549,6 +3554,9 @@ fn apply_window_icon_from_exe() {
 
 /// Launches the pure-Rust GPU-rendered Rune Companion App window.
 pub fn run_rune_companion(deps: Arc<AppDeps>) {
+    // Rune's default fast exit ends the process via TerminateProcess/_exit without returning
+    // from `App::run()`, which would skip `updates::finish()`, hotkey cleanup, and instance release.
+    rune::orderly_exit();
     let spec = AppSpec::<CompanionState> {
         fonts: rune_theme_opencode::FONTS,
         families: rune_theme_opencode::FAMILIES,
