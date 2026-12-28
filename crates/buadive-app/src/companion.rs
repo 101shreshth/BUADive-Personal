@@ -2472,58 +2472,37 @@ fn model_settings(s: &CompanionState, k: &Kit, stack: bool, overlays: &mut Vec<E
 }
 
 fn provider_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
-    // Provider accounts and available connections.
-    let mut roster = col().w_full().gap(6.0);
+    let mut roster = col().w_full();
     for p in &s.providers {
-        let badge_color = if p.installed { text_primary() } else { text_dim() };
-        roster = roster.child(
-            row()
-                .key(format!("roster-{}", p.id))
-                .w_full()
-                .px(12.0)
-                .py(9.0)
-                .radius(7.0)
-                .fill(bg_code())
-                .border(1.0, border_subtle())
-                .items_center()
-                .gap(12.0)
-                .child(
-                    text(s.cfg_snapshot.account(&p.kind)
-                        .map(|a| format!("{} · {}", p.short_label, a.name))
-                        .unwrap_or_else(|| p.label.clone()))
-                        .font(inter_style(12.5, 500.0).lh(16.0))
-                        .color(text_primary())
-                        .w(168.0)
-                        .truncate(),
-                )
-                .child(
-                    row()
-                        .w(86.0)
-                        .child(pill_badge(
-                            if p.kind.is_byok() {
-                                "Built in"
-                            } else if p.signed_in == Some(true) {
-                                "Signed in"
-                            } else if p.installed {
-                                "Installed"
-                            } else {
-                                "Optional"
-                            },
-                            badge_color,
-                        )),
-                )
-                .child(text(format!("{}  ·  {} model{}", p.protocol, p.models.len(), if p.models.len() == 1 { "" } else { "s" }))
-                    .font(inter_style(11.5, 400.).lh(15.)).color(text_muted())
-                    .truncate().grow(1.).shrink().min_w(0.))
-                .child(accounts::controls(s, p, k, "roster")),
-        );
+        let (status, color) = if p.kind.is_byok() {
+            ("Built in", text_muted())
+        } else if p.signed_in == Some(true) {
+            ("Signed in", success_color())
+        } else if p.installed {
+            ("Installed", text_muted())
+        } else {
+            ("Optional", text_dim())
+        };
+        let name = s.cfg_snapshot.account(&p.kind)
+            .map(|a| format!("{} · {}", p.short_label, a.name)).unwrap_or_else(|| p.label.clone());
+        let detail = format!("{}  ·  {} model{}", p.protocol, p.models.len(), if p.models.len() == 1 { "" } else { "s" });
+        let summary = col().gap(4.)
+            .child(text(name.clone()).truncate().help(name).font(inter_style(14., 520.)).color(text_primary()))
+            .child(text(detail).truncate().font(inter_style(12.5, 420.)).color(text_dim()));
+        let summary = if stack { summary.w_full() } else { summary.grow(1.).shrink().min_w(0.) };
+        let actions = row().items_center().gap(12.).flex_wrap()
+            .child(pill_badge(status, color)).child(accounts::controls(s, p, k, "roster"));
+        let line = if stack { col().child(summary).child(actions.w_full()) }
+            else { row().items_center().child(summary).child(actions) };
+        roster = roster.child(line.key(format!("roster-{}", p.id))
+            .w_full().py(13.).gap(10.).border_sides([1., 0., 0., 0.], border_subtle()));
     }
     let roster_card = col().w_full().gap(14.).child(accounts::panel(s, k));
     #[cfg(target_os = "linux")]
     let roster_card = roster_card.child(jev::panel(s, k, stack));
     let roster_card = roster_card
         .child(section_card("Provider availability", col().w_full().gap(10.)
-            .child(field_label(s.connection_note.as_deref().unwrap_or("Access applies to the selected account for each provider.")))
+            .child(field_label(s.connection_note.as_deref().unwrap_or("Each provider uses its selected account.")))
             .child(roster)));
     roster_card
 }
