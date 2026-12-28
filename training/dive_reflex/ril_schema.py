@@ -18,9 +18,7 @@ SYSTEM_PROMPT = (
 # GBNF grammar for llama.cpp (`llama_sampler_init_grammar`) — guarantees 0.0% syntax error.
 RIL_GBNF = r'''
 root        ::= action (">" action){0,7} "»"
-action      ::= click | dbl | rclick | toggle | select | type-act | key-act | scroll
-              | open-act | app-act | switch-act | focus-act | app-ctrl | find-act
-              | confirm | wait-speech | noop | stop-act | escalate | done-act
+action      ::= click | dbl | rclick | toggle | select | type-act | key-act | scroll | open-act | app-act | switch-act | focus-act | app-ctrl | find-act | confirm | wait-speech | noop | stop-act | escalate | done-act
 
 click       ::= "click!" target
 dbl         ::= "dbl!" target

@@ -30,9 +30,7 @@ noop! | stop! | escalate!vision|plan,\"why\" | done!\"msg\"";
 /// Canonical GBNF grammar for llama.cpp (`grammar` parameter) — guarantees 0.0% syntax error.
 pub const REFLEX_RIL_GBNF: &str = r#"
 root        ::= action (">" action){0,7} "»"
-action      ::= click | dbl | rclick | toggle | select | type-act | key-act | scroll
-              | open-act | app-act | switch-act | focus-act | app-ctrl | find-act
-              | confirm | wait-speech | noop | stop-act | escalate | done-act
+action      ::= click | dbl | rclick | toggle | select | type-act | key-act | scroll | open-act | app-act | switch-act | focus-act | app-ctrl | find-act | confirm | wait-speech | noop | stop-act | escalate | done-act
 
 click       ::= "click!" target
 dbl         ::= "dbl!" target
