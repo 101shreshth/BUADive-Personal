@@ -1267,7 +1267,7 @@ fn build_custom_titlebar(s: &CompanionState) -> El {
                     .font(inter_style(10.5, 500.0).lh(13.0))
                     .color(text_primary()),
             )
-    } else if let Some(cli_boot) = s.cli_startup() {
+    } else if let Some(cli_boot) = s.cli_startup().filter(|_| s.tab != ActiveTab::Timeline) {
         row()
             .px(8.0)
             .py(2.0)
@@ -1275,7 +1275,7 @@ fn build_custom_titlebar(s: &CompanionState) -> El {
             .fill(bg_elevated())
             .border(1.0, border_strong())
             .child(
-                text(format!("First-time startup · {cli_boot}"))
+                text(format!("Starting {cli_boot}")).truncate()
                     .font(inter_style(10.5, 550.0).lh(13.0))
                     .color(text_primary()),
             )
@@ -1286,22 +1286,22 @@ fn build_custom_titlebar(s: &CompanionState) -> El {
     let kill_switch = if s.live_status.running || s.voice_ui.listening {
         row()
             .key("titlebar-kill-switch")
-            .h(22.0)
-            .px(10.0)
+            .h(25.)
+            .px(10.)
             .mr(8.0)
             .gap(5.0)
             .items_center()
             .radius(6.0)
-            .fill(text_primary())
-            .hover(Color::srgb(0xD4D4D8))
+            .fill(warning_color().alpha(0.12))
+            .hover(warning_color().alpha(0.22))
             .role("button")
             .label("Stop execution and mic")
             .on_press(|s: &mut CompanionState| s.stop_active())
-            .child(icon(&ICON_STOP, 10.5).color(bg_void()))
+            .child(icon(&ICON_STOP, 11.).color(warning_color()))
             .child(
                 text("Stop")
-                    .font(inter_style(11.0, 650.0).lh(13.0))
-                    .color(bg_void()),
+                    .font(inter_style(12., 560.).lh(15.))
+                    .color(warning_color()),
             )
     } else {
         el()
@@ -1345,7 +1345,7 @@ fn build_custom_titlebar(s: &CompanionState) -> El {
 }
 
 fn speech_model_banner(s: &CompanionState, k: &Kit) -> Option<El> {
-    if s.speech_installed && s.installing.is_none() {
+    if (s.tab == ActiveTab::Models && s.settings_page == 1) || (s.speech_installed && s.installing.is_none()) {
         return None;
     }
     let model = s.speech_model.label();
@@ -1356,7 +1356,7 @@ fn speech_model_banner(s: &CompanionState, k: &Kit) -> Option<El> {
             .justify_between()
             .gap(12.0)
             .child(
-                text(format!("Installing {model} STT · {p}%"))
+                text(format!("Installing {model} · {p}%"))
                     .font(inter_style(12.0, 500.0).lh(15.0))
                     .color(text_primary()),
             )
@@ -1701,7 +1701,7 @@ fn composer(s: &CompanionState, k: &Kit, stack: bool) -> El {
                         .color(text_primary()),
                 )
                 .child(
-                    text(format!("{cli_boot} First-time CLI boot takes a few seconds — subsequent turns stay warm."))
+                    text(format!("{cli_boot} may take a few seconds the first time."))
                         .grow(1.)
                         .shrink()
                         .min_w(0.)
