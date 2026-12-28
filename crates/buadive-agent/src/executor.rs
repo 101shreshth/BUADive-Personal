@@ -836,6 +836,13 @@ impl ToolExecutor {
                 summary = format!("Typing \"{}\"", short_label(text, 18));
                 let matched_node = last_snap.and_then(|s| s.find_node(id, name));
 
+
+                if let Some(node) = matched_node.filter(|n| n.role == "edit" && n.name.to_lowercase().contains("comment")) {
+                    if !matches!(self.uia.verify_target(&node.id,&node.role,&node.name,node.rect).await,
+                        Ok(buadive_uia::TargetVerification::Matched { center }) if center == node.center()) {
+                        return Err(anyhow!("Comment editor moved or expired. Refresh the thread before typing."));
+                    }
+                }
                 let mut value_set = false;
                 if let Some(node) = matched_node {
                     if node.is_protected {

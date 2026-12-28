@@ -1435,7 +1435,16 @@ impl AgentHarness {
                 }
                 if let Some(launch) = direct {
                     let tool = launch.tool;
-                    let args = launch.args;
+                    let mut args = launch.args;
+                    if tool == "type_text" {
+                        if let Some(snap) = &last_snap {
+                            if let Err(reason) = controller::bind_reply_draft(&input.text, snap, &mut args) {
+                                final_summary = reason.into();
+                                verification_state = VerificationState::Blocked;
+                                break 'planning;
+                            }
+                        }
+                    }
                     let has_trailing = has_more || launch.has_trailing_clause;
                     let verify_navigation = tool == "click" && args["name"] == "Go to video insights";
                     // Resolve the wheel surface before committing a dispatch. On an interrupted
@@ -3685,6 +3694,15 @@ impl AgentHarness {
                             repeat_count = 0;
                         }
 
+                        if planned.tool == "type_text" {
+                            if let Some(snap) = &last_snap {
+                                if let Err(reason) = controller::bind_reply_draft(&input.text, snap, &mut planned.args) {
+                                    final_summary = reason.into();
+                                    verification_state = VerificationState::Blocked;
+                                    break 'planning;
+                                }
+                            }
+                        }
                         // Only compress repeat observation requests in a persistent session.
                         // Never substitute a user capture, saved file, marked region or canvas review.
                         let mut dirty_crop = false;

@@ -729,7 +729,7 @@ pub fn resolve_nested_reply_editor<'a>(
     let editors: Vec<&UiNode> = snap
         .nodes
         .iter()
-        .filter(|n| n.is_enabled && !n.rect.is_empty() && matches!(n.role.as_str(), "edit" | "combo"))
+        .filter(|n| n.is_enabled && !n.is_protected && !n.rect.is_empty() && matches!(n.role.as_str(), "edit" | "combo"))
         .filter(|n| {
             let low = n.name.to_ascii_lowercase();
             !low.contains("search") && !low.contains("address") && !low.contains("url")
@@ -921,4 +921,37 @@ mod tests {
             ControllerDecision::AnswerStatus
         );
     }
+}
+
+/// Bind a reply draft only when the active reply banner uniquely anchors an editor.
+/// Never turn an ambiguous typed request into a send or erase an existing draft.
+pub(crate) fn bind_reply_draft(
+    goal: &str, snap: &UiSnapshot, args: &mut Value,
+) -> Result<(), &'static str> {
+    let lower = goal.to_lowercase();
+    if !args.is_object() { return Err("Missing draft parameters."); }
+    if !lower.split_whitespace().any(|w| matches!(w, "reply" | "respond" | "replying")) {
+        return Ok(());
+    }
+    let editors = snap.nodes.iter().filter(|n| n.role == "edit" && n.is_enabled && !n.rect.is_empty()
+        && ["comment", "reply"].iter().any(|s| n.name.to_ascii_lowercase().contains(s)));
+    if editors.clone().count() < 2 { return Ok(()); }
+    let mut banners = snap.nodes.iter().filter(|n| n.name.to_ascii_lowercase().starts_with("replying to ")
+        && !n.rect.is_empty() && n.role != "edit");
+    let missing = "Cannot verify a unique nested reply editor. Refresh the reply thread before typing.";
+    let banner = banners.next().ok_or(missing)?;
+    let target = resolve_nested_reply_editor(snap, None, None).ok_or(missing)?;
+    let mut nearby = editors.filter(|n| (0..=160).contains(&(n.rect.top - banner.rect.bottom)));
+    if banners.next().is_some() || nearby.next().is_none_or(|n| n.id != target.id) || nearby.next().is_some()
+        || target.is_protected || target.id.is_empty()
+        || args["press_enter"].as_bool().unwrap_or(false)
+        || (args["clear"].as_bool().unwrap_or(false) && target.value.as_deref().is_none_or(|v| !v.is_empty()))
+    { return Err(missing); }
+    if lower.split_whitespace().filter(|w| w.starts_with('@'))
+        .any(|w| !banner.name.to_lowercase().contains(w.trim_end_matches([',','.','?']))) {
+        return Err(missing);
+    }
+    args["id"] = json!(target.id);
+    args["name"] = json!(target.name);
+    Ok(())
 }

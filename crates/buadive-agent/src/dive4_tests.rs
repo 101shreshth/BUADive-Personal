@@ -707,3 +707,15 @@ fn competing_insights_scopes_wait_for_the_video_qualifier() {
         assert!(matches!(decide(&ev, Some(&snap), None), ControllerDecision::ExecuteLocal {args,..} if args["id"] == id));
     }
 }
+
+#[test]
+fn live_reply_binding_does_not_clear_or_submit_the_wrong_draft() {
+    use crate::fixture::{Dive4Fixture, FixtureScene};
+    let scene = Dive4Fixture::new(FixtureScene::NestedReplyEditors).snapshot();
+    let mut args = serde_json::json!({"text":"hello","id":scene.nodes[0].id});
+    crate::controller::bind_reply_draft("reply to @target_author", &scene, &mut args).unwrap();
+    assert_eq!(args["id"], scene.nodes[2].id);
+    assert!(crate::controller::bind_reply_draft("reply to @different", &scene, &mut args).is_err());
+    args["press_enter"] = true.into();
+    assert!(crate::controller::bind_reply_draft("reply to @target_author", &scene, &mut args).is_err());
+}
