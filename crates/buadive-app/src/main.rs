@@ -45,6 +45,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Control the running companion from a Linux desktop shortcut
+    #[cfg(target_os = "linux")]
+    Control {
+        #[arg(value_parser = ["toggle-mic", "lens", "stop"])]
+        action: String,
+    },
     /// Launch Dynamic Notch + Full Companion Observability App (default)
     Gui {
         /// Start silently in the system tray with Dynamic Notch active (used for login startup)
@@ -112,10 +118,12 @@ enum Commands {
         fast: bool,
     },
     /// Run deterministic Dive Arena replay benchmark suite and optional local Win32 sandbox fixture check
+    #[cfg_attr(target_os = "linux", command(about = "Run deterministic Dive Arena replay benchmark suite and optional local desktop sandbox fixture check"))]
     Arena {
         #[arg(long, default_value_t = 15)]
         trials: usize,
         /// Also run the real out-of-process Win32 accessible sandbox fixture suite
+        #[cfg_attr(target_os = "linux", arg(help = "Also run the real out-of-process accessible sandbox fixture suite"))]
         #[arg(long)]
         live: bool,
     },
@@ -213,6 +221,8 @@ fn main() -> Result<()> {
         .build()?;
 
     match cli.command.unwrap_or(Commands::Gui { background: false }) {
+        #[cfg(target_os = "linux")]
+        Commands::Control { action } => notch::control(&action),
         Commands::Gui { background } => run_gui(rt, background),
         Commands::Run {
             goal,
@@ -264,7 +274,7 @@ fn main() -> Result<()> {
             println!("{}", report.to_markdown());
             anyhow::ensure!(report.all_gates_passed, "One or more Dive Arena gates failed");
             if live {
-                println!("\n## Dive Arena Live Win32 Sandbox Fixtures\n");
+                println!("\n## Dive Arena Live {} Sandbox Fixtures\n", if cfg!(target_os = "linux") { "Desktop" } else { "Win32" });
                 let uia = UiaEngine::start()?;
                 let apps = AppCatalog::new_indexed();
                 let exec = ToolExecutor::new(uia, None, apps);
@@ -289,7 +299,11 @@ fn main() -> Result<()> {
                         all_ok = false;
                     }
                 }
-                anyhow::ensure!(all_ok, "One or more live Win32 sandbox fixture tests failed");
+                anyhow::ensure!(
+                    all_ok,
+                    "One or more live {} sandbox fixture tests failed",
+                    if cfg!(target_os = "linux") { "desktop" } else { "Win32" }
+                );
             }
             Ok(())
         }
@@ -344,7 +358,7 @@ fn main() -> Result<()> {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn run_desktop_task(rt: &tokio::runtime::Runtime, task: impl Future<Output = Result<()>>) -> Result<()> {
     rt.block_on(task)
 }
@@ -747,12 +761,7 @@ fn run_test_stt(wav_path: Option<String>, model_override: Option<String>) -> Res
     println!("Loading transcribe.cpp: {}", cfg.voice.transcribe_dll_path);
     println!("Loading STT model:      {}", cfg.voice.stt_model_path);
     let started = std::time::Instant::now();
-    let mut eng = TranscribeEngine::load(
-        Path::new(&cfg.voice.transcribe_dll_path),
-        Path::new(&cfg.voice.stt_model_path),
-        cfg.voice.n_threads,
-        cfg.voice.use_vulkan,
-    )?;
+    let mut eng = TranscribeEngine::load_for_voice(&cfg.voice)?;
     println!(
         "Loaded {} (transcribe.cpp {}) in {}ms! ABI verified OK.",
         eng.model_label(),

@@ -36,6 +36,22 @@ struct ActiveTurn {
     done_tx: Option<oneshot::Sender<TurnDone>>,
 }
 
+// Interrupting a turn can leave late events on the same warm thread.
+#[cfg(target_os = "linux")]
+fn matches_turn(expected: Option<&str>, received: Option<&str>) -> bool {
+    matches!((expected, received), (Some(a), Some(b)) if !a.is_empty() && a == b)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn warm_thread_drops_unbound_and_previous_turn_events() {
+    assert!(matches_turn(Some("new"), Some("new")));
+    assert!(!matches_turn(Some("new"), Some("old")));
+    assert!(!matches_turn(None, Some("old")));
+    assert!(!matches_turn(Some("new"), None));
+    assert!(!matches_turn(Some(""), Some("")));
+}
+
 /// Persistent warm JSON-RPC 2.0 client for `codex app-server --listen stdio://`.
 /// Eliminates cold `codex exec` process spawns (~6-10s/turn), preserves OpenAI prompt KV-cache
 /// across turns on a persistent thread, overrides Codex's heavy coding base instructions with
@@ -227,6 +243,10 @@ impl WarmCodexClient {
                             let guard = active_bg.lock().await;
                             if let Some(active) = guard.as_ref() {
                                 if active.thread_id == tid {
+                                    #[cfg(target_os = "linux")]
+                                    if !matches_turn(active.turn_id.as_deref(), params.get("turnId").and_then(Value::as_str)) {
+                                        continue;
+                                    }
                                     let _ = active.delta_tx.send(TurnDelta::Text(delta.to_string()));
                                 }
                             }
@@ -242,6 +262,10 @@ impl WarmCodexClient {
                             let guard = active_bg.lock().await;
                             if let Some(active) = guard.as_ref() {
                                 if active.thread_id == tid {
+                                    #[cfg(target_os = "linux")]
+                                    if !matches_turn(active.turn_id.as_deref(), params.get("turnId").and_then(Value::as_str)) {
+                                        continue;
+                                    }
                                     let _ =
                                         active.delta_tx.send(TurnDelta::Thought(delta.to_string()));
                                 }
@@ -264,6 +288,10 @@ impl WarmCodexClient {
                                     let mut guard = active_bg.lock().await;
                                     if let Some(active) = guard.as_mut() {
                                         if active.thread_id == tid {
+                                            #[cfg(target_os = "linux")]
+                                            if !matches_turn(active.turn_id.as_deref(), params.get("turnId").and_then(Value::as_str)) {
+                                                continue;
+                                            }
                                             active.fallback_text = txt.to_string();
                                         }
                                     }
@@ -295,11 +323,14 @@ impl WarmCodexClient {
                         let finished = {
                             let mut guard = active_bg.lock().await;
                             let matches_active = guard.as_ref().is_some_and(|a| {
-                                a.thread_id == tid
-                                    && match (a.turn_id.as_deref(), completed_turn_id) {
-                                        (Some(exp), Some(got)) => exp == got,
-                                        _ => true,
-                                    }
+                                #[cfg(target_os = "linux")]
+                                let same_turn = matches_turn(a.turn_id.as_deref(), completed_turn_id);
+                                #[cfg(not(target_os = "linux"))]
+                                let same_turn = match (a.turn_id.as_deref(), completed_turn_id) {
+                                    (Some(exp), Some(got)) => exp == got,
+                                    _ => true,
+                                };
+                                a.thread_id == tid && same_turn
                             });
                             if matches_active {
                                 guard.take()
@@ -697,6 +728,14 @@ impl WarmCodexClient {
             let (mut text, thoughts) = collector.await.unwrap_or_default();
             if text.trim().is_empty() && !done.fallback_text.trim().is_empty() {
                 text = done.fallback_text;
+            }
+
+            // A failed/interrupted turn can still contain a syntactically valid
+            // partial plan. Never treat its remaining steps as a completed batch.
+            #[cfg(target_os = "linux")]
+            if done.status != "completed" && !text.trim().is_empty() {
+                return Err(anyhow!("Codex turn {}: {}", done.status,
+                    done.error.as_deref().unwrap_or("incomplete response")));
             }
 
             if done.status == "failed" && text.trim().is_empty() {

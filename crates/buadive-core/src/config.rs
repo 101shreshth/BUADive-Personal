@@ -256,6 +256,9 @@ pub struct VoiceConfig {
     pub input_device: Option<String>,
     pub transcribe_dll_path: String,
     pub stt_model_path: String,
+    /// Pin the source language for Cohere Transcribe 2. Other backends ignore this.
+    #[serde(default)]
+    pub cohere_vietnamese: bool,
     pub vad_model_path: String,
     /// Number of new words before firing an incremental mid-flight steer
     pub steer_word_stride: usize,
@@ -345,6 +348,7 @@ impl Default for VoiceConfig {
             input_device: None,
             transcribe_dll_path,
             stt_model_path,
+            cohere_vietnamese: false,
             vad_model_path,
             steer_word_stride: 3,
             vad_silence_ms: 780,
@@ -605,6 +609,9 @@ pub struct AppConfig {
     /// Dynamic Notch presentation style (`compact` animated pill or `detailed` 4-row HUD)
     #[serde(default)]
     pub notch_mode: NotchMode,
+    /// Show a rounded panel with a gap below the top of the usable display.
+    #[serde(default)]
+    pub floating_notch: bool,
     /// Keep the notch off screen. Shortcuts, the tray icon and Esc keep working.
     #[serde(default)]
     pub hide_notch: bool,
@@ -661,6 +668,7 @@ impl Default for AppConfig {
             readiness_ttl_secs: default_readiness_ttl_secs(),
             network_health_monitoring: true,
             notch_mode: NotchMode::Compact,
+            floating_notch: false,
             hide_notch: false,
             answers_on_screen: false,
             close_to_tray: true,
@@ -689,7 +697,7 @@ impl AppConfig {
     }
 
     pub fn shows_answers_on_screen(&self) -> bool {
-        cfg!(target_os = "macos") && self.answers_on_screen
+        cfg!(unix) && self.answers_on_screen
     }
 
     pub fn is_app_excluded(&self, process_name: &str, window_title: &str) -> bool {
@@ -831,6 +839,18 @@ impl AppConfig {
                 .with_context(|| format!("failed to create config dir {}", parent.display()))?;
         }
         let body = serde_json::to_string_pretty(self)?;
+        #[cfg(target_os = "linux")]
+        {
+            use std::{io::Write, os::unix::fs::OpenOptionsExt};
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&path)?;
+            file.write_all(body.as_bytes())?;
+        }
+        #[cfg(not(target_os = "linux"))]
         std::fs::write(&path, body)
             .with_context(|| format!("failed to write config {}", path.display()))?;
         Ok(())
@@ -877,6 +897,18 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cohere_vietnamese_is_opt_in_and_persists() {
+        let mut saved = serde_json::to_value(VoiceConfig::default()).unwrap();
+        assert_eq!(saved["cohere_vietnamese"], false);
+        saved.as_object_mut().unwrap().remove("cohere_vietnamese");
+        let mut voice: VoiceConfig = serde_json::from_value(saved).unwrap();
+        assert!(!voice.cohere_vietnamese);
+        voice.cohere_vietnamese = true;
+        let loaded: VoiceConfig = serde_json::from_value(serde_json::to_value(voice).unwrap()).unwrap();
+        assert!(loaded.cohere_vietnamese);
+    }
 
     #[test]
     fn accounts_keep_separate_models_and_api_settings() {
@@ -972,20 +1004,24 @@ mod tests {
         // while hide_notch and launch_at_startup default to false.
         let mut old = serde_json::to_value(AppConfig::default()).unwrap();
         let fields = old.as_object_mut().unwrap();
+        assert!(fields.remove("floating_notch").is_some());
         assert!(fields.remove("hide_notch").is_some());
         assert!(fields.remove("answers_on_screen").is_some());
         assert!(fields.remove("close_to_tray").is_some());
         assert!(fields.remove("launch_at_startup").is_some());
         let mut cfg: AppConfig = serde_json::from_value(old).unwrap();
+        assert!(!cfg.floating_notch);
         assert!(!cfg.hide_notch);
         assert!(!cfg.answers_on_screen);
         assert!(cfg.close_to_tray);
         assert!(!cfg.launch_at_startup);
         assert_eq!(cfg.voice.idle_unload_secs, 300);
 
+        cfg.floating_notch = true;
         cfg.hide_notch = true;
         cfg.close_to_tray = false;
         let cfg: AppConfig = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert!(cfg.floating_notch);
         assert!(cfg.hide_notch);
         assert!(!cfg.close_to_tray, "the two settings are independent");
     }

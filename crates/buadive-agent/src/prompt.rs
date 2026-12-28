@@ -174,10 +174,38 @@ pub fn compaction_prompt() -> &'static str {
 }
 
 fn localized(text: &str, on_mac: &[(&str, &str)]) -> String {
+    if cfg!(target_os = "linux") {
+        return text.replace("Windows UI Automation", "Linux AT-SPI")
+            .replace(r#"Start action objects with "thought", a short user-visible sentence naming the next action and its target. Omit private reasoning."#,
+                r#"For actions, start with "steps". Write each complete tool and its arguments in execution order. Safe actions may run as soon as their object closes. Omit the preamble and reasoning."#)
+            .replace(r#"{"thought":"short plan","tool":"<name>","args":{...}}"#, r#"{"steps":[{"tool":"<name>","args":{...}}]}"#)
+            .replace(r#"{"thought":"short plan","steps":"#, r#"{"steps":"#)
+            .replace(r#"{"thought":"short public action plan","steps":"#, r#"{"steps":"#)
+            .replace("Windows Win32 & Store apps on this PC", "desktop applications")
+            .replace("Windows OLE", "Linux")
+            .replace("Windows", "Linux")
+            .replace("File Explorer", "file manager")
+            .replace("CF_HDROP", "text/uri-list")
+            .replace("ultra-fast GDI visual fallback (~15ms!)", "screen capture")
+            .replace(r"C:\\...", "/home/...")
+            .replace(r"Downloads\\", "Downloads/")
+            .replace("win+r", "super")
+            .replace("manage a window.", r#"manage a window.
+8b. Linux window_control also accepts {"action":"workspace|move_to_workspace","workspace":2} (one-based), {"action":"next_workspace|previous_workspace|launcher|toggle_float|fullscreen"}, {"action":"move_tile|swap_tile|focus_direction|move_monitor|focus_monitor","direction":"left|right|up|down"} or {"action":"resize|move","dx":80,"dy":-40} (signed pixel changes). Layout actions affect the active window. Focus by title first if needed. Verify the result. Desktop capabilities vary. Use the user's configured shortcuts if known. Never assume a blocked operation succeeded."#);
+    }
     if !cfg!(target_os = "macos") {
         return text.to_string();
     }
     on_mac.iter().fold(text.to_string(), |text, (from, to)| text.replace(from, to))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn linux_action_examples_start_with_complete_steps() {
+    for prompt in [system_prompt(), controls_prompt()] {
+        assert!(prompt.contains(r#"{"steps":[{"tool":"#));
+        assert!(!prompt.contains(r#"{"thought":"#));
+    }
 }
 
 /// Applied in order. The test fails when an edit to the prompt orphans an entry.
