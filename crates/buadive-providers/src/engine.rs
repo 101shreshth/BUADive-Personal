@@ -228,6 +228,7 @@ impl ProviderEngine {
         byok: &ByokConfig,
         model: &str,
         effort: ReasoningEffort,
+        #[cfg(target_os = "linux")] codex_fast: bool,
     ) -> ReadinessKey {
         let key = ReadinessKey::build(
             kind.clone(),
@@ -238,7 +239,11 @@ impl ProviderEngine {
             self.connection_generation(kind),
         );
         #[cfg(target_os = "linux")]
-        let key = ReadinessKey { isolated: self.isolated && kind.supports_cli_isolation(), ..key };
+        let key = ReadinessKey {
+            codex_fast: codex_fast && matches!(kind, ProviderKind::Codex),
+            isolated: self.isolated && kind.supports_cli_isolation(),
+            ..key
+        };
         key
     }
 
@@ -248,9 +253,14 @@ impl ProviderEngine {
         byok: &ByokConfig,
         model: &str,
         effort: ReasoningEffort,
+        #[cfg(target_os = "linux")] codex_fast: bool,
         ttl: Duration,
     ) -> bool {
-        let key = self.readiness_key(kind, byok, model, effort);
+        let key = self.readiness_key(
+            kind, byok, model, effort,
+            #[cfg(target_os = "linux")]
+            codex_fast,
+        );
         self.readiness.fresh_ready(&key, ttl).is_some()
     }
 
@@ -260,9 +270,14 @@ impl ProviderEngine {
         byok: &ByokConfig,
         model: &str,
         effort: ReasoningEffort,
+        #[cfg(target_os = "linux")] codex_fast: bool,
         latency_ms: u64,
     ) {
-        let key = self.readiness_key(kind, byok, model, effort);
+        let key = self.readiness_key(
+            kind, byok, model, effort,
+            #[cfg(target_os = "linux")]
+            codex_fast,
+        );
         self.readiness.mark_ready(key, latency_ms);
     }
 
@@ -289,7 +304,13 @@ impl ProviderEngine {
         if model.trim().is_empty() {
             return Err("No model selected. Choose a model in Settings.".into());
         }
-        let key = self.readiness_key(kind, byok, model, effort);
+        let key = self.readiness_key(
+            kind, byok, model, effort,
+            #[cfg(target_os = "linux")]
+            codex_fast,
+        );
+        #[cfg(target_os = "linux")]
+        let codex_fast = key.codex_fast;
         let engine = self.clone();
         let kind_owned = kind.clone();
         let byok_owned = byok.clone();
@@ -838,6 +859,46 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn codex_readiness_separates_tiers_and_coalesces_only_matching_probes() {
+        let engine = ProviderEngine::new().for_account(Some(uuid::Uuid::new_v4()));
+        let kind = ProviderKind::Codex;
+        let byok = ByokConfig::default();
+        let model = "demo";
+        let effort = ReasoningEffort::Low;
+        let ttl = Duration::from_secs(60);
+        let cached = |fast| engine.is_ready_cached(&kind, &byok, model, effort, fast, ttl);
+        let calls = AtomicUsize::new(0);
+        let probe = |fast| {
+            let key = engine.readiness_key(&kind, &byok, model, effort, fast);
+            engine.readiness.check_coalesced(key, ttl, || async {
+                calls.fetch_add(1, Ordering::SeqCst);
+                tokio::task::yield_now().await;
+                Ok(42)
+            })
+        };
+
+        engine.mark_ready(&kind, &byok, model, effort, false, 1);
+        assert!(cached(false));
+        assert!(!cached(true));
+        let (first, second) = tokio::join!(biased; probe(true), probe(true));
+        assert_eq!(first, Ok((42, false)));
+        assert_eq!(second, Ok((42, true)));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(cached(false) && cached(true));
+
+        engine.invalidate_readiness(&kind);
+        let (standard, fast) = tokio::join!(probe(false), probe(true));
+        assert_eq!(standard, Ok((42, false)));
+        assert_eq!(fast, Ok((42, false)));
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            engine.readiness_key(&ProviderKind::Claude, &byok, model, effort, false),
+            engine.readiness_key(&ProviderKind::Claude, &byok, model, effort, true),
+        );
+    }
+
     #[test]
     fn exposes_cli_startup_labels_and_raii_notifications() {
         assert_eq!(
@@ -895,7 +956,7 @@ fn isolation_separates_readiness_across_account_scopes() {
     let engine = ProviderEngine::new();
     let isolated = engine.clone().with_cli_isolation(true).for_account(None);
     let key = |e: &ProviderEngine, kind| {
-        e.readiness_key(&kind, &ByokConfig::default(), "demo", ReasoningEffort::Low)
+        e.readiness_key(&kind, &ByokConfig::default(), "demo", ReasoningEffort::Low, false)
     };
     for kind in [ProviderKind::Codex, ProviderKind::Claude] {
         assert_ne!(key(&engine, kind.clone()), key(&isolated, kind));

@@ -684,6 +684,8 @@ impl AgentHarness {
             cfg.api(),
             &cfg.model,
             cfg.reasoning_effort,
+            #[cfg(target_os = "linux")]
+            cfg.codex_fast_enabled(),
             readiness_ttl,
         );
         let mut bot_game: Option<crate::bot::Game> = None;
@@ -2771,6 +2773,8 @@ impl AgentHarness {
                         cfg.api(),
                         &cfg.model,
                         cfg.reasoning_effort,
+                        #[cfg(target_os = "linux")]
+                        cfg.codex_fast_enabled(),
                         resp.elapsed_ms,
                     );
                     parse_failures = 0;

@@ -169,6 +169,8 @@ async fn streams_jsonl_actions_once_reuses_readiness_cache_and_records_metrics()
             cfg.api(),
             &cfg.model,
             cfg.reasoning_effort,
+            #[cfg(target_os = "linux")]
+            cfg.codex_fast_enabled(),
             Duration::from_secs(60),
         ),
         "Turn 1 completion must populate scoped ReadinessCache"
@@ -192,6 +194,8 @@ async fn streams_jsonl_actions_once_reuses_readiness_cache_and_records_metrics()
         cfg.api(),
         "different-model-v2",
         cfg.reasoning_effort,
+        #[cfg(target_os = "linux")]
+        cfg.codex_fast_enabled(),
         Duration::from_secs(60),
     ));
 
@@ -265,6 +269,8 @@ async fn warm_mini_actions_execute_locally_with_zero_model_calls_and_fast_latenc
         cfg.api(),
         &cfg.model,
         cfg.reasoning_effort,
+        #[cfg(target_os = "linux")]
+        cfg.codex_fast_enabled(),
         42,
     );
 
@@ -365,6 +371,8 @@ async fn mid_way_stop_redirect_and_tool_interruption_complete_in_milliseconds() 
         cfg1.api(),
         &cfg1.model,
         cfg1.reasoning_effort,
+        #[cfg(target_os = "linux")]
+        cfg1.codex_fast_enabled(),
         15,
     );
 
@@ -433,6 +441,8 @@ async fn mid_way_stop_redirect_and_tool_interruption_complete_in_milliseconds() 
         cfg2.api(),
         &cfg2.model,
         cfg2.reasoning_effort,
+        #[cfg(target_os = "linux")]
+        cfg2.codex_fast_enabled(),
         15,
     );
 
@@ -522,6 +532,8 @@ async fn mid_way_stop_redirect_and_tool_interruption_complete_in_milliseconds() 
         cfg3.api(),
         &cfg3.model,
         cfg3.reasoning_effort,
+        #[cfg(target_os = "linux")]
+        cfg3.codex_fast_enabled(),
         15,
     );
 
@@ -663,7 +675,10 @@ async fn steps_run_after(follow_up: &str) -> (usize, String) {
     cfg.animate_cursor = false;
     cfg.network_health_monitoring = false;
     providers.for_account(cfg.account_id(&cfg.provider)).mark_ready(
-        &cfg.provider, cfg.api(), &cfg.model, cfg.reasoning_effort, 15,
+        &cfg.provider, cfg.api(), &cfg.model, cfg.reasoning_effort,
+        #[cfg(target_os = "linux")]
+        cfg.codex_fast_enabled(),
+        15,
     );
 
     let steer = hub.clone();
@@ -766,6 +781,8 @@ async fn streamed_actions_pair_results_and_split_drawing_merges_without_ghost_ta
         cfg.api(),
         &cfg.model,
         cfg.reasoning_effort,
+        #[cfg(target_os = "linux")]
+        cfg.codex_fast_enabled(),
         15,
     );
 
