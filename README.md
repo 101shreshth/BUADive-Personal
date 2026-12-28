@@ -114,6 +114,10 @@ Speech recognition runs locally. Model-based commands send the transcript, relev
 
 Open **Settings → Voice → Speech language** and pick **Russian + English**. BUA Dive downloads [GigaAM v4](https://huggingface.co/handy-computer/gigaam-v4-e2e-rnnt-gguf) (243 MiB, MIT) and checks its SHA-256 hash. Stop, scrolling, tab control and opening common apps also work in Russian without a model turn: “Стоп”, “Прокрути вниз”, “Закрой вкладку”, “Открой калькулятор”. The provider receives your original words.
 
+### Speak Arabic
+
+With the default **Cohere Transcribe 2 Nano** model, BUA Dive recognizes Arabic and mixed Arabic/English speech locally and renders shaped RTL Arabic in the Dynamic Notch and native overlays. Stop, scrolling, tab control, and opening common apps also work in Arabic without a model turn: “توقف”, “انزل لتحت”, “أغلق التبويب”, “افتح الحاسبة”. The provider receives your original words.
+
 ## Install on macOS
 
 Needs macOS 14 or later on Apple Silicon.

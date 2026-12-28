@@ -974,7 +974,9 @@ fn is_cancel_command(text: &str) -> bool {
         .collect::<String>()
         .trim()
         .to_ascii_lowercase();
-    let clean = buadive_core::russian::command(&clean).unwrap_or(clean);
+    let clean = buadive_core::russian::command(&clean)
+        .or_else(|| buadive_core::arabic::command(&clean))
+        .unwrap_or(clean);
     let mut command = clean.as_str();
     while let Some(rest) = ["okay ", "ok ", "hey ", "no ", "wait ", "please ", "just "].iter().find_map(|p| command.strip_prefix(p)) {
         command = rest.trim_start();
