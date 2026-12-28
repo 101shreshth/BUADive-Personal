@@ -638,7 +638,7 @@ impl ToolExecutor {
                             .filter(|w| w.hwnd != 0)
                     })
                 } else if is_generic_browser {
-                    wins.into_iter().find(|w| is_web_browser_process(&w.process_name))
+                    best_browser_window(wins)
                 } else {
                     wins.into_iter().find(|w| {
                         !buadive_uia::is_self_window(w)
@@ -665,6 +665,15 @@ impl ToolExecutor {
                     cue((!target.is_minimized && !target.rect.is_empty()).then(|| target.rect.center()),
                         action_label(tool), false)?;
                     manage_window_hwnd(target.hwnd, action)?;
+                    if is_generic_browser && action_str.eq_ignore_ascii_case("focus") {
+                        let deadline = Instant::now() + Duration::from_millis(200);
+                        while foreground_window_rect().map(|w| w.0) != Some(target.hwnd) {
+                            if Instant::now() >= deadline || cancel_hub.as_ref().is_some_and(|h| h.is_cancelled()) {
+                                return Err(anyhow!("Browser focus was not confirmed"));
+                            }
+                            tokio::time::sleep(Duration::from_millis(12)).await;
+                        }
+                    }
                     summary = format!("{} \"{}\"", action_str, short_label(&target.title, 20));
                     output = format!("Window action '{}' applied to \"{}\"", action_str, target.title);
                     need_dom_refresh = true;
@@ -2614,14 +2623,22 @@ fn site_tab_title_aliases(key: &str) -> &'static [&'static str] {
 const PASTE: &str = if cfg!(target_os = "macos") { "cmd+v" } else { "ctrl+v" };
 const SELECT_ALL: &str = if cfg!(target_os = "macos") { "cmd+a" } else { "ctrl+a" };
 
-fn is_web_browser_process(process_name: &str) -> bool {
-    if cfg!(target_os = "macos") {
-        return buadive_uia::is_browser_process(process_name);
-    }
-    let p = process_name.to_ascii_lowercase();
-    ["dia", "chrome", "msedge", "arc", "brave", "firefox", "opera", "vivaldi", "zen"]
-        .iter()
-        .any(|k| p.contains(k))
+fn best_browser_window(windows: Vec<WindowInfo>) -> Option<WindowInfo> {
+    windows.into_iter().filter(|w| {
+        let title = w.title.trim().to_ascii_lowercase();
+        let name = w.process_name.to_ascii_lowercase();
+        let browser = if cfg!(target_os = "macos") {
+            buadive_uia::is_browser_process(&name)
+        } else {
+            matches!(name.trim_end_matches(".exe"), "dia" | "chrome" | "chromium" | "msedge"
+                | "arc" | "brave" | "firefox" | "opera" | "vivaldi" | "zen")
+        };
+        browser && w.hwnd != 0 && !title.is_empty()
+            && !title.contains("drag destination") && !title.starts_with("devtools -")
+            && !title.contains("picture-in-picture")
+            && (w.is_minimized || (w.rect.width() >= 240 && w.rect.height() >= 160))
+    }).max_by_key(|w| (w.is_foreground, !w.is_minimized,
+        i64::from(w.rect.width()) * i64::from(w.rect.height())))
 }
 
 fn is_chromium_or_browser(process_name: &str) -> bool {
@@ -4080,4 +4097,19 @@ mod tests {
         assert_eq!(dd_kind, "overlay");
         assert_eq!(dd_pt, (520, 380));
     }
+}
+
+#[test]
+fn browser_focus_filters_drag_helpers_and_process_substrings() {
+    let mut main = WindowInfo {
+        hwnd: 1, title: "Main: Repo".into(), process_name: "Dia".into(),
+        rect: buadive_uia::Rect { left: 0, top: 0, right: 1200, bottom: 800 },
+        ..Default::default()
+    };
+    let helper = WindowInfo { title: "Dia New Window Drag Destination".into(),
+        hwnd: 2, is_foreground: true, ..main.clone() };
+    let other = WindowInfo { process_name: "Obsidian".into(), ..main.clone() };
+    assert!(best_browser_window(vec![other, helper.clone()]).is_none());
+    main.is_minimized = true;
+    assert_eq!(best_browser_window(vec![helper, main]).unwrap().hwnd, 1);
 }
