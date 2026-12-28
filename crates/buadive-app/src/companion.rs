@@ -2675,8 +2675,8 @@ fn control_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
         NotchMode::Compact => 0,
         NotchMode::Detailed => 1,
     };
-    let toggles_card = section_card(
-        "Controls",
+    let appearance = section_card(
+        "Window and startup",
         col()
             .w_full()
             .gap(10.0)
@@ -2691,7 +2691,7 @@ fn control_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
                                     .color(text_primary()),
                             )
                             .child(
-                                text("Compact monotone pill with expandable/hideable output drawer, or Full Detailed HUD. Click the notch to switch anytime.")
+                                text("Choose how much detail to show. Click the notch to switch views.")
                                     .font(inter_style(11.5, 400.0).lh(15.0))
                                     .color(text_dim())
                                     .wrap(),
@@ -2782,7 +2782,9 @@ fn control_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
                     }
                 },
                 k,
-            ))
+            )),
+    );
+    let tasks = section_card("Task execution", col().w_full().gap(10.)
             .child(toggle_row("Live typing", "Start after three words while typing", s.live_word_steer,
                 "sw-3word", |s| s.live_word_steer = !s.live_word_steer, k))
             .child(toggle_row(
@@ -2841,8 +2843,8 @@ fn control_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
                 k,
             ))
             .child(toggle_row(
-                "Numbered screenshot badges (Set-of-Mark)",
-                "Stamp #1-#48 badges onto model fallback screenshots so fast models click accurately.",
+                "Number controls in screenshots",
+                "Label up to 48 targets to help the model click the right control.",
                 s.cfg_snapshot.set_of_mark_enabled,
                 "sw-som",
                 |s: &mut CompanionState| {
@@ -2850,10 +2852,12 @@ fn control_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
                     s.commit_config(true);
                 },
                 k,
-            ))
+            )),
+    );
+    let safety = section_card("Permissions and network", col().w_full().gap(10.)
             .child(toggle_row(
                 "Bypass action permissions",
-                "Skip confirmation popups before sending, posting, commenting, or deleting. When off, a dark monotone popup asks by click or voice (\"Yes\" / \"No\").",
+                "Allow sending, posting, commenting and deleting without asking first.",
                 !s.cfg_snapshot.confirm_dialog_enabled,
                 "sw-confirm-dlg",
                 |s: &mut CompanionState| {
@@ -2902,7 +2906,9 @@ fn control_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
                             .build(k)
                             .key("btn-check-network"),
                     ),
-            )
+            ),
+    );
+    let other = section_card("Voice and memory", col().w_full().gap(10.)
             .child(toggle_row(
                 "Context speech correction",
                 "Normalize app & channel names from screen context without changing dictated text.",
@@ -2916,12 +2922,7 @@ fn control_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
                 k,
             ))
             .child(
-                row()
-                    .w_full()
-                    .pt(8.0)
-                    .items_center()
-                    .justify_between()
-                    .gap(12.0)
+                line().pt(8.)
                     .child(
                         col()
                             .grow(1.0)
@@ -2950,12 +2951,7 @@ fn control_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
                     ),
             )
             .child(
-                row()
-                    .w_full()
-                    .pt(8.0)
-                    .items_center()
-                    .justify_between()
-                    .gap(12.0)
+                line().pt(8.)
                     .child(
                         col()
                             .grow(1.0)
@@ -2977,7 +2973,7 @@ fn control_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
                                             } else if s.deps.is_some() && !crate::notch::registered() {
                                                 "Current shortcut unavailable — record a new one".into()
                                             } else {
-                                                "Click Record or click the bottom-left shortcut badge anytime".into()
+                                                "You can also change this from the sidebar.".into()
                                             }
                                         }),
                                 )
@@ -2989,6 +2985,7 @@ fn control_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
                         row()
                             .gap(8.0)
                             .items_center()
+                            .flex_wrap()
                             .child(pill_badge(
                                 if s.recording_hotkey {
                                     "Listening for keys…"
@@ -3012,7 +3009,7 @@ fn control_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
                     ),
             ),
     );
-    toggles_card
+    col().w_full().gap(16.).child(appearance).child(tasks).child(safety).child(other)
 }
 
 #[allow(dead_code)]
