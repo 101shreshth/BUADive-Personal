@@ -90,6 +90,7 @@ impl Layout {
 }
 
 // Quantization suppresses background noise and unnecessary visual updates.
+#[cfg(target_os = "linux")]
 pub fn level(voice: &VoiceUiState) -> f32 {
     let peak = voice
         .waveform
