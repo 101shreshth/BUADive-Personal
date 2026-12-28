@@ -3742,6 +3742,15 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
 }
 
 /// Renders the Rune UI headlessly to a PNG file (zero display required!) so we can visually inspect it.
+fn preview_runtime(state: CompanionState, size: (f32, f32), scale: f32) -> rune::Runtime<CompanionState> {
+    let mut rt = rune::Runtime::new(state, view, size, rune::Env::new(true, scale));
+    for font in FONTS {
+        rt.add_font(font.to_vec());
+    }
+    rt.set_font_families(FAMILIES.0, FAMILIES.1);
+    rt
+}
+
 pub fn render_headless_snap(out_path: &str, tab: ActiveTab, screen: &str) -> anyhow::Result<()> {
     use rune::render::cpu_boot::{CpuPainter, Scene, Target};
 
@@ -3817,14 +3826,9 @@ pub fn render_headless_snap(out_path: &str, tab: ActiveTab, screen: &str) -> any
         }
         Err(_) => (w_pt, h_pt, scale),
     };
-    let mut rt = rune::Runtime::new(state, view, (w_pt, h_pt), rune::Env::new(true, scale));
-    for font_bytes in FONTS {
-        rt.add_font(font_bytes.to_vec());
-    }
-    rt.set_font_families(FAMILIES.0, FAMILIES.1);
+    let mut rt = preview_runtime(state, (w_pt, h_pt), scale);
     rt.frame(0.0);
     rt.frame(0.1);
-
     let px_w = (w_pt * scale).round() as u32;
     let px_h = (h_pt * scale).round() as u32;
     let stride = px_w as usize * 4;
