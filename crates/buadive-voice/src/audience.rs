@@ -1,6 +1,6 @@
 //! Route continuous microphone input before it can steer a task or trigger a local action.
-//! Only explicit address is reliable on an unfinished transcript. Natural requests
-//! without a name are evaluated at the end of the utterance.
+//! While a task is running, both partial and final transcripts need evidence of
+//! a request. Unrelated speech must never reach the interruption queue.
 fn words(raw: &str) -> String {
     raw.split(|c: char| !c.is_alphanumeric() && !matches!(c, '\'' | '’'))
         .filter(|s| !s.is_empty())
@@ -16,6 +16,9 @@ pub fn addressed(raw: &str) -> bool {
 
 pub fn follow_up(raw: &str) -> bool {
     let line = words(raw);
+    if !instruction(&line) {
+        return false;
+    }
     [
         "actually ",
         "i meant ",
@@ -38,6 +41,17 @@ pub fn follow_up(raw: &str) -> bool {
         "change it ",
         "use ",
         "add ",
+        "nej ",
+        "jeg mente ",
+        "jeg sagde ",
+        "i stedet ",
+        "og ",
+        "også ",
+        "med ",
+        "brug ",
+        "tilføj ",
+        "gør den ",
+        "gør det ",
     ]
     .iter()
     .any(|prefix| line.starts_with(prefix))
@@ -48,13 +62,76 @@ pub fn can_steer_early(raw: &str, active: bool) -> bool {
     if let Some(request) = payload(&line) {
         return request.split_whitespace().count() >= 2;
     }
-    active
-        && !side_conversation(raw)
-        && (follow_up(raw)
-            || imperative(&line)
-            || ["can you ", "could you ", "please "]
-                .iter()
-                .any(|prefix| line.starts_with(prefix)))
+    active && instruction(&line) && !side_conversation(raw)
+}
+
+/// Check the final text independently. A rejected partial can otherwise
+/// interrupt a task as soon as the recognizer finishes the same sentence.
+pub(crate) fn accept_final(raw: &str, active: bool) -> bool {
+    if !active {
+        return !side_conversation(raw);
+    }
+    if addressed(raw) || buadive_core::app_command::parse(raw).is_some()
+        || buadive_core::to_english(raw).is_some()
+    {
+        return true;
+    }
+    !side_conversation(raw) && instruction(&words(raw))
+}
+
+fn instruction(mut line: &str) -> bool {
+    // A connective only joins clauses. "And he tried..." needs to stay
+    // silent, whereas "and then open the browser" has its own instruction.
+    while let Some(rest) = [
+        "uh ", "um ", "hey ", "ok ", "okay ", "now ", "please ", "just ",
+        "and ", "also ", "then ", "but ", "one more thing ", "go ahead and ",
+        "can you ", "could you ", "would you ", "will you ", "i want you to ",
+        "i need you to ", "i'd like you to ", "i would like you to ",
+        "hej ", "og ", "også ", "så ", "men ", "kan du ", "vil du ", "kunne du ",
+        "lige ", "venligst ", "jeg vil gerne have dig til at ",
+    ].iter().find_map(|prefix| line.strip_prefix(prefix)) {
+        line = rest;
+    }
+    if imperative(line) || matches!(line, "pause" | "resume" | "continue" | "keep going"
+        | "go ahead" | "undo" | "redo" | "try again" | "start over" | "skip" | "go back"
+        | "faster" | "slower" | "fortsæt" | "fortryd" | "prøv igen" | "start forfra"
+        | "hurtigere" | "langsommere" | "gå tilbage" | "vent" | "hold on")
+    {
+        return true;
+    }
+    if [
+        "start ", "play ", "give it ", "give me ", "include ", "put ", "keep ", "pause ", "resume ", "continue ", "switch back ", "focus ",
+        "navigate ", "return to ", "select ", "choose ", "enter ", "write ", "create ",
+        "save ", "copy ", "paste ", "delete ", "remove ", "send ", "edit ", "read ",
+        "look up ", "tell me ", "help me ", "summarize ", "explain ", "check ", "set ",
+        "turn ", "run ", "use ", "add ", "make ", "change ", "replace ", "undo ",
+        "skip ", "don't ", "do not ", "why did you ", "what are you doing",
+        "åbn ", "åbne ", "luk ", "lukke ", "skift ", "skifte ", "gå til ", "flyt ",
+        "flytte ", "tryk ", "trykke ", "klik ", "klikke ", "rul ", "søg ", "søge ",
+        "vis ", "vise ", "skriv ", "skrive ", "vælg ", "brug ", "bruge ", "gør ",
+        "gøre ", "lav ", "lave ", "tilføj ", "tilføje ", "ændr ", "ændre ", "spil ",
+        "afspil ", "sæt ", "slet ", "gem ", "fortsæt ", "hvad laver du",
+    ].iter().any(|prefix| line.starts_with(prefix)) {
+        return true;
+    }
+
+    // An explicitly marked correction or constraint can have a bare noun,
+    // number or color as its entire payload. Exclude reports and reactions.
+    let Some(rest) = [
+        "actually ", "i meant ", "i mean ", "i said ", "no ", "wait ", "rather ",
+        "instead ", "with ", "plus ", "except ", "not the ", "nej ", "vent ",
+        "jeg mente ", "jeg sagde ", "i stedet ", "med ", "uden ", "det skal være ",
+    ].iter().find_map(|prefix| line.strip_prefix(prefix)) else {
+        return false;
+    };
+    let rest = ["i meant ", "i said ", "i mean ", "jeg mente ", "jeg sagde "]
+        .iter().find_map(|prefix| rest.strip_prefix(prefix)).unwrap_or(rest);
+    let first = rest.split_whitespace().next().unwrap_or("");
+    !matches!(first, "" | "he" | "she" | "they" | "we" | "i" | "him" | "her" | "them"
+        | "it's" | "that's" | "it" | "what" | "why" | "how" | "han" | "hun" | "de"
+        | "vi" | "jeg" | "ham" | "hende" | "hvad" | "hvorfor" | "hvordan")
+        && !matches!(rest, "the" | "a" | "an" | "uh" | "um" | "den" | "det" | "en" | "et")
+        && !["this is ", "that is ", "det er ", "den er "].iter().any(|p| rest.starts_with(p))
 }
 
 fn imperative(line: &str) -> bool {
@@ -74,7 +151,7 @@ pub fn direct_request(raw: &str) -> bool {
 
 fn payload(clean: &str) -> Option<&str> {
     let mut rest = clean;
-    while let Some(tail) = ["uh ", "um ", "hey ", "ok ", "okay ", "hi ", "hello ", "yo "]
+    while let Some(tail) = ["uh ", "um ", "hey ", "ok ", "okay ", "hi ", "hello ", "yo ", "hej "]
         .iter()
         .find_map(|prefix| rest.strip_prefix(prefix))
     {
@@ -114,6 +191,11 @@ pub fn side_conversation(raw: &str) -> bool {
         "wait ",
         "okay ",
         "ok ",
+        "og ",
+        "så ",
+        "men ",
+        "nej ",
+        "også ",
     ]
     .iter()
     .find_map(|prefix| line.strip_prefix(prefix))
@@ -137,6 +219,13 @@ pub fn side_conversation(raw: &str) -> bool {
         "he told",
         "she told",
         "they told",
+        "he",
+        "she",
+        "they",
+        "han",
+        "hun",
+        "de sagde",
+        "jeg fortalte",
         "we were",
         "i'm talking to",
         "i am talking to",
@@ -190,6 +279,11 @@ pub fn side_conversation(raw: &str) -> bool {
                 | "first"
                 | "instead"
                 | "sure"
+                | "nej"
+                | "vent"
+                | "og"
+                | "også"
+                | "med"
         )
     {
         line
@@ -236,12 +330,53 @@ pub fn side_conversation(raw: &str) -> bool {
             | "explain"
             | "take"
             | "scroll"
+            | "kan"
+            | "vil"
+            | "kunne"
+            | "åbn"
+            | "skift"
+            | "flyt"
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reactions_and_fragments_do_not_preempt_active_work() {
+        for text in [
+            "The Orden", "the other thing", "on the", "what the fuck is it doing?",
+            "Hvad fanden laver den?", "hvorfor gør den det", "det ser sjovt ud",
+            "And he tried to open a terminal", "and he", "and then she asked me",
+            "And I think that looks better", "Also, the other guy agreed", "Og hun åbnede den",
+            "Actually this is funny", "No, I don't think so", "With him", "and then please",
+            "Can you believe it?", "Please pass me the salt", "Can you grab my bag?",
+        ] {
+            assert!(!can_steer_early(text, true), "partial: {text}");
+            assert!(!accept_final(text, true), "final: {text}");
+            assert!(!follow_up(text), "follow-up: {text}");
+        }
+        assert!(accept_final("What is that on the screen?", false));
+    }
+
+    #[test]
+    fn keep_natural_corrections_commands_and_explicit_addresses() {
+        for text in [
+            "Okay, I want you to go to workspace two", "Can you please move it to the left?",
+            "Actually make it green", "No, I meant three", "And then open a terminal",
+            "Also, add a title", "With two rows", "Keep going", "Nej, jeg mente tre",
+            "Jeg sagde blå", "Og tilføj en overskrift", "Kan du lige åbne Firefox?",
+            "Skift til skrivebord to", "Hej Skydive, hvad sker der?", "Hey Skydive, what's that?",
+        ] {
+            assert!(can_steer_early(text, true), "partial: {text}");
+            assert!(accept_final(text, true), "final: {text}");
+        }
+        for text in ["Открой браузер", "افتح المتصفح", "Tunggu sebentar", "Hide the notch", "Fortsæt"] {
+            assert!(accept_final(text, true), "{text}");
+        }
+    }
+
     #[test]
     fn speech_routing() {
         for s in [
@@ -277,6 +412,7 @@ mod tests {
             "I said red",
             "Also, open mail",
             "and add a header",
+            "Also, give it a roof",
             "No, the second one",
             "With, uh, two tabs",
             "Open the first link",

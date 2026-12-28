@@ -668,6 +668,8 @@ fn run_continuous_listening(
     let mut last_voiced_ms: Option<u64> = None;
     let mut session_samples_16k: u64 = 0;
     let mut speech_epoch = hub.cancel_epoch();
+    #[cfg(target_os = "linux")]
+    let mut active_at_onset = false;
     let mut stream_active = false;
     let mut last_partial = String::new();
     let mut speech_frames = 0usize;
@@ -762,6 +764,8 @@ fn run_continuous_listening(
                     last_voiced_ms = Some(now_ms);
                     utterance_pcm.clear();
                     speech_epoch = hub.cancel_epoch();
+                    #[cfg(target_os = "linux")]
+                    { active_at_onset = hub.task_active(); }
                     steerer.reset();
                     last_partial.clear();
                     speech_frames = 0;
@@ -850,8 +854,12 @@ fn run_continuous_listening(
                             corrected_out.corrected.clone()
                         };
                         loop {
-                            let (decision, signal) =
-                                steerer.on_partial_adaptive(&steerer_input, addressed);
+                            // Keep the whole completed phrase when deciding whether
+                            // an active task should be interrupted. A three-word
+                            // prefix can lose the action in "and then please open…".
+                            let (decision, signal) = steerer.on_partial_adaptive(
+                                &steerer_input, cfg!(target_os = "linux"),
+                            );
                             match decision {
                                 SteerDecision::Stop { .. } => {
                                     hub.request_cancel();
@@ -901,7 +909,7 @@ fn run_continuous_listening(
                                     // just the name and an unstable word. Re-evaluate the
                                     // actual dispatched text before the planner sees it.
                                     #[cfg(target_os = "linux")]
-                                    if addressed && !crate::audience::can_steer_early(&full, false)
+                                    if !crate::audience::can_steer_early(&full, hub.task_active())
                                     {
                                         steerer.reset();
                                         break;
@@ -949,7 +957,7 @@ fn run_continuous_listening(
             // pause for dictation, incomplete commands and in-flight changes.
             // Still run the normal speaker, audience, echo and epoch checks.
             #[cfg(target_os = "linux")]
-            let navigation_done = quiet_frames == 13 && silence_limit == 780 / 32
+            let navigation_done = !active_at_onset && quiet_frames == 13 && silence_limit == 780 / 32
                 && !confirm_intercept.load(Ordering::Relaxed) && !hub.task_active()
                 && !steerer.has_started() && stt.decoded_through_pause()
                 && !crate::audience::side_conversation(&last_partial)
@@ -965,6 +973,13 @@ fn run_continuous_listening(
                 } else {
                     final_text.trim().to_string()
                 };
+
+                // A task can end while the final decode is still running.
+                // An aside heard during that task must not become a new goal.
+                #[cfg(target_os = "linux")]
+                let in_audience = |text| crate::audience::accept_final(text, active_at_onset || hub.task_active());
+                #[cfg(not(target_os = "linux"))]
+                let in_audience = |_: &str| true;
 
                 if confirm_intercept.load(Ordering::Relaxed) {
                     if !chosen_raw.is_empty() {
@@ -1070,16 +1085,6 @@ fn run_continuous_listening(
     Ok(exit_reason)
 }
 
-#[cfg(target_os = "linux")]
-fn in_audience(text: &str) -> bool {
-    !crate::audience::side_conversation(text)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn in_audience(_: &str) -> bool {
-    true
-}
-
 #[cfg(not(target_os = "linux"))]
 use self::is_cancel_command as is_immediate_stop;
 
@@ -1098,7 +1103,11 @@ fn is_immediate_stop(text: &str) -> bool {
 fn wait_for_a_possible_correction_but_stop_immediately() {
     assert!(!is_immediate_stop("Wait,"));
     assert!(!is_immediate_stop("Never mind."));
-    assert!(is_immediate_stop("Skydive, stop!"));
+    for text in ["Stop", "Cancel!", "Skydive, stop!", "Stop nu", "Afbryd", "Hej Skydive, annuller"] {
+        assert!(is_immediate_stop(text), "{text}");
+    }
+    assert!(!is_immediate_stop("Don't stop"));
+    assert!(!is_immediate_stop("Han sagde stop"));
 }
 
 fn is_cancel_command(text: &str) -> bool {
@@ -1120,7 +1129,7 @@ fn is_cancel_command(text: &str) -> bool {
     let mut command = clean.as_str();
     let prefixes = ["okay ", "ok ", "hey ", "no ", "wait ", "please ", "just "].into_iter();
     #[cfg(target_os = "linux")]
-    let prefixes = prefixes.chain(["skydive ", "sky dive ", "bua dive ", "buadive ", "dive "]);
+    let prefixes = prefixes.chain(["skydive ", "sky dive ", "bua dive ", "buadive ", "dive ", "hej ", "nej "]);
     while let Some(rest) = prefixes.clone().find_map(|p| command.strip_prefix(p)) {
         command = rest.trim_start();
     }
@@ -1129,7 +1138,7 @@ fn is_cancel_command(text: &str) -> bool {
     if matches!(command, "never mind" | "nevermind" | "forget it" | "lets stop"
         | "cancel all" | "stop everything" | "stop doing that" | "stop right now"
         | "dont do that" | "dont do it" | "do not do that" | "dont click" | "dont send it"
-        | "i said stop")
+        | "i said stop" | "afbryd" | "annuller" | "stop nu" | "stop lige" | "stop det" | "stop alt")
     {
         return true;
     }
