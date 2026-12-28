@@ -321,6 +321,10 @@ pub fn launch_with_catalog_state(
     }
 
     let cmd = command(goal);
+    #[cfg(target_os = "linux")]
+    if let Some(args) = desktop_command(&cmd) {
+        return is_final.then_some(("window_control", args));
+    }
     if let Some(action) = switch_target_action(&cmd, is_final, apps) {
         return Some(action);
     }
@@ -1644,4 +1648,57 @@ fn navigation_retirement_does_not_discard_trailing_work() {
     assert!(navigation_reached("Uh, can you open YouTube?", &snap));
     assert!(!navigation_reached("Open YouTube and play a video", &snap));
     assert!(!navigation_reached("Open YouTube Studio", &snap));
+}
+
+#[cfg(target_os = "linux")]
+fn desktop_command(cmd: &str) -> Option<Value> {
+    let words: Vec<_> = cmd.split_whitespace().collect();
+    let number = |n: &str| n.parse::<u16>().ok().filter(|n| (1..=999).contains(n));
+    Some(match words.as_slice() {
+        ["switch" | "go", "to", "workspace" | "desktop", n] | ["workspace", n] => {
+            json!({"action":"workspace","workspace":number(n)?})
+        }
+        [
+            "move",
+            "this" | "the",
+            "window" | "tile",
+            "to",
+            "workspace" | "desktop",
+            n,
+        ]
+        | ["move", "window" | "tile", "to", "workspace" | "desktop", n] => {
+            json!({"action":"move_to_workspace","workspace":number(n)?})
+        }
+        [
+            "move",
+            "tile" | "window",
+            d @ ("left" | "right" | "up" | "down"),
+        ] => json!({"action":"move_tile","direction":d}),
+        ["next", "workspace"] | ["switch", "to", "next", "workspace"] => {
+            json!({"action":"next_workspace"})
+        }
+        ["previous", "workspace"] | ["switch", "to", "previous", "workspace"] => {
+            json!({"action":"previous_workspace"})
+        }
+        ["open" | "show", "app" | "application", "launcher"]
+        | ["open", "the", "app", "launcher"] => json!({"action":"launcher"}),
+        _ => return None,
+    })
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn desktop_commands_wait_for_complete_speech() {
+    assert_eq!(
+        launch("switch to workspace 3"),
+        Some((
+            "window_control",
+            json!({"action":"workspace","workspace":3})
+        ))
+    );
+    assert!(launch_with_catalog_state("switch to workspace 3", false, None).is_none());
+    assert_eq!(launch("move tile left").unwrap().1["direction"], "left");
+    assert_eq!(launch("open app launcher").unwrap().1["action"], "launcher");
+    assert!(desktop_command("workspace 3 and close everything").is_none());
+    assert!(desktop_command("workspace 0").is_none());
 }

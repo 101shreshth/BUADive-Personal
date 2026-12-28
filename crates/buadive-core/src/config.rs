@@ -662,7 +662,7 @@ impl Default for AppConfig {
 
 impl AppConfig {
     pub fn shows_answers_on_screen(&self) -> bool {
-        cfg!(target_os = "macos") && self.answers_on_screen
+        cfg!(unix) && self.answers_on_screen
     }
 
     pub fn is_app_excluded(&self, process_name: &str, window_title: &str) -> bool {
@@ -804,6 +804,18 @@ impl AppConfig {
                 .with_context(|| format!("failed to create config dir {}", parent.display()))?;
         }
         let body = serde_json::to_string_pretty(self)?;
+        #[cfg(target_os = "linux")]
+        {
+            use std::{io::Write, os::unix::fs::OpenOptionsExt};
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&path)?;
+            file.write_all(body.as_bytes())?;
+        }
+        #[cfg(not(target_os = "linux"))]
         std::fs::write(&path, body)
             .with_context(|| format!("failed to write config {}", path.display()))?;
         Ok(())

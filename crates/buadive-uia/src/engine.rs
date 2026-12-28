@@ -11,6 +11,9 @@ mod platform;
 #[cfg(target_os = "macos")]
 #[path = "engine/macos.rs"]
 mod platform;
+#[cfg(target_os = "linux")]
+#[path = "engine/linux.rs"]
+mod platform;
 
 use platform::Backend;
 pub use platform::enumerate_visible_windows;
@@ -724,7 +727,7 @@ pub fn is_browser_process(process_name: &str) -> bool {
         ]
         .contains(&p.as_str());
     }
-    ["dia", "chrome", "msedge", "arc", "brave", "firefox", "opera", "vivaldi", "zen"]
+    ["dia", "chrome", "chromium", "msedge", "arc", "brave", "firefox", "opera", "vivaldi", "zen"]
         .iter()
         .any(|k| p.contains(k))
 }
@@ -819,3 +822,8 @@ mod tests {
         assert!(!is_document_or_download_node(&make_node("btn", "Snooze thread", None)));
     }
 }
+
+#[cfg(target_os = "linux")]
+pub(crate) use platform::SCRIPT;
+#[cfg(target_os = "linux")]
+pub use platform::{desktop_action, foreground_window, manage_window, window_at, window_info};

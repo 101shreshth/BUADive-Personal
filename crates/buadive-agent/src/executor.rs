@@ -624,6 +624,30 @@ impl ToolExecutor {
                     .join("\n");
             }
 
+            #[cfg(target_os = "linux")]
+            "window_control"
+                if !matches!(
+                    args.get("action")
+                        .and_then(Value::as_str)
+                        .unwrap_or("focus")
+                        .to_ascii_lowercase()
+                        .as_str(),
+                    "focus" | "minimize" | "maximize" | "restore" | "close"
+                ) =>
+            {
+                anyhow::ensure!(
+                    buadive_cursor::confirm_dialog_hwnd() == 0,
+                    "Confirmation pending"
+                );
+                if let Some(keys) = buadive_uia::desktop_action(args)? {
+                    send_hotkey(&keys)?;
+                }
+                summary = format!("Desktop {}", args["action"].as_str().unwrap_or_default());
+                output = format!("{summary} requested. Verify the new desktop state.");
+                need_dom_refresh = true;
+                settle_ms = 180;
+            }
+
             "window_control" | "focus_window" => {
                 let action_str = args
                     .get("action")

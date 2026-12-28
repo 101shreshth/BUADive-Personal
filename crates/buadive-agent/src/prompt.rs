@@ -174,6 +174,20 @@ pub fn compaction_prompt() -> &'static str {
 }
 
 fn localized(text: &str, on_mac: &[(&str, &str)]) -> String {
+    if cfg!(target_os = "linux") {
+        return text.replace("Windows UI Automation", "Linux AT-SPI")
+            .replace("Windows Win32 & Store apps on this PC", "desktop applications")
+            .replace("Windows OLE", "Linux")
+            .replace("Windows", "Linux")
+            .replace("File Explorer", "file manager")
+            .replace("CF_HDROP", "text/uri-list")
+            .replace("ultra-fast GDI visual fallback (~15ms!)", "screen capture")
+            .replace(r"C:\\...", "/home/...")
+            .replace(r"Downloads\\", "Downloads/")
+            .replace("win+r", "super")
+            .replace("manage a window.", r#"manage a window.
+8b. Linux window_control also accepts {"action":"workspace|move_to_workspace","workspace":2} (one-based), {"action":"next_workspace|previous_workspace|launcher|toggle_float|fullscreen"}, {"action":"move_tile|swap_tile|focus_direction|move_monitor|focus_monitor","direction":"left|right|up|down"} or {"action":"resize|move","dx":80,"dy":-40} (signed pixel changes). Layout actions affect the active window. Focus by title first if needed. Verify the result. Desktop capabilities vary. Use the user's configured shortcuts if known. Never assume a blocked operation succeeded."#);
+    }
     if !cfg!(target_os = "macos") {
         return text.to_string();
     }

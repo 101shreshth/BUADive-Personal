@@ -10,6 +10,9 @@ mod platform;
 #[cfg(target_os = "macos")]
 #[path = "screenshot/macos.rs"]
 mod platform;
+#[cfg(target_os = "linux")]
+#[path = "screenshot/linux.rs"]
+mod platform;
 
 pub(crate) use platform::{capture_scaled_bgra, foreground_hwnd, primary_screen, window_rect};
 #[cfg(target_os = "macos")]
@@ -518,4 +521,17 @@ impl ScreenshotResult {
         let sy = |v: u32| self.orig_top + v as i32 * self.orig_height / h as i32;
         Some([sx(min_x + 2), sy(min_y + 2), sx(max_x.saturating_sub(2)), sy(max_y.saturating_sub(2))])
     }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) use platform::{DESKTOP, display_at};
+
+#[cfg(target_os = "linux")]
+pub(crate) fn capture_without(
+    _title: Option<&str>,
+    (x, y, w, h): (i32, i32, i32, i32),
+    ow: i32,
+    oh: i32,
+) -> Result<Vec<u8>> {
+    capture_scaled_bgra(None, x, y, w, h, ow, oh)
 }

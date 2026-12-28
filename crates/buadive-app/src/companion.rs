@@ -2651,7 +2651,7 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                 },
                 k,
             ))
-            .children(cfg!(target_os = "macos").then(|| toggle_row(
+            .children(cfg!(unix).then(|| toggle_row(
                 "Answers on screen",
                 "Write replies on a blank part of the screen instead of in the notch, and skip confirmations of things you can see. Esc hides a reply.",
                 s.cfg_snapshot.answers_on_screen,
@@ -2675,8 +2675,8 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                 k,
             ))
             .child(toggle_row(
-                "Start with Windows",
-                "Launch quietly in the background (notch + tray) when you sign in to Windows.",
+                "Start at login",
+                "Launch quietly in the background (notch + tray) when you sign in.",
                 s.cfg_snapshot.launch_at_startup,
                 "sw-launch-startup",
                 |s: &mut CompanionState| {
@@ -2686,9 +2686,9 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                             s.cfg_snapshot.launch_at_startup = next;
                             s.commit_config(true);
                             s.toast = Some(if next {
-                                "Will launch quietly in the background when Windows starts".into()
+                                "Will launch quietly in the background at login".into()
                             } else {
-                                "Removed from Windows startup".into()
+                                "Removed from startup".into()
                             });
                         }
                         Err(e) => {
@@ -2746,7 +2746,7 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
             ))
             .child(toggle_row(
                 "Pointer-independent mode",
-                "Never move the real Windows cursor; explain if a gesture needs foreground pointer.",
+                "Never move the real cursor; explain if a gesture needs foreground pointer.",
                 s.cfg_snapshot.pointer_independent_mode,
                 "sw-ptr-indep",
                 |s: &mut CompanionState| {
@@ -3586,7 +3586,7 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
             if ready_deps.start_in_background && crate::notch::tray_ready() {
                 ready_handle.hide();
             }
-            #[cfg(target_os = "macos")]
+            #[cfg(unix)]
             crate::notch::attach(ready_handle.clone());
             if !welcome_marker().is_file() {
                 let intro = ready_handle.clone();

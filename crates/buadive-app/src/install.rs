@@ -14,6 +14,13 @@ const ONNX: PinnedFile = ("runtime.whl", "https://files.pythonhosted.org/package
 const SPEECH: PinnedFile = ("speech.whl", "https://files.pythonhosted.org/packages/83/61/045b4540cae41707f09c71b584cf2dfcca9662b874f48fe8ce8a082fba6d/transcribe_cpp_native-0.6.0-py3-none-macosx_11_0_arm64.whl", 2838179, "cd55e62b8f164acb44d2a097c1b45ae919d37d819f2b6d86150b08bef44595f8");
 #[cfg(target_os = "macos")]
 const ONNX: PinnedFile = ("runtime.whl", "https://files.pythonhosted.org/packages/6f/a4/480cd367bc135dd9951c89d461cc6af6be9302cd2ce91e231f6cb0e7ee1b/onnxruntime-1.32.0-cp312-cp312-macosx_14_0_arm64.whl", 22519308, "d52510bbbcc880c13b826f7d75cdf33ac5cf0bb864d960000fc29ce73f0cb83e");
+#[cfg(all(target_os="linux",not(any(target_arch="x86_64",target_arch="aarch64"))))]
+const RUNTIME: [PinnedFile; 0] = [];
+#[cfg(any(
+    not(target_os = "linux"),
+    target_arch = "x86_64",
+    target_arch = "aarch64"
+))]
 const RUNTIME: [PinnedFile; 3] = [
     SPEECH,
     ONNX,
@@ -133,6 +140,10 @@ pub async fn download(dir: &Path, model: SpeechModel, mut progress: impl FnMut(u
         .connect_timeout(std::time::Duration::from_secs(15))
         .read_timeout(std::time::Duration::from_secs(45)).build()?;
     tokio::fs::create_dir_all(dir).await?;
+    ensure!(
+        !RUNTIME.is_empty(),
+        "This CPU needs a locally built speech runtime"
+    );
     let files: Vec<PinnedFile> = RUNTIME.into_iter().chain([model_file(model)]).collect();
     let total = files.iter().map(|f| f.2).sum::<u64>();
     let mut received = 0;
@@ -214,4 +225,42 @@ fn every_speech_model_has_a_pinned_download() {
     assert_eq!(download_mb(SpeechModel::Moonshine, true), 282);
     assert_eq!(download_mb(SpeechModel::GigaAm, true), 243);
     assert_eq!(download_mb(SpeechModel::Qwen3Asr, true), 562);
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const SPEECH: PinnedFile = (
+    "speech.whl",
+    "https://files.pythonhosted.org/packages/dd/91/ef1aaf3a0c59aab00cee9c0c7fc86491684b0d2a8f290a9a9fb9b34eed43/transcribe_cpp_native-0.6.0-py3-none-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl",
+    22884839,
+    "3e3bad2ba39de3ba6ebd3e9bee2a7a8bc50cf90e016394ba5be4d9703af90fbb",
+);
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const ONNX: PinnedFile = (
+    "runtime.whl",
+    "https://files.pythonhosted.org/packages/a3/81/55845186c20cba59f614991f4065dea148e48eeb9749893768c85ce64327/onnxruntime-1.32.0-cp312-cp312-manylinux_2_28_x86_64.whl",
+    27780211,
+    "99e1074c4b2197accd5073052a465361be17b89c093b8ffb6e6bd8f986c52df8",
+);
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+const SPEECH: PinnedFile = (
+    "speech.whl",
+    "https://files.pythonhosted.org/packages/17/b6/905482118cf5a6ea1a26fd59ef6aa3aa80f12b9d0e30ca9e08ab2aa04557/transcribe_cpp_native-0.6.0-py3-none-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl",
+    18510152,
+    "31e6657b3d9f10c2feb9a2b5988f08dda54ffd6c055c583bce774ab9ebc5f789",
+);
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+const ONNX: PinnedFile = (
+    "runtime.whl",
+    "https://files.pythonhosted.org/packages/4a/8f/1e43fb994513c7c7a9c6965272ef89d963c1bd4080993a6267bf913701d1/onnxruntime-1.32.0-cp312-cp312-manylinux_2_28_aarch64.whl",
+    23196724,
+    "e36c187006e7a7c8b8d6d57f1a209dd63f52430dca6c282b177718ad6b841054",
+);
+#[cfg(target_os = "linux")]
+const REQUIRED: [&str; 4] = [TRANSCRIBE_LIB, ONNX_LIB, "libggml.so", "libggml-base.so"];
+#[cfg(target_os = "linux")]
+fn library_name(name: &str) -> Option<&str> {
+    if name.starts_with("libonnxruntime.so.") {
+        return Some(ONNX_LIB);
+    }
+    (name == TRANSCRIBE_LIB || name.starts_with("libggml") && name.ends_with(".so")).then_some(name)
 }

@@ -45,7 +45,10 @@ fn arabic_fallback() -> Option<&'static Font> {
                 r"C:\Windows\Fonts\tahoma.ttf",
             ];
             #[cfg(not(any(target_os = "macos", windows)))]
-            let candidates: [&str; 0] = [];
+            let candidates = [
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                "/usr/share/fonts/TTF/DejaVuSans.ttf",
+            ];
 
             for path in candidates {
                 let Ok(bytes) = std::fs::read(path) else {
@@ -399,7 +402,7 @@ mod tests {
 
 /// Text for any background: a contrasting outline keeps it readable without a box behind it.
 /// Position and size are in points.
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_outlined(pixmap: &mut Pixmap, font: &Font, text: &str, px: f32, scale: f32, x: f32, baseline: f32, face: (u8, u8, u8), edge: (u8, u8, u8)) {
     let (x, y) = ((x * scale) as i32, (baseline * scale) as i32);
@@ -414,7 +417,7 @@ pub(crate) fn draw_outlined(pixmap: &mut Pixmap, font: &Font, text: &str, px: f3
     draw_text(pixmap, font, text, px * scale, x, y, face);
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 #[test]
 fn outlined_text_has_a_light_face_and_dark_edge_but_no_box() {
     let mut pixmap = Pixmap::new(200, 60).unwrap();

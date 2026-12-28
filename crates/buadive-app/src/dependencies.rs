@@ -1,5 +1,5 @@
 //! Only install the provider chosen by the user. Leave sign-in to the vendor CLI.
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 use std::{collections::HashMap, path::Path};
 use anyhow::{Context, Result, ensure};
 use buadive_core::ProviderKind;
@@ -34,6 +34,8 @@ pub fn package(kind: &ProviderKind) -> Option<&'static str> {
 fn guide(kind: &ProviderKind) -> Option<&'static str> {
     use ProviderKind::*;
     Some(match kind {
+        #[cfg(target_os = "linux")]
+        Antigravity => "https://antigravity.google/download",
         Cursor => "https://cursor.com/docs/cli/installation",
         Kiro => "https://kiro.dev/docs/cli/",
         Grok => "https://docs.x.ai/",
@@ -87,7 +89,7 @@ async fn install_package(package: &str) -> Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 pub async fn speech_runtime() -> Result<()> {
     Ok(())
 }
@@ -205,7 +207,7 @@ async fn account_window(
 }
 
 /// Runs the vendor's command in Terminal and reports whether it succeeded.
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 async fn account_window(
     path: std::path::PathBuf, args: Vec<&'static str>, env: HashMap<String, String>,
 ) -> Result<bool> {
@@ -215,6 +217,35 @@ async fn account_window(
     let (script, status) = (dir.join("BUA Dive account.command"), dir.join("status"));
     std::fs::write(&script, account_script(&path, &args, &env, &status))?;
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700))?;
+    #[cfg(target_os = "linux")]
+    let opened = {
+        let terminal = [
+            "xdg-terminal-exec",
+            "x-terminal-emulator",
+            "konsole",
+            "kgx",
+            "gnome-terminal",
+            "kitty",
+            "foot",
+            "alacritty",
+            "xterm",
+        ]
+        .into_iter()
+        .find(|t| resolve_executable(t).is_some())
+        .context("Install a terminal emulator")?;
+        let mut cmd = tokio::process::Command::new(terminal);
+        match terminal {
+            "gnome-terminal" | "kgx" => {
+                cmd.arg("--");
+            }
+            "kitty" | "foot" | "xdg-terminal-exec" => {}
+            _ => {
+                cmd.arg("-e");
+            }
+        }
+        cmd.envs(&env).arg("sh").arg(&script).status().await?
+    };
+    #[cfg(target_os="macos")]
     let opened = tokio::process::Command::new("/usr/bin/open").args(["-a", "Terminal"]).arg(&script).status().await?;
     ensure!(opened.success(), "Could not open Terminal");
     let started = std::time::Instant::now();
@@ -229,11 +260,14 @@ async fn account_window(
 
 /// Starts from an empty environment like the other provider calls. Only values this app changed
 /// are written out, so inherited secrets never reach the file.
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 fn account_script(path: &Path, args: &[&str], env: &HashMap<String, String>, status: &Path) -> String {
     let quote = |s: &str| format!("'{}'", s.replace('\'', r"'\''"));
     let mut changed: Vec<_> = env.iter()
-        .filter(|(k, v)| std::env::var(k).ok().as_ref() != Some(v) || *k == "PATH")
+        .filter(|(k, v)| std::env::var(k).ok().as_ref() != Some(v) || *k == "PATH"
+            || cfg!(target_os = "linux") && matches!(k.as_str(), "DISPLAY" | "WAYLAND_DISPLAY"
+                | "XDG_RUNTIME_DIR" | "DBUS_SESSION_BUS_ADDRESS" | "XDG_CONFIG_HOME"
+                | "XDG_DATA_HOME" | "XDG_CACHE_HOME" | "XAUTHORITY"))
         .map(|(k, v)| quote(&format!("{k}={v}")))
         .collect();
     changed.sort();
@@ -323,4 +357,32 @@ fn every_subscription_has_an_install_path() {
     }
     #[cfg(windows)]
     assert_eq!(package(&ProviderKind::Codex), Some("OpenAI.Codex"));
+}
+
+#[cfg(target_os = "linux")]
+pub const INSTALL_NOTE: &str =
+    "npm will install the provider CLI in your configured global prefix.";
+#[cfg(target_os = "linux")]
+pub fn package(kind: &ProviderKind) -> Option<&'static str> {
+    use ProviderKind::*;
+    Some(match kind {
+        Codex => "@openai/codex",
+        Claude => "@anthropic-ai/claude-code",
+        OpenCode => "opencode-ai",
+        _ => return None,
+    })
+}
+#[cfg(target_os = "linux")]
+async fn install_package(package: &str) -> Result<()> {
+    let npm =
+        resolve_executable("npm").context("Install npm or install your provider CLI manually")?;
+    let status = tokio::process::Command::new(npm)
+        .args(["install", "--global", package])
+        .status()
+        .await?;
+    ensure!(
+        status.success(),
+        "npm failed. Configure a writable global prefix or install your CLI manually."
+    );
+    Ok(())
 }

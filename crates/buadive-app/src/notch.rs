@@ -20,9 +20,14 @@ mod platform;
 #[cfg(target_os = "macos")]
 #[path = "notch/macos.rs"]
 mod platform;
+#[cfg(target_os = "linux")]
+#[path = "notch/linux.rs"]
+mod platform;
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 pub use platform::attach;
+#[cfg(target_os = "linux")]
+pub use platform::control;
 pub use platform::{rebind, registered, release_shortcut, wake};
 use platform::{ensure_timer, escape_down, hide, present, run_notch_window, Window};
 
@@ -153,10 +158,10 @@ struct NotchWindowState {
     timer_running: bool,
     stop_flash_until: Option<Instant>,
     /// When the reply last written on the screen was published.
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     caption: Option<Instant>,
     /// How much of an unfinished answer has been sent to the screen.
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     drafted: usize,
 }
 
@@ -211,9 +216,9 @@ pub fn spawn_dynamic_notch(shared: Arc<NotchShared>) -> Result<()> {
         wave: [0.0; 16],
         timer_running: false,
         stop_flash_until: None,
-        #[cfg(target_os = "macos")]
+        #[cfg(unix)]
         caption: None,
-        #[cfg(target_os = "macos")]
+        #[cfg(unix)]
         drafted: 0,
     });
 
@@ -300,7 +305,7 @@ fn live_status(st: &NotchWindowState) -> LiveStatus {
 }
 
 /// Writes each reply on the screen as it arrives, and clears it when the next task starts.
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 fn update_caption(st: &mut NotchWindowState) {
     let live = st.shared.harness.status();
     let on = st.shared.config.read().shows_answers_on_screen();
@@ -602,7 +607,7 @@ fn tick_notch_animation(hwnd: Window) {
         let dt = st.last_tick.elapsed().as_secs_f32().min(0.05);
         st.last_tick = Instant::now();
         let voice = st.shared.voice.ui_state();
-        #[cfg(target_os = "macos")]
+        #[cfg(unix)]
         update_caption(st);
         let live = live_status(st);
         if live.running

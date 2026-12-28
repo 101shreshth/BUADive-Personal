@@ -4,13 +4,13 @@
 
 # BUA Dive
 
-**A Ultra Fast Computer Use Agent For Windows and macOS, built in RUST.**
+**A computer-use agent for Windows, macOS and Linux, built in Rust.**
 
 **Completely free to use with your existing subscriptions.** BUA Dive adds no subscription fee or per-task charge.
 
 Speak while it works. Change your mind mid-task. See every move.
 
-[Windows](#install-on-windows-x64) · [macOS](#install-on-macos) · [Model Guide](MODELS.md) · [How it works](#how-it-works) · [Build from source](#developer-quick-start) · [Benchmarks](#benchmarks) · [Dive 4 Roadmap](DIVE4.md)
+[Windows](#install-on-windows-x64) · [macOS](#install-on-macos) · [Linux](#install-on-linux) · [Model Guide](MODELS.md) · [How it works](#how-it-works) · [Build from source](#developer-quick-start) · [Benchmarks](#benchmarks) · [Dive 4 Roadmap](DIVE4.md)
 
 <img src="assets/bua-dive-demo.gif" width="880" alt="BUA Dive performing desktop tasks in real time with Gemini Pro Helium Low">
 
@@ -136,6 +136,10 @@ An update that isn't signed with the same Developer ID counts as a new app to ma
 Voice commands leave out videos and other sound playing on the Mac. To leave out other people and noise too, start listening, open **Settings → Voice → Voice Isolation** and choose **Voice Isolation**. macOS remembers the choice.
 
 What differs on a Mac: the notch sits at the top of the main display, below the camera housing if there is one. Clicking the menu bar icon toggles the mic, and right-clicking it opens or quits the app. **Close to tray** is called **Close to menu bar**. Settings live in `~/Library/Application Support/BUADive-Computer`. A click that Accessibility can't perform moves the pointer and puts it back. Shortcuts are typed by key position on a US layout.
+
+## Install on Linux
+
+See the [Linux setup and desktop compatibility guide](docs/linux.md) for runtime packages, Wayland permissions, X11 setup and compositor shortcuts. After installing the dependencies, run `cargo build --release --locked -p buadive-app` and `./scripts/install-linux.sh` from the repository root. Start **BUA Dive** from the app launcher. On Wayland configure a **Stop** binding if your compositor reserves global shortcuts.
 
 ## Using BUA Dive
 

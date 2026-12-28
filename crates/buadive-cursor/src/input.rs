@@ -9,6 +9,9 @@ mod platform;
 #[cfg(target_os = "macos")]
 #[path = "input/macos.rs"]
 mod platform;
+#[cfg(target_os = "linux")]
+#[path = "input/linux.rs"]
+mod platform;
 
 pub use platform::{
     draw_paced, foreground_window_rect, hold_key, hover_point, manage_window_hwnd, mouse_click,
