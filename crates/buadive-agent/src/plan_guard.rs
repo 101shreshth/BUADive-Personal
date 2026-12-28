@@ -7,7 +7,7 @@
 //! - Window-pinned stream guard pausing queued stream steps across window switches.
 //! - Speculative first-press candidate scoring & risk prefetch while the planner streams.
 
-use buadive_providers::{is_consequential_step, PlannedStep};
+use buadive_providers::{is_consequential_label, is_consequential_step, PlannedStep};
 use buadive_uia::{Rect, UiLayer, UiNode, UiSnapshot};
 use std::collections::HashSet;
 
@@ -360,7 +360,7 @@ pub fn is_safe_early_stream_action(step: &PlannedStep, snap: Option<&UiSnapshot>
             "checkout",
             "disconnect",
         ];
-        if HELD_ACCOUNT_OR_COMMIT.iter().any(|kw| low.contains(kw)) {
+        if HELD_ACCOUNT_OR_COMMIT.iter().any(|kw| low.contains(kw)) || is_consequential_label(&node.name) {
             return false;
         }
         return true;

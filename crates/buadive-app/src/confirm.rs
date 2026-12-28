@@ -708,6 +708,19 @@ pub fn request_human_confirmation(req: &ConfirmRequest) -> ConfirmOutcome {
     request_human_confirmation_live(req, None, None)
 }
 
+/// Return answers "Deny", so a key pressed as the dialog appears can't approve anything.
+#[cfg(not(windows))]
+fn confirm_script(req: &ConfirmRequest) -> String {
+    let body = req
+        .format_body()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n");
+    format!(
+        "button returned of (display dialog \"{body}\" with title \"BUA Dive — Confirm\" buttons {{\"Bypass all\", \"Deny\", \"Allow\"}} default button \"Deny\" cancel button \"Deny\")"
+    )
+}
+
 /// Shows the confirmation prompt with live voice Yes/No approval, Stop/Esc cancellation,
 /// and a 1-click "Bypass all" button.
 #[cfg(not(windows))]
@@ -716,14 +729,7 @@ pub fn request_human_confirmation_live(
     _voice: Option<VoiceEngine>,
     _hub: Option<SteeringHub>,
 ) -> ConfirmOutcome {
-    let body = req
-        .format_body()
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('\n', "\\n");
-    let script = format!(
-        "button returned of (display dialog \"{body}\" with title \"BUA Dive — Confirm\" buttons {{\"Bypass all\", \"Deny\", \"Allow\"}} default button \"Allow\" cancel button \"Deny\")"
-    );
+    let script = confirm_script(req);
     let out = std::process::Command::new("/usr/bin/osascript")
         .args(["-e", &script])
         .output();
@@ -871,6 +877,18 @@ mod tests {
         }
         assert_eq!(classify_voice_approval("Ya, lanjutkan"), Some(ConfirmOutcome::Approved));
         assert_eq!(classify_voice_approval("Itu apa ya?"), None);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn return_denies_in_the_mac_dialog() {
+        let script = confirm_script(&ConfirmRequest {
+            action: "Clicking \"Delete\"".into(),
+            target: String::new(),
+            detail: String::new(),
+        });
+        assert!(script.contains(r#"default button "Deny""#), "{script}");
+        assert!(script.contains(r#"Clicking \"Delete\""#), "{script}");
     }
 
     #[test]

@@ -613,46 +613,53 @@ pub fn is_reversible_early_stream_tool(tool: &str, args: &Value) -> bool {
     }
 }
 
+/// Whole labels of controls that send, publish, buy or delete.
+const CONSEQUENTIAL_LABELS: &[&str] = &[
+    "send", "post", "publish", "comment", "submit order", "buy now", "place order", "place your order",
+    "pay", "delete", "delete permanently", "remove",
+    // Polish
+    "wyślij", "opublikuj", "skomentuj", "kup", "kupuję i płacę", "zamawiam", "złóż zamówienie", "zapłać",
+    "usuń", "skasuj",
+];
+
+/// The same for labels that go on: "Send message", "Kup teraz".
+const CONSEQUENTIAL_PREFIXES: &[&str] = &[
+    "send ", "delete ", "buy ", "pay ",
+    // Polish
+    "wyślij ", "opublikuj ", "kup ", "zamawiam ", "zapłać ", "usuń ", "skasuj ",
+];
+
+/// Whether a control with this label sends, publishes, buys or deletes something.
+pub fn is_consequential_label(label: &str) -> bool {
+    let low = label.to_lowercase();
+    // "Delete…" and "🗑 Delete"
+    let low = low.trim_matches(|c: char| !c.is_alphanumeric());
+    // These reorder shapes in drawing apps.
+    if low.starts_with("send to back") || low.starts_with("send backward") {
+        return false;
+    }
+    CONSEQUENTIAL_LABELS.contains(&low) || CONSEQUENTIAL_PREFIXES.iter().any(|p| low.starts_with(p))
+}
+
+/// Whether Enter in a text box with this label sends a message or comment.
+pub fn is_message_field(label: &str) -> bool {
+    let low = label.to_lowercase();
+    ["message", "comment", "reply", "wiadomoś", "komentarz", "odpowied"].iter().any(|w| low.contains(w))
+        && !["search", "szukaj"].iter().any(|w| low.contains(w))
+}
+
 /// Identifies actions that transmit, publish, purchase, or permanently delete so the ExecutionGate
 /// requires explicit authorization and NEVER auto-retries them!
 pub fn is_consequential_step(tool: &str, args: &Value) -> bool {
     match tool {
-        "click" => {
-            let name = args
-                .get("name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase();
-            matches!(
-                name.as_str(),
-                "send"
-                    | "post"
-                    | "publish"
-                    | "comment"
-                    | "submit order"
-                    | "buy now"
-                    | "place order"
-                    | "pay"
-                    | "delete"
-                    | "delete permanently"
-                    | "remove"
-            ) || name.starts_with("send ")
-                || name.starts_with("delete ")
-                || name.starts_with("buy ")
-        }
+        "click" => args.get("name").and_then(|v| v.as_str()).is_some_and(is_consequential_label),
         "type_text" => {
             // Pressing Enter inside a message/comment composer transmits immediately
             let enter = args
                 .get("press_enter")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            let name = args
-                .get("name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            enter && (name.contains("message") || name.contains("comment") || name.contains("reply"))
+            enter && args.get("name").and_then(|v| v.as_str()).is_some_and(is_message_field)
         }
         "hotkey" => {
             let keys = args
@@ -808,6 +815,16 @@ mod tests {
         assert!(matches!(done.as_slice(), [StreamParseEvent::Done { .. }]));
         let prose = p3.push_chunk("Hope that helps!");
         assert!(matches!(prose.as_slice(), [StreamParseEvent::Rejected { .. }]));
+    }
+
+    #[test]
+    fn labels_are_matched_in_any_case_and_with_decoration() {
+        for label in ["Send", "Delete…", "🗑 Delete", "Pay $12.99", "WYŚLIJ", "Usuń konto", "Kup teraz"] {
+            assert!(is_consequential_label(label), "{label}");
+        }
+        for label in ["", "Cancel", "Sender", "Send to back", "Kupony", "Payment methods"] {
+            assert!(!is_consequential_label(label), "{label}");
+        }
     }
 
     #[test]
