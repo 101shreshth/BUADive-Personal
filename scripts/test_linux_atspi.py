@@ -1,15 +1,21 @@
-"""Exercise the embedded accessibility worker without touching a desktop or bus."""
+"""Worker unit tests plus a two-window GTK regression on the private Xvfb test bus."""
 
+import itertools
 import json
 import os
 from pathlib import Path
+import select
+import subprocess
 import sys
+import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
 
 WORKER = Path(__file__).resolve().parents[1] / "crates/buadive-uia/src/engine/atspi.py"
+OBJECTS = itertools.count(1)
 
 
 class BusError(Exception):
@@ -18,6 +24,8 @@ class BusError(Exception):
 
 def accessible(name, role, children=()):
     obj = Mock()
+    obj.path = f"/org/a11y/atspi/accessible/{next(OBJECTS)}"
+    obj.app.bus_name = ":1.42"
     obj.get_name.return_value = name
     obj.get_role_name.return_value = role
     obj.get_child_count.return_value = len(children)
@@ -38,6 +46,8 @@ def client(title, address="0x1", pid=42):
 
 class Atspi(unittest.TestCase):
     def setUp(self):
+        runtime = tempfile.TemporaryDirectory()
+        self.addCleanup(runtime.cleanup)
         self.control = accessible("Open", "push button")
         self.frames = [accessible("BUA Dive docs", "frame", [self.control])]
         app = accessible("chromium", "application", self.frames)
@@ -62,12 +72,16 @@ class Atspi(unittest.TestCase):
             exec(compile(WORKER.read_text(), str(WORKER), "exec"), self.worker)
         self.dispatch = self.worker["dispatch"]
         for context in (
-            patch.dict(os.environ, {"HYPRLAND_INSTANCE_SIGNATURE": "fixture"}),
+            patch.dict(os.environ, {"HYPRLAND_INSTANCE_SIGNATURE": "fixture", "XDG_RUNTIME_DIR": runtime.name}),
             patch.object(os, "readlink", side_effect=OSError),
             patch.object(os, "getppid", return_value=123),
         ):
             context.start()
             self.addCleanup(context.stop)
+
+    def tearDown(self):
+        if self.worker["registry"] is not None:
+            self.worker["registry"].close()
 
     def snapshot(self):
         wins, nodes = self.dispatch("snapshot", None, 90, False)
@@ -134,6 +148,60 @@ class Atspi(unittest.TestCase):
             self.dispatch("act", key, "invoke", "")
         self.control.do_action.assert_not_called()
 
+    def test_handles_follow_object_identity_not_title_or_order(self):
+        self.clients[0]["title"] = "BUA Dive docs"
+        self.clients.append(client("Beta", "0x2"))
+        other = accessible("Beta", "frame", [accessible("Beta button", "push button")])
+        self.frames.append(other)
+        alpha, beta = [w["hwnd"] for w in self.dispatch("windows")]
+        self.frames.reverse()
+        self.assertEqual([w["hwnd"] for w in self.dispatch("windows")], [beta, alpha])
+        self.frames.pop()
+        self.clients.pop(0)
+        self.clients[0]["title"] = "Beta renamed"
+        other.get_name.return_value = "Beta renamed"
+        self.assertEqual(self.dispatch("windows")[0]["hwnd"], beta)
+        self.assertEqual(self.dispatch("nodes", alpha, 10, "observe", False), [])
+        self.assertEqual(self.dispatch("nodes", beta, 10, "observe", False)[0]["name"], "Beta button")
+        self.worker["hypr_window"] = Mock()
+        for action in ["Close", "Focus"]:
+            with self.assertRaisesRegex(RuntimeError, "Stale AT-SPI window"):
+                self.dispatch("manage", alpha, action)
+        self.worker["hypr_window"].assert_not_called()
+        # A new owner at the same process ID, path and title must get a new ID.
+        other.app.bus_name = ":1.99"
+        self.assertNotIn(self.dispatch("windows")[0]["hwnd"], (alpha, beta))
+
+    def test_registry_rejects_insecure_directory_and_exhausted_slots(self):
+        directory = Path(os.environ["XDG_RUNTIME_DIR"]) / f"buadive-atspi-{os.getuid()}"
+        directory.mkdir()
+        directory.chmod(0o777)
+        with self.assertRaisesRegex(RuntimeError, "Unsafe accessibility registry"):
+            self.dispatch("windows")
+        directory.chmod(0o700)
+        hwnd = self.snapshot()[0]["hwnd"]
+        self.worker["registry"].execute("INSERT INTO handles VALUES (42, X'FF', 65535)")
+        self.frames[0] = accessible("BUA Dive docs", "frame")
+        self.assertEqual(self.dispatch("nodes", hwnd, 10, "observe", False), [])
+        self.assertFalse(any(w["hwnd"] > 0 for w in self.dispatch("windows")))
+
+    def test_x11_duplicate_title_never_focuses_or_closes_first_match(self):
+        os.environ.pop("HYPRLAND_INSTANCE_SIGNATURE", None)
+        os.environ.pop("WAYLAND_DISPLAY", None)
+        self.frames.append(accessible("BUA Dive docs", "frame"))
+        first, second = self.dispatch("windows")
+        self.assertNotEqual(first["hwnd"], second["hwnd"])
+        listing = "0x1 0 42 host BUA Dive docs\n0x2 0 42 host BUA Dive docs\n"
+        with patch.object(subprocess, "check_output", return_value=listing) as query, \
+                patch.object(subprocess, "run") as action:
+            with self.assertRaisesRegex(RuntimeError, "Ambiguous X11 window"):
+                self.dispatch("manage", second["hwnd"], "Close")
+            query.assert_not_called()
+            self.frames.pop()
+            with self.assertRaisesRegex(RuntimeError, "Ambiguous X11 window"):
+                self.dispatch("manage", first["hwnd"], "Focus")
+            action.assert_not_called()
+
     def test_changed_compositor_binding_rejects_cached_action(self):
         key = self.snapshot()[1][0]["id"]
         self.clients[0]["address"] = "0x2"
@@ -148,6 +216,81 @@ class Atspi(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "Stale AT-SPI control"):
             self.dispatch("act", key, "invoke", "")
         self.control.do_action.assert_not_called()
+
+
+@unittest.skipUnless(
+    os.getenv("GDK_BACKEND") == "x11"
+    and os.getenv("AT_SPI_BUS_ADDRESS")
+    and os.getenv("AT_SPI_BUS_ADDRESS") == os.getenv("DBUS_SESSION_BUS_ADDRESS"),
+    "Requires scripts/test-linux.sh's isolated Xvfb and private accessibility bus",
+)
+class GtkWindows(unittest.TestCase):
+    def start(self, script):
+        proc = subprocess.Popen(
+            [sys.executable, "-IBuc", script], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
+        )
+        self.addCleanup(proc.stdout.close)
+        self.addCleanup(proc.stdin.close)
+        self.addCleanup(proc.wait, timeout=5)
+        self.addCleanup(proc.terminate)
+        return proc
+
+    def worker(self):
+        loop = WORKER.parents[3] / "buadive-core/src/worker.py"
+        proc = self.start(WORKER.read_text() + "\n" + loop.read_text())
+
+        def dispatch(*args):
+            print(json.dumps(args), file=proc.stdin, flush=True)
+            self.assertTrue(select.select([proc.stdout], [], [], 5)[0], "worker timed out")
+            result = json.loads(proc.stdout.readline())
+            if "error" in result:
+                raise RuntimeError(result["error"])
+            return result["ok"]
+
+        return dispatch
+
+    def test_fresh_queries_and_queued_manage_never_retarget_after_close(self):
+        fixture = self.start("""
+import gi, sys
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk, GLib
+windows = []
+for title in ("Alpha", "Beta"):
+    window = Gtk.Window(title=title)
+    window.add(Gtk.Button(label=title + " button"))
+    window.show_all()
+    windows.append(window)
+def close_alpha(*args):
+    windows[0].destroy()
+    return False
+GLib.io_add_watch(sys.stdin, GLib.IO_IN, close_alpha)
+Gtk.main()
+""")
+        def wait_for(dispatch, titles):
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                found = {w["title"]: w["hwnd"] for w in dispatch("windows")
+                         if w["hwnd"] >> 16 == fixture.pid}
+                if found.keys() == set(titles):
+                    return found
+                time.sleep(0.05)
+            self.fail(f"Expected {titles}, saw {found}")
+
+        first = self.worker()
+        original = wait_for(first, ["Alpha", "Beta"])
+        alpha, beta = original["Alpha"], original["Beta"]
+        self.assertNotEqual(alpha, beta)
+        self.assertEqual(first("nodes", alpha, 10, "observe", False)[0]["name"], "Alpha button")
+        print("close", file=fixture.stdin, flush=True)
+        for query in (first, self.worker()):  # Second process first sees Beta alone.
+            self.assertEqual(wait_for(query, ["Beta"]), {"Beta": beta})
+            self.assertEqual(query("nodes", alpha, 10, "observe", False), [])
+            self.assertEqual(query("snapshot", alpha, 10, False)[1], [])
+            for action in ("Focus", "Close"):
+                with self.assertRaisesRegex(RuntimeError, "Stale AT-SPI window"):
+                    query("manage", alpha, action)
+            self.assertEqual(query("nodes", beta, 10, "observe", False)[0]["name"], "Beta button")
+        print(f"GTK Alpha={alpha}, Beta={beta}, Beta after close={beta} across both workers")
 
 
 if __name__ == "__main__":

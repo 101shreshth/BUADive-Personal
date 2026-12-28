@@ -1,6 +1,9 @@
 """AT-SPI objects stay in this process for the lifetime of the Rust engine."""
 
+import hashlib
 import os
+import sqlite3
+import stat
 import time
 import subprocess
 from collections import Counter, defaultdict, deque, namedtuple
@@ -17,6 +20,7 @@ cache = {}
 roots = {}
 clients_by_id = {}
 serial = 0
+registry = None
 roles = {
     "push button": "btn",
     "button": "btn",
@@ -68,8 +72,55 @@ def bounds(obj, hwnd=None, interfaces=None):
     return dict(left=0, top=0, right=0, bottom=0)
 
 
+def open_registry():
+    # Independent screen, input and accessibility workers must agree, even
+    # when one first starts after a window closed. Never store titles or text.
+    uid = os.getuid()
+    runtime = os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
+    directory = os.path.join(runtime, f"buadive-atspi-{uid}")
+    try:
+        os.mkdir(directory, 0o700)
+    except FileExistsError:
+        pass
+    entry = os.stat(directory, follow_symlinks=False)
+    if not stat.S_ISDIR(entry.st_mode) or entry.st_uid != uid or entry.st_mode & 0o077:
+        raise RuntimeError("Unsafe accessibility registry directory")
+    db = sqlite3.connect(os.path.join(directory, "windows.db"), isolation_level=None, timeout=0.5)
+    db.execute("""CREATE TABLE IF NOT EXISTS handles (
+        pid INTEGER NOT NULL, identity BLOB NOT NULL,
+        slot INTEGER NOT NULL CHECK(slot BETWEEN 1 AND 65535),
+        PRIMARY KEY(pid, identity), UNIQUE(pid, slot)
+    )""")
+    return db
+
+
+def window_handle(pid, win):
+    # AT-SPI object identity is the unique D-Bus owner plus object path, not
+    # the child's position in an application or its (often mutable) title.
+    owner = getattr(win.app, "bus_name", None)
+    path = win.path
+    if not owner or not owner.startswith(":") or not path or not path.startswith("/"):
+        return None
+    bus = os.getenv("AT_SPI_BUS_ADDRESS") or os.getenv("DBUS_SESSION_BUS_ADDRESS", "")
+    identity = hashlib.sha256("\0".join((bus, owner, path)).encode()).digest()
+    global registry
+    if registry is None:
+        registry = open_registry()
+    lookup = "SELECT slot FROM handles WHERE pid=? AND identity=?"
+    row = registry.execute(lookup, (pid, identity)).fetchone()
+    if row is None:
+        # A single atomic allocation preserves the PID << 16 layout used by
+        # native input. Retain tombstones and fail closed on slot exhaustion.
+        registry.execute("""INSERT OR IGNORE INTO handles
+            SELECT ?, ?, COALESCE(MAX(slot), 0) + 1 FROM handles WHERE pid=?""",
+            (pid, identity, pid))
+        row = registry.execute(lookup, (pid, identity)).fetchone()
+    return (pid << 16) | row[0] if row else None
+
+
 def windows():
     roots.clear()
+    clients_by_id.clear()
     result = []
     for app in children(A.get_desktop(0)):
         pid = optional(app.get_process_id)
@@ -81,7 +132,7 @@ def windows():
             process = optional(app.get_name) or ""
         if process.lower() == "buadive":
             continue
-        for i, win in enumerate(children(app), 1):
+        for win in children(app):
             try:
                 state = win.get_state_set()
                 title = optional(win.get_name) or ""
@@ -90,7 +141,11 @@ def windows():
                     "BUADive Annotations", "BUADive Screen Annotations",
                 ):
                     continue
-                handle = (pid << 16) | i
+                if state.contains(S.DEFUNCT):
+                    continue
+                handle = window_handle(pid, win)
+                if handle is None:
+                    continue
                 roots[handle] = win
                 result.append(
                     dict(
@@ -112,7 +167,6 @@ def windows():
 
 
 def merge_hypr(windows):
-    clients_by_id.clear()
     active = json.loads(run("hyprctl", "-j", "activewindow")).get("address")
     clients = [
         c for c in json.loads(run("hyprctl", "-j", "clients"))
@@ -157,7 +211,7 @@ def merge_hypr(windows):
             is_maximized=c["fullscreen"] == 1,
             is_foreground=c["address"] == active,
         )
-    # Don't expose an ambiguous window again under its accessibility ordinal.
+    # Don't expose an ambiguous window again under its accessibility handle.
     # In particular, a previously pinned handle may have lost its association.
     for hwnd in list(roots):
         if hwnd >> 16 in pid_count and hwnd not in clients_by_id:
@@ -244,8 +298,7 @@ def live_target(key):
     target = cache.get(key)
     if not target:
         raise RuntimeError("Stale AT-SPI target")
-    # Window ordinals can be reused after a close. Check both the accessible
-    # identity and the compositor binding before reading or acting on an ID.
+    # Recheck both the accessible identity and the compositor binding.
     windows()
     if (
         target.owner != roots.get(target.hwnd)
@@ -350,17 +403,27 @@ def perform(obj, op, arg):
 
 
 def manage(hwnd, action):
-    win = next(w for w in windows() if w["hwnd"] == hwnd)
+    visible = windows()
+    win = next((w for w in visible if w["hwnd"] == hwnd), None)
+    if win is None:
+        raise RuntimeError("Stale AT-SPI window")
     if action == "Focus" and win["is_foreground"]:
         return
     if hwnd in clients_by_id:
         return hypr_window(clients_by_id[hwnd], action)
     if not os.getenv("WAYLAND_DISPLAY"):
+        pid = hwnd >> 16
+        if sum(w["hwnd"] >> 16 == pid and w["title"] == win["title"] for w in visible) != 1:
+            raise RuntimeError("Ambiguous X11 window")
+        matches = []
         for line in subprocess.check_output(["wmctrl", "-lp"], text=True).splitlines():
             parts = line.split(None, 4)
-            if len(parts) != 5 or parts[2] != str(hwnd >> 16) or parts[4] != win["title"]:
-                continue
-            xid = parts[0]
+            if len(parts) == 5 and parts[2] == str(pid) and parts[4] == win["title"]:
+                matches.append(parts[0])
+        if len(matches) > 1:
+            raise RuntimeError("Ambiguous X11 window")
+        if matches:
+            xid = matches[0]
             args = {
                 "Focus": ["-a", xid],
                 "Close": ["-c", xid],
