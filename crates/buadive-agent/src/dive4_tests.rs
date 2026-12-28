@@ -461,3 +461,88 @@ fn d43_more_down_reuses_verified_panel_profile_link_resolves_locally_and_nested_
         EditorRollbackDecision::BindingInvalidated
     );
 }
+
+#[test]
+fn d44_delayed_toggle_yields_one_click_analytics_verifies_locally_and_dedup_blocks_repeat_images() {
+    use crate::verify::{
+        select_evidence_level, verify_analytics_metric_present, verify_delayed_toggle,
+        ActionObservationTag, EvidenceLevel, ExpectedEffect, ImageDeduplicator,
+    };
+    use buadive_core::VerificationState;
+    use buadive_uia::{Rect, UiNode, UiSnapshot};
+
+    // 1. Delayed toggle (600ms heart animation): 90ms unchanged frame stays Checking (NO re-click!),
+    //    600ms checked frame confirms Verified with exactly ONE toggle click!
+    let mut snap = UiSnapshot::default();
+    snap.nodes.push(UiNode {
+        id: "e1".into(),
+        role: "chk".into(),
+        name: "Like".into(),
+        state: Some("unchecked".into()),
+        rect: Rect { left: 400, top: 500, right: 480, bottom: 540 },
+        is_enabled: true,
+        ..Default::default()
+    });
+    let early = verify_delayed_toggle(&snap, "Like", true, 90, 900);
+    assert_eq!(early.state, VerificationState::Checking);
+    assert!(early.evidence.contains("do NOT re-click"));
+
+    snap.nodes[0].state = Some("checked".into());
+    let confirmed = verify_delayed_toggle(&snap, "Like", true, 620, 900);
+    assert_eq!(confirmed.state, VerificationState::Verified);
+
+    let obs = ActionObservationTag {
+        action_id: 1,
+        tool: "toggle".into(),
+        target: "Like".into(),
+        dt_ms: 90,
+        expected: ExpectedEffect::ToggleState {
+            target_name: "Like".into(),
+            expect_checked: true,
+        }
+        .label(),
+        state: early.state,
+    };
+    let tag = obs.format_prompt_tag();
+    assert!(tag.contains("dt=90ms") && tag.contains("state=checking"));
+
+    // 2. Analytics Lifetime + metric verifies directly from UIA with 0 screenshots!
+    let mut yt_studio = UiSnapshot::default();
+    yt_studio.nodes.push(UiNode {
+        id: "e10".into(),
+        role: "combo".into(),
+        name: "Date range".into(),
+        value: Some("Lifetime".into()),
+        state: Some("selected".into()),
+        is_enabled: true,
+        ..Default::default()
+    });
+    yt_studio.nodes.push(UiNode {
+        id: "e11".into(),
+        role: "text".into(),
+        name: "Views 124,500".into(),
+        is_enabled: true,
+        ..Default::default()
+    });
+    let metric_check = verify_analytics_metric_present(&yt_studio, "Lifetime", "views");
+    assert_eq!(metric_check.state, VerificationState::Verified);
+    assert_eq!(
+        select_evidence_level(true, true, true, true, false),
+        EvidenceLevel::LocalState
+    );
+    assert_eq!(
+        select_evidence_level(false, false, false, true, false),
+        EvidenceLevel::DirtyCrop
+    );
+    assert_eq!(
+        select_evidence_level(false, false, false, true, true),
+        EvidenceLevel::FullScene
+    );
+
+    // 3. Duplicate image in unchanged context is suppressed; account switch never reuses crop!
+    let mut dedup = ImageDeduplicator::new();
+    assert!(dedup.should_send("acct-1", 1001, 0xABCD));
+    assert!(!dedup.should_send("acct-1", 1001, 0xABCD), "must not resend identical unchanged image");
+    assert!(dedup.should_send("acct-1", 1002, 0xABCD), "new DOM context may resend");
+    assert!(!dedup.can_reuse_crop_for_account("acct-1", "acct-2"));
+}
