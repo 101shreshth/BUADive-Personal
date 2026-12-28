@@ -109,11 +109,13 @@ enum Commands {
         #[arg(long)]
         effort: Option<String>,
     },
-    /// Run deterministic Dive Arena replay benchmark suite and optional local desktop sandbox fixture check
+    /// Run deterministic Dive Arena replay benchmark suite and optional local Win32 sandbox fixture check
+    #[cfg_attr(target_os = "linux", command(about = "Run deterministic Dive Arena replay benchmark suite and optional local desktop sandbox fixture check"))]
     Arena {
         #[arg(long, default_value_t = 15)]
         trials: usize,
-        /// Also run the real out-of-process accessible sandbox fixture suite
+        /// Also run the real out-of-process Win32 accessible sandbox fixture suite
+        #[cfg_attr(target_os = "linux", arg(help = "Also run the real out-of-process accessible sandbox fixture suite"))]
         #[arg(long)]
         live: bool,
     },
@@ -251,7 +253,7 @@ fn main() -> Result<()> {
             println!("{}", report.to_markdown());
             anyhow::ensure!(report.all_gates_passed, "One or more Dive Arena gates failed");
             if live {
-                println!("\n## Dive Arena Live Desktop Sandbox Fixtures\n");
+                println!("\n## Dive Arena Live {} Sandbox Fixtures\n", if cfg!(target_os = "linux") { "Desktop" } else { "Win32" });
                 let uia = UiaEngine::start()?;
                 let apps = AppCatalog::new_indexed();
                 let exec = ToolExecutor::new(uia, None, apps);
@@ -278,7 +280,8 @@ fn main() -> Result<()> {
                 }
                 anyhow::ensure!(
                     all_ok,
-                    "One or more live desktop sandbox fixture tests failed"
+                    "One or more live {} sandbox fixture tests failed",
+                    if cfg!(target_os = "linux") { "desktop" } else { "Win32" }
                 );
             }
             Ok(())

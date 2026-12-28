@@ -1,4 +1,6 @@
 mod accounts;
+#[cfg(target_os = "linux")]
+mod linux;
 use buadive_agent::{
     run_sandbox_deterministic_tests, run_test_case, AgentHarness, LiveStatus, TestCaseResult,
     TestMode,
@@ -119,6 +121,8 @@ pub struct CompanionState {
     app_handle: Option<AppHandle<CompanionState>>,
 
     tab: ActiveTab,
+    #[cfg(target_os = "linux")]
+    menu_open: bool,
     goal_edit: TextEdit,
     custom_test_edit: TextEdit,
     model_edit: TextEdit,
@@ -182,6 +186,8 @@ impl CompanionState {
         let stride = cfg.voice.steer_word_stride;
         Self {
             tab: ActiveTab::Timeline,
+            #[cfg(target_os = "linux")]
+            menu_open: false,
             goal_edit: TextEdit::new(""),
             custom_test_edit: TextEdit::new("Open Calculator and compute 57 * 8"),
             model_edit: TextEdit::new(&cfg.model),
@@ -312,6 +318,8 @@ impl CompanionState {
             deps: None,
             app_handle: None,
             tab: ActiveTab::Timeline,
+            #[cfg(target_os = "linux")]
+            menu_open: false,
             goal_edit: TextEdit::new(""),
             custom_test_edit: TextEdit::new("Open Calculator and compute 57 * 8"),
             model_edit: TextEdit::new(&cfg.model),
@@ -1304,6 +1312,8 @@ fn speech_model_banner(s: &CompanionState, k: &Kit) -> Option<El> {
 pub fn view(s: &CompanionState, _cx: &mut Cx<CompanionState>) -> El {
     let k = zinc_kit();
 
+    #[cfg(target_os = "linux")]
+    let layout = linux::Layout::new(_cx.window_size());
     let inner = if let Some(page) = s.setup_page {
         welcome(s, page, &k)
     } else {
@@ -1311,25 +1321,40 @@ pub fn view(s: &CompanionState, _cx: &mut Cx<CompanionState>) -> El {
         if let Some(banner) = speech_model_banner(s, &k) {
             main_col = main_col.child(banner);
         }
+        #[cfg(target_os = "linux")]
+        let timeline = || {
+            if s.runs.is_empty() {
+                layout.home(s, !_cx.is_reduced_motion() && _cx.window_focused())
+            } else {
+                build_timeline_pane(s, &k)
+            }
+        };
+        #[cfg(not(target_os = "linux"))]
+        let timeline = || build_timeline_pane(s, &k);
         main_col = main_col.child(match s.tab {
             ActiveTab::Timeline => col()
                 .w_full()
                 .grow(1.0)
                 .shrink()
                 .min_h(0.0)
-                .child(build_timeline_pane(s, &k))
-                .child(build_top_composer(s, &k)),
+                .child(timeline())
+                .child(build_top_composer(s, &k, #[cfg(target_os = "linux")] layout.stack)),
             ActiveTab::Models => build_models_pane(s, &k),
             ActiveTab::Tests => build_timeline_pane(s, &k),
         });
-        row()
-            .w_full()
-            .grow(1.0)
-            .shrink()
-            .min_h(0.0)
-            .fill(bg_void())
-            .child(build_sidebar(s, &k))
-            .child(main_col)
+        let wide = |content: El| row().w_full().grow(1.).shrink().min_h(0.).fill(bg_void())
+            .child(build_sidebar(s, &k)).child(content);
+        #[cfg(target_os = "linux")]
+        if layout.compact {
+            let body = if s.menu_open { build_sidebar(s, &k).w_full() } else { main_col };
+            col().w_full().min_w(0.).min_h(0.)
+                .child(linux::navigation(s))
+                .child(el().grow(1.).shrink().min_h(0.).w_full().child(body))
+        } else {
+            wide(main_col)
+        }
+        #[cfg(not(target_os = "linux"))]
+        wide(main_col)
     };
 
     col()
@@ -1387,7 +1412,11 @@ fn build_sidebar(s: &CompanionState, k: &Kit) -> El {
             .fill(if active { bg_elevated() } else { Color::TRANSPARENT })
             .border(1.0, if active { border_strong() } else { Color::TRANSPARENT })
             .hover(bg_hover())
-            .on_press(move |s: &mut CompanionState| s.tab = tab)
+            .on_press(move |s: &mut CompanionState| {
+                #[cfg(target_os = "linux")]
+                { s.menu_open = false; }
+                s.tab = tab;
+            })
             .child(icon(ic, 14.0).color(if active { text_primary() } else { text_muted() }))
             .child(
                 text(label)
@@ -1445,6 +1474,8 @@ fn build_sidebar(s: &CompanionState, k: &Kit) -> El {
                     )
                     .hover(bg_hover())
                     .on_press(move |s: &mut CompanionState| {
+                        #[cfg(target_os = "linux")]
+                        { s.menu_open = false; }
                         s.selected_run_id = Some(rid.clone());
                         s.tab = ActiveTab::Timeline;
                     })
@@ -1603,6 +1634,8 @@ fn build_sidebar(s: &CompanionState, k: &Kit) -> El {
                                 .hover(bg_hover())
                                 .on_press(|s: &mut CompanionState| {
                                     if let Some(ref d) = s.deps {
+                                        #[cfg(target_os = "linux")]
+                                        { s.menu_open = false; s.tab = ActiveTab::Timeline; }
                                         d.new_session_signal.store(true, Ordering::SeqCst);
                                         s.toast = Some("Next command starts a fresh session (memory .md persists)".into());
                                     }
@@ -1626,7 +1659,9 @@ fn build_sidebar(s: &CompanionState, k: &Kit) -> El {
         .child(footer)
 }
 
-fn build_top_composer(s: &CompanionState, k: &Kit) -> El {
+fn build_top_composer(s: &CompanionState, k: &Kit, #[cfg(target_os = "linux")] stack: bool) -> El {
+    #[cfg(not(target_os = "linux"))]
+    let stack = false;
     let run_skin = ButtonSkin::for_variant(k, ButtonVariant::Contrast)
         .fill(text_primary())
         .ink(Color::srgb(0x080808))
@@ -1674,10 +1709,14 @@ fn build_top_composer(s: &CompanionState, k: &Kit) -> El {
     let mut top_row = row()
         .w_full()
         .gap(8.0)
-        .items_center()
-        .child(el().grow(1.0).shrink().min_w(0.0).child(input))
-        .child(mic_btn)
-        .child(run_btn);
+        .items_center();
+    let mut field = Some(input);
+    if stack {
+        top_row = top_row.child(el().grow(1.));
+    } else {
+        top_row = top_row.child(el().grow(1.).shrink().min_w(0.).child(field.take().unwrap()));
+    }
+    top_row = top_row.child(mic_btn).child(run_btn);
 
     if s.live_status.running {
         let stop_btn = Button::new("Stop")
@@ -1790,6 +1829,10 @@ fn build_top_composer(s: &CompanionState, k: &Kit) -> El {
     }
     if let Some(msg) = message {
         panel = panel.child(text(msg.clone()).font(inter_style(12., 450.)).color(text_muted()).truncate());
+    }
+    if let Some(input) = field {
+        panel = panel.px(12.).pb(12.);
+        top_row = col().w_full().gap(8.).child(input).child(top_row);
     }
     panel.child(top_row.px(12.).py(12.).fill(bg_surface()).radius(18.).border(1.,border_strong()))
 }
@@ -2113,7 +2156,10 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
         .position(|e| *e == s.cfg_snapshot.reasoning_effort)
         .unwrap_or(0);
 
-    let header = row()
+    let header = row();
+    #[cfg(target_os = "linux")]
+    let header = header.flex_wrap().gap(8.);
+    let header = header
         .w_full()
         .items_center()
         .justify_between()
@@ -2675,8 +2721,8 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                 k,
             ))
             .child(toggle_row(
-                "Start at login",
-                "Launch quietly in the background (notch + tray) when you sign in.",
+                (if cfg!(target_os = "linux") { "Start at login" } else { "Start with Windows" }),
+                (if cfg!(target_os = "linux") { "Launch quietly in the background (notch + tray) when you sign in." } else { "Launch quietly in the background (notch + tray) when you sign in to Windows." }),
                 s.cfg_snapshot.launch_at_startup,
                 "sw-launch-startup",
                 |s: &mut CompanionState| {
@@ -2686,9 +2732,9 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                             s.cfg_snapshot.launch_at_startup = next;
                             s.commit_config(true);
                             s.toast = Some(if next {
-                                "Will launch quietly in the background at login".into()
+                                (if cfg!(target_os = "linux") { "Will launch quietly in the background at login" } else { "Will launch quietly in the background when Windows starts" }).into()
                             } else {
-                                "Removed from startup".into()
+                                (if cfg!(target_os = "linux") { "Removed from startup" } else { "Removed from Windows startup" }).into()
                             });
                         }
                         Err(e) => {
@@ -2746,7 +2792,7 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
             ))
             .child(toggle_row(
                 "Pointer-independent mode",
-                "Never move the real cursor; explain if a gesture needs foreground pointer.",
+                (if cfg!(target_os = "linux") { "Never move the real cursor; explain if a gesture needs foreground pointer." } else { "Never move the real Windows cursor; explain if a gesture needs foreground pointer." }),
                 s.cfg_snapshot.pointer_independent_mode,
                 "sw-ptr-indep",
                 |s: &mut CompanionState| {
@@ -3672,6 +3718,8 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
                 let mut was_active = false;
                 let mut was_running = false;
                 let mut voice_state = None;
+                #[cfg(target_os = "linux")]
+                let mut last_meter = (0u8, String::new(), false, false);
                 let mut notch_hidden = pulse_deps.config.read().hide_notch;
                 loop {
                     tokio::time::sleep(Duration::from_millis(120)).await;
@@ -3697,7 +3745,18 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
                     if std::mem::replace(&mut notch_hidden, hidden) != hidden {
                         pulse_handle.update(move |s, _| s.cfg_snapshot.hide_notch = hidden);
                     }
-                    if running || listening || was_active || open_req || voice_changed {
+                    #[cfg(target_os = "linux")]
+                    let needs_pulse = {
+                        // Don't rebuild the companion for silent microphone frames.
+                        let meter = ((linux::level(&pulse_voice) * 10.) as u8,
+                            pulse_voice.partial_transcript.clone(), listening, running);
+                        let changed = meter != last_meter;
+                        last_meter = meter;
+                        running || was_running || (changed && (listening || was_active))
+                    };
+                    #[cfg(not(target_os = "linux"))]
+                    let needs_pulse = running || listening || was_active;
+                    if needs_pulse || open_req || voice_changed {
                         let pulse_deps_status = pulse_deps.harness.status();
                         pulse_handle.update(move |s, _| {
                             s.live_status = pulse_deps_status;
@@ -3759,6 +3818,14 @@ pub fn render_headless_snap(out_path: &str, tab: ActiveTab, screen: &str) -> any
     let w_pt = 1180.0f32;
     let h_pt = 740.0f32;
     let scale = 1.5f32;
+    #[cfg(target_os = "linux")]
+    let (w_pt, h_pt, scale) = match std::env::var("BUADIVE_SNAP_SIZE") {
+        Ok(value) => {
+            let (w, h) = value.split_once('x').ok_or_else(|| anyhow::anyhow!("Expected WIDTHxHEIGHT"))?;
+            (w.parse::<u16>()?.clamp(240, 3840) as f32, h.parse::<u16>()?.clamp(200, 2160) as f32, 1.0f32)
+        }
+        Err(_) => (w_pt, h_pt, scale),
+    };
     let mut rt = rune::Runtime::new(state, view, (w_pt, h_pt), rune::Env::new(true, scale));
     for font_bytes in rune_theme_opencode::FONTS {
         rt.add_font(font_bytes.to_vec());
