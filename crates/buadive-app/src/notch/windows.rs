@@ -35,6 +35,7 @@ const HOTKEY_TOGGLE_ID: i32 = 0xBD01;
 const HOTKEY_LENS_ID: i32 = 0xBD03;
 const TIMER_ANIM_ID: usize = 1;
 const TIMER_KEEPALIVE_ID: usize = 2;
+const TIMER_POINTER_ID: usize = 3;
 const TRAY_ICON_ID: u32 = 0xBD02;
 const WM_TRAY_ICON: u32 = WM_APP + 17;
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
@@ -74,9 +75,60 @@ pub fn wake() {
     }
 }
 
+// Only the window thread owns the active display. Presentation already holds
+// the animation state lock, so it must not acquire that lock again.
+thread_local! {
+    static DISPLAY: std::cell::Cell<Option<(i32, i32, i32, i32)>> = const { std::cell::Cell::new(None) };
+}
+
+fn pointer_display() -> buadive_cursor::MonitorBinding {
+    let (x, y) = if buadive_cursor::input::is_synthetic_pointer_active() {
+        DISPLAY.get().map(|(left, top, _, _)| (left, top))
+    } else {
+        buadive_cursor::cursor_pos()
+    }.unwrap_or((0, 0));
+    buadive_cursor::MonitorBinding::from_physical_point(x, y)
+}
+
+fn update_display(st: &mut NotchWindowState, display: &buadive_cursor::MonitorBinding) -> bool {
+    let bounds = display.monitor_rect;
+    let width = (bounds.2 - bounds.0 - 32).max(1);
+    let scale = display.scale.clamp(1.0, 2.5).min(width as f32 / EXP_W as f32);
+    let moved = DISPLAY.replace(Some(bounds)) != Some(bounds);
+    let resized = (st.scale - scale).abs() > 0.01;
+    st.scale = scale;
+    moved || resized
+}
+
+fn sync_pointer_timer(hwnd: HWND) {
+    use windows::Win32::UI::WindowsAndMessaging::SM_CMONITORS;
+    unsafe {
+        if GetSystemMetrics(SM_CMONITORS) > 1 {
+            let _ = SetTimer(hwnd, TIMER_POINTER_ID, 100, None);
+        } else {
+            let _ = KillTimer(hwnd, TIMER_POINTER_ID);
+        }
+    }
+}
+
+fn check_pointer(hwnd: HWND) {
+    if buadive_cursor::input::is_synthetic_pointer_active() {
+        return;
+    }
+    let Some((x, y)) = buadive_cursor::cursor_pos() else { return };
+    if DISPLAY.get().is_some_and(|(l, t, r, b)| x >= l && x < r && y >= t && y < b) {
+        return;
+    }
+    let display = buadive_cursor::MonitorBinding::from_physical_point(x, y);
+    let changed = state_slot().lock().as_mut().is_some_and(|st| update_display(st, &display));
+    if changed {
+        render_and_present(hwnd);
+    }
+}
+
 pub(super) fn run_notch_window(shared: Arc<NotchShared>) -> Result<()> {
-    let screen_w = unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(800);
-    let init_x = (screen_w - IDLE_W) / 2;
+    let display = pointer_display();
+    let (init_x, top) = panel_origin(display.monitor_rect, IDLE_W, 0);
 
     let hwnd = unsafe {
         let hinstance = GetModuleHandleW(None)?;
@@ -96,7 +148,7 @@ pub(super) fn run_notch_window(shared: Arc<NotchShared>) -> Result<()> {
             w!("BUADive Dynamic Notch"),
             WS_POPUP,
             init_x,
-            0,
+            top,
             IDLE_W,
             IDLE_H,
             None,
@@ -131,7 +183,7 @@ pub(super) fn run_notch_window(shared: Arc<NotchShared>) -> Result<()> {
             }
         }
 
-        let _ = SetWindowPos(hwnd, HWND_TOPMOST, init_x, 0, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+        let _ = SetWindowPos(hwnd, HWND_TOPMOST, init_x, top, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
         sync_visibility(hwnd, shared.config.read().hide_notch);
         add_tray_icon(hwnd);
         hwnd
@@ -139,15 +191,14 @@ pub(super) fn run_notch_window(shared: Arc<NotchShared>) -> Result<()> {
 
     NOTCH_HWND.store(hwnd.0 as isize, Ordering::Release);
     if let Some(st) = state_slot().lock().as_mut() {
-        let scale = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd) } as f32 / 96.0;
-        st.scale = scale.clamp(1.0, 2.5).min((screen_w - 32) as f32 / EXP_W as f32);
-        st.last_screen_w = screen_w;
+        update_display(st, &display);
     }
     // Always-on low-frequency keepalive (1.5s, ~0% CPU) keeps the notch pinned HWND_TOPMOST
     // and recovers instantly after Win+D, Snipping Tool, UWP overlays, or fullscreen exits!
     unsafe {
         let _ = SetTimer(hwnd, TIMER_KEEPALIVE_ID, 1500, None);
     }
+    sync_pointer_timer(hwnd);
     wake();
     render_and_present(hwnd);
 
@@ -158,6 +209,7 @@ pub(super) fn run_notch_window(shared: Arc<NotchShared>) -> Result<()> {
             DispatchMessageW(&msg);
         }
         let _ = KillTimer(hwnd, TIMER_KEEPALIVE_ID);
+        let _ = KillTimer(hwnd, TIMER_POINTER_ID);
         remove_tray_icon(hwnd);
         let _ = UnregisterHotKey(hwnd, ACTIVE_KEY.swap(0, Ordering::AcqRel));
         if LENS_KEY_ACTIVE.swap(false, Ordering::AcqRel) {
@@ -381,12 +433,15 @@ unsafe extern "system" fn notch_wnd_proc(
             LRESULT(0)
         }
         WM_DISPLAYCHANGE => {
+            sync_pointer_timer(hwnd);
             keep_notch_always_on_top(hwnd, true);
             LRESULT(0)
         }
         WM_TIMER => {
             if wparam.0 == TIMER_ANIM_ID {
                 tick_notch_animation(hwnd);
+            } else if wparam.0 == TIMER_POINTER_ID {
+                check_pointer(hwnd);
             } else if wparam.0 == TIMER_KEEPALIVE_ID {
                 keep_notch_always_on_top(hwnd, false);
             }
@@ -421,20 +476,12 @@ fn sync_visibility(hwnd: HWND, hide: bool) -> bool {
 }
 
 fn keep_notch_always_on_top(hwnd: HWND, force_redraw: bool) {
-    let screen_w = unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(800);
+    let display = pointer_display();
     let mut needs_redraw = force_redraw;
     let mut hide = false;
     if let Some(st) = state_slot().lock().as_mut() {
         hide = st.shared.config.read().hide_notch;
-        let dpi_scale = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd) } as f32 / 96.0;
-        let clamped = dpi_scale
-            .clamp(1.0, 2.5)
-            .min((screen_w - 32) as f32 / EXP_W as f32);
-        if st.last_screen_w != screen_w || (st.scale - clamped).abs() > 0.01 {
-            st.last_screen_w = screen_w;
-            st.scale = clamped;
-            needs_redraw = true;
-        }
+        needs_redraw |= update_display(st, &display);
     }
     needs_redraw |= sync_visibility(hwnd, hide);
     if hide {
@@ -497,6 +544,8 @@ pub(super) fn present(hwnd: Window, frame: &Pixmap, _scale: f32) {
 fn present_layered(hwnd: HWND, screen_x: i32, screen_y: i32, pixmap: &Pixmap) {
     let w = pixmap.width() as i32;
     let h = pixmap.height() as i32;
+    let (screen_x, screen_y) = DISPLAY.get()
+        .map_or((screen_x, screen_y), |bounds| panel_origin(bounds, w, screen_y));
     unsafe {
         let mem_dc = CreateCompatibleDC(None);
         if mem_dc.is_invalid() {

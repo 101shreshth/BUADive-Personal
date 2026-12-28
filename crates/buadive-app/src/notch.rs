@@ -147,8 +147,6 @@ struct NotchWindowState {
     last_tick: Instant,
     velocity: f32,
     scale: f32,
-    #[cfg(windows)]
-    last_screen_w: i32,
     wave: [f32; 16],
     timer_running: bool,
     stop_flash_until: Option<Instant>,
@@ -206,8 +204,6 @@ pub fn spawn_dynamic_notch(shared: Arc<NotchShared>) -> Result<()> {
         last_tick: Instant::now(),
         velocity: 0.0,
         scale: 1.0,
-        #[cfg(windows)]
-        last_screen_w: 0,
         wave: [0.0; 16],
         timer_running: false,
         stop_flash_until: None,
@@ -2092,4 +2088,19 @@ pub fn preview(path: &str) -> Result<()> {
     .ok_or_else(|| anyhow!("Could not paint expanded notch"))?
     .save_png(&exp_path)?;
     Ok(())
+}
+
+/// Win32 uses physical pixels in a virtual desktop with a top-left origin.
+#[cfg(any(windows, test))]
+fn panel_origin(bounds: (i32, i32, i32, i32), width: i32, inset: i32) -> (i32, i32) {
+    let (left, top, right, _) = bounds;
+    (left + (right - left - width) / 2, top + inset)
+}
+
+#[test]
+fn panel_tracks_equal_sized_displays_and_preserves_top_inset() {
+    assert_eq!(panel_origin((0, 0, 1920, 1080), 166, 0), (877, 0));
+    assert_eq!(panel_origin((-1920, 0, 0, 1080), 166, 0), (-1043, 0));
+    assert_eq!(panel_origin((0, -1080, 1920, 0), 332, 20), (794, -1060));
+    assert_eq!(panel_origin((1920, 120, 4480, 1560), 738, 15), (2831, 135));
 }
