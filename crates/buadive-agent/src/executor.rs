@@ -842,7 +842,7 @@ impl ToolExecutor {
                     output = "Aborted by user override.".into();
                 } else {
                     if clear && !value_set {
-                        send_hotkey("ctrl+a")?;
+                        send_hotkey(SELECT_ALL)?;
                         if text.is_empty() { send_hotkey("backspace")?; }
                     }
                     if !value_set && !text.is_empty() {
@@ -1257,14 +1257,14 @@ impl ToolExecutor {
                         if window != 0 {
                             let _ = focus_window_by_hwnd(window);
                         }
-                        send_hotkey("ctrl+v")?;
+                        send_hotkey(PASTE)?;
                         need_dom_refresh = true;
                         settle_ms = 50;
                     }
                     output = format!(
                         "Copied image pixels ({w}x{h}) from {} to clipboard{}.",
                         p.display(),
-                        if paste { " and pressed Ctrl+V" } else { "" }
+                        if paste { " and pasted" } else { "" }
                     );
                 } else {
                     let resolved = clipboard_write_files(&paths)?;
@@ -1277,7 +1277,7 @@ impl ToolExecutor {
                         if window != 0 {
                             let _ = focus_window_by_hwnd(window);
                         }
-                        send_hotkey("ctrl+v")?;
+                        send_hotkey(PASTE)?;
                         need_dom_refresh = true;
                         settle_ms = 50;
                     }
@@ -1286,9 +1286,9 @@ impl ToolExecutor {
                         .map(|p| p.display().to_string())
                         .collect();
                     output = format!(
-                        "Placed {} file(s) on Windows clipboard (CF_HDROP){}: {}",
+                        "Placed {} file(s) on the clipboard{}: {}",
                         resolved.len(),
-                        if paste { " and pressed Ctrl+V" } else { "" },
+                        if paste { " and pasted" } else { "" },
                         names.join(", ")
                     );
                 }
@@ -1348,16 +1348,16 @@ impl ToolExecutor {
                     if let Some((hx, hy)) = hover_xy {
                         let _scope = BatchCursorScope::enter();
                         let _ = hover_point(window, hx, hy);
-                        send_hotkey("ctrl+v")?;
+                        send_hotkey(PASTE)?;
                         tokio::time::sleep(Duration::from_millis(120)).await;
                     } else {
-                        send_hotkey("ctrl+v")?;
+                        send_hotkey(PASTE)?;
                     }
                     need_dom_refresh = true;
                     settle_ms = 24;
-                    output = format!("Copied {} chars to clipboard and pressed Ctrl+V.", text.chars().count());
+                    output = format!("Copied {} chars to clipboard and pasted.", text.chars().count());
                 } else {
-                    output = format!("Copied {} chars to Windows clipboard.", text.chars().count());
+                    output = format!("Copied {} chars to the clipboard.", text.chars().count());
                 }
             }
 
@@ -1457,7 +1457,7 @@ impl ToolExecutor {
                 );
                 let mut extra = Vec::new();
                 if res.copied_to_clipboard {
-                    extra.push("Copied crisp PNG image to Windows clipboard (ready for Ctrl+V).".to_string());
+                    extra.push("Copied crisp PNG image to the clipboard (ready to paste).".to_string());
                 }
                 if let Some(p) = res.saved_path {
                     extra.push(format!("Saved PNG to {p}."));
@@ -1701,6 +1701,9 @@ impl ToolExecutor {
             }
 
             "inspect" => {
+                // Refresh errors are dropped below, and the model would plan against an empty screen.
+                #[cfg(target_os = "macos")]
+                anyhow::ensure!(buadive_uia::ax::trusted(), buadive_uia::ax::ACCESS_HELP);
                 summary = "Inspecting UIA DOM".into();
                 output = "Refreshed foreground UIA DOM.".into();
                 need_dom_refresh = true;
@@ -1766,7 +1769,7 @@ impl ToolExecutor {
                     let snip = capture_snippet(resolution, scope, copy_to_clipboard, save_path)?;
                     let mut notes = Vec::new();
                     if snip.copied_to_clipboard {
-                        notes.push("Copied image to Windows clipboard.".to_string());
+                        notes.push("Copied image to the clipboard.".to_string());
                     }
                     if let Some(p) = snip.saved_path {
                         notes.push(format!("Saved PNG to {p}."));
@@ -2046,7 +2049,7 @@ impl ToolExecutor {
             while started.elapsed() < Duration::from_millis(budget) {
                 let Some(now) = fresh.as_ref() else { break; };
                 let still_self = matches!(tool, "open_url" | "open_app" | "open_path")
-                    && now.window.process_name.eq_ignore_ascii_case("buadive.exe");
+                    && buadive_uia::is_self_process(&now.window.process_name);
                 let app_ready = if let Some(ref q) = launched_app_q {
                     let q_key = match q.as_str() {
                         "calc" => "calculator",
@@ -2466,7 +2469,13 @@ fn site_tab_title_aliases(key: &str) -> &'static [&'static str] {
     }
 }
 
+const PASTE: &str = if cfg!(target_os = "macos") { "cmd+v" } else { "ctrl+v" };
+const SELECT_ALL: &str = if cfg!(target_os = "macos") { "cmd+a" } else { "ctrl+a" };
+
 fn is_web_browser_process(process_name: &str) -> bool {
+    if cfg!(target_os = "macos") {
+        return buadive_uia::is_browser_process(process_name);
+    }
     let p = process_name.to_ascii_lowercase();
     ["dia", "chrome", "msedge", "arc", "brave", "firefox", "opera", "vivaldi", "zen"]
         .iter()
@@ -2475,6 +2484,10 @@ fn is_web_browser_process(process_name: &str) -> bool {
 
 fn is_chromium_or_browser(process_name: &str) -> bool {
     let p = process_name.to_ascii_lowercase();
+    // VS Code's Mac process is only called "Code".
+    if cfg!(target_os = "macos") && (p == "code" || buadive_uia::is_browser_process(process_name)) {
+        return true;
+    }
     [
         "chrome", "msedge", "dia", "arc", "brave", "firefox", "opera", "vivaldi", "electron",
         "t3 code", "code.exe", "discord", "spotify", "slack", "notion", "obsidian", "figma",
@@ -3402,6 +3415,16 @@ fn eval_dom_watch_predicate(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn inspect_reports_missing_accessibility_permission() {
+        if buadive_uia::ax::trusted() { return; }
+        let uia = buadive_uia::UiaEngine::start().unwrap();
+        let executor = super::ToolExecutor::new(uia, None, buadive_cursor::AppCatalog::new_indexed());
+        let result = executor.execute("inspect", &serde_json::json!({}), None, &Default::default()).await;
+        assert!(result.err().unwrap().to_string().contains("Accessibility permission is off"));
+    }
+
     #[test]
     fn action_captions_do_not_echo_typed_text_clipboard_or_url_secrets() {
         use super::action_caption;

@@ -4,7 +4,7 @@ use crate::executor::ToolExecutor;
 use crate::gate::{ActionKey, DispatchCheck, ExecutionGate, GateVerdict, WindowBinding};
 use crate::lens_flow::resolve_lens_selection;
 use crate::prepare::SessionPreparer;
-use crate::prompt::SYSTEM_PROMPT;
+use crate::prompt::system_prompt;
 use crate::task_record::{SendAuthVerdict, TaskRecord};
 use crate::verify::VerificationTracker;
 use anyhow::Result;
@@ -787,7 +787,7 @@ impl AgentHarness {
                 let warm_effort = cfg.reasoning_effort;
                 tokio::spawn(async move {
                     let _ = warm_providers
-                        .warm_up_session(warm_kind, &warm_model, warm_effort, SYSTEM_PROMPT)
+                        .warm_up_session(warm_kind, &warm_model, warm_effort, system_prompt())
                         .await;
                 });
 
@@ -814,7 +814,7 @@ impl AgentHarness {
                                 &bg_kind,
                                 &bg_byok,
                                 &bg_model,
-                                crate::prompt::COMPACTION_SYSTEM_PROMPT,
+                                crate::prompt::compaction_prompt(),
                                 &digest_prompt,
                             )
                             .await
@@ -1216,7 +1216,7 @@ impl AgentHarness {
                                             warm_kind,
                                             &warm_model,
                                             warm_effort,
-                                            SYSTEM_PROMPT,
+                                            system_prompt(),
                                         )
                                         .await;
                                 });
@@ -1642,7 +1642,7 @@ impl AgentHarness {
             }
             if pending_images.is_empty() {
                 if let Some(ref snap) = last_snap {
-                    let is_self = snap.window.process_name.eq_ignore_ascii_case("buadive.exe");
+                    let is_self = buadive_uia::is_self_process(&snap.window.process_name);
                     if !is_self && needs_canvas_vision(snap, &input.text, round) {
                         let is_paint_draw = snap.window.process_name.eq_ignore_ascii_case("mspaint.exe")
                             && drawing_request(&input.text);
@@ -1882,13 +1882,13 @@ impl AgentHarness {
             saw_visual_on_last_turn = !pending_images.is_empty();
             let req = TurnRequest {
                 system_prompt: if native_form {
-                    crate::prompt::CONTROLS.to_string()
+                    crate::prompt::controls_prompt().to_string()
                 } else if reviewing_paint {
                     crate::prompt::PAINT_REVIEW.to_string()
                 } else if paint_plan {
                     crate::prompt::PAINT_PLAN.to_string()
                 } else {
-                    model_profile.build_system_prompt(SYSTEM_PROMPT)
+                    model_profile.build_system_prompt(system_prompt())
                 },
                 prompt: turn_prompt,
                 images: std::mem::take(&mut pending_images),
@@ -2603,6 +2603,24 @@ impl AgentHarness {
                     break;
                 }
 
+                AgentDecision::Steps { thought, steps } if steps.is_empty() => {
+                    self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::StatusUpdate,
+                        "No action yet", thought.unwrap_or_default()).with_duration(resp.elapsed_ms));
+                    if !input.is_final
+                        && let Ok(Some(ev)) = tokio::time::timeout(
+                            std::time::Duration::from_millis(900), next_user_intent(steer_rx)).await
+                    {
+                        transition = agenda::route(&input, &ev);
+                        if transition.is_none() {
+                            self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes);
+                        }
+                    }
+                    if input.is_final {
+                        recovery_note = "Your last plan had no steps and the user has finished speaking. Act on the full goal now, or ask what they mean with {\"done\":\"...\"}.".into();
+                    }
+                    continue;
+                }
+
                 AgentDecision::Steps { thought, steps } => {
                     if reviewing_paint {
                         let small_stroke_fix = steps.len() == 1
@@ -3281,7 +3299,7 @@ impl AgentHarness {
                                                 .and_then(|v| v.as_str())
                                                 .unwrap_or("")
                                                 .to_ascii_lowercase();
-                                            if k == "ctrl+a" {
+                                            if matches!(k.as_str(), "ctrl+a" | "cmd+a") {
                                                 last_hotkey_was_select_all = true;
                                             } else if matches!(k.as_str(), "delete" | "backspace")
                                                 && last_hotkey_was_select_all
@@ -3533,7 +3551,7 @@ impl AgentHarness {
             let bg_effort = cfg.reasoning_effort;
             tokio::spawn(async move {
                 let _ = bg_providers
-                    .warm_up_session(bg_provider, &bg_model, bg_effort, SYSTEM_PROMPT)
+                    .warm_up_session(bg_provider, &bg_model, bg_effort, system_prompt())
                     .await;
             });
         }

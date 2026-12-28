@@ -57,7 +57,7 @@ pub async fn run_cli_turn_with_opts(
     };
 
     let combined_prompt = if matches!(kind, ProviderKind::Codex) {
-        format!("Produce the JSON input for a separate Windows program. Its actions are implemented by BUA Dive after you respond. Do not call CLI tools.\n{combined_prompt}")
+        format!("Produce the JSON input for a separate {} program. Its actions are implemented by BUA Dive after you respond. Do not call CLI tools.\n{combined_prompt}", buadive_core::paths::OS)
     } else {
         combined_prompt
     };
@@ -162,7 +162,7 @@ pub async fn run_cli_turn_with_opts(
                     args.push("--session-id".into());
                     args.push(sid.clone());
                     args.push("--system-prompt-override".into());
-                    args.push("You are BUA Dive, a fast Windows desktop automation planner. Reply only with one raw JSON object. Never call built-in CLI tools.".into());
+                    args.push(crate::claude_stream::compact_base_prompt());
                 }
             }
             if !req.model.is_empty() && req.model != "default" {

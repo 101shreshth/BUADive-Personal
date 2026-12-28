@@ -1,10 +1,6 @@
-use crate::screenshot::capture_scaled_bgra;
+use crate::screenshot::{capture_scaled_bgra, foreground_hwnd, primary_screen, window_rect};
 use anyhow::{anyhow, Result};
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{HWND, RECT};
-use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetSystemMetrics, GetWindowRect, SM_CXSCREEN, SM_CYSCREEN,
-};
 
 pub const CV_W: usize = 96;
 pub const CV_H: usize = 54;
@@ -209,54 +205,18 @@ pub fn capture_cv_region(
     region: Option<(i32, i32, i32, i32)>,
 ) -> Result<LumaFrame> {
     if let Some((left, top, width, height)) = region.filter(|(_, _, w, h)| *w >= 24 && *h >= 24) {
-        let fg_raw = unsafe {
-            let fg = GetForegroundWindow();
-            if !fg.0.is_null() {
-                fg.0 as isize
-            } else {
-                prefer_hwnd.unwrap_or(0)
-            }
-        };
+        let fg_raw = foreground_hwnd().or(prefer_hwnd).unwrap_or(0);
         let bgra = capture_scaled_bgra(None, left, top, width, height, CV_W as i32, CV_H as i32)?;
         let mut frame = LumaFrame::from_bgra(fg_raw, (left, top, width, height), &bgra)?;
         frame.region = Some((left, top, width, height));
         return Ok(frame);
     }
 
-    let (target_hwnd, hwnd_raw, left, top, width, height) = unsafe {
-        let fg = GetForegroundWindow();
-        let chosen = if !fg.0.is_null() {
-            fg
-        } else if let Some(raw) = prefer_hwnd.filter(|&h| h != 0) {
-            HWND(raw as *mut _)
-        } else {
-            HWND(std::ptr::null_mut())
-        };
-        let mut r = RECT::default();
-        if !chosen.0.is_null()
-            && GetWindowRect(chosen, &mut r).is_ok()
-            && (r.right - r.left) > 40
-            && (r.bottom - r.top) > 40
-        {
-            (
-                Some(chosen),
-                chosen.0 as isize,
-                r.left,
-                r.top,
-                r.right - r.left,
-                r.bottom - r.top,
-            )
-        } else {
-            (
-                None,
-                0,
-                0,
-                0,
-                GetSystemMetrics(SM_CXSCREEN),
-                GetSystemMetrics(SM_CYSCREEN),
-            )
-        }
-    };
+    let chosen = foreground_hwnd().or(prefer_hwnd.filter(|&h| h != 0));
+    let found = chosen.and_then(|h| Some((h, window_rect(h)?)));
+    let target_hwnd = found.map(|(h, _)| h);
+    let hwnd_raw = target_hwnd.unwrap_or(0);
+    let (left, top, width, height) = found.map_or_else(primary_screen, |(_, rect)| rect);
 
     let bgra = capture_scaled_bgra(
         target_hwnd,

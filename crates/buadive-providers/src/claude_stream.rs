@@ -13,7 +13,9 @@ use tokio::sync::{mpsc, oneshot, Mutex};
 
 /// Shell-safe single-line base system prompt (no quotes/pipes/newlines so Windows `cmd.exe`
 /// `.cmd` shims pass it verbatim while replacing Claude Code's heavy coding prompt).
-const CLAUDE_COMPACT_BASE_PROMPT: &str = "You are BUA Dive, a fast Windows desktop automation planner. Reply only with one raw JSON object. Never call built-in CLI tools.";
+pub(crate) fn compact_base_prompt() -> String {
+    format!("You are BUA Dive, a fast {} desktop automation planner. Reply only with one raw JSON object. Never call built-in CLI tools.", buadive_core::paths::OS)
+}
 
 /// Matches the harness, which starts a new session after this many turns.
 const MAX_CLAUDE_HISTORY_TURNS: usize = 10;
@@ -456,7 +458,7 @@ pub(crate) fn build_claude_stream_args(model: &str, effort: ReasoningEffort) -> 
         "--disable-slash-commands".into(),
         "--no-session-persistence".into(),
         "--system-prompt".into(),
-        CLAUDE_COMPACT_BASE_PROMPT.into(),
+        compact_base_prompt(),
         "--effort".into(),
         effort.as_str().into(),
     ];

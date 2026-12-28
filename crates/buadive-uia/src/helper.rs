@@ -9,17 +9,24 @@ use crate::types::UiSnapshot;
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Write};
+#[cfg(windows)]
 use std::os::windows::io::AsRawHandle;
+#[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::Duration;
+#[cfg(windows)]
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 
 pub const UIA_HELPER_TIMEOUT: Duration = Duration::from_millis(1500);
+#[cfg(windows)]
 const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
+#[cfg(windows)]
 const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+#[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+#[cfg(windows)]
 #[repr(C)]
 #[derive(Default)]
 struct JobObjectBasicLimitInformation {
@@ -34,6 +41,7 @@ struct JobObjectBasicLimitInformation {
     scheduling_class: u32,
 }
 
+#[cfg(windows)]
 #[repr(C)]
 #[derive(Default)]
 struct IoCounters {
@@ -45,6 +53,7 @@ struct IoCounters {
     other_transfer_count: u64,
 }
 
+#[cfg(windows)]
 #[repr(C)]
 #[derive(Default)]
 struct JobObjectExtendedLimitInformation {
@@ -56,6 +65,7 @@ struct JobObjectExtendedLimitInformation {
     peak_job_memory_used: usize,
 }
 
+#[cfg(windows)]
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn CreateJobObjectW(lp_job_attributes: *const core::ffi::c_void, lp_name: *const u16)
@@ -69,15 +79,31 @@ unsafe extern "system" {
     fn AssignProcessToJobObject(h_job: HANDLE, h_process: HANDLE) -> i32;
 }
 
-/// RAII Win32 Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
-/// Dropping this handle or exiting the parent process immediately terminates assigned children.
+/// RAII process supervisor (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` on Windows; Drop kills child on macOS).
+#[cfg(windows)]
 pub struct KillOnCloseJob {
     handle: HANDLE,
 }
 
+#[cfg(not(windows))]
+pub struct KillOnCloseJob;
+
+#[cfg(windows)]
 unsafe impl Send for KillOnCloseJob {}
+#[cfg(windows)]
 unsafe impl Sync for KillOnCloseJob {}
 
+#[cfg(not(windows))]
+impl KillOnCloseJob {
+    pub fn new() -> Result<Self> {
+        Ok(Self)
+    }
+    pub fn assign_child(&self, _child: &Child) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
 impl KillOnCloseJob {
     pub fn new() -> Result<Self> {
         let handle = unsafe { CreateJobObjectW(core::ptr::null(), core::ptr::null()) };
@@ -113,6 +139,7 @@ impl KillOnCloseJob {
     }
 }
 
+#[cfg(windows)]
 impl Drop for KillOnCloseJob {
     fn drop(&mut self) {
         if !self.handle.is_invalid() && !self.handle.0.is_null() {
@@ -191,12 +218,14 @@ pub struct SupervisedUiaHelper {
 impl SupervisedUiaHelper {
     pub fn spawn(exe: &std::path::Path) -> Result<Self> {
         let job = KillOnCloseJob::new()?;
-        let mut child = Command::new(exe)
-            .arg("uia-helper")
+        let mut cmd = Command::new(exe);
+        cmd.arg("uia-helper")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        let mut child = cmd
             .spawn()
             .with_context(|| format!("Failed to spawn UIA helper {}", exe.display()))?;
         let _ = job.assign_child(&child);

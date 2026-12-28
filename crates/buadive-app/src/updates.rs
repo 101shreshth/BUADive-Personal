@@ -28,7 +28,10 @@ use tokio::io::AsyncWriteExt;
 const REPO: &str = "AliSharjeell/BUADive";
 const LIMIT: u64 = 128 * 1024 * 1024;
 const SIG_LIMIT: u64 = 4096;
+#[cfg(windows)]
 const SIG_ASSET: &str = "BUA-Dive-Setup.exe.sig";
+#[cfg(target_os = "macos")]
+const SIG_ASSET: &str = "BUA-Dive-macOS-arm64.zip.sig";
 
 /// Compile-time pinned Ed25519 public key (64 hex chars = 32 raw bytes) whose private key
 /// is kept strictly **off GitHub** (generated via `buadive release-keygen`).
@@ -225,7 +228,7 @@ fn candidate(rel: Release) -> Result<Option<Candidate>> {
         .assets
         .iter()
         .find(|a| a.name == ASSET)
-        .context("Release has no Windows installer")?;
+        .context("Release has no installer for this computer")?;
     ensure!(
         (1..=LIMIT).contains(&asset.size),
         "Unexpected installer size"
@@ -304,7 +307,6 @@ pub async fn check() -> Result<String> {
     let Some(next) = candidate(response.error_for_status()?.json().await?)? else {
         return Ok("Up to date".into());
     };
-
     // 1. Download and verify the detached off-GitHub Ed25519 signature BEFORE downloading the installer!
     let sig_bytes_raw = client
         .get(&next.sig_url)
@@ -323,7 +325,7 @@ pub async fn check() -> Result<String> {
     verify_release_signature(&pubkey, &next.tag_name, ASSET, next.size, &next.hash, &signature)?;
 
     // 2. Download installer and verify exact byte size + SHA-256 matching the signed manifest!
-    let dir = package::installed_path()?.parent().unwrap().join("Updates");
+    let dir = package::updates_dir()?;
     tokio::fs::create_dir_all(&dir).await?;
     let file = dir.join(format!("{}.download", std::process::id()));
     let mut response = client.get(next.url).send().await?.error_for_status()?;
@@ -365,9 +367,26 @@ pub fn finish() -> Result<()> {
     let Some(next) = PENDING.lock().take() else {
         return Ok(());
     };
+    install(next, RESTART.load(Ordering::Acquire))
+}
+
+#[cfg(target_os = "macos")]
+fn install(next: Pending, restart: bool) -> Result<()> {
+    let result = match package::installed_path() {
+        Err(err) if restart => Err(err),
+        Err(_) => Ok(()),
+        Ok(target) => verify_file(&next.file, &next.hash)
+            .and_then(|_| package::replace_bundle(&target, &next.file))
+            .and_then(|_| if restart { package::launch(&target) } else { Ok(()) }),
+    };
+    let _ = std::fs::remove_file(next.file);
+    result
+}
+
+#[cfg(windows)]
+fn install(next: Pending, restart: bool) -> Result<()> {
     let target = package::installed_path()?;
     let installed = std::env::current_exe()? == target;
-    let restart = RESTART.load(Ordering::Acquire);
     if !installed && !restart {
         let _ = std::fs::remove_file(next.file);
         return Ok(());
@@ -381,6 +400,7 @@ pub fn finish() -> Result<()> {
     replace_image(&target, &next.file, &next.hash, restart)
 }
 
+#[cfg(windows)]
 fn replace_image(
     target: &Path,
     staged: &Path,
@@ -442,8 +462,8 @@ mod tests {
         assert!(candidate(release("v99.0.0-beta.1"))?.is_none());
         assert!(candidate(release(env!("CARGO_PKG_VERSION")))?.is_none());
         let ok = candidate(release("v99.0.0"))?.unwrap();
-        assert!(ok.url.ends_with("/v99.0.0/BUA-Dive-Setup.exe"));
-        assert!(ok.sig_url.ends_with("/v99.0.0/BUA-Dive-Setup.exe.sig"));
+        assert!(ok.url.ends_with(&format!("/v99.0.0/{ASSET}")));
+        assert!(ok.sig_url.ends_with(&format!("/v99.0.0/{SIG_ASSET}")));
 
         let mut no_digest = release("v99.0.0");
         no_digest.assets[0].digest = None;
@@ -490,6 +510,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(windows)]
     #[test]
     fn update_rejects_tampering_and_restores_unlaunchable_replacements() -> Result<()> {
         let root = std::env::temp_dir().join(format!("bua-swap-{}", std::process::id()));

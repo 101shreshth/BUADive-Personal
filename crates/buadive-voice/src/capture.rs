@@ -283,7 +283,7 @@ fn run_with_config(
                 st.ready = false;
                 st.unloaded_idle = false;
                 st.reloading = false;
-                st.backend_label = "Text mode (local STT model/DLL unavailable)".into();
+                st.backend_label = "Text mode (local speech model unavailable)".into();
                 st.last_error = Some(format!("{e:#}"));
             }
         }

@@ -1,17 +1,24 @@
-//! Per-user Windows login startup registration (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`).
+//! Per-user login startup registration (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run` on Windows).
 //! Launches BUA Dive silently into the tray with the Dynamic Notch active (`buadive gui --background`).
 
-use anyhow::{Context, Result};
+use anyhow::Result;
+#[cfg(windows)]
+use anyhow::Context;
 use std::path::Path;
+#[cfg(windows)]
 use windows::core::PCWSTR;
+#[cfg(windows)]
 use windows::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
     HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ,
 };
 
+#[cfg(windows)]
 const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+#[cfg(windows)]
 const VALUE_NAME: &str = "BUA Dive";
 
+#[cfg(windows)]
 fn wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
@@ -21,7 +28,20 @@ pub fn startup_command(exe: &Path) -> String {
     format!("\"{}\" gui --background", exe.display())
 }
 
+/// Enables or disables starting BUA Dive automatically when the current user signs in.
+#[cfg(not(windows))]
+pub fn set_launch_at_startup(_enabled: bool) -> Result<()> {
+    Ok(())
+}
+
+#[cfg(not(windows))]
+#[allow(dead_code)]
+pub fn is_launch_at_startup_enabled() -> bool {
+    false
+}
+
 /// Enables or disables starting BUA Dive automatically when the current Windows user signs in.
+#[cfg(windows)]
 pub fn set_launch_at_startup(enabled: bool) -> Result<()> {
     let subkey = wide_null(RUN_SUBKEY);
     let name = wide_null(VALUE_NAME);
@@ -68,6 +88,7 @@ pub fn set_launch_at_startup(enabled: bool) -> Result<()> {
 }
 
 /// Returns `true` when `HKCU\...\Run\BUA Dive` is currently present.
+#[cfg(windows)]
 #[allow(dead_code)]
 pub fn is_launch_at_startup_enabled() -> bool {
     let subkey = wide_null(RUN_SUBKEY);

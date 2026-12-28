@@ -175,7 +175,10 @@ pub fn extract_decision(raw: &str) -> Result<AgentDecision> {
 }
 
 fn is_placeholder_decision(dec: &AgentDecision) -> bool {
-    matches!(dec, AgentDecision::Done { summary, .. } if matches!(summary.trim(), "" | "." | ".." | "..." | "…" | "<verified summary>"))
+    match dec {
+        AgentDecision::Done { summary, .. } => matches!(summary.trim(), "" | "." | ".." | "..." | "…" | "<verified summary>"),
+        AgentDecision::Steps { steps, .. } => steps.is_empty(),
+    }
 }
 
 fn strip_outer_fence(s: &str) -> &str {
@@ -276,6 +279,11 @@ fn parse_decision_value(val: &Value) -> Option<AgentDecision> {
             thought,
             summary: summary.trim().to_string(),
         });
+    }
+
+    // An empty plan is valid: the model may hold back until a half-spoken request is clear.
+    if obj.get("steps").and_then(|v| v.as_array()).is_some_and(|a| a.is_empty()) {
+        return Some(AgentDecision::Steps { thought, steps: Vec::new() });
     }
 
     None
@@ -399,5 +407,15 @@ mod tests {
             }
             _ => panic!("expected steps"),
         }
+    }
+
+    #[test]
+    fn empty_plan_is_valid_but_never_hides_a_real_one() {
+        let waiting = r#"{"thought":"Waiting to hear which file you mean.","steps":[]}"#;
+        assert!(matches!(extract_decision(waiting), Ok(AgentDecision::Steps { steps, .. }) if steps.is_empty()));
+        let mixed = format!(r#"{{"tool":"inspect","args":{{}}}} {waiting}"#);
+        assert!(matches!(extract_decision(&mixed), Ok(AgentDecision::Steps { steps, .. }) if steps.len() == 1));
+        assert!(matches!(extract_decision(r#"{"steps":[],"done":"Hi"}"#), Ok(AgentDecision::Done { .. })));
+        assert!(extract_decision(r#"{"steps":[{"args":{}}]}"#).is_err());
     }
 }

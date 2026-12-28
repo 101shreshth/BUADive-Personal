@@ -23,6 +23,11 @@ pub fn clean_provider_env() -> HashMap<String, String> {
                 || u == "ELECTRON_RUN_AS_NODE")
         })
         .collect();
+    // Apps opened from Finder get a bare PATH, but npm launchers must find `node`.
+    #[cfg(not(windows))]
+    if let Ok(path) = std::env::join_paths(search_dirs()) {
+        env.insert("PATH".into(), path.to_string_lossy().into_owned());
+    }
     env.insert("NO_COLOR".into(), "1".into());
     env.insert("AGY_CLI_DISABLE_AUTO_UPDATE".into(), "true".into());
     // Do NOT inject OPENCODE_CONFIG_CONTENT={"permission":{"*":"deny"}} — OpenCode flags
@@ -210,6 +215,7 @@ pub fn fallback_models(kind: &ProviderKind) -> Vec<ModelInfo> {
     }
 }
 
+#[cfg(windows)]
 /// npm can leave a shell error message named opencode.exe when postinstall is blocked.
 /// Check the actual target before starting even a background model-discovery probe.
 fn windows_image(path: &Path) -> bool {
@@ -223,6 +229,13 @@ fn windows_image(path: &Path) -> bool {
         && file.read_exact(&mut signature).is_ok() && signature == *b"PE\0\0"
 }
 
+#[cfg(not(windows))]
+fn usable_candidate(_command: &str, path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    path.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(windows)]
 fn usable_candidate(command: &str, path: &Path) -> bool {
     if !path.is_file() { return false; }
     if !command.eq_ignore_ascii_case("opencode") { return true; }
@@ -234,6 +247,7 @@ fn usable_candidate(command: &str, path: &Path) -> bool {
     !script.contains(target) || path.parent().is_some_and(|dir| windows_image(&dir.join(target)))
 }
 
+#[cfg(windows)]
 /// WinGet package that provides a CLI command.
 pub fn winget_package(command: &str) -> Option<&'static str> {
     Some(match command {
@@ -245,6 +259,7 @@ pub fn winget_package(command: &str) -> Option<&'static str> {
     })
 }
 
+#[cfg(windows)]
 /// Without symlink rights WinGet creates no alias in `Links`. It adds the package
 /// folder to PATH instead, which a running app does not see, and the executable
 /// keeps its original name (Codex ships as `codex-x86_64-pc-windows-msvc.exe`).
@@ -260,30 +275,26 @@ fn resolve_winget_package(command: &str, packages: &Path) -> Option<PathBuf> {
         .find(|path| usable_candidate(command, path))
 }
 
-pub fn resolve_executable(command: &str) -> Option<PathBuf> {
-    if command == "http" {
-        return None;
-    }
-    let exts = [".exe", ".EXE", ".cmd", ".CMD", ".bat", ".BAT", ""];
-
-    // 1. Scan PATH
-    if let Ok(path_env) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&path_env) {
-            for ext in exts {
-                let candidate = dir.join(format!("{}{}", command, ext));
-                if usable_candidate(command, &candidate) {
-                    return Some(candidate);
-                }
-            }
+/// `PATH`, then well-known per-user install folders.
+fn search_dirs() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|path| std::env::split_paths(&path).collect())
+        .unwrap_or_default();
+    for dir in install_dirs() {
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
         }
     }
+    dirs
+}
 
-    // 2. Well-known Windows user install paths
+#[cfg(windows)]
+fn install_dirs() -> Vec<PathBuf> {
     let local_app = std::env::var("LOCALAPPDATA").unwrap_or_default();
     let appdata = std::env::var("APPDATA").unwrap_or_default();
     let userprofile = std::env::var("USERPROFILE").unwrap_or_default();
 
-    let extra_dirs = [
+    vec![
         PathBuf::from(&local_app).join(r"Microsoft\WinGet\Links"),
         PathBuf::from(&local_app).join(r"Microsoft\WindowsApps"),
         PathBuf::from(std::env::var_os("ProgramFiles").unwrap_or_default()).join(r"WinGet\Links"),
@@ -291,8 +302,32 @@ pub fn resolve_executable(command: &str) -> Option<PathBuf> {
         PathBuf::from(&appdata).join("npm"),
         PathBuf::from(&userprofile).join(".grok").join("bin"),
         PathBuf::from(&userprofile).join(".local").join("bin"),
-    ];
-    for dir in extra_dirs {
+    ]
+}
+
+#[cfg(not(windows))]
+fn install_dirs() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = vec!["/opt/homebrew/bin".into(), "/usr/local/bin".into()];
+    let Some(home) = buadive_core::paths::home_dir() else { return dirs };
+    dirs.extend(
+        [".gemini/bin", ".local/bin", ".grok/bin", ".opencode/bin", ".bun/bin", ".volta/bin", ".npm-global/bin"]
+            .map(|dir| home.join(dir)),
+    );
+    let nvm = std::fs::read_dir(home.join(".nvm/versions/node"));
+    dirs.extend(nvm.into_iter().flatten().flatten().map(|node| node.path().join("bin")));
+    dirs
+}
+
+pub fn resolve_executable(command: &str) -> Option<PathBuf> {
+    if command == "http" {
+        return None;
+    }
+    #[cfg(windows)]
+    let exts = [".exe", ".EXE", ".cmd", ".CMD", ".bat", ".BAT", ""];
+    #[cfg(not(windows))]
+    let exts = [""];
+
+    for dir in search_dirs() {
         for ext in exts {
             let candidate = dir.join(format!("{}{}", command, ext));
             if usable_candidate(command, &candidate) {
@@ -301,13 +336,16 @@ pub fn resolve_executable(command: &str) -> Option<PathBuf> {
         }
     }
 
-    // 3. WinGet portable packages installed without an alias
-    [
-        PathBuf::from(&local_app).join(r"Microsoft\WinGet\Packages"),
-        PathBuf::from(std::env::var_os("ProgramFiles").unwrap_or_default()).join(r"WinGet\Packages"),
-    ]
-    .iter()
-    .find_map(|packages| resolve_winget_package(command, packages))
+    // WinGet portable packages installed without an alias
+    #[cfg(windows)]
+    return [("LOCALAPPDATA", r"Microsoft\WinGet\Packages"), ("ProgramFiles", r"WinGet\Packages")]
+        .into_iter()
+        .find_map(|(root, packages)| {
+            let root = PathBuf::from(std::env::var_os(root).unwrap_or_default());
+            resolve_winget_package(command, &root.join(packages))
+        });
+    #[cfg(not(windows))]
+    None
 }
 
 pub async fn signed_in(kind: &ProviderKind, path: &Path, id: Option<uuid::Uuid>) -> Option<bool> {
@@ -804,6 +842,21 @@ async fn read_rpc_response(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(windows))]
+    #[test]
+    fn finds_executables_only_and_gives_launchers_a_full_path() {
+        let dir = std::env::temp_dir().join(format!("buadive-bin-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("opencode");
+        std::fs::write(&file, "#!/bin/sh\n").unwrap();
+        assert!(!super::usable_candidate("opencode", &file));
+        assert!(!super::usable_candidate("opencode", &dir));
+        assert!(super::usable_candidate("opencode", &std::env::current_exe().unwrap()));
+        assert!(clean_provider_env()["PATH"].split(':').any(|d| d == "/opt/homebrew/bin"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(windows)]
     #[test]
     fn skips_opencode_placeholder_and_its_npm_launchers() {
         let dir = std::env::temp_dir().join(format!("buadive-shim-{}", std::process::id()));
@@ -821,6 +874,7 @@ mod tests {
 
     use super::*;
 
+    #[cfg(windows)]
     #[test]
     fn finds_winget_packages_installed_without_an_alias() {
         let root = std::env::temp_dir().join(format!("buadive-winget-{}", std::process::id()));
@@ -839,6 +893,13 @@ mod tests {
         assert_eq!(resolve_winget_package("agy", &root), Some(agy));
         assert_eq!(resolve_winget_package("claude", &root), None);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn install_dirs_includes_antigravity_bin() {
+        let Some(home) = buadive_core::paths::home_dir() else { return };
+        assert!(install_dirs().contains(&home.join(".gemini/bin")));
     }
 
     #[test]

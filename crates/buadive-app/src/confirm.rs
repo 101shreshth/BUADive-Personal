@@ -12,20 +12,29 @@
 //!   (`Y` = Allow, `N` / `Esc` = Deny)
 
 use buadive_core::SteeringHub;
+#[cfg(windows)]
 use buadive_cursor::set_confirm_dialog_hwnd;
 use buadive_cursor::typography::{draw_text, inter, measure_text};
 use buadive_voice::VoiceEngine;
+#[cfg(windows)]
 use parking_lot::Mutex;
+#[cfg(windows)]
 use std::sync::OnceLock;
 use tiny_skia::{Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, Transform};
+#[cfg(windows)]
 use windows::core::w;
+#[cfg(windows)]
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
+#[cfg(windows)]
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject, AC_SRC_ALPHA,
     AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS,
 };
+#[cfg(windows)]
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+#[cfg(windows)]
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE};
+#[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
     GetSystemMetrics, KillTimer, LoadCursorW, PostQuitMessage, RegisterClassW, SetCursor,
@@ -37,6 +46,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 const CARD_W: i32 = 432;
 const CARD_H: i32 = 164;
+#[cfg(windows)]
 const TIMER_POLL_ID: usize = 0xC0F1;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -145,6 +155,7 @@ pub fn classify_voice_approval(transcript: &str) -> Option<ConfirmOutcome> {
     None
 }
 
+#[cfg(windows)]
 struct ActiveConfirm {
     req: ConfirmRequest,
     scale: f32,
@@ -156,18 +167,23 @@ struct ActiveConfirm {
     hub: Option<SteeringHub>,
 }
 
+#[cfg(windows)]
 static CONFIRM_STATE: OnceLock<Mutex<Option<ActiveConfirm>>> = OnceLock::new();
+#[cfg(windows)]
 static CLASS_REGISTERED: OnceLock<bool> = OnceLock::new();
 
+#[cfg(windows)]
 fn state_slot() -> &'static Mutex<Option<ActiveConfirm>> {
     CONFIRM_STATE.get_or_init(|| Mutex::new(None))
 }
 
+#[cfg(windows)]
 struct ConfirmGuard {
     voice: Option<VoiceEngine>,
     started_mic_temporarily: bool,
 }
 
+#[cfg(windows)]
 impl Drop for ConfirmGuard {
     fn drop(&mut self) {
         set_confirm_dialog_hwnd(0);
@@ -195,6 +211,7 @@ fn btn_rects() -> (
     (bypass, deny, allow)
 }
 
+#[allow(dead_code)]
 fn hit_test(lx: f32, ly: f32) -> HitBtn {
     let (bypass, deny, allow) = btn_rects();
     let in_rect = |(x, y, w, h): (f32, f32, f32, f32)| lx >= x && lx <= x + w && ly >= y && ly <= y + h;
@@ -464,6 +481,7 @@ pub fn render_confirm_card_pixmap(
     Some(pm)
 }
 
+#[cfg(windows)]
 fn present_confirm_window(hwnd: HWND) {
     let guard = state_slot().lock();
     let Some(st) = guard.as_ref() else { return };
@@ -541,6 +559,7 @@ fn present_confirm_window(hwnd: HWND) {
     }
 }
 
+#[cfg(windows)]
 unsafe extern "system" fn confirm_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -680,8 +699,43 @@ pub fn request_human_confirmation(req: &ConfirmRequest) -> ConfirmOutcome {
     request_human_confirmation_live(req, None, None)
 }
 
+/// Shows the confirmation prompt with live voice Yes/No approval, Stop/Esc cancellation,
+/// and a 1-click "Bypass all" button.
+#[cfg(not(windows))]
+pub fn request_human_confirmation_live(
+    req: &ConfirmRequest,
+    _voice: Option<VoiceEngine>,
+    _hub: Option<SteeringHub>,
+) -> ConfirmOutcome {
+    let body = req
+        .format_body()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n");
+    let script = format!(
+        "button returned of (display dialog \"{body}\" with title \"BUA Dive — Confirm\" buttons {{\"Bypass all\", \"Deny\", \"Allow\"}} default button \"Allow\" cancel button \"Deny\")"
+    );
+    let out = std::process::Command::new("/usr/bin/osascript")
+        .args(["-e", &script])
+        .output();
+    match out {
+        Ok(o) if o.status.success() => {
+            let txt = String::from_utf8_lossy(&o.stdout);
+            if txt.contains("Bypass") {
+                ConfirmOutcome::BypassAll
+            } else if txt.contains("Allow") {
+                ConfirmOutcome::Approved
+            } else {
+                ConfirmOutcome::Denied
+            }
+        }
+        _ => ConfirmOutcome::Denied,
+    }
+}
+
 /// Shows the sleek dark monotone confirmation popup with live voice Yes/No approval,
 /// Stop/Esc cancellation, and a 1-click "Bypass all" button.
+#[cfg(windows)]
 pub fn request_human_confirmation_live(
     req: &ConfirmRequest,
     voice: Option<VoiceEngine>,

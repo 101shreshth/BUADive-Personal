@@ -767,7 +767,7 @@ impl CompanionState {
         let effort = self.cfg_snapshot.reasoning_effort;
         deps.runtime.spawn(async move {
             let _ = providers
-                .warm_up_session(kind, &model, effort, buadive_agent::SYSTEM_PROMPT)
+                .warm_up_session(kind, &model, effort, buadive_agent::system_prompt())
                 .await;
         });
     }
@@ -1040,7 +1040,7 @@ fn welcome(s: &CompanionState, page: usize, k: &Kit) -> El {
         1 => {
             center = center.child(crate::art::light(470., 1.))
                 .child(heading("Give your computer a voice command."))
-                .child(note("Speech is transcribed locally on this PC. Cohere Transcribe 2 Nano (14 languages) is the recommended default."))
+                .child(note("Speech is transcribed locally on this computer. Cohere Transcribe 2 Nano (14 languages) is the recommended default."))
                 .child(note("Commands and screen context go to your chosen model for planning."))
                 .child(el().h(6.))
                 .child(
@@ -1073,7 +1073,7 @@ fn welcome(s: &CompanionState, page: usize, k: &Kit) -> El {
                     if available { "Provider detected" } else { "Choose one provider to get started" })))
                 .child(choices)
                 .child(text(s.connection_note.clone().unwrap_or_else(||
-                    "Windows installs the CLI and its dependencies. Sign in with your own account.".into()))
+                    format!("{} Sign in with your own account.", crate::dependencies::INSTALL_NOTE).into()))
                     .w(560.).wrap().font(inter_style(12., 400.).lh(17.)).color(text_muted()))
                 .child(row().gap(12.).items_center()
                     .child(Button::new("Choose model").variant(ButtonVariant::Neutral).control_size(ControlSize::Large)
@@ -1253,7 +1253,7 @@ fn speech_model_banner(s: &CompanionState, k: &Kit) -> Option<El> {
                         text(
                             s.setup_error
                                 .clone()
-                                .unwrap_or_else(|| format!("{} speech recognition on this PC ({} MB).",
+                                .unwrap_or_else(|| format!("{} speech recognition on this computer ({} MB).",
                                     s.speech_model.languages(), crate::install::download_mb(s.speech_model, true))),
                         )
                         .font(inter_style(11.5, 400.0).lh(15.0))
@@ -2054,7 +2054,7 @@ fn voice_setup(s: &CompanionState, k: &Kit) -> El {
         .variant(ButtonVariant::Contrast).control_size(ControlSize::Large)
         .on_press(|s: &mut CompanionState| s.install_voice()).build(k).key("install-voice"))
         .child(field_label(&format!(
-            "{model} ({}), Silero VAD and Windows speech libraries",
+            "{model} ({}), Silero VAD and speech libraries",
             s.speech_model.quant_label()
         )))
 }
@@ -2289,10 +2289,10 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
             } else if let Some(p) = s.providers.iter().find(|p| p.kind == s.cfg_snapshot.provider) {
                 row().gap(12.).items_center().child(accounts::controls(s,p,k,"selected"))
                     .child(field_label(s.connection_note.as_deref().unwrap_or(
-                        if p.signed_in == Some(true) { p.account_email.as_deref().unwrap_or("Signed in and ready on this PC.") }
+                        if p.signed_in == Some(true) { p.account_email.as_deref().unwrap_or("Signed in and ready on this computer.") }
                         else if p.signed_in == Some(false) { "Sign in to connect your account." }
                         else if p.installed { "Installed. Manage access in the provider window." }
-                        else if crate::dependencies::package(&p.kind).is_some() { "Windows Package Manager will install the CLI and dependencies." }
+                        else if crate::dependencies::package(&p.kind).is_some() { crate::dependencies::INSTALL_NOTE }
                         else { "Follow the setup guide, then refresh models." })))
             } else {el()}),
     );
@@ -2612,7 +2612,7 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
             )
             .child(toggle_row(
                 "Hide notch",
-                "Keep the top notch off screen. Shortcuts, the tray icon and Esc to stop still work.",
+                &format!("Keep the top notch off screen. Shortcuts, the {TRAY} icon and Esc to stop still work."),
                 s.cfg_snapshot.hide_notch,
                 "sw-hide-notch",
                 |s: &mut CompanionState| {
@@ -2622,8 +2622,8 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                 k,
             ))
             .child(toggle_row(
-                "Close to tray",
-                "Closing the window hides it to the system tray while keeping the Dynamic Notch and shortcuts active.",
+                &format!("Close to {TRAY}"),
+                &format!("Closing the window hides it to the {TRAY} while keeping the Dynamic Notch and shortcuts active."),
                 s.cfg_snapshot.close_to_tray,
                 "sw-close-tray",
                 |s: &mut CompanionState| {
@@ -3444,7 +3444,11 @@ fn handle_key_capture(s: &mut CompanionState, ev: &KeyEvent, _tx: &mut Tx) -> bo
     };
 
     let mut parts = Vec::new();
-    if ev.mods.ctrl || ev.mods.cmd {
+    #[cfg(target_os = "macos")]
+    if ev.mods.cmd {
+        parts.push("Cmd".to_string());
+    }
+    if ev.mods.ctrl || (ev.mods.cmd && cfg!(not(target_os = "macos"))) {
         parts.push("Ctrl".to_string());
     }
     if ev.mods.alt {
@@ -3463,7 +3467,10 @@ fn handle_key_capture(s: &mut CompanionState, ev: &KeyEvent, _tx: &mut Tx) -> bo
     true
 }
 
-/// Handles closes that come from Windows, such as Alt+F4 or the taskbar's Close window.
+/// Where the app lives while its window is closed.
+const TRAY: &str = if cfg!(target_os = "macos") { "menu bar" } else { "tray" };
+
+/// Handles closes that come from the system, such as Alt+F4, Cmd+W or the taskbar's Close window.
 fn handle_close_request(s: &mut CompanionState, _tx: &mut Tx) -> CloseResponse {
     if s.hide_to_tray(crate::notch::tray_ready()) {
         CloseResponse::Defer
@@ -3534,6 +3541,8 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
             if ready_deps.start_in_background && crate::notch::tray_ready() {
                 ready_handle.hide();
             }
+            #[cfg(target_os = "macos")]
+            crate::notch::attach(ready_handle.clone());
             if !welcome_marker().is_file() {
                 let intro = ready_handle.clone();
                 ready_deps.runtime.spawn(async move {
