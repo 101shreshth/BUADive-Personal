@@ -197,7 +197,7 @@ impl MemoryStore {
     /// Fast full-text keyword search across ALL `.md` files in `memory/` (including `notes/*.md`).
     pub fn search(&self, query: &str, max_hits: usize) -> Result<Vec<MemoryHit>> {
         self.ensure_initialized()?;
-        let q_low = query.trim().to_ascii_lowercase();
+        let q_low = query.trim().to_lowercase();
         let terms: Vec<String> = q_low
             .split(|c: char| !c.is_alphanumeric())
             .filter(|w| {
@@ -240,7 +240,7 @@ impl MemoryStore {
             let total_blocks = blocks.len().max(1);
             for (idx, (heading, body)) in blocks.into_iter().enumerate() {
                 let combined = format!("{}\n{}", heading, body);
-                let low = combined.to_ascii_lowercase();
+                let low = combined.to_lowercase();
                 let mut score = 0usize;
                 for term in &terms {
                     if low.contains(term) {
@@ -308,13 +308,13 @@ impl MemoryStore {
         // Prune stale visits older than 6 hours
         visits.retain(|v| now.saturating_sub(v.timestamp_epoch) <= 6 * 3600);
 
-        let eff_low = effective_tab.to_ascii_lowercase();
+        let eff_low = effective_tab.to_lowercase();
         let mut preserved_url = clean_url.clone();
         let mut preserved_host = host.clone();
         if let Some(pos) = visits.iter().position(|v| {
             let same_host = host.is_some() && v.host == host && v.tab_title.eq_ignore_ascii_case(&effective_tab);
             let same_tab = !eff_low.is_empty()
-                && v.tab_title.to_ascii_lowercase() == eff_low
+                && v.tab_title.to_lowercase() == eff_low
                 && v.process_name.eq_ignore_ascii_case(process_name.trim());
             let same_url = clean_url.is_some() && v.url == clean_url;
             same_host || same_tab || same_url
@@ -369,7 +369,7 @@ impl MemoryStore {
     /// (e.g. `"youtube"` -> `["(39) lofi music"]`, `"github"` -> `["AliSharjeell/BUADive..."]`),
     /// newest first, so `switch_tab` finds existing tabs even when the tab title omits the brand name!
     pub fn lookup_recent_tab_titles(&self, query: &str) -> Vec<String> {
-        let q = query.trim().to_ascii_lowercase();
+        let q = query.trim().to_lowercase();
         if q.len() < 2 {
             return Vec::new();
         }
@@ -383,19 +383,19 @@ impl MemoryStore {
                 visit.tab_title,
                 visit.window_title
             )
-            .to_ascii_lowercase();
+            .to_lowercase();
             let matched = expanded.iter().any(|term| haystack.contains(term));
             if !matched {
                 continue;
             }
             if !visit.tab_title.is_empty()
-                && !titles.iter().any(|t: &String| t.eq_ignore_ascii_case(&visit.tab_title))
+                && !titles.iter().any(|t: &String| t.to_lowercase() == visit.tab_title.to_lowercase())
             {
                 titles.push(visit.tab_title.clone());
             }
             let stripped = strip_browser_space_prefix(&visit.window_title);
             if !stripped.is_empty()
-                && !titles.iter().any(|t: &String| t.eq_ignore_ascii_case(&stripped))
+                && !titles.iter().any(|t: &String| t.to_lowercase() == stripped.to_lowercase())
             {
                 titles.push(stripped);
             }
@@ -672,6 +672,22 @@ fn split_markdown_blocks(content: &str) -> Vec<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unicode_memory_and_tab_search_preserve_display_case() {
+        let dir = std::env::temp_dir().join(format!("buadive-unicode-{}", uuid::Uuid::new_v4()));
+        let store = MemoryStore::in_dir(dir.clone());
+        store.save("memory", "Встреча с Иваном", "José's café order").unwrap();
+        for query in ["встреча иваном", "JOSÉ CAFÉ"] {
+            let hits = store.search(query, 5).unwrap();
+            assert!(hits.iter().any(|h| h.snippet.contains("José's café order")));
+        }
+        let title = "Москва — Википедия";
+        store.record_visit(None, title, title, "firefox");
+        assert_eq!(store.lookup_recent_tab_titles("москва"), [title]);
+        assert_eq!(store.lookup_recent_tab_titles("ВИКИПЕДИЯ"), [title]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn saves_updates_scratchpad_and_recalls_across_long_memory() {
