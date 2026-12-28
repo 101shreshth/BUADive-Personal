@@ -777,8 +777,11 @@ impl CompanionState {
         let kind = self.cfg_snapshot.provider.clone();
         let model = self.cfg_snapshot.model.clone();
         let effort = self.cfg_snapshot.reasoning_effort;
-        let prompt = buadive_agent::harness::build_turn_system_prompt(&self.cfg_snapshot, &model, effort);
+        #[cfg(target_os = "linux")]
+        let prompt = buadive_agent::harness::standby_system_prompt(&self.cfg_snapshot);
         deps.runtime.spawn(async move {
+            #[cfg(not(target_os = "linux"))]
+            let prompt = buadive_agent::system_prompt();
             let _ = providers
                 .warm_up_session(kind, &model, effort, &prompt)
                 .await;

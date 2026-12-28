@@ -436,9 +436,10 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
                 warm_cfg.provider.clone(),
                 &warm_cfg.model,
                 warm_cfg.reasoning_effort,
-                &buadive_agent::harness::build_turn_system_prompt(
-                    &warm_cfg, &warm_cfg.model, warm_cfg.reasoning_effort,
-                ),
+                #[cfg(target_os = "linux")]
+                &buadive_agent::harness::standby_system_prompt(&warm_cfg),
+                #[cfg(not(target_os = "linux"))]
+                buadive_agent::system_prompt(),
             )
             .await
         {

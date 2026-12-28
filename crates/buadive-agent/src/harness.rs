@@ -915,10 +915,13 @@ impl AgentHarness {
                 let warm_kind = cfg.provider.clone();
                 let warm_model = cfg.model.clone();
                 let warm_effort = cfg.reasoning_effort;
-                let warm_prompt = build_turn_system_prompt(&cfg, &warm_model, warm_effort);
+                #[cfg(target_os = "linux")]
+                let prompt = standby_system_prompt(&cfg);
                 tokio::spawn(async move {
+                    #[cfg(not(target_os = "linux"))]
+                    let prompt = system_prompt();
                     let _ = warm_providers
-                        .warm_up_session(warm_kind, &warm_model, warm_effort, &warm_prompt)
+                        .warm_up_session(warm_kind, &warm_model, warm_effort, &prompt)
                         .await;
                 });
 
@@ -2231,6 +2234,11 @@ impl AgentHarness {
                     ),
                 );
             }
+            let model_profile = crate::model_profile::ModelPromptProfile::for_model(
+                &cfg.provider,
+                &turn_model,
+                turn_effort,
+            );
             // Only a successful, persistent turn can supply a previous frame.
             let persistent = matches!(cfg.provider, buadive_core::ProviderKind::Antigravity | buadive_core::ProviderKind::Codex);
             let reset_visual_session = needs_session || is_escalated_turn || !persistent;
@@ -2263,7 +2271,8 @@ impl AgentHarness {
                 } else if paint_plan {
                     crate::prompt::PAINT_PLAN.to_string()
                 } else {
-                    build_turn_system_prompt(&cfg, &turn_model, turn_effort)
+                    let base = model_profile.build_system_prompt(system_prompt());
+                    if cfg.shows_answers_on_screen() { base + crate::prompt::ON_SCREEN_ANSWERS } else { base }
                 },
                 prompt: turn_prompt,
                 images: std::mem::take(&mut pending_images),
@@ -4359,12 +4368,13 @@ impl AgentHarness {
         if provider_blocked {
             used_provider = false;
         }
-        // Stop detaches the Codex thread. Replenish it while idle, even early in a
-        // conversation. Successful short tasks keep their active thread (issue #25).
-        let codex_stopped = cfg.provider == buadive_core::ProviderKind::Codex && self.hub.is_cancelled();
-        if used_provider && should_prewarm_standby_session(
-            provider_turns_in_session, PRECOMPACT_TRIGGER_TURN, codex_stopped,
-        ) {
+        // Preserve the active session between short commands (issue #25).
+        let prewarm = used_provider
+            && should_prewarm_standby_session(provider_turns_in_session, PRECOMPACT_TRIGGER_TURN);
+        // Stop detaches the Codex thread. Replenish it while idle on Linux.
+        #[cfg(target_os = "linux")]
+        let prewarm = prewarm || (used_provider && replenish_stopped_codex(&cfg.provider, self.hub.is_cancelled()));
+        if prewarm {
             let bg_providers = providers.clone();
             let bg_provider = cfg.provider.clone();
             let bg_model = cfg.model.clone();
@@ -5490,8 +5500,13 @@ fn mentions_problem(summary: &str) -> bool {
     })
 }
 
-/// Keep standby instructions identical to the normal turn, including model and display settings.
-pub fn build_turn_system_prompt(cfg: &AppConfig, model: &str, effort: buadive_core::ReasoningEffort) -> String {
+/// Match the normal turn instructions so the first turn can reuse the standby thread.
+#[cfg(target_os = "linux")]
+pub fn standby_system_prompt(cfg: &AppConfig) -> String {
+    build_turn_system_prompt(cfg, &cfg.model, cfg.reasoning_effort)
+}
+
+fn build_turn_system_prompt(cfg: &AppConfig, model: &str, effort: buadive_core::ReasoningEffort) -> String {
     let base = crate::model_profile::ModelPromptProfile::for_model(&cfg.provider, model, effort)
         .build_system_prompt(system_prompt());
     if cfg.shows_answers_on_screen() {
@@ -5501,8 +5516,13 @@ pub fn build_turn_system_prompt(cfg: &AppConfig, model: &str, effort: buadive_co
     }
 }
 
-fn should_prewarm_standby_session(turns_in_session: usize, precompact_trigger_turn: usize, codex_stopped: bool) -> bool {
-    codex_stopped || turns_in_session + 1 >= precompact_trigger_turn
+#[cfg(target_os = "linux")]
+fn replenish_stopped_codex(provider: &buadive_core::ProviderKind, stopped: bool) -> bool {
+    stopped && *provider == buadive_core::ProviderKind::Codex
+}
+
+fn should_prewarm_standby_session(turns_in_session: usize, precompact_trigger_turn: usize) -> bool {
+    turns_in_session + 1 >= precompact_trigger_turn
 }
 
 fn is_clarification_or_incomplete(summary: &str) -> bool {
@@ -6414,16 +6434,24 @@ fn view_baseline_survives_intervening_turns_and_ignores_failed_delivery() {
     assert!(vb.delivered().is_none());
 }
 
+#[cfg(target_os = "linux")]
 #[test]
-fn standby_session_prewarm_after_codex_stop_or_near_rollover() {
-    assert!(should_prewarm_standby_session(1, 7, true));
+fn only_stopped_codex_needs_an_early_standby() {
+    use buadive_core::ProviderKind;
+    assert!(replenish_stopped_codex(&ProviderKind::Codex, true));
+    assert!(!replenish_stopped_codex(&ProviderKind::Codex, false));
+    assert!(!replenish_stopped_codex(&ProviderKind::Claude, true));
+}
+
+#[test]
+fn standby_session_prewarm_waits_for_rollover_window() {
     for turn in 0..6 {
         assert!(
-            !should_prewarm_standby_session(turn, 7, false),
+            !should_prewarm_standby_session(turn, 7),
             "turn {turn} should reuse active session without creating a standby session"
         );
     }
     for turn in 6..=10 {
-        assert!(should_prewarm_standby_session(turn, 7, false));
+        assert!(should_prewarm_standby_session(turn, 7));
     }
 }
