@@ -168,6 +168,7 @@ pub fn navigation(s: &CompanionState) -> El {
             )
             .on_press(|s: &mut CompanionState| {
                 s.menu_open = false;
+                s.fresh_session = false;
                 s.tab = ActiveTab::Timeline;
             }),
         )

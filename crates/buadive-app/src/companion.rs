@@ -180,6 +180,7 @@ pub struct CompanionState {
     text_steerer: IncrementalWordSteerer,
     text_session: u64,
     selected_run_id: Option<String>,
+    fresh_session: bool,
     details: bool,
     settings_page: usize,
     update_status: String,
@@ -219,6 +220,7 @@ impl CompanionState {
         Self {
             tab: ActiveTab::Timeline,
             menu_open: false,
+            fresh_session: false,
             goal_edit: TextEdit::new(""),
             custom_test_edit: TextEdit::new("Open Calculator and compute 57 * 8"),
             model_edit: TextEdit::new(&cfg.model),
@@ -356,6 +358,7 @@ impl CompanionState {
             app_handle: None,
             tab: ActiveTab::Timeline,
             menu_open: false,
+            fresh_session: false,
             goal_edit: TextEdit::new(""),
             custom_test_edit: TextEdit::new("Open Calculator and compute 57 * 8"),
             model_edit: TextEdit::new(&cfg.model),
@@ -573,6 +576,9 @@ impl CompanionState {
             };
             format!("Dive Lens ({:?}) · {}", sel.mode, win)
         });
+        if self.runs.last().map(|r| &r.run_id) != prior.as_ref() {
+            self.fresh_session = false;
+        }
         if self.selected_run_id.is_none() || self.live_status.running || self.runs.last().map(|r| &r.run_id) != prior.as_ref() {
             if let Some(last) = self.runs.last() {
                 self.selected_run_id = Some(last.run_id.clone());
@@ -1443,7 +1449,7 @@ pub fn view(s: &CompanionState, _cx: &mut Cx<CompanionState>) -> El {
     }
     content = content.child(match s.tab {
         ActiveTab::Timeline => {
-            let history = if s.runs.is_empty() {
+            let history = if s.runs.is_empty() || (s.fresh_session && !s.live_status.running) {
                 layout.home(s, !_cx.is_reduced_motion() && _cx.window_focused())
             } else {
                 build_timeline_pane(s, &k)
@@ -1491,6 +1497,7 @@ fn build_sidebar(s: &CompanionState, k: &Kit, blurred: bool) -> El {
             .hover(text_primary().alpha(0.11))
             .on_press(move |s: &mut CompanionState| {
                 { s.menu_open = false; }
+                if tab == ActiveTab::Timeline { s.fresh_session = false; }
                 s.tab = tab;
             })
             .child(icon(ic, 17.0).color(if active { text_primary() } else { text_muted() }))
@@ -1510,7 +1517,9 @@ fn build_sidebar(s: &CompanionState, k: &Kit, blurred: bool) -> El {
             if let Some(d) = &s.deps {
                 d.new_session_signal.store(true, Ordering::SeqCst);
             }
-            s.toast = Some("Your next command starts a new session. Saved memory stays available.".into());
+            s.fresh_session = true;
+            s.details = false;
+            s.toast = Some("Next command starts a new session. Saved memory stays available.".into());
         })
         .child(icon(&ICON_NEW, 17.).color(accent()))
         .child(text("New session").font(inter_style(14., 560.)).color(accent()));
@@ -1530,7 +1539,7 @@ fn build_sidebar(s: &CompanionState, k: &Kit, blurred: bool) -> El {
     }
     for run in s.runs.iter().rev().take(24) {
         let id = run.run_id.clone();
-        let selected = s.tab == ActiveTab::Timeline && s.selected_run_id.as_ref() == Some(&id);
+        let selected = !s.fresh_session && s.tab == ActiveTab::Timeline && s.selected_run_id.as_ref() == Some(&id);
         let count = run.events.iter().filter(|e| e.kind == TraceEventKind::RunStarted).count();
         let label = if count > 1 { format!("{count} commands") } else { short_model(&run.model) };
         let status = match run.success { Some(true) => "Completed", Some(false) => "Stopped", None => "Running" };
@@ -1543,6 +1552,7 @@ fn build_sidebar(s: &CompanionState, k: &Kit, blurred: bool) -> El {
                 .hover(text_primary().alpha(0.10))
                 .on_press(move |s: &mut CompanionState| {
                     s.menu_open = false;
+                    s.fresh_session = false;
                     s.selected_run_id = Some(id.clone());
                     s.tab = ActiveTab::Timeline;
                 })
