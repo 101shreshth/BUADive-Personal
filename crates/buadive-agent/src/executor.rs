@@ -21,11 +21,29 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
+pub struct ExecutedImageMeta {
+    pub width: u32,
+    pub height: u32,
+    pub encode_ms: u64,
+    pub encoded_bytes: u64,
+    pub is_snippet: bool,
+}
+
+#[derive(Debug, Clone)]
 pub struct ExecutedAction {
     pub tool: String,
     pub summary: String,
     pub output: String,
     pub duration_ms: u64,
+    /// Offset from `execute_observed` start right before native OS dispatch began (D4.0).
+    pub dispatched_at_offset_ms: u64,
+    /// Time spent observing post-action visual/DOM settle (`cv_watch` + UIA refresh).
+    pub observation_ms: u64,
+    /// True only when real evidence confirmed an effect (DOM diff, CV change, watch hit, or direct read-only output).
+    pub observed_effect: bool,
+    pub cv_checked: bool,
+    pub uia_full_snapshots: usize,
+    pub image_meta: Option<ExecutedImageMeta>,
     pub new_snapshot: Option<UiSnapshot>,
     pub attached_image: Option<ChatImage>,
     pub aborted_by_user: bool,
@@ -142,12 +160,17 @@ impl ToolExecutor {
     ) -> Result<ExecutedAction> {
         let started = Instant::now();
         let mut attached_image: Option<ChatImage> = None;
+        let mut image_meta: Option<ExecutedImageMeta> = None;
         let mut need_dom_refresh = false;
         let mut settle_ms: u64 = 24;
         let mut refresh_budget = 0;
         let mut wait_until_change = false;
         let mut dom_watch_spec: Option<DomWatchSpec> = None;
         let mut aborted_by_user = false;
+        let mut cv_checked = false;
+        let mut cv_saw_change = false;
+        let mut uia_full_snapshots = 0usize;
+        let mut dom_watch_hit = false;
         let summary: String;
         let mut output: String;
         // Subscribe BEFORE dispatch so event-driven DOM waits wake immediately on real WinEvents!
@@ -243,6 +266,8 @@ impl ToolExecutor {
                 _ => {}
             }
         }
+        // Record exact monotonic offset right before the native tool operation runs (D4.0).
+        let dispatched_at_offset_ms = started.elapsed().as_millis() as u64;
         match tool {
             "open_url" => {
                 let url = args.get("url").and_then(|v| v.as_str()).unwrap_or("").trim();
@@ -1452,6 +1477,7 @@ impl ToolExecutor {
                     ScreenshotScope::Window
                 };
 
+                let cap_t0 = Instant::now();
                 let res = capture_snippet_sized(
                     resolution,
                     scope,
@@ -1459,6 +1485,7 @@ impl ToolExecutor {
                     save_path,
                     max_width,
                 )?;
+                let cap_ms = cap_t0.elapsed().as_millis() as u64;
                 let shot = res.screenshot;
                 summary = format!(
                     "Snippet {}x{}{}",
@@ -1494,6 +1521,14 @@ impl ToolExecutor {
                 cue(Some((shot.orig_left + shot.orig_width as i32 / 2,
                     shot.orig_top + shot.orig_height as i32 / 2)), action_label(tool), false)?;
                 if attach {
+                    let b64_len = shot.base64_data.len() as u64;
+                    image_meta = Some(ExecutedImageMeta {
+                        width: shot.img_width,
+                        height: shot.img_height,
+                        encode_ms: cap_ms,
+                        encoded_bytes: b64_len,
+                        is_snippet: true,
+                    });
                     attached_image = Some(ChatImage {
                         mime_type: shot.mime_type,
                         base64_data: shot.base64_data,
@@ -1776,6 +1811,7 @@ impl ToolExecutor {
                     Vec::new()
                 };
 
+                let cap_t0 = Instant::now();
                 let (shot, extra_note, applied_som) = if copy_to_clipboard || save_path.is_some() {
                     let snip = capture_snippet(resolution, scope, copy_to_clipboard, save_path)?;
                     let mut notes = Vec::new();
@@ -1846,6 +1882,15 @@ impl ToolExecutor {
                 );
                 cue(Some((shot.orig_left + shot.orig_width as i32 / 2,
                     shot.orig_top + shot.orig_height as i32 / 2)), action_label(tool), false)?;
+                let cap_ms = cap_t0.elapsed().as_millis() as u64;
+                let b64_len = shot.base64_data.len() as u64;
+                image_meta = Some(ExecutedImageMeta {
+                    width: shot.img_width,
+                    height: shot.img_height,
+                    encode_ms: cap_ms,
+                    encoded_bytes: b64_len,
+                    is_snippet: false,
+                });
                 attached_image = Some(ChatImage {
                     mime_type: shot.mime_type,
                     base64_data: shot.base64_data,
@@ -1894,6 +1939,8 @@ impl ToolExecutor {
             }
         }
 
+        let obs_t0 = Instant::now();
+        let had_dom_watch_spec = dom_watch_spec.is_some();
         let new_snapshot = if let Some(spec) = dom_watch_spec.filter(|_| observe_after) {
             // Code-level parsed-DOM element-change trigger: polls UIA DOM in pure Rust with
             // zero LLM turns and triggers the EXACT millisecond the target element appears,
@@ -1906,9 +1953,11 @@ impl ToolExecutor {
                     aborted_by_user = true;
                     break;
                 }
+                uia_full_snapshots += 1;
                 if let Ok(snap) = self.uia.snapshot_foreground(90).await {
                     if let Some(hit) = eval_dom_watch_predicate(&spec, &snap, last_snap) {
                         triggered_msg = Some(hit);
+                        dom_watch_hit = true;
                         latest = Some(snap);
                         break;
                     }
@@ -1999,6 +2048,8 @@ impl ToolExecutor {
                 aborted_by_user = true;
             }
             if let Some(ref rep) = cv_report {
+                cv_checked = true;
+                cv_saw_change = rep.changed;
                 output.push(' ');
                 output.push_str(&rep.summary_tag());
             }
@@ -2017,6 +2068,7 @@ impl ToolExecutor {
             let mut fresh = if same_sparse_gpu_window {
                 last_snap.cloned()
             } else {
+                uia_full_snapshots += 1;
                 self.uia.snapshot_foreground(90).await.ok()
             };
             // Browser navigation and sorting can briefly expose the old results.
@@ -2130,23 +2182,29 @@ impl ToolExecutor {
                 };
                 if !pending { break; }
                 tokio::time::sleep(Duration::from_millis(65)).await;
+                uia_full_snapshots += 1;
                 fresh = self.uia.snapshot_foreground(90).await.ok();
             }
             fresh
         } else {
             None
         };
+        let observation_ms = if observe_after && (need_dom_refresh || had_dom_watch_spec) {
+            obs_t0.elapsed().as_millis() as u64
+        } else {
+            0
+        };
 
+        let dom_changed = new_snapshot
+            .as_ref()
+            .zip(last_snap)
+            .is_some_and(|(new, old)| new.diff_from(old).is_some());
         let is_raw_xy_click = tool == "click"
             && args.get("id").is_none()
             && args.get("name").is_none()
             && args.get("x").is_some()
             && args.get("y").is_some();
         if is_raw_xy_click && observe_after {
-            let dom_changed = new_snapshot
-                .as_ref()
-                .zip(last_snap)
-                .is_some_and(|(new, old)| new.diff_from(old).is_some());
             let cv_unchanged = output.contains("CV: unchanged") || !output.contains("CV: screen changed");
             if !dom_changed && cv_unchanged {
                 output.push_str(
@@ -2155,11 +2213,47 @@ impl ToolExecutor {
             }
         }
 
+        // Honest effect detection (D4.0): never infer desktop effect merely from returning Ok(()).
+        // Read-only / capture / memory tools complete directly; mutating desktop actions require
+        // observed DOM change, CV change, watch trigger, or verified pattern readback when observed.
+        let is_read_only_tool = matches!(
+            tool,
+            "list_apps"
+                | "list_files"
+                | "read_file"
+                | "list_windows"
+                | "inspect"
+                | "screenshot"
+                | "snippet"
+                | "clipboard_read"
+                | "memory_save"
+                | "memory_search"
+                | "memory_read"
+                | "annotate_screen"
+                | "highlight"
+                | "clear_annotations"
+                | "show_numbers"
+                | "hide_numbers"
+        );
+        let observed_effect = !aborted_by_user
+            && (is_read_only_tool
+                || dom_watch_hit
+                || dom_changed
+                || cv_saw_change
+                || (!observe_after && !output.contains("NO EFFECT"))
+                || (last_snap.is_none() && new_snapshot.is_some()));
+
         Ok(ExecutedAction {
             tool: tool.to_string(),
             summary,
             output,
             duration_ms: started.elapsed().as_millis() as u64,
+            dispatched_at_offset_ms,
+            observation_ms,
+            observed_effect,
+            cv_checked,
+            uia_full_snapshots,
+            image_meta,
             new_snapshot,
             attached_image,
             aborted_by_user,
