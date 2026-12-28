@@ -13,12 +13,14 @@ fn pixels(canvas: Pixmap) -> Pixels {
 
 /// Transparent mark, with the same aspect ratio as the source artwork.
 pub fn sidebar_mark(height: f32) -> El {
-    static MARK: OnceLock<Pixels> = OnceLock::new();
-    let mark = MARK.get_or_init(|| {
-        pixels(Pixmap::decode_png(include_bytes!("../../../assets/cursor.png"))
-            .expect("bundled cursor artwork"))
+    static MARK: OnceLock<(Pixels, f32)> = OnceLock::new();
+    let (mark, aspect) = MARK.get_or_init(|| {
+        let image = Pixmap::decode_png(include_bytes!("../../../assets/cursor.png"))
+            .expect("bundled cursor artwork");
+        let aspect = image.width() as f32 / image.height() as f32;
+        (pixels(image), aspect)
     });
-    el().size(height * 70. / 83., height).pixels(mark)
+    el().size(height * aspect, height).pixels(mark)
 }
 
 pub fn light(width: f32, reveal: f32) -> El {
