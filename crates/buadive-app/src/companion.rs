@@ -23,7 +23,7 @@ use rune::{
 };
 use rune_kit::{
     Button, ButtonSkin, ButtonVariant, ControlSize, Kit, SegmentedControl, Switch,
-    TextInput,
+    Select, SelectAppearance, SelectOption, SelectState, TextInput,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -183,6 +183,7 @@ pub struct CompanionState {
     fresh_session: bool,
     details: bool,
     settings_page: usize,
+    provider_picker: SelectState,
     update_status: String,
     checking: bool,
     connecting: Option<ProviderKind>,
@@ -250,6 +251,7 @@ impl CompanionState {
             text_steerer: IncrementalWordSteerer::new(stride),
             details: false,
             settings_page: 0,
+            provider_picker: SelectState::new(),
             update_status: "Automatic updates enabled".into(),
             checking: false,
             connecting: None,
@@ -388,6 +390,7 @@ impl CompanionState {
             text_steerer: IncrementalWordSteerer::new(3),
             details: false,
             settings_page: 0,
+            provider_picker: SelectState::new(),
             update_status: "Automatic updates enabled".into(),
             checking: false,
             connecting: None,
@@ -2121,6 +2124,7 @@ fn build_models_pane(s: &CompanionState, k: &Kit, stack: bool) -> El {
             .child(text(label).font(inter_style(if stack { 12.5 } else { 14. }, if active { 560. } else { 450. }))
                 .color(if active { accent() } else { text_muted() })));
     }
+    let mut overlays = Vec::new();
     let page = match s.settings_page {
             1 => col().w_full().gap(16.).child(voice_settings(s, k, stack)).child(voice_setup(s,k))
                 .child(Button::new("Review setup").variant(ButtonVariant::GhostMuted)
@@ -2140,7 +2144,7 @@ fn build_models_pane(s: &CompanionState, k: &Kit, stack: bool) -> El {
                         .on_press(|s: &mut CompanionState| if crate::updates::ready() {s.restart_for_update()} else {s.check_updates()})
                         .build(k).key("check-updates"))))
             }
-            _ => model_settings(s, k, stack),
+            _ => model_settings(s, k, stack, &mut overlays),
         };
     let body = col().key(format!("settings-content-{}", s.settings_page)).w_full()
         .grow(1.).shrink().min_h(0.).scroll(ScrollSpec::default()).px(inset).py(20.)
@@ -2148,10 +2152,11 @@ fn build_models_pane(s: &CompanionState, k: &Kit, stack: bool) -> El {
     col().grow(1.).shrink().min_h(0.).w_full()
         .child(col().px(inset).pt(12.).gap(12.).w_full().child(header).child(tabs))
         .child(body)
+        .children(overlays)
         .children(s.toast.as_ref().map(|t| field_label(t).px(inset).py(10.).truncate()))
 }
 
-fn model_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
+fn model_settings(s: &CompanionState, k: &Kit, stack: bool, overlays: &mut Vec<El>) -> El {
     let label_column = || if stack { col().w_full() } else { col().grow(1.).shrink().min_w(0.) };
     let active_provider = s.providers.iter().find(|p| p.kind == s.cfg_snapshot.provider);
     let provider_models: Vec<ModelInfo> = active_provider
@@ -2223,42 +2228,17 @@ fn model_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
         .position(|e| *e == s.cfg_snapshot.reasoning_effort)
         .unwrap_or(0);
 
-    // Active Provider chips
-    let mut prov_chips = row().w_full().flex_wrap().gap(6.0);
-    for p in ProviderKind::all() {
-        let active = s.cfg_snapshot.provider == *p;
-        let pk = p.clone();
-        prov_chips = prov_chips.child(
-            row()
-                .key(format!("prov-{}", p.id()))
-                .px(11.0)
-                .py(6.0)
-                .radius(7.0)
-                .fill(if active {
-                    text_primary().alpha(0.14)
-                } else {
-                    bg_elevated()
-                })
-                .border(
-                    1.0,
-                    if active {
-                        text_primary().alpha(0.55)
-                    } else {
-                        border_subtle()
-                    },
-                )
-                .hover(bg_hover())
-                .on_press(move |s: &mut CompanionState| {
-                    let id = s.cfg_snapshot.account_id(&pk);
-                    s.choose_account(pk.clone(), id);
-                })
-                .child(
-                    text(p.short_name())
-                        .font(inter_style(12.0, if active { 600.0 } else { 400.0 }).lh(15.0))
-                        .color(if active { text_primary() } else { text_muted() }),
-                ),
-        );
-    }
+    let providers = Select::options("provider-picker", ProviderKind::all().iter()
+        .map(|p| SelectOption::new(p.id(), p.short_name())))
+        .label("Provider").current(Some(s.cfg_snapshot.provider.id()))
+        .appearance(SelectAppearance::Field).fill().control_size(ControlSize::Large)
+        .open_state(&s.provider_picker, |s: &mut CompanionState| &mut s.provider_picker)
+        .on_choose(|s: &mut CompanionState, value, _| {
+            if let Some(kind) = ProviderKind::all().iter().find(|p| p.id() == value) {
+                s.choose_account(kind.clone(), s.cfg_snapshot.account_id(kind));
+            }
+        })
+        .build(k, overlays);
 
     // Quick-pick models for active provider (always populated from live catalog or fallback)
     let mut model_chips = row().w_full().flex_wrap().gap(6.0);
@@ -2454,7 +2434,7 @@ fn model_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
         col()
             .w_full()
             .gap(12.0)
-            .child(prov_chips)
+            .child(providers)
             .child(accounts::picker(s, k, &s.cfg_snapshot.provider, "model"))
             .child(
                 (if stack { col().w_full().gap(8.) } else { row().w_full().gap(12.).items_center() })
