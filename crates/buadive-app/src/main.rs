@@ -111,6 +111,17 @@ enum Commands {
         #[arg(long)]
         partial: bool,
     },
+    /// Install or benchmark local offline `OneJev-0.8B` multimodal judge (voice aside/nav + visual verification)
+    TestOnejev {
+        #[arg(default_value = "open youtube and search mrbeast")]
+        goal: String,
+        /// Download & SHA-256 verify the pinned 751 MB OneJev-0.8B pack if not already installed
+        #[arg(long)]
+        install: bool,
+        /// Run a live 640x360 screenshot verification (`done` / `loading` / `blocker`) in addition to text tests
+        #[arg(long)]
+        vision: bool,
+    },
     /// Probe the default microphone + 16 kHz resampler + VAD levels
     TestMic {
         #[arg(long, default_value_t = 1500)]
@@ -266,6 +277,9 @@ fn main() -> Result<()> {
         Commands::Providers { discover } => rt.block_on(run_providers_probe(discover)),
         Commands::TestStt { wav, model } => run_test_stt(wav, model),
         Commands::TestReflex { goal, partial } => rt.block_on(run_test_reflex(goal, partial)),
+        Commands::TestOnejev { goal, install, vision } => {
+            rt.block_on(run_test_onejev(goal, install, vision))
+        }
         Commands::TestMic { ms } => {
             println!("{}", buadive_voice::probe_microphone(ms)?);
             Ok(())
@@ -641,6 +655,7 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
     let _ = rt.block_on(async {
         tokio::time::timeout(Duration::from_secs(3), async {
             harness_shutdown.shutdown_local_reflex().await;
+            buadive_providers::jev::shutdown_local().await;
             providers.shutdown_all().await;
         })
         .await
@@ -657,6 +672,58 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
 fn enable_codex_fast(cfg: &mut AppConfig) -> Result<()> {
     anyhow::ensure!(cfg.provider == ProviderKind::Codex, "--fast requires the Codex provider");
     cfg.codex_fast = true;
+    Ok(())
+}
+
+async fn run_test_onejev(goal: String, do_install: bool, vision: bool) -> Result<()> {
+    let mut status = buadive_providers::discover_onejev();
+    println!("OneJev-0.8B status: {}", status.summary());
+    if do_install && !status.is_installed() {
+        println!(
+            "Downloading pinned OneJev-0.8B pack ({} MB) with SHA-256 verification...",
+            crate::install::onejev_download_mb()
+        );
+        let dir = crate::install::download_onejev(|p| {
+            if p % 10 == 0 {
+                println!("  OneJev-0.8B install: {p}%");
+            }
+        })
+        .await?;
+        println!("Installed OneJev-0.8B into {}", dir.display());
+        status = buadive_providers::discover_onejev();
+    }
+    anyhow::ensure!(
+        status.is_ready(),
+        "OneJev-0.8B not ready: {} (run with --install or click Install OneJev-0.8B in Settings -> Model)",
+        status.summary()
+    );
+    let t0 = std::time::Instant::now();
+    let aside = buadive_providers::jev::is_aside(&goal).await;
+    println!(
+        "[Text Aside]  {} ms | \"{goal}\" -> is_aside={aside}",
+        t0.elapsed().as_millis()
+    );
+    let t1 = std::time::Instant::now();
+    let nav = buadive_providers::jev::navigation(&goal).await;
+    println!(
+        "[Text Nav]    {} ms | \"{goal}\" -> nav={nav:?}",
+        t1.elapsed().as_millis()
+    );
+    if vision {
+        let shot = buadive_cursor::screenshot::capture_screenshot(
+            buadive_cursor::screenshot::ScreenResolution::P360,
+            buadive_cursor::screenshot::ScreenshotScope::Window,
+            &[],
+        )?;
+        let res = buadive_providers::onejev::shared_onejev()
+            .verify_visual_outcome(&goal, "captured live window", &shot.base64_data)
+            .await?;
+        println!(
+            "[Vision P360] {} ms | done={:.2} loading={:.2} blocker={} (conf={:.2})",
+            res.elapsed_ms, res.done_prob, res.loading_prob, res.blocker, res.blocker_confidence
+        );
+    }
+    buadive_providers::jev::shutdown_local().await;
     Ok(())
 }
 

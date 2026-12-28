@@ -42,6 +42,86 @@ fn model_file(model: SpeechModel) -> PinnedFile {
     }
 }
 
+/// Pinned immutable Hugging Face files for `OmniJev/OneJev-0.8B` (GGUF Q4_K_M + mmproj-Q8_0, 752 MB total).
+const ONEJEV_FILES: [PinnedFile; 2] = [
+    (
+        buadive_providers::onejev::ONEJEV_MODEL_FILE,
+        "https://huggingface.co/mradermacher/OneJev-0.8B-GGUF/resolve/428e979708430abab4317e86575cbafad0e9bec4/OneJev-0.8B.Q4_K_M.gguf",
+        672_330_176,
+        "7d944c726877d369bd131f9e8d74861cd2580a116799c128085a1f2e08d1509b",
+    ),
+    (
+        buadive_providers::onejev::ONEJEV_MMPROJ_FILE,
+        "https://huggingface.co/mradermacher/OneJev-0.8B-GGUF/resolve/428e979708430abab4317e86575cbafad0e9bec4/OneJev-0.8B.mmproj-Q8_0.gguf",
+        115_923_712,
+        "bef1d4970ec7ac0c4bb5cfb96e73472c61fbfa7915a1d7cfe9dd2a497f97a360",
+    ),
+];
+
+/// Download size of the pinned `OneJev-0.8B` Vision + Text GGUF pack in MiB (~752 MiB).
+pub fn onejev_download_mb() -> u64 {
+    ONEJEV_FILES.iter().map(|f| f.2).sum::<u64>() >> 20
+}
+
+/// One-click SHA-256-verified installer for `OmniJev/OneJev-0.8B` (GGUF Q4_K_M + vision mmproj)
+/// into `%LOCALAPPDATA%\BUADive-Computer\onejev-pack\`. Skips files already on disk with matching size.
+pub async fn download_onejev(mut progress: impl FnMut(u8)) -> Result<PathBuf> {
+    let dir = buadive_providers::onejev_pack_dir()
+        .context("Missing local application folder for onejev-pack")?;
+    tokio::fs::create_dir_all(&dir).await?;
+
+    let client = reqwest::Client::builder()
+        .https_only(true)
+        .connect_timeout(std::time::Duration::from_secs(20))
+        .read_timeout(std::time::Duration::from_secs(90))
+        .build()?;
+
+    let total: u64 = ONEJEV_FILES.iter().map(|f| f.2).sum();
+    let mut received = 0u64;
+    let mut percent = 0u8;
+
+    for (name, url, size, hash) in ONEJEV_FILES {
+        let dest = dir.join(name);
+        if dest.is_file()
+            && std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0) == size
+        {
+            received += size;
+            let current = ((received * 100) / total).min(100) as u8;
+            if current != percent {
+                progress(current);
+                percent = current;
+            }
+            continue;
+        }
+        let stage = dir.join(format!("{name}.part"));
+        let mut response = client.get(url).send().await?.error_for_status()?;
+        let mut file = tokio::fs::File::create(&stage).await?;
+        let mut digest = Sha256::new();
+        let mut count = 0u64;
+        while let Some(bytes) = response.chunk().await? {
+            count += bytes.len() as u64;
+            ensure!(count <= size, "Unexpected size for {name}");
+            digest.update(&bytes);
+            file.write_all(&bytes).await?;
+            let current = (((received + count) * 100) / total).min(100) as u8;
+            if current != percent {
+                progress(current);
+                percent = current;
+            }
+        }
+        file.flush().await?;
+        drop(file);
+        ensure!(
+            count == size && format!("{:x}", digest.finalize()) == hash,
+            "Could not verify SHA-256 for {name}. Retry the download."
+        );
+        tokio::fs::rename(stage, dest).await?;
+        received += size;
+    }
+    progress(100);
+    Ok(dir)
+}
+
 /// Download size in MiB, with or without the speech runtime.
 pub fn download_mb(model: SpeechModel, runtime_ready: bool) -> u64 {
     let runtime = if runtime_ready { 0 } else { RUNTIME.iter().map(|f| f.2).sum() };
@@ -227,6 +307,11 @@ fn every_speech_model_has_a_pinned_download() {
     assert_eq!(download_mb(SpeechModel::Moonshine, true), 282);
     assert_eq!(download_mb(SpeechModel::GigaAm, true), 243);
     assert_eq!(download_mb(SpeechModel::Qwen3Asr, true), 562);
+    assert_eq!(onejev_download_mb(), 751);
+    for (name, url, size, hash) in ONEJEV_FILES {
+        assert!(url.starts_with("https://huggingface.co/") && url.ends_with(name) && !url.contains("/main/"));
+        assert!(size > 100 << 20 && hash.len() == 64);
+    }
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

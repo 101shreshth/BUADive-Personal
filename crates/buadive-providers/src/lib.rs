@@ -7,9 +7,9 @@ pub mod decision;
 pub mod discovery;
 pub mod engine;
 mod freebuff;
-#[cfg(target_os = "linux")]
 pub mod jev;
 pub mod local_reflex;
+pub mod onejev;
 pub mod readiness;
 pub mod ril;
 pub mod stream_parser;
@@ -21,6 +21,9 @@ pub use discovery::{clean_provider_env, discover_provider, probe_all_providers, 
 pub use engine::ProviderEngine;
 pub use local_reflex::{
     discover_local_reflex, reflex_pack_dir, LocalReflexClient, LocalReflexReply, LocalReflexStatus,
+};
+pub use onejev::{
+    discover_onejev, onejev_pack_dir, shared_onejev, OneJevClient, OneJevStatus, VisualCheckResult,
 };
 pub use readiness::{ReadinessCache, ReadinessKey};
 pub use ril::{parse_reflex_ril, EscalateKind, ReflexDecision, RilStreamParser};

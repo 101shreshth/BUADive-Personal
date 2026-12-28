@@ -170,6 +170,8 @@ pub struct CompanionState {
     connection_note: Option<String>,
     installing: Option<u8>,
     setup_error: Option<String>,
+    onejev_installing: Option<u8>,
+    onejev_error: Option<String>,
     setup_page: Option<usize>,
     intro_seconds: f32,
     toast: Option<String>,
@@ -235,6 +237,8 @@ impl CompanionState {
             connection_note: None,
             installing: None,
             setup_error: None,
+            onejev_installing: None,
+            onejev_error: None,
             setup_page: (!welcome_marker().is_file()).then_some(0),
             intro_seconds: 0.,
             selected_run_id: None,
@@ -371,6 +375,8 @@ impl CompanionState {
             connection_note: None,
             installing: None,
             setup_error: None,
+            onejev_installing: None,
+            onejev_error: None,
             setup_page: None,
             intro_seconds: 3.,
             selected_run_id: Some(rid.clone()),
@@ -749,6 +755,34 @@ impl CompanionState {
                     }
                     Ok((None, None)) => {}
                     Err(e) => s.setup_error = Some(format!("{e:#}")),
+                }
+            });
+        });
+    }
+
+    fn install_onejev(&mut self) {
+        let (Some(deps), Some(handle)) = (self.deps.clone(), self.app_handle.clone()) else { return };
+        if self.onejev_installing.is_some() { return; }
+        self.onejev_installing = Some(0);
+        self.onejev_error = None;
+        deps.runtime.spawn(async move {
+            let result = crate::install::download_onejev(|percent| {
+                handle.update(move |s, _| {
+                    s.onejev_installing = Some(percent);
+                });
+            })
+            .await;
+            handle.update(move |s, _| {
+                s.onejev_installing = None;
+                match result {
+                    Ok(_) => {
+                        s.cfg_snapshot.onejev_enabled = true;
+                        s.commit_config(true);
+                        s.toast = Some("OneJev-0.8B installed and active (Vision + Text)".into());
+                    }
+                    Err(e) => {
+                        s.onejev_error = Some(format!("{e:#}"));
+                    }
                 }
             });
         });
@@ -2417,6 +2451,78 @@ fn build_models_pane(s: &CompanionState, k: &Kit, #[cfg(target_os = "linux")] st
             ));
         }
         let reflex_status = buadive_providers::discover_local_reflex().summary();
+        let onejev_status = buadive_providers::discover_onejev();
+        let onejev_row = if let Some(p) = s.onejev_installing {
+            row()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap(12.0)
+                .child(
+                    text(format!("Installing OneJev-0.8B (Vision + Text) · {p}%"))
+                        .font(inter_style(12.5, 500.0).lh(16.0))
+                        .color(text_primary()),
+                )
+                .child(
+                    row()
+                        .w(140.0)
+                        .h(5.0)
+                        .radius(2.5)
+                        .fill(bg_hover())
+                        .child(el().w(1.4 * p as f32).h(5.0).radius(2.5).fill(text_primary())),
+                )
+        } else if !onejev_status.is_installed() {
+            let sub = s.onejev_error.clone().unwrap_or_else(|| {
+                format!(
+                    "Offline voice aside/nav filter + local screenshot verifier ({} MB, Apache 2.0).",
+                    crate::install::onejev_download_mb()
+                )
+            });
+            row()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap(12.0)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            text("OneJev-0.8B Multimodal Judge")
+                                .font(inter_style(12.5, 500.0).lh(16.0))
+                                .color(text_primary()),
+                        )
+                        .child(
+                            text(sub)
+                                .font(inter_style(11.5, 400.0).lh(15.0))
+                                .color(text_muted())
+                                .wrap(),
+                        ),
+                )
+                .child(
+                    Button::new(&format!("Install OneJev-0.8B ({} MB)", crate::install::onejev_download_mb()))
+                        .variant(ButtonVariant::Contrast)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut CompanionState| s.install_onejev())
+                        .build(k)
+                        .key("btn-install-onejev"),
+                )
+        } else {
+            let summary = onejev_status.summary();
+            toggle_row(
+                "OneJev-0.8B Local Judge (Vision + Voice)",
+                &summary,
+                s.cfg_snapshot.onejev_enabled,
+                "sw-onejev-enabled",
+                |s: &mut CompanionState| {
+                    s.cfg_snapshot.onejev_enabled = !s.cfg_snapshot.onejev_enabled;
+                    s.commit_config(true);
+                },
+                k,
+            )
+        };
         options = options
             .child(toggle_row(
                 "Local Reflex (Dive-Reflex-0.6B CPU)",
@@ -2429,6 +2535,7 @@ fn build_models_pane(s: &CompanionState, k: &Kit, #[cfg(target_os = "linux")] st
                 },
                 k,
             ))
+            .child(onejev_row)
             .child(toggle_row(
                 "Real-time mode",
                 "Instant 0 ms cursor glide and steps-first zero-preamble streaming for Skydive-speed control.",

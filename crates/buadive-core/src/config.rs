@@ -605,6 +605,9 @@ pub struct AppConfig {
     /// Enable local sub-1B CPU reflex model (`Dive-Reflex-0.6B`) before cloud LLM calls when installed.
     #[serde(default)]
     pub local_reflex_enabled: bool,
+    /// Enable local offline `OneJev-0.8B` multimodal judge (voice aside/nav + visual verification).
+    #[serde(default)]
+    pub onejev_enabled: bool,
     /// Real-time low-latency profile (0ms cursor glide, steps-first streaming, zero precautionary waits).
     #[serde(default)]
     pub realtime_mode: bool,
@@ -690,6 +693,7 @@ impl Default for AppConfig {
             codex_fast: false,
             cli_isolation: false,
             local_reflex_enabled: false,
+            onejev_enabled: false,
             realtime_mode: false,
             speculative_thought_nav: false,
             max_steps: 0,

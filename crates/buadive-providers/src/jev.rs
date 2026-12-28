@@ -1,6 +1,23 @@
 //! Optional TypeSafe decisions. Only fixed labels reach the controller, never model-generated tools.
+#[cfg(target_os = "linux")]
 mod key;
+#[cfg(target_os = "linux")]
 pub use key::{has_saved_key, is_configured, remove_key, save_key};
+
+#[cfg(not(target_os = "linux"))]
+mod key {
+    use reqwest::header::HeaderValue;
+    pub(super) fn auth() -> Option<HeaderValue> {
+        let raw = std::env::var("TYPESAFE_API_KEY").ok()?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let mut val = HeaderValue::from_str(&format!("Bearer {trimmed}")).ok()?;
+        val.set_sensitive(true);
+        Some(val)
+    }
+}
 
 use reqwest::header::AUTHORIZATION;
 use serde_json::{Value, json};
@@ -159,7 +176,33 @@ pub async fn navigation(text: &str) -> Option<Navigation> {
     navigation_choice(&query(navigation_request(text)).await?)
 }
 
+/// Visual post-action verification using local `OneJev-0.8B` (single cached image pass, $0 offline).
+pub async fn verify_visual_outcome(
+    goal: &str,
+    action_summary: &str,
+    png_base64: &str,
+) -> Option<crate::onejev::VisualCheckResult> {
+    if !crate::onejev::discover_onejev().has_vision() {
+        return None;
+    }
+    crate::onejev::shared_onejev()
+        .verify_visual_outcome(goal, action_summary, png_base64)
+        .await
+        .ok()
+}
+
+/// Stops the persistent local `OneJev-0.8B` loopback server on clean app exit.
+pub async fn shutdown_local() {
+    crate::onejev::shared_onejev().shutdown().await;
+}
+
 async fn query(body: Value) -> Option<Value> {
+    // Prefer local offline OneJev-0.8B when installed (zero cloud cost, works across Windows/macOS/Linux!).
+    if crate::onejev::discover_onejev().is_ready() {
+        if let Ok(val) = crate::onejev::shared_onejev().decide(&body, None).await {
+            return Some(val);
+        }
+    }
     let auth = key::auth()?;
     let mut response = CLIENT
         .as_ref()?
