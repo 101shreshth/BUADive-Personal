@@ -573,6 +573,40 @@ pub fn is_navigation_tool(tool: &str) -> bool {
     )
 }
 
+/// Classifies whether a streamed action is eligible for immediate early execution BEFORE the
+/// full provider envelope finishes (D4.5 §2).
+/// Allows read-only discovery, reversible navigation, and reversible `scroll`; strictly holds
+/// unknown clicks, toggles, typing, closing windows, account mutations, and consequential steps.
+pub fn is_reversible_early_stream_tool(tool: &str, args: &Value) -> bool {
+    if is_consequential_step(tool, args) {
+        return false;
+    }
+    match tool {
+        "list_apps" | "list_files" | "read_file" | "list_windows" | "memory_search"
+        | "memory_read" => true,
+        "open_url" | "open_app" | "switch_tab" | "open_path" | "focus_window" => true,
+        "window_control" => {
+            let act = args
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("focus")
+                .trim()
+                .to_ascii_lowercase();
+            matches!(act.as_str(), "focus" | "restore" | "maximize")
+        }
+        "scroll" => {
+            let dir = args
+                .get("direction")
+                .and_then(|v| v.as_str())
+                .unwrap_or("down")
+                .trim()
+                .to_ascii_lowercase();
+            matches!(dir.as_str(), "up" | "down" | "left" | "right")
+        }
+        _ => false,
+    }
+}
+
 /// Identifies actions that transmit, publish, purchase, or permanently delete so the ExecutionGate
 /// requires explicit authorization and NEVER auto-retries them!
 pub fn is_consequential_step(tool: &str, args: &Value) -> bool {
@@ -768,5 +802,48 @@ mod tests {
             assert!(is_consequential_step("hotkey", &serde_json::json!({"keys": keys})), "{keys}");
         }
         assert!(!is_consequential_step("hotkey", &serde_json::json!({"keys": "cmd+c"})));
+    }
+
+    #[test]
+    fn d45_classifies_reversible_streaming_tools_and_preserves_seq_on_trailing_malformed_record() {
+        assert!(is_reversible_early_stream_tool(
+            "scroll",
+            &serde_json::json!({"direction": "down", "amount": 6})
+        ));
+        assert!(is_reversible_early_stream_tool(
+            "switch_tab",
+            &serde_json::json!({"target": "youtube"})
+        ));
+        assert!(is_reversible_early_stream_tool(
+            "window_control",
+            &serde_json::json!({"action": "focus", "title": "Dia"})
+        ));
+        assert!(!is_reversible_early_stream_tool(
+            "window_control",
+            &serde_json::json!({"action": "close", "title": "Dia"})
+        ));
+        assert!(!is_reversible_early_stream_tool(
+            "type_text",
+            &serde_json::json!({"text": "hello"})
+        ));
+        assert!(!is_reversible_early_stream_tool(
+            "toggle",
+            &serde_json::json!({"id": "e1"})
+        ));
+        assert!(!is_reversible_early_stream_tool(
+            "click",
+            &serde_json::json!({"name": "Send"})
+        ));
+
+        // Action-first envelope (no leading thought) dispatches seq 1 before chunk 2 fails!
+        let mut p = StreamingActionParser::new();
+        let e1 = p.push_chunk(r#"{"steps":[{"tool":"scroll","args":{"direction":"down"}}"#);
+        assert_eq!(e1.len(), 1);
+        assert!(matches!(&e1[0], StreamParseEvent::Action(a) if a.seq == 1 && a.step.tool == "scroll"));
+        let e2 = p.push_chunk(r#",{"tool":"run_shell","args":{}}]}"#);
+        assert!(matches!(e2.as_slice(), [StreamParseEvent::Rejected { .. }]));
+        assert!(p.has_failed());
+        // Already-validated seq 1 is still accounted for via last_seq() so caller discards ONLY unexecuted steps!
+        assert_eq!(p.last_seq(), 1);
     }
 }
