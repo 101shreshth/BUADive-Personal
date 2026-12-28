@@ -1455,7 +1455,7 @@ pub fn view(s: &CompanionState, _cx: &mut Cx<CompanionState>) -> El {
                 build_timeline_pane(s, &k)
             };
             col().w_full().grow(1.).shrink().min_h(0.)
-                .child(history).child(build_top_composer(s, &k, layout.stack))
+                .child(history).child(composer(s, &k, layout.stack))
         }
         ActiveTab::Models => build_models_pane(s, &k, layout.stack),
         ActiveTab::Tests => build_timeline_pane(s, &k),
@@ -1622,39 +1622,27 @@ fn build_sidebar(s: &CompanionState, k: &Kit, blurred: bool) -> El {
         .child(footer)
 }
 
-fn build_top_composer(s: &CompanionState, k: &Kit, stack: bool) -> El {
-    let run_skin = ButtonSkin::for_variant(k, ButtonVariant::Contrast)
-        .fill(text_primary())
-        .ink(Color::srgb(0x080808))
-        .icon(Color::srgb(0x080808));
-
+fn composer(s: &CompanionState, k: &Kit, stack: bool) -> El {
     let mic_skin = if s.voice_ui.listening {
-        ButtonSkin::for_variant(k, ButtonVariant::Contrast)
-            .fill(text_primary().alpha(0.18))
-            .ink(text_primary())
-            .icon(text_primary())
-            .ring(Some((1.0, text_primary())))
-    } else {
         ButtonSkin::for_variant(k, ButtonVariant::Neutral)
-            .fill(bg_elevated())
-            .ink(text_primary())
-            .icon(text_muted())
-            .ring(Some((1.0, border_subtle())))
+            .fill(success_color().alpha(0.12)).ink(success_color()).icon(success_color())
+    } else {
+        ButtonSkin::for_variant(k, ButtonVariant::GhostMuted).icon(text_muted()).ink(text_muted())
     };
 
     let input = TextInput::new(&s.goal_edit)
         .width(None)
-        .height(36.0)
-        .placeholder("What would you like to do?")
+        .height(38.).plain().text_style(inter_style(15., 440.).lh(22.))
+        .placeholder(if s.live_status.running { "Add a correction…" } else { "Describe a task…" })
         .on_edit(|s: &mut CompanionState| &mut s.goal_edit)
         .on_change(|s: &mut CompanionState, _| s.handle_goal_changed())
         .on_submit(|s: &mut CompanionState, _| s.submit_goal())
         .label("Command prompt")
         .build(k);
 
-    let run_btn = Button::new("Run")
+    let run_btn = Button::new(if s.live_status.running { "Send" } else { "Run" })
         .control_size(ControlSize::Large)
-        .skin(run_skin)
+        .variant(ButtonVariant::Contrast)
         .on_press(|s: &mut CompanionState| s.submit_goal())
         .build(k)
         .key("btn-run");
@@ -1695,7 +1683,7 @@ fn build_top_composer(s: &CompanionState, k: &Kit, stack: bool) -> El {
     let message = if s.live_status.running { Some(&s.live_status.status_text) }
         else if !s.voice_ui.partial_transcript.is_empty() { Some(&s.voice_ui.partial_transcript) }
         else { s.toast.as_ref() };
-    let mut panel = col().w_full().px(24.).pb(22.).pt(10.).gap(10.);
+    let mut panel = col().w_full().px(28.).pb(26.).pt(14.).gap(10.);
     if let Some(cli_boot) = s.cli_startup() {
         panel = panel.child(
             row()
@@ -1797,7 +1785,10 @@ fn build_top_composer(s: &CompanionState, k: &Kit, stack: bool) -> El {
         panel = panel.px(12.).pb(12.);
         top_row = col().w_full().gap(8.).child(input).child(top_row);
     }
-    panel.child(top_row.px(12.).py(12.).fill(bg_surface()).radius(18.).border(1.,border_strong()))
+    let frame = top_row.key("composer-frame").pl(16.).pr(10.).py(10.)
+        .fill(bg_elevated()).radius(16.)
+        .border(1., if s.goal_edit.focused { accent().alpha(0.8) } else { border_strong() });
+    panel.child(frame)
 }
 
 fn build_timeline_pane(s: &CompanionState, k: &Kit) -> El {
