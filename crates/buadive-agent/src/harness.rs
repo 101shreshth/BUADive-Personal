@@ -503,8 +503,7 @@ impl AgentHarness {
         );
         let mut active_lens_prompt: Option<String> = None;
         let mut pending_images: Vec<ChatImage> = Vec::new();
-
-        let mut queued_view = None;
+        let mut view_baseline = ViewBaseline::default();
         if last_snap.is_some() {
             full_uia_count += 1;
         }
@@ -776,7 +775,7 @@ impl AgentHarness {
                 }
                 pending_images.clear();
                 observation.latest = None;
-                queued_view = None;
+                view_baseline.clear();
                 verification_frame = false;
                 parse_failures = 0;
                 reminded_renderer = false;
@@ -2199,11 +2198,12 @@ impl AgentHarness {
             );
             // Only a successful, persistent turn can supply a previous frame.
             let persistent = matches!(cfg.provider, buadive_core::ProviderKind::Antigravity | buadive_core::ProviderKind::Codex);
-            if needs_session || is_escalated_turn || !persistent {
+            let reset_visual_session = needs_session || is_escalated_turn || !persistent;
+            if reset_visual_session {
                 image_dedup = crate::verify::ImageDeduplicator::new();
             }
             let mut next_images = image_dedup.clone();
-            let previous_view: Option<(String, buadive_cursor::cv_watch::LumaFrame)> = queued_view.take();
+            let requested_view = view_baseline.take_for_turn(reset_visual_session);
             let context = last_snap.as_ref().map_or(0, |snap| {
                 let url = snap.nodes.iter().find(|n| n.role == "doc").and_then(|n| n.value.as_deref());
                 fnv1a_64(format!("{}|{}|{:?}|{}|{}",snap.window.hwnd,snap.window.title,url,
@@ -2622,6 +2622,7 @@ impl AgentHarness {
             let resp = match turn_res {
                 Some(Ok(mut r)) => {
                     image_dedup = next_images;
+                    view_baseline.commit_delivered(requested_view);
                     r.elapsed_ms = provider_started.elapsed().as_millis() as u64;
                     if turn_is_verify {
                         verify_total_ms += r.elapsed_ms;
@@ -3743,7 +3744,7 @@ impl AgentHarness {
                                 let url = snap.nodes.iter().find(|n| n.role == "doc").and_then(|n| n.value.as_deref());
                                 let key = format!("{account_scope_key}|{}|{:?}|{}", snap.window.title, url, input.text);
                                 if let Ok(frame) = buadive_cursor::cv_watch::capture_cv_frame(Some(snap.window.hwnd)) {
-                                    if let Some((x,y,w,height)) = previous_view.as_ref()
+                                    if let Some((x,y,w,height)) = view_baseline.delivered()
                                         .filter(|(k,_)| k == &key)
                                         .and_then(|(_,old)| crate::verify::recheck_region(old, &frame))
                                     {
@@ -3968,7 +3969,7 @@ impl AgentHarness {
                                     }
                                 }
                                 if let Some(ref img) = exec.attached_image {
-                                    queued_view = view;
+                                    view_baseline.queue(view);
                                     let img_hash = fnv1a_64(img.base64_data.as_bytes());
                                     let (w, h, enc_ms, enc_bytes, src_kind) = match &exec.image_meta {
                                         Some(meta) => (
@@ -6179,4 +6180,69 @@ impl LastObservation {
         tag.dt_ms = tag.dt_ms.saturating_add(observed.elapsed().as_millis() as u64);
         Some(tag.format_prompt_tag())
     }
+}
+
+#[derive(Default)]
+struct ViewBaseline {
+    delivered: Option<(String, buadive_cursor::cv_watch::LumaFrame)>,
+    queued: Option<(String, buadive_cursor::cv_watch::LumaFrame)>,
+}
+
+impl ViewBaseline {
+    fn clear(&mut self) {
+        self.delivered = None;
+        self.queued = None;
+    }
+
+    fn queue(&mut self, view: Option<(String, buadive_cursor::cv_watch::LumaFrame)>) {
+        if view.is_some() {
+            self.queued = view;
+        }
+    }
+
+    fn take_for_turn(
+        &mut self,
+        reset_session: bool,
+    ) -> Option<(String, buadive_cursor::cv_watch::LumaFrame)> {
+        if reset_session {
+            self.delivered = None;
+        }
+        self.queued.take()
+    }
+
+    fn commit_delivered(&mut self, sent: Option<(String, buadive_cursor::cv_watch::LumaFrame)>) {
+        if sent.is_some() {
+            self.delivered = sent;
+        }
+    }
+
+    fn delivered(&self) -> Option<&(String, buadive_cursor::cv_watch::LumaFrame)> {
+        self.delivered.as_ref()
+    }
+}
+
+#[test]
+fn view_baseline_survives_intervening_turns_and_ignores_failed_delivery() {
+    use buadive_cursor::cv_watch::{LumaFrame, CV_H, CV_W};
+    let frame = || LumaFrame::from_luma(7, (0, 0, 1280, 720), vec![12; CV_W * CV_H]);
+    let mut vb = ViewBaseline::default();
+    vb.queue(Some(("k1".into(), frame())));
+    // Failed turn drops requested_view without promoting delivered baseline!
+    let _failed = vb.take_for_turn(false);
+    assert!(vb.delivered().is_none());
+
+    // Successful delivery promotes baseline and survives an intervening non-screenshot turn!
+    vb.queue(Some(("k1".into(), frame())));
+    let sent = vb.take_for_turn(false);
+    vb.commit_delivered(sent);
+    assert_eq!(vb.delivered().map(|(k, _)| k.as_str()), Some("k1"));
+
+    let intervening = vb.take_for_turn(false);
+    assert!(intervening.is_none());
+    vb.commit_delivered(intervening);
+    assert_eq!(vb.delivered().map(|(k, _)| k.as_str()), Some("k1"));
+
+    // Session reset clears prior delivered baseline.
+    let _ = vb.take_for_turn(true);
+    assert!(vb.delivered().is_none());
 }
