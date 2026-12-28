@@ -535,6 +535,13 @@ pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
     if !active.is_final && active.session == ev.session && active.utterance == ev.utterance {
         return None;
     }
+    // A second utterance requests another wheel action. Its final is still the same occurrence.
+    if active.session.is_some() && active.session == ev.session && active.utterance.is_some()
+        && ev.utterance > active.utterance && crate::local::is_scroll_command(&active.text)
+        && crate::local::is_scroll_command(&ev.text)
+    {
+        return Some(Change::Replace(ev.clone()));
+    }
     if text == clean(&active.text)
         || raw == clean(&active.text)
         || is_same_pending_intent(&active.text, &ev.text)
@@ -786,4 +793,16 @@ mod tests {
         .in_utterance(4);
         assert!(route(&active_after_rev, &next_part).is_none());
     }
+}
+
+#[test]
+fn second_scroll_replaces_a_planning_turn_but_not_its_own_partial() {
+    use buadive_core::SteerEvent;
+    let first = SteerEvent::voice_final("Scroll down.", 2).in_session(1).in_utterance(1);
+    let second = SteerEvent::voice_partial("Scroll down.", "Scroll down.", 2).in_session(1).in_utterance(2);
+    assert!(matches!(route(&first, &second), Some(Change::Replace(_))));
+    let end = SteerEvent::voice_final("Scroll down.", 2).in_session(1).in_utterance(2);
+    assert!(route(&second, &end).is_none());
+    assert!(crate::local::is_scroll_command("No, scroll down."));
+    assert!(!crate::local::is_scroll_command("No, don't scroll down."));
 }

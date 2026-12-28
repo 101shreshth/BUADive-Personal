@@ -761,7 +761,11 @@ impl AgentHarness {
                     }
                     Change::Replace(next) => {
                         log("Replaced task", &input.text);
-                        task_record.reset_for_unrelated_task(&next);
+                        if crate::local::is_scroll_command(&input.text) && crate::local::is_scroll_command(&next.text) {
+                            task_record.ingest_utterance(&next);
+                        } else {
+                            task_record.reset_for_unrelated_task(&next);
+                        }
                         input = next;
                     }
                 }
@@ -833,6 +837,9 @@ impl AgentHarness {
                         _ = self.hub.cancelled() => None,
                         snap = self.executor.uia.snapshot_window(hwnd, 90) => snap.ok(),
                     },
+                    None if crate::local::is_scroll_command(&input.text)
+                        && last_snap.as_ref().is_some_and(|s| buadive_cursor::foreground_window_rect()
+                            .is_some_and(|w| w.0 == s.window.hwnd)) => last_snap.take(),
                     None if last_action_report.is_empty() && crate::local::early_launch(&input, Some(&self.executor.apps)).is_some() => None,
                     None => tokio::select! {
                         biased;

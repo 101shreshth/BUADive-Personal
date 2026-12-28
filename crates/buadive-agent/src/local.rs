@@ -479,10 +479,19 @@ pub fn launch_with_catalog_state(
 }
 
 /// Instant <20ms local fast-path for unambiguous scroll voice/text commands.
-fn instant_scroll(cmd: &str) -> Option<(&'static str, Value)> {
-    let normalized = cmd
+pub(crate) fn is_scroll_command(text: &str) -> bool {
+    let cmd = command(text);
+    matches!(instant_scroll(&cmd), Some(("scroll", _)))
+        || matches!(cmd.as_str(), "more down" | "more up" | "further down" | "further up")
+}
+
+fn instant_scroll(original: &str) -> Option<(&'static str, Value)> {
+    // A corrective "no" only qualifies a positive wheel command. Never strip negation generally.
+    let cmd = cmd.strip_prefix("no, scroll ").or_else(|| cmd.strip_prefix("no scroll "))
+        .map(|suffix| format!("scroll {suffix}"));
+    let normalized = cmd.as_deref().unwrap_or(original)
         .strip_prefix("keep ")
-        .unwrap_or(cmd)
+        .unwrap_or(cmd.as_deref().unwrap_or(original))
         .trim();
     match normalized {
         "page down" | "go down a page" => return Some(("hotkey", json!({"keys": "pagedown"}))),
@@ -496,6 +505,11 @@ fn instant_scroll(cmd: &str) -> Option<(&'static str, Value)> {
         _ => {}
     }
     let rest = normalized.strip_prefix("scroll ")?.trim();
+    for noun in [" this list", " the list", " this menu", " this dropdown", " this panel"] {
+        if let Some(dir @ ("up" | "down")) = rest.strip_suffix(noun) {
+            return Some(("scroll", json!({"direction":dir, "amount":7, "require_panel":true})));
+        }
+    }
     let (dir, amount) = match rest {
         "down" | "down more" | "more down" | "further down" | "more" => ("down", 7),
         "down a bit" | "down a little" | "down slightly" | "slightly down" | "a bit down" | "a little down" => ("down", 4),
