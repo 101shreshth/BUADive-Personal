@@ -1619,7 +1619,7 @@ fn build_sidebar(s: &CompanionState, k: &Kit, blurred: bool) -> El {
     } else if blurred {
         col().fill(bg_sidebar().alpha(0.88))
     } else {
-        col().gradient(Color::srgb(0x121214), Color::srgb(0x0D0D0F))
+        col().gradient(bg_surface(), bg_sidebar())
     };
     sidebar
         .key("sidebar")
