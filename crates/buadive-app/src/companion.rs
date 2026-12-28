@@ -1281,7 +1281,6 @@ fn build_custom_titlebar(s: &CompanionState) -> El {
         .w_full()
         .h(34.0)
         .fill(bg_void())
-        .border_sides([0.0, 0.0, 1.0, 0.0], border_subtle())
         .items_center()
         .child(
             row()
@@ -1291,13 +1290,6 @@ fn build_custom_titlebar(s: &CompanionState) -> El {
                 .gap(8.0)
                 .items_center()
                 .window_drag()
-                .child(logo(16.0))
-                .child(
-                    text("BUA Dive")
-                        .font(inter_style(11.5, 550.0).lh(14.0))
-                        .color(text_muted()),
-                )
-                .child(el().w(8.0))
                 .child(status_pill)
                 .child(el().grow(1.0)),
         )
@@ -1406,54 +1398,49 @@ pub fn view(s: &CompanionState, _cx: &mut Cx<CompanionState>) -> El {
     let k = companion_kit();
 
     let layout = layout::Layout::new(_cx.window_size());
-    let inner = if let Some(page) = s.setup_page {
-        welcome(s, page, &k, _cx.window_size())
-    } else {
-        let mut main_col = col().grow(1.0).shrink().min_w(0.0).h_full().fill(bg_void());
-        if let Some(banner) = speech_model_banner(s, &k) {
-            main_col = main_col.child(banner);
+    let root = col().w_full().h_full();
+    if let Some(page) = s.setup_page {
+        return root.fill(bg_void())
+            .child(build_custom_titlebar(s))
+            .child(welcome(s, page, &k, _cx.window_size()).grow(1.).shrink().min_h(0.));
+    }
+
+    let mut content = col().key("workspace").grow(1.).shrink().min_w(0.).h_full()
+        .fill(bg_void()).child(build_custom_titlebar(s));
+    if layout.compact {
+        content = content.child(layout::navigation(s));
+        if s.menu_open {
+            return content.child(build_sidebar(s, &k).w_full().grow(1.).shrink().min_h(0.));
         }
-        let timeline = || {
-            if s.runs.is_empty() {
+    }
+    if let Some(banner) = speech_model_banner(s, &k) {
+        content = content.child(banner);
+    }
+    content = content.child(match s.tab {
+        ActiveTab::Timeline => {
+            let history = if s.runs.is_empty() {
                 layout.home(s, !_cx.is_reduced_motion() && _cx.window_focused())
             } else {
                 build_timeline_pane(s, &k)
-            }
-        };
-        main_col = main_col.child(match s.tab {
-            ActiveTab::Timeline => col()
-                .w_full()
-                .grow(1.0)
-                .shrink()
-                .min_h(0.0)
-                .child(timeline())
-                .child(build_top_composer(s, &k, layout.stack)),
-            ActiveTab::Models => build_models_pane(s, &k, layout.stack),
-            ActiveTab::Tests => build_timeline_pane(s, &k),
-        });
-        let wide = |content: El| row().w_full().grow(1.).shrink().min_h(0.).fill(bg_void())
-            .child(build_sidebar(s, &k)).child(content);
-        if layout.compact {
-            let body = if s.menu_open { build_sidebar(s, &k).w_full() } else { main_col };
-            col().w_full().min_w(0.).min_h(0.)
-                .child(layout::navigation(s))
-                .child(el().grow(1.).shrink().min_h(0.).w_full().child(body))
-        } else {
-            wide(main_col)
+            };
+            col().w_full().grow(1.).shrink().min_h(0.)
+                .child(history).child(build_top_composer(s, &k, layout.stack))
         }
-    };
-
-    col()
-        .w_full()
-        .h_full()
-        .fill(bg_void())
-        .child(build_custom_titlebar(s))
-        .child(inner.grow(1.0).shrink().min_h(0.0))
+        ActiveTab::Models => build_models_pane(s, &k, layout.stack),
+        ActiveTab::Tests => build_timeline_pane(s, &k),
+    });
+    if layout.compact {
+        root.child(content)
+    } else {
+        row().w_full().h_full().child(build_sidebar(s, &k)).child(content)
+    }
 }
 
 fn build_sidebar(s: &CompanionState, k: &Kit) -> El {
     // Brand header: BUA PNG logo + BUA Dive, then Model · Effort on row 1 and Provider on row 2
     let brand = row()
+        .key("sidebar-brand")
+        .window_drag()
         .w_full()
         .px(16.0)
         .py(18.0)
@@ -1672,7 +1659,8 @@ fn build_sidebar(s: &CompanionState, k: &Kit) -> El {
 
     let _ = k;
     col()
-        .w(224.0)
+        .key("sidebar")
+        .w(layout::SIDEBAR)
         .h_full()
         .fill(bg_sidebar())
         .border_sides([0.0, 1.0, 0.0, 0.0], border_subtle())

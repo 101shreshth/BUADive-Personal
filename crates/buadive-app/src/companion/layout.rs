@@ -2,7 +2,7 @@
 //! Its pixel buffer is shared across sizes and the spring changes paint, not layout.
 use super::*;
 
-const SIDEBAR: f32 = 224.;
+pub(super) const SIDEBAR: f32 = 240.;
 const BAR: f32 = 46.;
 
 #[derive(Clone, Copy)]
