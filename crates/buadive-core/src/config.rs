@@ -621,6 +621,10 @@ pub struct AppConfig {
     pub dive4_experiments: Dive4ExperimentsConfig,
     pub hotkeys: HotkeyConfig,
     pub voice: VoiceConfig,
+    /// Ask TypeSafe Jev about ambiguous final transcripts. The API key stays in the environment.
+    #[cfg(target_os = "linux")]
+    #[serde(default)]
+    pub jev_voice_filter: bool,
     pub byok: ByokConfig,
 }
 
@@ -655,6 +659,8 @@ impl Default for AppConfig {
             dive4_experiments: Dive4ExperimentsConfig::default(),
             hotkeys: HotkeyConfig::default(),
             voice: VoiceConfig::default(),
+            #[cfg(target_os = "linux")]
+            jev_voice_filter: false,
             byok: ByokConfig::default(),
         }
     }
@@ -850,6 +856,19 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn jev_voice_filter_requires_opt_in_and_survives_reload() {
+        let mut old = serde_json::to_value(AppConfig::default()).unwrap();
+        assert_eq!(old["jev_voice_filter"], false);
+        old.as_object_mut().unwrap().remove("jev_voice_filter");
+        let mut cfg: AppConfig = serde_json::from_value(old).unwrap();
+        assert!(!cfg.jev_voice_filter);
+        cfg.jev_voice_filter = true;
+        let saved = serde_json::to_value(cfg).unwrap();
+        assert!(serde_json::from_value::<AppConfig>(saved).unwrap().jev_voice_filter);
+    }
 
     #[test]
     fn accounts_keep_separate_models_and_api_settings() {

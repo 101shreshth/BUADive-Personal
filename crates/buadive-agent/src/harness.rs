@@ -1597,6 +1597,10 @@ impl AgentHarness {
                     // so interrupting even a 1.2s browser/app launch responds in <5ms!
                     #[cfg(target_os = "linux")]
                     let started_on_partial = !input.is_final;
+                    #[cfg(target_os = "linux")]
+                    let early_workspace = started_on_partial && tool == "window_control"
+                        && args["action"] == "workspace"
+                        && input.signal == buadive_core::SteerSignal::DirectLocal;
                     let mut local_steered_in_flight = false;
                     let local_started = Instant::now();
                     let local_res = {
@@ -1744,8 +1748,16 @@ impl AgentHarness {
                             }
                             // Motion has already happened. Wait for the rest of this utterance
                             // locally rather than asking the planner to perform it again.
-                            if verified_scroll && !input.is_final && !local_steered_in_flight {
-                                match await_pending_speech_or_cancel(steer_rx, &input, &self.hub, Duration::from_millis(1600)).await {
+                            let wait_for_end = verified_scroll;
+                            let timeout = Duration::from_millis(1600);
+                            #[cfg(target_os = "linux")]
+                            let (wait_for_end, timeout) = if early_workspace {
+                                // Capture caps an utterance at 900 × 32 ms. Do not start
+                                // a planner turn for an already executed first clause.
+                                (true, Duration::from_secs(30))
+                            } else { (wait_for_end, timeout) };
+                            if wait_for_end && !input.is_final && !local_steered_in_flight {
+                                match await_pending_speech_or_cancel(steer_rx, &input, &self.hub, timeout).await {
                                     PendingSpeechWake::Cancelled => continue 'planning,
                                     PendingSpeechWake::Event(ev) => {
                                         if let Some(change) = agenda::route(&input, &ev) {
@@ -1754,6 +1766,12 @@ impl AgentHarness {
                                         }
                                         self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes);
                                         task_record.ingest_utterance(&input);
+                                    }
+                                    #[cfg(target_os = "linux")]
+                                    PendingSpeechWake::LostStream if early_workspace => {
+                                        final_quiet = true;
+                                        final_summary = std::mem::take(&mut last_action_report);
+                                        break 'planning;
                                     }
                                     PendingSpeechWake::LostStream => {}
                                 }

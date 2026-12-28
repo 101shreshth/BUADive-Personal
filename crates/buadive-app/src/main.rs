@@ -11,6 +11,8 @@ mod instance;
 mod mcp;
 mod notch;
 mod startup;
+#[cfg(target_os = "linux")]
+mod voice_route;
 
 use anyhow::Result;
 use buadive_agent::{
@@ -386,7 +388,9 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
     }
     let voice_hub = hub.clone();
     #[cfg(target_os = "linux")]
-    let voice_hub = voice_hub.with_short_pause(buadive_agent::controller::short_navigation_request);
+    let voice_hub = voice_hub
+        .with_short_pause(buadive_agent::controller::short_navigation_request)
+        .with_early_navigation(buadive_agent::controller::early_navigation_request);
     let voice = VoiceEngine::start(cfg.read().voice.clone(), voice_hub);
     let confirm_cfg = Arc::clone(&cfg);
     let confirm_voice = voice.clone();
@@ -524,6 +528,13 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
                 _ => continue,
             };
             if runner.status().running { continue; }
+            #[cfg(target_os = "linux")]
+            {
+                let enabled = settings.read().jev_voice_filter;
+                if voice_route::skip(&ev, &runner.hub, enabled, buadive_providers::jev::is_aside(&ev.text)).await {
+                    continue;
+                }
+            }
             if new_session_bg.swap(false, std::sync::atomic::Ordering::SeqCst) {
                 active_session = None;
             }

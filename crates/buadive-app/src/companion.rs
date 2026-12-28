@@ -2590,6 +2590,26 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
             ),
     );
 
+    #[cfg(target_os = "linux")]
+    let voice_card = voice_card.child(toggle_row(
+        "Filter side conversations with Jev",
+        &format!(
+            "When the intended listener is unclear, BUA Dive sends the final transcript text to TypeSafe. API charges may apply. {}",
+            if buadive_providers::jev::is_configured() {
+                "TYPESAFE_API_KEY detected."
+            } else {
+                "Unavailable until you set TYPESAFE_API_KEY in the environment and restart BUA Dive."
+            }
+        ),
+        s.cfg_snapshot.jev_voice_filter,
+        "sw-jev-voice-filter",
+        |s: &mut CompanionState| {
+            s.cfg_snapshot.jev_voice_filter = !s.cfg_snapshot.jev_voice_filter;
+            s.commit_config(true);
+        },
+        k,
+    ));
+
     // Clean Controls card (NO BYOK keys here — BYOK lives in OpenAI / Anthropic / Gemini under Model!)
     let notch_mode_idx = match s.cfg_snapshot.notch_mode {
         NotchMode::Compact => 0,

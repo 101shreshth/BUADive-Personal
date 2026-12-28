@@ -670,6 +670,10 @@ fn run_continuous_listening(
     let mut speech_epoch = hub.cancel_epoch();
     #[cfg(target_os = "linux")]
     let mut active_at_onset = false;
+    #[cfg(target_os = "linux")]
+    let mut prepared = false;
+    #[cfg(target_os = "linux")]
+    let mut navigation_end = NavigationEnd { hub, event: None };
     let mut stream_active = false;
     let mut last_partial = String::new();
     let mut speech_frames = 0usize;
@@ -765,7 +769,10 @@ fn run_continuous_listening(
                     utterance_pcm.clear();
                     speech_epoch = hub.cancel_epoch();
                     #[cfg(target_os = "linux")]
-                    { active_at_onset = hub.task_active(); }
+                    {
+                        active_at_onset = hub.task_active();
+                        prepared = false;
+                    }
                     steerer.reset();
                     last_partial.clear();
                     speech_frames = 0;
@@ -807,10 +814,12 @@ fn run_continuous_listening(
                 let had_trailing_ws = text.ends_with(char::is_whitespace);
                 let trimmed = text.trim();
                 if !trimmed.is_empty() && trimmed != last_partial {
+                    #[cfg(target_os = "linux")]
+                    let previous = std::mem::take(&mut last_partial);
                     last_partial = trimmed.to_string();
                     #[cfg(target_os = "linux")]
                     let (steering, addressed, verify_first) = (
-                        crate::audience::can_steer_early(trimmed, hub.task_active()),
+                        navigation_end.event.is_none() && crate::audience::can_steer_early(trimmed, hub.task_active()),
                         crate::audience::addressed(trimmed),
                         speaker_verifier.requires_verification(),
                     );
@@ -834,8 +843,46 @@ fn run_continuous_listening(
                         }
                     } else if speech_guard.is_likely_self_echo(&last_partial, false) {
                         // Ignore our own spoken playback echo
-                    } else if !steering || verify_first || speech_epoch != hub.cancel_epoch() {
-                        // Never launch a partial command from ambient conversation.
+                    } else if verify_first || speech_epoch != hub.cancel_epoch() {
+                        // Wait for speaker verification. Never revive cancelled input.
+                    } else if !steering {
+                        #[cfg(target_os = "linux")]
+                        if !active_at_onset && !hub.task_active() && navigation_end.event.is_none()
+                            && !steerer.has_started() && crate::audience::direct_request(trimmed)
+                        {
+                            if !prepared {
+                                // Warm readiness and foreground context without disclosing
+                                // the transcript or opening a task for speculative planning.
+                                let mut ev = SteerEvent::prepare_session("");
+                                ev.queued_epoch = Some(speech_epoch);
+                                hub.send(ev);
+                                prepared = true;
+                            }
+                            if let Some(head) = crate::audience::navigation_head(&previous, trimmed)
+                                && hub.accepts_early_navigation(&head)
+                                && let (SteerDecision::EmitPartial { full, delta, word_count, .. }, _) =
+                                    steerer.on_partial_adaptive(&format!("{head} "), true)
+                                && full == head
+                            {
+                                let mut ev = SteerEvent::voice_partial(full, delta, word_count)
+                                    .in_session(session)
+                                    .in_utterance(utterance)
+                                    .with_revision(steerer.revision())
+                                    .with_intent_generation(hub.intent_generation())
+                                    .with_audio_sample_offset(session_samples_16k)
+                                    .with_signal(SteerSignal::DirectLocal);
+                                if let Some(t) = utterance_onset_ms { ev = ev.with_speech_onset_ms(t); }
+                                if let Some(t) = last_voiced_ms { ev = ev.with_last_voiced_ms(t); }
+                                ev.queued_epoch = Some(speech_epoch);
+                                // Keep the remaining clause private until the final
+                                // speaker/echo checks. Stop still bypasses this branch.
+                                let mut end = SteerEvent::utterance_end(head, word_count, ev.revision + 1)
+                                    .in_session(session).in_utterance(utterance);
+                                end.queued_epoch = Some(speech_epoch);
+                                navigation_end.event = Some(end);
+                                hub.send(ev);
+                            }
+                        }
                     } else {
                         let corrected_out = if contextual_correction {
                             corrector.correct_with(&last_partial, fuzzy_names)
@@ -887,6 +934,8 @@ fn run_continuous_listening(
                                     break;
                                 }
                                 SteerDecision::PrepareSession { raw } => {
+                                    #[cfg(target_os = "linux")]
+                                    let raw = { let _ = raw; String::new() };
                                     let mut ev = SteerEvent::prepare_session(raw)
                                         .in_session(session)
                                         .in_utterance(utterance)
@@ -1058,14 +1107,20 @@ fn run_continuous_listening(
                             ev = ev.with_last_voiced_ms(lv);
                         }
                         #[cfg(target_os = "linux")]
-                        { ev.queued_epoch = Some(speech_epoch); }
+                        {
+                            ev.queued_epoch = Some(speech_epoch);
+                            navigation_end.event = None;
+                        }
                         hub.send(ev);
                     }
                 } else if !cfg!(target_os = "linux") {
                     ui.write().partial_transcript.clear();
                 }
                 #[cfg(target_os = "linux")]
-                ui.write().partial_transcript.clear();
+                {
+                    navigation_end.finish();
+                    ui.write().partial_transcript.clear();
+                }
 
                 // Reset ONLY this utterance and STAY ALWAYS LISTENING!
                 stt.reset();
@@ -1083,6 +1138,54 @@ fn run_continuous_listening(
     }
 
     Ok(exit_reason)
+}
+
+// If the microphone is muted, disconnected or the tail is filtered, release
+// the wait for final speech without exposing the rejected continuation.
+#[cfg(target_os = "linux")]
+struct NavigationEnd<'a> {
+    hub: &'a SteeringHub,
+    event: Option<SteerEvent>,
+}
+
+#[cfg(target_os = "linux")]
+impl NavigationEnd<'_> {
+    fn finish(&mut self) {
+        if let Some(end) = self.event.take()
+            && end.queued_epoch == Some(self.hub.cancel_epoch())
+        {
+            self.hub.send(end);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for NavigationEnd<'_> {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn interrupted_navigation_seals_the_clause_once_unless_stopped() {
+    let hub = SteeringHub::new();
+    let mut rx = hub.subscribe();
+    let pending = || {
+        let mut event = SteerEvent::utterance_end("go to workspace two", 4, 2);
+        event.queued_epoch = Some(hub.cancel_epoch());
+        NavigationEnd { hub: &hub, event: Some(event) }
+    };
+    let mut end = pending();
+    end.finish();
+    drop(end);
+    assert_eq!(rx.try_recv().unwrap().signal, SteerSignal::UtteranceEnd);
+    assert!(rx.try_recv().is_err());
+    let end = pending();
+    hub.request_cancel();
+    drop(end);
+    assert_eq!(rx.try_recv().unwrap().signal, SteerSignal::Stop);
+    assert!(rx.try_recv().is_err());
 }
 
 #[cfg(not(target_os = "linux"))]

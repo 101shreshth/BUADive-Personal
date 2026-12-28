@@ -429,6 +429,8 @@ pub struct SteeringHub {
     task_active: Arc<AtomicBool>,
     #[cfg(target_os = "linux")]
     short_pause: Option<fn(&str) -> bool>,
+    #[cfg(target_os = "linux")]
+    early_navigation: Option<fn(&str) -> bool>,
 }
 
 impl Default for SteeringHub {
@@ -453,6 +455,8 @@ impl SteeringHub {
             task_active: Arc::new(AtomicBool::new(false)),
             #[cfg(target_os = "linux")]
             short_pause: None,
+            #[cfg(target_os = "linux")]
+            early_navigation: None,
         }
     }
 
@@ -501,6 +505,19 @@ impl SteeringHub {
     #[cfg(target_os = "linux")]
     pub fn accepts_short_pause(&self, text: &str) -> bool {
         self.short_pause.is_some_and(|eligible| eligible(text))
+    }
+
+    /// A short pause still finalizes speech. Acting before a pause requires a
+    /// stricter allowlist, shared with the agent's deterministic parser.
+    #[cfg(target_os = "linux")]
+    pub fn with_early_navigation(mut self, eligible: fn(&str) -> bool) -> Self {
+        self.early_navigation = Some(eligible);
+        self
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn accepts_early_navigation(&self, text: &str) -> bool {
+        self.early_navigation.is_some_and(|eligible| eligible(text))
     }
 
     pub fn reset_for_run(&self) {

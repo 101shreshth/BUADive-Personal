@@ -96,6 +96,11 @@ pub fn short_navigation_request(text: &str) -> bool {
 }
 
 #[cfg(target_os = "linux")]
+pub fn early_navigation_request(text: &str) -> bool {
+    crate::local::absolute_workspace(text).is_some()
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 fn short_pauses_are_limited_to_complete_navigation() {
     assert!(short_navigation_request("Scroll down."));

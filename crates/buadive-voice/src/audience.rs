@@ -149,6 +149,28 @@ pub fn direct_request(raw: &str) -> bool {
     imperative(&words(raw)) && !side_conversation(raw)
 }
 
+/// Require agreement across distinct recognizer updates and an explicit
+/// clause break. Only the first clause may be dispatched before finalization.
+pub(crate) fn navigation_head(previous: &str, current: &str) -> Option<String> {
+    if current.contains(['-', '+']) || previous.contains(['-', '+']) {
+        return None; // Never normalize a relative workspace number to an absolute one.
+    }
+    let line = words(current);
+    let (head, next) = line.split_once(" and ").or_else(|| line.split_once(" then "))?;
+    let next = next.strip_prefix("then ").unwrap_or(next);
+    if !imperative(next) || !direct_request(current)
+        || !["switch to workspace ", "go to workspace "].iter().any(|p| head.starts_with(p))
+    {
+        return None;
+    }
+    let before = words(previous);
+    let old_tail = before.strip_prefix(head)?;
+    if !matches!(old_tail.split_whitespace().next(), None | Some("and" | "then")) {
+        return None;
+    }
+    Some(head.to_string())
+}
+
 fn payload(clean: &str) -> Option<&str> {
     let mut rest = clean;
     while let Some(tail) = ["uh ", "um ", "hey ", "ok ", "okay ", "hi ", "hello ", "yo ", "hej "]
@@ -342,6 +364,22 @@ pub fn side_conversation(raw: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn early_navigation_needs_stability_and_a_real_next_clause() {
+        let prior = "Go to workspace two.";
+        let next = "Go to workspace two and open Firefox";
+        assert_eq!(navigation_head(prior, next).as_deref(), Some("go to workspace two"));
+        assert!(navigation_head("Go to workspace three", next).is_none());
+        assert!(navigation_head("Go to workspace twenty", next).is_none());
+        assert!(navigation_head("Go to workspace -2", "Go to workspace -2 and open mail").is_none());
+        for text in ["Go to workspace two", "Go to workspace two and", "Go to workspace two or four",
+            "Go to workspace two and actually no", "I told him to go to workspace two and open mail",
+            "Switch to next workspace and open mail", "Move this window to workspace two and open mail"]
+        {
+            assert!(navigation_head(prior, text).is_none(), "{text}");
+        }
+    }
 
     #[test]
     fn reactions_and_fragments_do_not_preempt_active_work() {
