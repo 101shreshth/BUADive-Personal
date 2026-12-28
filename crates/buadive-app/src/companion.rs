@@ -1040,10 +1040,37 @@ fn welcome_marker() -> std::path::PathBuf {
     AppConfig::config_path().with_file_name("welcome-v1")
 }
 
-fn welcome(s: &CompanionState, page: usize, k: &Kit) -> El {
-    let mut center = col().w_full().grow(1.).center().gap(14.);
-    let heading = |title: &str| text(title.to_owned()).font(inter_style(34., 600.).lh(46.)).color(text_primary());
-    let note = |line: &str| text(line.to_owned()).font(inter_style(14., 420.).lh(21.)).color(text_muted());
+fn speech_options(s: &CompanionState, k: &Kit, id: &'static str, _compact: bool) -> El {
+    #[cfg(target_os = "linux")]
+    if _compact {
+        let mut choices = row().key(id).w_full().flex_wrap().center().gap(6.);
+        for model in SpeechModel::ALL {
+            let skin = if model == s.speech_model { ButtonVariant::Contrast } else { ButtonVariant::Neutral };
+            choices = choices.child(Button::new(model.languages()).control_size(ControlSize::Small).variant(skin)
+                .on_press(move |s: &mut CompanionState| s.choose_speech_model(model))
+                .build(k).key(format!("speech-{}", model.languages())));
+        }
+        return choices;
+    }
+    SegmentedControl::new(&SpeechModel::ALL.map(SpeechModel::languages),
+        SpeechModel::ALL.iter().position(|m| *m == s.speech_model))
+        .key(id).fit()
+        .on_pick(|s: &mut CompanionState, idx: usize, _| s.choose_speech_model(SpeechModel::ALL[idx]))
+        .build(k)
+}
+
+fn welcome(s: &CompanionState, page: usize, k: &Kit, #[cfg(target_os = "linux")] window: (f32, f32)) -> El {
+    #[cfg(not(target_os = "linux"))]
+    let window = (f32::INFINITY, f32::INFINITY);
+    let available = (window.0 - 40.).max(0.);
+    let small = window.0 < 620.;
+    let wrap = |label: El| if available < 810. {
+        label.w(available).wrap().align(rune::Align::Center)
+    } else { label };
+    let mut center = col().w_full().grow(1.).center().gap(if small { 10. } else { 14. });
+    let heading = |title: &str| wrap(text(title.to_owned())
+        .font(if small { inter_style(24., 600.).lh(29.) } else { inter_style(34., 600.).lh(46.) }).color(text_primary()));
+    let note = |line: &str| wrap(text(line.to_owned()).font(inter_style(14., 420.).lh(21.)).color(text_muted()));
     let next = |label: &'static str, id: &'static str, page| Button::new(label)
         .control_size(ControlSize::Large).variant(if page == 2 && !s.voice_ui.ready { ButtonVariant::GhostMuted } else { ButtonVariant::Contrast })
         .on_press(move |s: &mut CompanionState| s.setup_page = Some(page)).build(k).key(id);
@@ -1053,7 +1080,7 @@ fn welcome(s: &CompanionState, page: usize, k: &Kit) -> El {
             let light = 1. - (1. - (t / 1.25).clamp(0., 1.)).powi(4);
             let write = ((t - 0.16) / 1.18).clamp(0., 1.);
             let fade = ((t - 0.84) / 0.52).clamp(0., 1.);
-            center = center.child(crate::art::light(770., light))
+            center = center.child(crate::art::light(available.min(770.), light))
                 .child(crate::art::signature(write))
                 .child(text("BUA Dive").font(inter_style(60., 630.).lh(72.)).color(text_primary()).opacity(fade))
                 .child(note("Speak a task. Watch it happen. Change your mind as you go.").opacity(fade))
@@ -1061,20 +1088,13 @@ fn welcome(s: &CompanionState, page: usize, k: &Kit) -> El {
                 .child(next("Get started", "intro-go", 1));
         }
         1 => {
-            center = center.child(crate::art::light(470., 1.))
+            center = center.child(crate::art::light(available.min(470.), 1.))
                 .child(heading("Give your computer a voice command."))
                 .child(note("Speech is transcribed locally on this computer. Cohere Transcribe 2 Nano (14 languages) is the recommended default."))
                 .child(note("Commands and screen context go to your chosen model for planning."))
                 .child(el().h(6.))
                 .child(
-                    SegmentedControl::new(
-                        &SpeechModel::ALL.map(SpeechModel::languages),
-                        SpeechModel::ALL.iter().position(|m| *m == s.speech_model),
-                    )
-                    .key("welcome-speech-model")
-                    .fit()
-                    .on_pick(|s: &mut CompanionState, idx: usize, _| s.choose_speech_model(SpeechModel::ALL[idx]))
-                    .build(k),
+                    speech_options(s, k, "welcome-speech-model", small),
                 )
                 .child(el().h(6.))
                 .child(voice_setup(s, k))
@@ -1082,7 +1102,7 @@ fn welcome(s: &CompanionState, page: usize, k: &Kit) -> El {
                 .child(next(if s.voice_ui.ready { "Continue" } else { "Continue with text" }, "voice-next", 2));
         }
         _ => {
-            let mut choices = row().gap(10.).items_center();
+            let mut choices = if small { col() } else { row() }.gap(10.).items_center();
             for provider in s.providers.iter().filter(|p| matches!(p.kind, ProviderKind::Antigravity | ProviderKind::Codex)) {
                 choices = choices.child(provider_button(s, provider, k, "welcome"));
             }
@@ -1097,7 +1117,7 @@ fn welcome(s: &CompanionState, page: usize, k: &Kit) -> El {
                 .child(choices)
                 .child(text(s.connection_note.clone().unwrap_or_else(||
                     format!("{} Sign in with your own account.", crate::dependencies::INSTALL_NOTE).into()))
-                    .w(560.).wrap().font(inter_style(12., 400.).lh(17.)).color(text_muted()))
+                    .w(available.min(560.)).wrap().font(inter_style(12., 400.).lh(17.)).color(text_muted()))
                 .child(row().gap(12.).items_center()
                     .child(Button::new("Choose model").variant(ButtonVariant::Neutral).control_size(ControlSize::Large)
                         .on_press(|s: &mut CompanionState| s.finish_setup(true)).build(k).key("choose-model"))
@@ -1105,13 +1125,18 @@ fn welcome(s: &CompanionState, page: usize, k: &Kit) -> El {
                         .on_press(|s: &mut CompanionState| s.finish_setup(false)).build(k).key("finish")));
         }
     }
-    let mut dots = row().w_full().h(68.).center().gap(6.);
+    #[cfg(target_os = "linux")]
+    if window.1 < 700. || small {
+        center = col().grow(1.).shrink().min_h(0.).w_full()
+            .scroll(ScrollSpec::default()).child(center.py(10.));
+    }
+    let mut dots = row().w_full().h(if small { 40. } else { 68. }).center().gap(6.);
     for i in 0..3 {
         dots = dots.child(el().size(if page == i { 20. } else { 6. }, 6.).radius(3.)
             .fill(if page == i { text_primary() } else { border_strong() }));
     }
     col().w_full().h_full().fill(bg_void())
-        .child(row().w_full().h(68.).px(24.).justify_between().items_center()
+        .child(row().w_full().h(if small { 48. } else { 68. }).px(24.).justify_between().items_center()
             .child(Button::new("Back").variant(ButtonVariant::GhostMuted).disabled(page == 0)
                 .on_press(move |s: &mut CompanionState| s.setup_page = Some(page.saturating_sub(1)))
                 .build(k).key("intro-back").opacity(if page == 0 { 0. } else { 1. }))
@@ -1318,7 +1343,7 @@ pub fn view(s: &CompanionState, _cx: &mut Cx<CompanionState>) -> El {
     #[cfg(target_os = "linux")]
     let layout = linux::Layout::new(_cx.window_size());
     let inner = if let Some(page) = s.setup_page {
-        welcome(s, page, &k)
+        welcome(s, page, &k, #[cfg(target_os = "linux")] _cx.window_size())
     } else {
         let mut main_col = col().grow(1.0).shrink().min_w(0.0).h_full().fill(bg_void());
         if let Some(banner) = speech_model_banner(s, &k) {
@@ -2568,14 +2593,7 @@ fn build_models_pane(s: &CompanionState, k: &Kit, #[cfg(target_os = "linux")] st
                             ),
                     )
                     .child(
-                        SegmentedControl::new(
-                            &SpeechModel::ALL.map(SpeechModel::languages),
-                            SpeechModel::ALL.iter().position(|m| *m == s.speech_model),
-                        )
-                        .key("seg-speech-model")
-                        .fit()
-                        .on_pick(|s: &mut CompanionState, idx: usize, _| s.choose_speech_model(SpeechModel::ALL[idx]))
-                        .build(k),
+                        speech_options(s, k, "seg-speech-model", stack),
                     ),
             )
             .child(toggle_row(

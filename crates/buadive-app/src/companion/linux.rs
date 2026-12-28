@@ -80,7 +80,36 @@ impl Layout {
                 } else {
                     format!("Type below or press {shortcut} to speak.")
                 };
-                pane = pane.child(field_label(&tip).key("home-hint").truncate());
+                let mut hint = row().key("home-hint").h(19.).gap(7.).items_center();
+                if s.voice_ui.listening {
+                    let mut meter = row().key("voice-level").h_full().items_center().gap(2.);
+                    for (i, sample) in s
+                        .voice_ui
+                        .waveform
+                        .iter()
+                        .rev()
+                        .step_by(3)
+                        .take(5)
+                        .enumerate()
+                    {
+                        let amplitude = if motion {
+                            (sample - 0.12).clamp(0., 0.88)
+                        } else {
+                            0.
+                        };
+                        meter = meter.child(
+                            el().size(4., 4.)
+                                .radius(2.)
+                                .fill(Color::srgb(
+                                    [0xAE91EF, 0xD39DDC, 0xFFC391, 0xAFD5C7, 0x7FE3D4][i],
+                                ))
+                                .scale(0.65 + 0.65 * amplitude)
+                                .scale_motion(rune::Spring::new(0.16, 0.)),
+                        );
+                    }
+                    hint = hint.child(meter);
+                }
+                pane = pane.child(hint.child(field_label(&tip).truncate()));
             }
         }
         pane
