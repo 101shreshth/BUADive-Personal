@@ -2264,7 +2264,7 @@ fn model_settings(s: &CompanionState, k: &Kit, stack: bool, overlays: &mut Vec<E
             s.prewarm_selected_provider();
         }).build(k, overlays);
 
-    let execution = {
+    let (execution, local_models) = {
         let mut options = col().w_full().gap(12.0);
         if s.cfg_snapshot.provider == ProviderKind::Codex {
             options = options.child(toggle_row(
@@ -2317,7 +2317,7 @@ fn model_settings(s: &CompanionState, k: &Kit, stack: bool, overlays: &mut Vec<E
         } else if !onejev_status.is_installed() {
             let sub = s.onejev_error.clone().unwrap_or_else(|| {
                 format!(
-                    "Offline voice aside/nav filter + local screenshot verifier ({} MB, Apache 2.0).",
+                    "Filter side conversations and verify screenshots locally. Download size is {} MB.",
                     crate::install::onejev_download_mb()
                 )
             });
@@ -2333,7 +2333,7 @@ fn model_settings(s: &CompanionState, k: &Kit, stack: bool, overlays: &mut Vec<E
                         .min_w(0.0)
                         .gap(2.0)
                         .child(
-                            text("OneJev-0.8B Multimodal Judge")
+                            text("OneJev 0.8B")
                                 .font(inter_style(12.5, 500.0).lh(16.0))
                                 .color(text_primary()),
                         )
@@ -2345,7 +2345,7 @@ fn model_settings(s: &CompanionState, k: &Kit, stack: bool, overlays: &mut Vec<E
                         ),
                 )
                 .child(
-                    Button::new(&format!("Install OneJev-0.8B ({} MB)", crate::install::onejev_download_mb()))
+                    Button::new("Install OneJev")
                         .variant(ButtonVariant::Contrast)
                         .control_size(ControlSize::Small)
                         .on_press(|s: &mut CompanionState| s.install_onejev())
@@ -2355,7 +2355,7 @@ fn model_settings(s: &CompanionState, k: &Kit, stack: bool, overlays: &mut Vec<E
         } else {
             let summary = onejev_status.summary();
             toggle_row(
-                "OneJev-0.8B Local Judge (Vision + Voice)",
+                "OneJev 0.8B",
                 &summary,
                 s.cfg_snapshot.onejev_enabled,
                 "sw-onejev-enabled",
@@ -2366,9 +2366,9 @@ fn model_settings(s: &CompanionState, k: &Kit, stack: bool, overlays: &mut Vec<E
                 k,
             )
         };
-        options = options
+        let local_models = col().w_full().gap(12.)
             .child(toggle_row(
-                "Local Reflex (Dive-Reflex-0.6B CPU)",
+                "Dive Reflex 0.6B",
                 &reflex_status,
                 s.cfg_snapshot.local_reflex_enabled,
                 "sw-local-reflex",
@@ -2378,10 +2378,10 @@ fn model_settings(s: &CompanionState, k: &Kit, stack: bool, overlays: &mut Vec<E
                 },
                 k,
             ))
-            .child(onejev_row)
-            .child(toggle_row(
+            .child(onejev_row);
+        options = options.child(toggle_row(
                 "Real-time mode",
-                "Instant 0 ms cursor glide and steps-first zero-preamble streaming for Skydive-speed control.",
+                "Skip cursor glide and start actions as the model replies.",
                 s.cfg_snapshot.realtime_mode,
                 "sw-realtime-mode",
                 |s: &mut CompanionState| {
@@ -2391,8 +2391,8 @@ fn model_settings(s: &CompanionState, k: &Kit, stack: bool, overlays: &mut Vec<E
                 k,
             ))
             .child(toggle_row(
-                "Speculative thought navigation",
-                "Run safe reversible URL/tab switches from non-hedged cloud reasoning before the final JSON arrives.",
+                "Early navigation",
+                "Allow the model to open links or switch tabs before it finishes its reply.",
                 s.cfg_snapshot.speculative_thought_nav,
                 "sw-spec-thought-nav",
                 |s: &mut CompanionState| {
@@ -2401,7 +2401,7 @@ fn model_settings(s: &CompanionState, k: &Kit, stack: bool, overlays: &mut Vec<E
                 },
                 k,
             ));
-        options
+        (options, local_models)
     };
 
     let active_card = section_card(
@@ -2466,7 +2466,9 @@ fn model_settings(s: &CompanionState, k: &Kit, stack: bool, overlays: &mut Vec<E
                         else { "Follow the setup guide, then refresh models." })))
             } else {el()}),
     );
-    col().gap(16.).child(active_card).child(section_card("Execution", execution))
+    col().gap(16.).child(active_card)
+        .child(section_card("Execution", execution))
+        .child(section_card("Local models", local_models))
 }
 
 fn provider_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
