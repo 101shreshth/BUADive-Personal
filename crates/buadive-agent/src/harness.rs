@@ -84,6 +84,11 @@ impl LiveStatus {
             "inspect" | "screenshot" | "snippet" => Activity::Reading,
             _ => Activity::Acting,
         };
+        if tool == "inspect" {
+            self.action_flash = None;
+            self.tool_text.clear();
+            return;
+        }
         let label = crate::executor::action_caption(tool, args);
         let now = Instant::now();
         let start = self.action_flash.as_ref()
@@ -1770,6 +1775,7 @@ impl AgentHarness {
             // Near-instant local Google Tic-Tac-Toe player (0 LLM calls per move, ~2s full game!)
             if input.is_final
                 && pinned_hwnd.is_none()
+                && !cfg.pointer_independent_mode
                 && crate::tictactoe::requested(&input.text)
                 && last_snap
                     .as_ref()
@@ -1829,7 +1835,7 @@ impl AgentHarness {
             }
 
             // Route verified computer games before screenshot capture or provider startup.
-            if input.is_final && pinned_hwnd.is_none() && crate::bot::requested(&input.text) {
+            if input.is_final && pinned_hwnd.is_none() && !cfg.pointer_independent_mode && crate::bot::requested(&input.text) {
                 if bot_game.is_none() {
                     // The normal 90-node budget reserves 40 slots for inputs and controls,
                     // which can silently drop the newest moves even when Resign is visible.
@@ -2068,6 +2074,9 @@ impl AgentHarness {
 
             // Build compact prompt for this step
             let mut turn_prompt = String::with_capacity(2048);
+            if cfg.pointer_independent_mode {
+                turn_prompt.push_str("Use accessibility controls and keyboard shortcuts. The agent cursor cannot move the physical pointer. Avoid dragging, drawing and hover gestures.\n");
+            }
             if let Some(tag) = observation.for_prompt() {
                 turn_prompt.push_str(&tag);
                 turn_prompt.push('\n');
@@ -5611,6 +5620,8 @@ mod tests {
         assert_eq!(live.activity, super::Activity::Watching);
         assert_eq!(live.output_clock, clock);
         assert_eq!(live.output_text, "Opened");
+        live.begin_tool("inspect", &serde_json::Value::Null);
+        assert!(live.tool_text.is_empty() && live.action_flash.is_none());
         live.begin_tool("screenshot", &serde_json::Value::Null);
         assert_eq!(live.activity, super::Activity::Reading);
     }

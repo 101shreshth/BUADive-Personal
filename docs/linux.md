@@ -55,6 +55,18 @@ Portal sessions need the desktop's xdg-desktop-portal backend, Python D-Bus, the
 
 The agent reads AT-SPI controls from applications that publish them. Enable desktop accessibility if `buadive uia-dump` returns an empty tree. Chromium-based applications may need their accessibility option enabled. Native clipboard support uses Wayland data control where available and otherwise needs the XWayland clipboard bridge. Text fallback uses the clipboard and Ctrl+V.
 
+## Independent cursor
+
+Enable **Pointer-independent mode** in Controls to keep the agent cursor separate
+from the desktop pointer. It uses AT-SPI actions for accessible controls and
+resolves coordinate clicks against live control bounds. Unscoped page scrolling
+uses Page Up and Page Down. The app can still change keyboard focus.
+
+Windows that expose only pixels may have no accessible target. Arbitrary drags,
+drawing, right clicks and hover gestures need the shared desktop pointer.
+Independent mode blocks those gestures. A compositor may still reposition its
+own pointer on workspace or focus changes.
+
 ## Navigation and stop controls
 
 Try “switch to workspace 3”, “move this window to workspace 2”, “move tile left”, or “open app launcher”. These shortcuts wait for a complete utterance. Layout actions operate on the focused window. On standalone compositors the launcher search starts with fuzzel, wofi and rofi. A nonstandard launcher can be opened through a configured desktop shortcut.

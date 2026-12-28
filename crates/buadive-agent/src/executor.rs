@@ -182,6 +182,11 @@ impl ToolExecutor {
         &self, tool: &str, args: &Value, last_snap: Option<&UiSnapshot>, cfg: &AppConfig,
         observe_after: bool, cancel_hub: Option<SteeringHub>,
     ) -> Result<ExecutedAction> {
+        let check_cancel = || -> Result<()> {
+            anyhow::ensure!(!cancel_hub.as_ref().is_some_and(|hub| hub.is_cancelled()), "Cancelled by user");
+            Ok(())
+        };
+        check_cancel()?;
         let started = Instant::now();
         let mut attached_image: Option<ChatImage> = None;
         let mut image_meta: Option<ExecutedImageMeta> = None;
@@ -279,20 +284,21 @@ impl ToolExecutor {
             match tool {
                 "open_app" | "open_url" | "switch_tab" | "open_path" | "list_windows" | "list_apps"
                 | "list_files" | "read_file" | "memory_search" | "memory_read" | "memory_save"
-                | "inspect" | "clear_annotations" | "app_control" => {
+                | "clear_annotations" | "app_control" => {
                     cue(None, &action_caption(tool, args), false)?;
                 }
                 "clipboard_read" | "clipboard_write" | "clipboard_copy_files" => {
                     cue(focus(), &action_caption(tool, args), false)?;
                 }
                 // Capture before showing a new cue, including full-screen and region snippets.
-                "screenshot" | "snippet" => {
+                "inspect" | "screenshot" | "snippet" => {
                     if let Some(c) = cursor { c.hide(); }
                 }
                 _ => {}
             }
         }
         // Record exact monotonic offset right before the native tool operation runs (D4.0).
+        check_cancel()?;
         let dispatched_at_offset_ms = started.elapsed().as_millis() as u64;
         match tool {
             "open_url" => {
@@ -753,6 +759,19 @@ impl ToolExecutor {
                     }
                 }
                 let explicit_xy = explicit_xy.or_else(|| number_hit.as_ref().map(|(_, c)| c.center()));
+                // Resolve the agent cursor against live accessibility bounds. A virtual
+                // mouse device on the user's Wayland seat would move their pointer.
+                #[cfg(target_os = "linux")]
+                let hits;
+                #[cfg(target_os = "linux")]
+                if cfg.pointer_independent_mode && matched_node.is_none() && !right && !double {
+                    if let Some((x, y)) = explicit_xy {
+                        anyhow::ensure!(window != 0, "No target window for independent click");
+                        let point = buadive_uia::Rect { left: x, top: y, right: x, bottom: y };
+                        hits = self.uia.query_region(window, point, 64).await?;
+                        matched_node = Some(independent_target(&hits, x, y)?);
+                    }
+                }
                 let target_label = matched_node
                     .map(|n| if !n.name.is_empty() { n.name.clone() } else { n.id.clone() })
                     .or_else(|| name.map(|s| s.to_string()))
@@ -819,9 +838,10 @@ impl ToolExecutor {
                     // Chromium/Dia web apps (WhatsApp Web, Slack, Discord, Gmail) expose stub
                     // LegacyIAccessible.DoDefaultAction on `item`/`group`/`text`/`custom` rows
                     // that report S_OK without firing React onClick — use hardware mouse_click!
+                    check_cancel()?;
                     let prefer_hw_click = double
                         || right
-                        || last_snap.is_some_and(|s| {
+                        || !cfg.pointer_independent_mode && last_snap.is_some_and(|s| {
                             is_chromium_or_browser(&s.window.process_name)
                                 && !matches!(
                                     node.role.as_str(),
@@ -836,7 +856,16 @@ impl ToolExecutor {
                         // whenever invoke only fell back to `LegacyIAccessible`!
                         let is_chromium = last_snap
                             .is_some_and(|s| is_chromium_or_browser(&s.window.process_name));
-                        match self.uia.invoke(&node.id).await {
+                        let activation = if cfg.pointer_independent_mode && node.role == "edit" {
+                            self.uia.focus(&node.id).await
+                        } else if cfg.pointer_independent_mode && node.actions.contains(&buadive_uia::UiAction::Select)
+                            && !node.actions.contains(&buadive_uia::UiAction::Invoke)
+                        {
+                            self.uia.select(&node.id).await
+                        } else {
+                            self.uia.invoke(&node.id).await
+                        };
+                        match activation {
                             Ok(res)
                                 if res.used_pattern
                                     && !(is_chromium && res.message.contains("LegacyIAccessible")) =>
@@ -913,10 +942,13 @@ impl ToolExecutor {
                             if window != 0 {
                                 let _ = focus_window_by_hwnd(window);
                             }
-                            let _ = self.uia.focus(&node.id).await;
-                            // Also dispatch an independent (zero-physical-mouse) click so Chromium/WhatsApp
-                            // Lexical contenteditable boxes activate their caret cleanly!
-                            let _ = mouse_click(window, cx, cy, false, false);
+                            let focused = self.uia.focus(&node.id).await;
+                            check_cancel()?;
+                            if cfg.pointer_independent_mode {
+                                anyhow::ensure!(focused?.used_pattern, "Unable to focus the requested field");
+                            } else {
+                                let _ = mouse_click(window, cx, cy, false, false);
+                            }
                             tokio::time::sleep(Duration::from_millis(25)).await;
                         }
                     }
@@ -932,14 +964,17 @@ impl ToolExecutor {
                 if aborted_by_user {
                     output = "Aborted by user override.".into();
                 } else {
+                    check_cancel()?;
                     if clear && !value_set {
                         send_hotkey(SELECT_ALL)?;
                         if text.is_empty() { send_hotkey("backspace")?; }
                     }
                     if !value_set && !text.is_empty() {
+                        check_cancel()?;
                         type_unicode_text(text)?;
                     }
                     if press_enter {
+                        check_cancel()?;
                         send_hotkey("enter")?;
                     }
                     output = format!(
@@ -983,6 +1018,8 @@ impl ToolExecutor {
                             Ok(res) if res.used_pattern => output = res.message,
                             _ => {
                                 let (cx, cy) = node.center();
+                                ensure_foreground_pointer_allowed(cfg.pointer_independent_mode, tool)?;
+                                check_cancel()?;
                                 mouse_click(window, cx, cy, false, false)?;
                                 output = format!("Clicked to toggle \"{}\"", node.name);
                             }
@@ -1005,6 +1042,8 @@ impl ToolExecutor {
                     Ok(res) if res.used_pattern => output = res.message,
                     _ => {
                         let (cx, cy) = node.center();
+                        ensure_foreground_pointer_allowed(cfg.pointer_independent_mode, tool)?;
+                        check_cancel()?;
                         mouse_click(window, cx, cy, false, false)?;
                         output = format!("Clicked to select \"{}\"", node.name);
                     }
@@ -1026,6 +1065,8 @@ impl ToolExecutor {
                     Ok(res) if res.used_pattern => output = res.message,
                     _ => {
                         let (cx, cy) = node.center();
+                        ensure_foreground_pointer_allowed(cfg.pointer_independent_mode, tool)?;
+                        check_cancel()?;
                         mouse_click(window, cx, cy, false, false)?;
                         output = format!("Clicked to toggle expand \"{}\"", node.name);
                     }
@@ -1059,7 +1100,7 @@ impl ToolExecutor {
                 if window != 0 {
                     let _ = focus_window_by_hwnd(window);
                 }
-                if let Some((hx, hy)) = hover_xy {
+                if let Some((hx, hy)) = hover_xy.filter(|_| !cfg.pointer_independent_mode) {
                     let _scope = BatchCursorScope::enter();
                     let _ = hover_point(window, hx, hy);
                     send_hotkey(keys)?;
@@ -1115,34 +1156,30 @@ impl ToolExecutor {
                     // Chromium/Electron UIA ScrollPattern frequently reports success without moving
                     // web scrollers (e.g. LinkedIn/YouTube/Dia). Use hardware SendInput wheel at target
                     // directly for browser/Electron hosts, and UIA ScrollPattern for native Win32 lists.
-                    let use_hw_wheel = id.is_none()
-                        || explicit_xy.is_some()
-                        || is_chromium_or_browser(&snap.window.process_name);
-                    if !use_hw_wheel {
-                        if let Some(elem_id) = id {
-                            match self.uia.scroll(elem_id, dir).await {
-                                Ok(res) if res.used_pattern => output = res.message,
-                                _ => {
-                                    mouse_scroll(window, point, dir, amount)?;
-                                    output = format!(
-                                        "Sent scroll {} x{} at ({},{}) [{}]",
-                                        dir, amount, point.0, point.1, target_kind
-                                    );
-                                }
-                            }
-                        } else {
-                            mouse_scroll(window, point, dir, amount)?;
-                            output = format!(
-                                "Sent scroll {} x{} at ({},{}) [{}]",
-                                dir, amount, point.0, point.1, target_kind
-                            );
-                        }
+                    let accessible = if cfg.pointer_independent_mode {
+                        id.or_else(|| snap.find_node(None, name).map(|n| n.id.as_str()))
                     } else {
+                        id.filter(|_| explicit_xy.is_none() && !is_chromium_or_browser(&snap.window.process_name))
+                    };
+                    let scrolled = if let Some(elem_id) = accessible {
+                        self.uia.scroll(elem_id, dir).await.ok().filter(|res| res.used_pattern)
+                    } else { None };
+                    if let Some(res) = scrolled {
+                        output = res.message;
+                    } else if cfg.pointer_independent_mode && id.is_none() && name.is_none()
+                        && explicit_xy.is_none() && !require_panel && snap.window.is_foreground
+                        && matches!(dir, "up" | "down")
+                    {
+                        // Only unscoped page navigation can safely use keyboard scrolling.
+                        check_cancel()?;
+                        send_hotkey(if dir == "down" { "pagedown" } else { "pageup" })?;
+                        output = format!("Sent page {dir} to the active window");
+                    } else {
+                        ensure_foreground_pointer_allowed(cfg.pointer_independent_mode, tool)?;
+                        check_cancel()?;
                         mouse_scroll(window, point, dir, amount)?;
-                        output = format!(
-                            "Sent scroll {} x{} at ({},{}) [{}]",
-                            dir, amount, point.0, point.1, target_kind
-                        );
+                        output = format!("Sent scroll {} x{} at ({},{}) [{}]",
+                            dir, amount, point.0, point.1, target_kind);
                     }
                 } else if require_panel {
                     return Err(anyhow!("panel_unresolved: missing foreground tree"));
@@ -1151,6 +1188,7 @@ impl ToolExecutor {
                         .ok_or_else(|| anyhow!("Scroll requires an active foreground window"))?;
                     let center = explicit_xy.unwrap_or(((l + r) / 2, (t + b) / 2));
                     cue(Some(center), &summary, false)?;
+                    ensure_foreground_pointer_allowed(cfg.pointer_independent_mode, tool)?;
                     mouse_scroll(fg_hwnd, center, dir, amount)?;
                     output = format!("Sent scroll {} x{} at ({},{})", dir, amount, center.0, center.1);
                 } else {
@@ -1471,7 +1509,7 @@ impl ToolExecutor {
                     if window != 0 {
                         let _ = focus_window_by_hwnd(window);
                     }
-                    if let Some((hx, hy)) = hover_xy {
+                    if let Some((hx, hy)) = hover_xy.filter(|_| !cfg.pointer_independent_mode) {
                         let _scope = BatchCursorScope::enter();
                         let _ = hover_point(window, hx, hy);
                         send_hotkey(PASTE)?;
@@ -4256,4 +4294,36 @@ fn studio_rail_is_not_a_popup_and_document_center_avoids_chart() {
         assert!(x > 2900 && x < 3072);
     }
     assert!(resolve_scroll_target_detailed(&s,None,None,None,true,None).is_err());
+}
+
+#[cfg(target_os = "linux")]
+fn independent_target(nodes: &[UiNode], x: i32, y: i32) -> Result<&UiNode> {
+    use buadive_uia::UiAction;
+    let mut candidates = nodes.iter().filter(|node| node.rect.contains_point(x, y)
+        && (node.is_protected || node.role == "edit" || node.actions.iter().any(|a|
+            matches!(a, UiAction::Invoke | UiAction::Select | UiAction::Toggle))));
+    let target = candidates.clone().min_by_key(|n| n.rect.area())
+        .ok_or_else(|| anyhow!("No accessible control under the agent cursor"))?;
+    anyhow::ensure!(target.is_enabled && !target.is_protected, "Protected or disabled target");
+    anyhow::ensure!(!candidates.any(|n| n.id != target.id && n.rect.area() == target.rect.area()),
+        "Ambiguous controls under the agent cursor");
+    Ok(target)
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn independent_click_respects_hit_bounds_and_protection() {
+    let button = UiNode {
+        id: "button".into(), actions: vec![buadive_uia::UiAction::Invoke],
+        is_enabled: true, rect: buadive_uia::Rect { left: 10, top: 20, right: 90, bottom: 60 },
+        ..Default::default()
+    };
+    let mut nodes = vec![button.clone()];
+    assert_eq!(independent_target(&nodes, 20, 30).unwrap().id, "button");
+    assert!(independent_target(&nodes, 9, 30).is_err());
+    nodes.push(UiNode { id: "other".into(), ..button });
+    assert!(independent_target(&nodes, 20, 30).is_err());
+    nodes[1].rect.right = 40;
+    nodes[1].is_protected = true;
+    assert!(independent_target(&nodes, 20, 30).is_err());
 }

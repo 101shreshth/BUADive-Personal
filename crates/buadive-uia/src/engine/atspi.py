@@ -209,8 +209,13 @@ def nodes(hwnd, limit, mode, arg):
         if hwnd not in roots:
             return []
         root = roots[hwnd]
+    # A post-action snapshot must not invalidate the other controls in a batch.
+    # Cache IDs are monotonic, the FIFO below is bounded, and dispatch rechecks
+    # each accessible before use. Drop references to windows that have closed.
     if mode == "observe" and not observe:
-        cache.clear()
+        for key, (_, owner) in list(cache.items()):
+            if owner not in roots:
+                del cache[key]
     queue = deque([root])
     deadline = time.monotonic() + (0.7 if mode == "focus" else 1.5)
     result = []
