@@ -1410,7 +1410,7 @@ pub fn view(s: &CompanionState, _cx: &mut Cx<CompanionState>) -> El {
     if layout.compact {
         content = content.child(layout::navigation(s));
         if s.menu_open {
-            return content.child(build_sidebar(s, &k).w_full().grow(1.).shrink().min_h(0.));
+            return content.child(build_sidebar(s, &k, false).w_full().grow(1.).shrink().min_h(0.));
         }
     }
     if let Some(banner) = speech_model_banner(s, &k) {
@@ -1432,11 +1432,11 @@ pub fn view(s: &CompanionState, _cx: &mut Cx<CompanionState>) -> El {
     if layout.compact {
         root.child(content)
     } else {
-        row().w_full().h_full().child(build_sidebar(s, &k)).child(content)
+        row().w_full().h_full().child(build_sidebar(s, &k, _cx.window_backdrop().is_active())).child(content)
     }
 }
 
-fn build_sidebar(s: &CompanionState, k: &Kit) -> El {
+fn build_sidebar(s: &CompanionState, k: &Kit, blurred: bool) -> El {
     // Brand header: BUA PNG logo + BUA Dive, then Model · Effort on row 1 and Provider on row 2
     let brand = row()
         .key("sidebar-brand")
@@ -1657,13 +1657,18 @@ fn build_sidebar(s: &CompanionState, k: &Kit) -> El {
         row().w_full().px(12.0).py(12.0).child(shortcut_pill)
     };
 
-    let _ = k;
-    col()
+    let sidebar = if blurred {
+        col().fill(bg_sidebar().alpha(0.68))
+    } else if cfg!(target_os = "macos") {
+        col().fill(bg_sidebar().alpha(0.82)).system_material(rune::SystemMaterial::Sidebar)
+    } else {
+        col().gradient(Color::srgb(0x1D202B), Color::srgb(0x15161C))
+    };
+    sidebar
         .key("sidebar")
         .w(layout::SIDEBAR)
         .h_full()
-        .fill(bg_sidebar())
-        .border_sides([0.0, 1.0, 0.0, 0.0], border_subtle())
+        .border_sides([0., 1., 0., 0.], text_primary().alpha(0.075))
         .child(brand)
         .child(nav)
         .child(el().w_full().h(1.0).my(12.0).fill(border_subtle()))
@@ -3919,6 +3924,13 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
         .titlebar(Titlebar::new(34.0).controls(false))
         .on_key_capture(handle_key_capture)
         .on_close_request(handle_close_request);
+    // Keep the workspace opaque. Only the sidebar reveals the system surface.
+    #[cfg(windows)]
+    let app = app.transparent(true).window_backdrop(rune::WindowBackdrop::Acrylic);
+    #[cfg(target_os = "linux")]
+    let app = app.transparent(true).window_backdrop(rune::WindowBackdrop::Blur);
+    #[cfg(target_os = "macos")]
+    let app = app.transparent(true);
     let handle = app.handle();
     #[cfg(target_os = "linux")]
     {
@@ -4221,7 +4233,14 @@ mod tests {
             CompanionState::preview_demo,
             view,
         ));
-        let handle = app.handle();
+        // Keep the workspace opaque. Only the sidebar reveals the system surface.
+    #[cfg(windows)]
+    let app = app.transparent(true).window_backdrop(rune::WindowBackdrop::Acrylic);
+    #[cfg(target_os = "linux")]
+    let app = app.transparent(true).window_backdrop(rune::WindowBackdrop::Blur);
+    #[cfg(target_os = "macos")]
+    let app = app.transparent(true);
+    let handle = app.handle();
         app.init(move || {
             let mut state = CompanionState::preview_demo();
             state.app_handle = Some(handle);
