@@ -36,7 +36,6 @@ async fn live_benchmark_concurrent_precompaction_on_antigravity_acp() {
                 images: vec![],
                 model: model.into(),
                 effort: ReasoningEffort::Low,
-                #[cfg(target_os = "linux")]
                 codex_fast: false,
                 new_session: true,
             },
@@ -60,7 +59,6 @@ async fn live_benchmark_concurrent_precompaction_on_antigravity_acp() {
                 images: vec![],
                 model: model.into(),
                 effort: ReasoningEffort::Low,
-                #[cfg(target_os = "linux")]
                 codex_fast: false,
                 new_session: false,
             },
@@ -85,7 +83,6 @@ async fn live_benchmark_concurrent_precompaction_on_antigravity_acp() {
                 images: vec![],
                 model: model.into(),
                 effort: ReasoningEffort::Low,
-                #[cfg(target_os = "linux")]
                 codex_fast: false,
                 new_session: true,
             },
@@ -140,7 +137,6 @@ CURRENT ACTIVE GOAL: Continue working seamlessly."#;
                 images: vec![],
                 model: model.into(),
                 effort: ReasoningEffort::Low,
-                #[cfg(target_os = "linux")]
                 codex_fast: false,
                 new_session: false,
             },
@@ -171,7 +167,6 @@ CURRENT ACTIVE GOAL: Continue working seamlessly."#;
                 images: vec![],
                 model: model.into(),
                 effort: ReasoningEffort::Low,
-                #[cfg(target_os = "linux")]
                 codex_fast: false,
                 new_session: false,
             },
@@ -209,7 +204,6 @@ CURRENT ACTIVE GOAL: Continue working seamlessly."#;
                 images: vec![],
                 model: model.into(),
                 effort: ReasoningEffort::Low,
-                #[cfg(target_os = "linux")]
                 codex_fast: false,
                 new_session: true,
             },

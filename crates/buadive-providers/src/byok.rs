@@ -83,7 +83,6 @@ impl WarmByokClient {
             images: Vec::new(),
             model: model.to_string(),
             effort,
-            #[cfg(target_os = "linux")]
             codex_fast: false,
             new_session: true,
         };
@@ -739,7 +738,6 @@ mod tests {
                 images: vec![],
                 model: "gpt-5.4-mini".into(),
                 effort: ReasoningEffort::High,
-                #[cfg(target_os = "linux")]
                 codex_fast: false,
                 new_session: true,
             },
@@ -807,7 +805,6 @@ mod tests {
                     images: vec![],
                     model: "gpt-5.4-mini".into(),
                     effort: ReasoningEffort::Low,
-                    #[cfg(target_os = "linux")]
                     codex_fast: false,
                     new_session: true,
                 },
@@ -827,7 +824,6 @@ mod tests {
                     images: vec![],
                     model: "gpt-5.4-mini".into(),
                     effort: ReasoningEffort::Low,
-                    #[cfg(target_os = "linux")]
                     codex_fast: false,
                     new_session: false,
                 },
@@ -876,7 +872,6 @@ mod tests {
                     }],
                     model: "claude-sonnet-5-6".into(),
                     effort: ReasoningEffort::Low,
-                    #[cfg(target_os = "linux")]
                     codex_fast: false,
                     new_session: true,
                 },
@@ -918,7 +913,6 @@ mod tests {
                     images: vec![],
                     model: "gemini-2.5-flash".into(),
                     effort: ReasoningEffort::Low,
-                    #[cfg(target_os = "linux")]
                     codex_fast: false,
                     new_session: true,
                 },
@@ -944,7 +938,6 @@ mod tests {
             images: vec![],
             model: "gemini-2.5-flash".into(),
             effort: ReasoningEffort::Low,
-            #[cfg(target_os = "linux")]
             codex_fast: false,
             new_session: true,
         };
@@ -1059,7 +1052,6 @@ mod tests {
                     images: vec![],
                     model: "test-model".into(),
                     effort: ReasoningEffort::Low,
-                    #[cfg(target_os = "linux")]
                     codex_fast: false,
                     new_session: true,
                 };
@@ -1147,7 +1139,6 @@ mod tests {
                 images: vec![],
                 model: "test-model".into(),
                 effort: ReasoningEffort::Low,
-                #[cfg(target_os = "linux")]
                 codex_fast: false,
                 new_session: true,
             };

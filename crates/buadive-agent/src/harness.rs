@@ -726,7 +726,6 @@ impl AgentHarness {
             cfg.api(),
             &cfg.model,
             cfg.reasoning_effort,
-            #[cfg(target_os = "linux")]
             cfg.codex_fast_enabled(),
             readiness_ttl,
         );
@@ -1468,7 +1467,6 @@ impl AgentHarness {
                             cfg.api(),
                             &cfg.model,
                             cfg.reasoning_effort,
-                            #[cfg(target_os = "linux")]
                             cfg.codex_fast_enabled(),
                             readiness_ttl,
                             ready_reply,
@@ -2590,7 +2588,6 @@ impl AgentHarness {
                 images: std::mem::take(&mut pending_images),
                 model: turn_model,
                 effort: turn_effort,
-                #[cfg(target_os = "linux")]
                 codex_fast: cfg.codex_fast_enabled(),
                 new_session: needs_session || is_escalated_turn,
             };
@@ -3206,7 +3203,6 @@ impl AgentHarness {
                         cfg.api(),
                         &cfg.model,
                         cfg.reasoning_effort,
-                        #[cfg(target_os = "linux")]
                         cfg.codex_fast_enabled(),
                         resp.elapsed_ms,
                     );

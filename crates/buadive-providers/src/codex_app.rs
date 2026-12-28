@@ -683,7 +683,6 @@ impl WarmCodexClient {
             if !clean_model.is_empty() && clean_model != "default" {
                 turn_params["model"] = json!(clean_model);
             }
-            #[cfg(target_os = "linux")]
             apply_codex_fast(&mut turn_params, req.codex_fast);
 
             let start_res = self
@@ -773,7 +772,6 @@ impl WarmCodexClient {
     }
 }
 
-#[cfg(target_os = "linux")]
 fn apply_codex_fast(params: &mut Value, fast: bool) {
     // A thread-level serviceTier would leak priority into later turns on reuse.
     if fast {
@@ -875,7 +873,6 @@ fn is_retryable_thread_error(msg: &str) -> bool {
 mod tests {
     use super::*;
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn fast_is_scoped_to_one_turn_and_preserves_reasoning() {
         for fast in [true, false] {

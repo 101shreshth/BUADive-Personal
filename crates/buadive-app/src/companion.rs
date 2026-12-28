@@ -2358,10 +2358,11 @@ fn build_models_pane(s: &CompanionState, k: &Kit, #[cfg(target_os = "linux")] st
             );
         }
 
-    #[cfg(target_os = "linux")]
-    let model_chips = if s.cfg_snapshot.provider.supports_cli_isolation() {
+    let model_chips = {
         let mut options = col().w_full().gap(12.0);
+        let mut has_options = false;
         if s.cfg_snapshot.provider == ProviderKind::Codex {
+            has_options = true;
             options = options.child(toggle_row(
                 "Codex Fast mode",
                 "Request priority processing for supported models. Uses more credits. Off follows your CLI settings.",
@@ -2374,8 +2375,10 @@ fn build_models_pane(s: &CompanionState, k: &Kit, #[cfg(target_os = "linux")] st
                 k,
             ));
         }
-        options
-            .child(toggle_row(
+        #[cfg(target_os = "linux")]
+        if s.cfg_snapshot.provider.supports_cli_isolation() {
+            has_options = true;
+            options = options.child(toggle_row(
                 "Skip CLI skills, MCP and hooks",
                 "Only in BUA Dive. Codex skips personal extensions. Claude Code uses Safe Mode. Your terminal settings stay unchanged.",
                 s.cfg_snapshot.cli_isolation,
@@ -2386,10 +2389,13 @@ fn build_models_pane(s: &CompanionState, k: &Kit, #[cfg(target_os = "linux")] st
                     s.reset_session();
                 },
                 k,
-            ))
-            .child(model_chips)
-    } else {
-        model_chips
+            ));
+        }
+        if has_options {
+            options.child(model_chips)
+        } else {
+            model_chips
+        }
     };
 
     let active_card = section_card(

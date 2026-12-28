@@ -93,7 +93,6 @@ pub async fn run_cli_turn_with_opts(
                 "-c".into(),
                 format!("model_reasoning_effort=\"{}\"", req.effort.as_str()),
             ]);
-            #[cfg(target_os = "linux")]
             append_codex_fast_args(&mut args, req.codex_fast);
             for p in &image_paths {
                 args.push("--image".into());
@@ -618,7 +617,6 @@ pub async fn test_byok_connection(
     }
 }
 
-#[cfg(target_os = "linux")]
 fn append_codex_fast_args(args: &mut Vec<String>, fast: bool) {
     if fast {
         args.extend(["-c".into(), r#"service_tier="priority""#.into()]);
@@ -652,7 +650,6 @@ fn extract_opencode_session_id(evt: &Value) -> Option<&str> {
 mod tests {
     use super::*;
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn codex_fallback_only_sets_priority_when_requested() {
         let mut args = vec!["exec".into()];

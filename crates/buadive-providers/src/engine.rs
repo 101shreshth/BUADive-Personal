@@ -228,7 +228,7 @@ impl ProviderEngine {
         byok: &ByokConfig,
         model: &str,
         effort: ReasoningEffort,
-        #[cfg(target_os = "linux")] codex_fast: bool,
+        codex_fast: bool,
     ) -> ReadinessKey {
         let key = ReadinessKey::build(
             kind.clone(),
@@ -238,9 +238,9 @@ impl ProviderEngine {
             effort,
             self.connection_generation(kind),
         );
-        #[cfg(target_os = "linux")]
         let key = ReadinessKey {
             codex_fast: codex_fast && matches!(kind, ProviderKind::Codex),
+            #[cfg(target_os = "linux")]
             isolated: self.isolated && kind.supports_cli_isolation(),
             ..key
         };
@@ -253,14 +253,10 @@ impl ProviderEngine {
         byok: &ByokConfig,
         model: &str,
         effort: ReasoningEffort,
-        #[cfg(target_os = "linux")] codex_fast: bool,
+        codex_fast: bool,
         ttl: Duration,
     ) -> bool {
-        let key = self.readiness_key(
-            kind, byok, model, effort,
-            #[cfg(target_os = "linux")]
-            codex_fast,
-        );
+        let key = self.readiness_key(kind, byok, model, effort, codex_fast);
         self.readiness.fresh_ready(&key, ttl).is_some()
     }
 
@@ -270,14 +266,10 @@ impl ProviderEngine {
         byok: &ByokConfig,
         model: &str,
         effort: ReasoningEffort,
-        #[cfg(target_os = "linux")] codex_fast: bool,
+        codex_fast: bool,
         latency_ms: u64,
     ) {
-        let key = self.readiness_key(
-            kind, byok, model, effort,
-            #[cfg(target_os = "linux")]
-            codex_fast,
-        );
+        let key = self.readiness_key(kind, byok, model, effort, codex_fast);
         self.readiness.mark_ready(key, latency_ms);
     }
 
@@ -294,7 +286,7 @@ impl ProviderEngine {
         byok: &ByokConfig,
         model: &str,
         effort: ReasoningEffort,
-        #[cfg(target_os = "linux")] codex_fast: bool,
+        codex_fast: bool,
         ttl: Duration,
         validate_reply: F,
     ) -> Result<(u64, bool), String>
@@ -304,12 +296,7 @@ impl ProviderEngine {
         if model.trim().is_empty() {
             return Err("No model selected. Choose a model in Settings.".into());
         }
-        let key = self.readiness_key(
-            kind, byok, model, effort,
-            #[cfg(target_os = "linux")]
-            codex_fast,
-        );
-        #[cfg(target_os = "linux")]
+        let key = self.readiness_key(kind, byok, model, effort, codex_fast);
         let codex_fast = key.codex_fast;
         let engine = self.clone();
         let kind_owned = kind.clone();
@@ -321,7 +308,6 @@ impl ProviderEngine {
                 let probe = TurnRequest {
                     model: model_owned.clone(),
                     effort,
-                    #[cfg(target_os = "linux")]
                     codex_fast,
                     new_session: true,
                     system_prompt: "No tools. Respond only to this connection check.".into(),
@@ -859,7 +845,6 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn codex_readiness_separates_tiers_and_coalesces_only_matching_probes() {
         let engine = ProviderEngine::new().for_account(Some(uuid::Uuid::new_v4()));
