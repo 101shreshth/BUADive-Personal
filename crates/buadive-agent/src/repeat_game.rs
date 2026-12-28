@@ -13,6 +13,10 @@ pub(crate) fn repeat_game_requested(goal: &str) -> bool {
     let lower = goal.trim().trim_end_matches(['.', '!', '?']).to_lowercase();
     let mut text = lower.split_whitespace().collect::<Vec<_>>().join(" ");
     for prefix in [
+        "hey dive, ",
+        "hey dive ",
+        "dive, ",
+        "dive ",
         "hey skydive, ",
         "skydive, ",
         "please ",
@@ -25,6 +29,17 @@ pub(crate) fn repeat_game_requested(goal: &str) -> bool {
         }
     }
     let text = text.trim_end_matches(" please");
+    if matches!(
+        text,
+        "use an auto-clicker on the cookie"
+            | "use an autoclicker on the cookie"
+            | "use an auto clicker on the cookie"
+            | "use the auto clicker on the big cookie"
+            | "play cookie clicker on another tab"
+            | "play cookie clicker in a new tab"
+    ) {
+        return true;
+    }
     let bare = [
         " until i say stop",
         " until i tell you to stop",
@@ -54,6 +69,10 @@ pub(crate) fn repeat_game_requested(goal: &str) -> bool {
     }
     let target = bare
         .strip_prefix("keep clicking ")
+        .or_else(|| bare.strip_prefix("spam click "))
+        .or_else(|| bare.strip_prefix("spam-click "))
+        .or_else(|| bare.strip_prefix("auto click "))
+        .or_else(|| bare.strip_prefix("autoclick "))
         .or_else(|| bare.strip_prefix("keep on clicking "))
         .or_else(|| {
             (text != bare)
@@ -305,7 +324,8 @@ impl ToolExecutor {
                 x,
                 y,
                 &address,
-                pace.seen.and_then(|(score, _)| (pace.left == 0).then_some(score)),
+                pace.seen
+                    .and_then(|(score, _)| (pace.left == 0).then_some(score)),
                 |score, pixels| {
                     let allow = pace.permit(score, Instant::now())?;
                     interrupt.check(hub)?;
@@ -365,6 +385,9 @@ mod tests {
     fn only_a_direct_unbounded_request_can_start_repeating() {
         for text in [
             "Go play some cookie clicker.",
+            "Use an auto-clicker on the cookie.",
+            "Play Cookie Clicker on another tab.",
+            "Hey Dive, spam click the big cookie.",
             "Play Cookie Clicker!",
             "Keep clicking the big cookie",
             "Click the cookie until I say stop.",
@@ -374,6 +397,8 @@ mod tests {
         }
         for text in [
             "Click the cookie",
+            "Spam click the cookie for 10 seconds",
+            "Use an auto-clicker on the cookie five times",
             "Do not play Cookie Clicker",
             "I said play some cookie clicker",
             "Keep clicking the big cookie ten times",
@@ -468,7 +493,10 @@ mod tests {
         let mut pace = Pace::default();
         let t = Instant::now();
         pace.permit(2, t).unwrap();
-        assert_eq!(pace.permit(3, t + Duration::from_secs(3)).unwrap(), Decision::Tap);
+        assert_eq!(
+            pace.permit(3, t + Duration::from_secs(3)).unwrap(),
+            Decision::Tap
+        );
         assert_eq!(pace.burst, 1);
     }
 

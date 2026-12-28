@@ -1640,7 +1640,7 @@ impl AgentHarness {
                     match local_res {
                         Ok(mut action) => {
                             #[cfg(target_os = "linux")]
-                            crate::linux_gameplay::track_origin(&mut cookie_opened, tool, &args);
+                            crate::linux_gameplay::track_origin(&mut cookie_opened, tool, &args, action.opened_fallback);
                             track_scroll(&mut task_record, &mut action, last_snap.as_ref(), &args, exec_gate.dom_generation());
                             if !self
                                 .settle_delayed_toggle(
@@ -2193,6 +2193,7 @@ impl AgentHarness {
             if input.is_final && crate::executor::repeat_game_requested(&input.text)
                 && std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some_and(|s| !s.is_empty())
             {
+                turn_prompt.push_str("BUA has built-in adaptive tapping for Cookie Clicker. Use it for this request. Do not search for an auto-clicker app. Use a single click with only x and y at the center of the big cookie to start.\n");
                 if last_snap.as_ref().is_some_and(|s| crate::executor::cookie_window(s)
                     && crate::linux_gameplay::cookie_origin(s, cookie_opened)) {
                     turn_prompt.push_str("The score-bearing game is open. When the big cookie is visible and unobstructed, send one click with only screen x,y at its center. BUA can repeat a verified tap locally while the score advances. Clear menus first. Do not batch clicks or buy upgrades.\n");
@@ -2719,7 +2720,7 @@ impl AgentHarness {
                                     continue;
                                 }
                                 #[cfg(target_os = "linux")]
-                                crate::linux_gameplay::track_origin(&mut cookie_opened, &s_act.step.tool, &s_act.step.args);
+                                crate::linux_gameplay::track_origin(&mut cookie_opened, &s_act.step.tool, &s_act.step.args, exec.opened_fallback);
                                 track_scroll(&mut task_record, &mut exec, last_snap.as_ref(), &s_act.step.args,
                                     exec_gate.dom_generation());
                                 self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::ToolResult,
@@ -4241,7 +4242,7 @@ impl AgentHarness {
                         match exec_res {
                             Ok(mut exec) => {
                                 #[cfg(target_os = "linux")]
-                                crate::linux_gameplay::track_origin(&mut cookie_opened, &planned.tool, &planned.args);
+                                crate::linux_gameplay::track_origin(&mut cookie_opened, &planned.tool, &planned.args, exec.opened_fallback);
                                 track_scroll(&mut task_record, &mut exec, last_snap.as_ref(), &planned.args,
                                     exec_gate.dom_generation());
                                 if !self

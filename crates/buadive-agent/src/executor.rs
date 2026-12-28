@@ -39,6 +39,8 @@ pub struct ExecutedImageMeta {
 
 #[derive(Debug, Clone)]
 pub struct ExecutedAction {
+    #[cfg(target_os = "linux")]
+    pub(crate) opened_fallback: bool,
     pub tool: String,
     pub summary: String,
     pub output: String,
@@ -281,6 +283,8 @@ impl ToolExecutor {
         };
         let mut attached_image: Option<ChatImage> = None;
         let mut image_meta: Option<ExecutedImageMeta> = None;
+        #[cfg(target_os = "linux")]
+        let mut opened_fallback = false;
         let mut need_dom_refresh = false;
         let mut settle_ms: u64 = 24;
         let mut refresh_budget = 0;
@@ -527,6 +531,8 @@ impl ToolExecutor {
                         need_dom_refresh = true;
                         settle_ms = 45;
                     } else if let Some(url) = fallback_url {
+                        #[cfg(target_os = "linux")]
+                        { opened_fallback = true; }
                         // 3. No open tab/window found -> open fallback URL cleanly and wait for
                         // the browser to take foreground so subsequent Ctrl+V/hotkeys never hit the old app!
                         let prev_title = last_snap.map(|s| s.window.title.clone()).unwrap_or_default();
@@ -2539,6 +2545,8 @@ impl ToolExecutor {
                 || cv_saw_change);
 
         Ok(ExecutedAction {
+            #[cfg(target_os = "linux")]
+            opened_fallback,
             tool: tool.to_string(),
             summary,
             output,

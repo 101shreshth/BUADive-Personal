@@ -210,6 +210,14 @@ pub fn capture_raw_bgra_frame(
     resolution: ScreenResolution,
     scope: ScreenshotScope,
 ) -> Result<RawBgraFrame> {
+    // A raw Linux crop has no progress identity or HWND-based capture.
+    // Avoid re-enumerating all AT-SPI windows after the game's focus check.
+    #[cfg(target_os = "linux")]
+    let (target_hwnd, left, top, width, height) = match scope {
+        ScreenshotScope::Region { left, top, width, height } => (None, left, top, width, height),
+        _ => resolve_scope_bounds(scope),
+    };
+    #[cfg(not(target_os = "linux"))]
     let (target_hwnd, left, top, width, height) = resolve_scope_bounds(scope);
     if width <= 0 || height <= 0 {
         return Err(anyhow!("invalid capture dimensions {}x{}", width, height));

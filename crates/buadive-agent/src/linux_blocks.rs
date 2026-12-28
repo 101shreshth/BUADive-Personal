@@ -49,12 +49,34 @@ enum Await {
 pub(crate) struct Controller {
     last: Option<Board>,
     expected: Await,
+    extent: (u32, u32, i32, i32, i32, i32),
 }
 
 impl Controller {
     /// Return one short batch. Never repeat an unacknowledged batch on a timer.
     pub(crate) fn observe(&mut self, frame: &RawBgraFrame) -> Step {
-        let Some(now) = detect(frame) else {
+        // The next falling piece moves inside the same well. Check all grid
+        // separators, cell colours and the pile again, without scanning the
+        // browser chrome for a new well on every frame.
+        let extent = (
+            frame.width,
+            frame.height,
+            frame.orig_left,
+            frame.orig_top,
+            frame.orig_width,
+            frame.orig_height,
+        );
+        if extent != self.extent {
+            *self = Self {
+                extent,
+                ..Self::default()
+            };
+        }
+        let cached = self
+            .last
+            .filter(|_| frame.bgra.len() == frame.width as usize * frame.height as usize * 4)
+            .and_then(|b| b.grid.read(frame));
+        let Some(now) = cached.or_else(|| detect(frame)) else {
             // A clear animation can briefly obscure the grid or hide the new piece.
             if matches!(self.expected, Await::Spawn(_)) {
                 return Step::Waiting;
@@ -535,6 +557,54 @@ mod tests {
         let mut f = blank(420, 400);
         paint(&mut f, FIELD, piece, x, y, pile);
         f
+    }
+
+    #[test]
+    fn tracking_cannot_reuse_position_after_window_moves() {
+        let mut c = Controller::default();
+        assert_eq!(c.observe(&frame(SQUARE, 4, 1, [0; H])), Step::Waiting);
+        let mut moved = frame(SQUARE, 4, 2, [0; H]);
+        moved.orig_top += 50;
+        assert_eq!(c.observe(&moved), Step::Waiting);
+        moved.bgra.truncate(1);
+        assert_eq!(c.observe(&moved), Step::Missing);
+    }
+
+    #[test]
+    fn moving_board_latency() {
+        let grid = Grid {
+            x: 445,
+            y: 63,
+            width: 237,
+            height: 474,
+        };
+        let mut start = blank(1280, 720);
+        let mut falling = blank(1280, 720);
+        paint(&mut start, grid, SQUARE, 4, 2, [0; H]);
+        paint(&mut falling, grid, SQUARE, 4, 3, [0; H]);
+        let mut full = vec![];
+        let mut tracked = vec![];
+        for _ in 0..if cfg!(debug_assertions) { 2 } else { 60 } {
+            let mut c = Controller::default();
+            assert_eq!(c.observe(&start), Step::Waiting);
+            let instant = std::time::Instant::now();
+            let board = detect(std::hint::black_box(&falling)).unwrap();
+            std::hint::black_box(placement(&board));
+            full.push(instant.elapsed());
+            let instant = std::time::Instant::now();
+            let step = c.observe(std::hint::black_box(&falling));
+            tracked.push(instant.elapsed());
+            assert_eq!(step, Step::Keys(vec!["left"; 4]));
+        }
+        for (label, samples) in [("full", &mut full), ("tracked", &mut tracked)] {
+            samples.sort();
+            println!(
+                "{label} n={} p50={:?} p90={:?}",
+                samples.len(),
+                samples[samples.len() / 2],
+                samples[samples.len() * 9 / 10]
+            );
+        }
     }
 
     #[test]

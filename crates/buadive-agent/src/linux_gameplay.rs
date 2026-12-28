@@ -26,6 +26,10 @@ pub fn blocks_requested(input: &SteerEvent) -> bool {
         .to_lowercase();
     let mut goal = text.trim();
     for prefix in [
+        "hey dive, ",
+        "hey dive ",
+        "dive, ",
+        "dive ",
         "hey skydive, ",
         "skydive, ",
         "hey skydive ",
@@ -47,6 +51,15 @@ pub fn blocks_requested(input: &SteerEvent) -> bool {
         " for me",
     ] {
         goal = goal.strip_suffix(suffix).unwrap_or(goal);
+    }
+    // Speech recognition occasionally hears "Tetros". This only enables
+    // controls when both the real game title and a moving board agree.
+    let corrected;
+    if input.source == SteerSource::VoiceFinal
+        && let Some(prefix) = goal.strip_suffix(" tetros")
+    {
+        corrected = format!("{prefix} tetris");
+        goal = &corrected;
     }
     matches!(
         goal,
@@ -97,8 +110,16 @@ pub fn same_window(expected: &WindowInfo, actual: &WindowInfo) -> bool {
         && actual.process_name == expected.process_name
 }
 
-pub fn track_origin(opened: &mut bool, tool: &str, args: &serde_json::Value) {
+pub fn track_origin(
+    opened: &mut bool,
+    tool: &str,
+    args: &serde_json::Value,
+    opened_fallback: bool,
+) {
     match tool {
+        "switch_tab" if opened_fallback => {
+            *opened = args["fallback_url"].as_str().is_some_and(cookie_url)
+        }
         "open_url" => *opened = args["url"].as_str().is_some_and(cookie_url),
         "open_app" | "open_path" | "focus_window" | "window_control" | "switch_tab" | "hotkey" => {
             *opened = false
@@ -203,6 +224,7 @@ pub async fn play(
     let mut controller = Controller::default();
     let mut last_input = Instant::now();
     let mut count = 0;
+    let mut misses = 0;
     if let Some(cursor) = &executor.cursor {
         cursor.hide();
     }
@@ -216,9 +238,19 @@ pub async fn play(
         );
         let (next, step) = observe(window, controller).await?;
         controller = next;
+        if step != Step::Missing {
+            misses = 0;
+        }
         match step {
-            Step::Missing => return Ok(count),
-            Step::Waiting => tokio::time::sleep(Duration::from_millis(32)).await,
+            Step::Missing => {
+                // Spawn and clear animations can hide the piece for a few frames.
+                misses += 1;
+                if misses >= if count == 0 { 2 } else { 5 } {
+                    return Ok(count);
+                }
+                tokio::time::sleep(Duration::from_millis(24)).await;
+            }
+            Step::Waiting => tokio::time::sleep(Duration::from_millis(12)).await,
             Step::Keys(keys) => {
                 gate.note_dom_refreshed();
                 let revision = gate.next_plan_revision();
@@ -279,7 +311,7 @@ pub async fn play(
                     count += 1;
                     last_input = Instant::now();
                 }
-                tokio::time::sleep(Duration::from_millis(17)).await;
+                tokio::time::sleep(Duration::from_millis(8)).await;
             }
         }
     }
@@ -293,6 +325,7 @@ mod tests {
     fn only_a_full_play_request_enables_autonomous_moves() {
         for s in [
             "Go play some Tetris.",
+            "Hey Dive, play some Tetros.",
             "play tetris until I say stop",
             "Spil Tetris",
         ] {
@@ -316,7 +349,12 @@ mod tests {
         let mut opened = false;
         assert!(!cookie_origin(&snap, opened));
         let url = "https://orteil.dashnet.org/cookieclicker/";
-        track_origin(&mut opened, "open_url", &serde_json::json!({"url":url}));
+        track_origin(
+            &mut opened,
+            "open_url",
+            &serde_json::json!({"url":url}),
+            false,
+        );
         assert!(cookie_origin(&snap, opened));
         snap.nodes.push(buadive_uia::UiNode {
             role: "doc".into(),
@@ -324,11 +362,16 @@ mod tests {
             ..Default::default()
         });
         assert!(!cookie_origin(&snap, opened));
-        track_origin(&mut opened, "switch_tab", &serde_json::json!({}));
+        track_origin(&mut opened, "switch_tab", &serde_json::json!({}), false);
         snap.nodes[0].value = Some(url.into());
         assert!(cookie_origin(&snap, opened));
         snap.nodes.clear();
         assert!(!cookie_origin(&snap, opened));
+        let args = serde_json::json!({"fallback_url":url});
+        track_origin(&mut opened, "switch_tab", &args, false);
+        assert!(!opened);
+        track_origin(&mut opened, "switch_tab", &args, true);
+        assert!(opened);
     }
 
     #[test]
