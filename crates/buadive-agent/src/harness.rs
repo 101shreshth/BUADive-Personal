@@ -719,23 +719,32 @@ impl AgentHarness {
                         restore = Some(old);
                     }
                     Change::Interrupt(next) => {
-                        log("Paused task", &input.text);
-                        pending.push(Paused {
-                            input: input.clone(),
-                            prefix: std::mem::take(&mut committed_prefix),
-                            actions: std::mem::take(&mut recent_actions),
-                            last_result: std::mem::take(&mut last_action_report),
-                            window: last_snap.as_ref().map(|s| s.window.clone()),
-                            verify: needs_visual_verify, passes: verify_passes, round,
-                        });
-                        // Keep at most 2 paused tasks so stale 4-minute-old goals never resurface
-                        if pending.len() > 2 {
-                            pending.remove(0);
+                        // D4.2: Never stash a destructive/delete instruction onto the paused stack
+                        // so an unrelated navigation can never silently resurrect a delete later!
+                        if agenda::is_destructive_goal(&input.text) {
+                            log("Dropped destructive goal before detour (never auto-resumed)", &input.text);
+                        } else {
+                            log("Paused task", &input.text);
+                            pending.push(Paused {
+                                input: input.clone(),
+                                prefix: std::mem::take(&mut committed_prefix),
+                                actions: std::mem::take(&mut recent_actions),
+                                last_result: std::mem::take(&mut last_action_report),
+                                window: last_snap.as_ref().map(|s| s.window.clone()),
+                                verify: needs_visual_verify, passes: verify_passes, round,
+                            });
+                            // Keep at most 2 paused tasks so stale 4-minute-old goals never resurface
+                            if pending.len() > 2 {
+                                pending.remove(0);
+                            }
                         }
+                        // Switching to an explicit detour invalidates inherited edit/send bindings!
+                        task_record.reset_for_unrelated_task(&next);
                         input = next;
                     }
                     Change::Replace(next) => {
                         log("Replaced task", &input.text);
+                        task_record.reset_for_unrelated_task(&next);
                         input = next;
                     }
                 }
@@ -2307,6 +2316,21 @@ impl AgentHarness {
                                 if agenda::is_stale_revision(&input, &ev) {
                                     continue;
                                 }
+                                // D4.2: Standalone courtesy phrases ("Thank you.", "Nice") never
+                                // interrupt, append to the goal, or restart an active planner turn
+                                // unless an open draft slot is explicitly awaiting dictated text!
+                                if agenda::is_standalone_acknowledgment(&ev.text)
+                                    && !task_record.draft.as_ref().is_some_and(|d| d.awaiting_body)
+                                {
+                                    continue;
+                                }
+                                // Repeating the same pending intent (e.g. "my profile" 4 times while
+                                // the link is still pending) reuses the active in-flight turn!
+                                if agenda::is_same_pending_intent(&input.text, &ev.text)
+                                    && ev.utterance != input.utterance
+                                {
+                                    continue;
+                                }
                                 let correction = is_explicit_correction(&ev.text);
                                 let same_session = ev.session.is_some() && ev.session == input.session;
                                 if let Some(change) = agenda::route(&input, &ev) {
@@ -2576,33 +2600,64 @@ impl AgentHarness {
                         );
                         continue;
                     }
-                    // If the user is STILL mid-sentence (!is_final), wait briefly for the rest of
-                    // their sentence before concluding so mid-sentence execution never cuts off!
+                    // D4.2: Replace the fixed 900ms partial-completion sleep with an event-driven
+                    // pending-speech wait woken immediately by new text, UtteranceEnd, Stop, or a
+                    // bounded lost-stream timeout (marking lost streams explicitly as Incomplete!).
                     if !input.is_final {
-                        if let Ok(Ok(ev)) = tokio::time::timeout(
-                            std::time::Duration::from_millis(900),
-                            steer_rx.recv(),
+                        match await_pending_speech_or_cancel(
+                            steer_rx,
+                            &self.hub,
+                            std::time::Duration::from_millis(1500),
                         )
                         .await
                         {
-                            if ev.is_user_intent() {
-                                if let Some(change) = agenda::route(&input, &ev) {
-                                    transition = Some(change);
-                                    continue 'planning;
+                            PendingSpeechWake::Cancelled => {
+                                final_summary = "Cancelled by user.".into();
+                                break;
+                            }
+                            PendingSpeechWake::Event(ev) => {
+                                if !agenda::is_stale_revision(&input, &ev) {
+                                    if let Some(change) = agenda::route(&input, &ev) {
+                                        self.hub.bump_intent_generation();
+                                        transition = Some(change);
+                                        continue 'planning;
+                                    }
+                                    let was_unchanged_end = !ev.text_changed
+                                        || ev.signal == buadive_core::SteerSignal::UtteranceEnd;
+                                    self.apply_steer_event(
+                                        &run_id,
+                                        step,
+                                        &ev,
+                                        &mut input,
+                                        &mut committed_prefix,
+                                        &mut steer_notes,
+                                    );
+                                    if !was_unchanged_end {
+                                        recovery_note = format!(
+                                            "User finished speaking: \"{}\". Continue fulfilling the full goal.",
+                                            input.text
+                                        );
+                                        continue;
+                                    }
                                 }
-                                self.apply_steer_event(
+                            }
+                            PendingSpeechWake::LostStream => {
+                                self.traces.finish_attempt(
                                     &run_id,
-                                    step,
-                                    &ev,
-                                    &mut input,
-                                    &mut committed_prefix,
-                                    &mut steer_notes,
+                                    attempt_id,
+                                    AttemptOutcome::Incomplete,
+                                    started.elapsed().as_millis() as u64,
+                                    Some("speech stream ended without final transcript".into()),
                                 );
-                                recovery_note = format!(
-                                    "User finished speaking: \"{}\". Continue fulfilling the full goal.",
-                                    input.text
+                                self.traces.push_event(
+                                    &run_id,
+                                    TraceEvent::new(
+                                        step,
+                                        TraceEventKind::StatusUpdate,
+                                        "Lost speech stream",
+                                        "Marked pending partial speech as incomplete after timeout.",
+                                    ),
                                 );
-                                continue;
                             }
                         }
                     }
@@ -2827,13 +2882,36 @@ impl AgentHarness {
                 AgentDecision::Steps { thought, steps } if steps.is_empty() => {
                     self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::StatusUpdate,
                         "No action yet", thought.unwrap_or_default()).with_duration(resp.elapsed_ms));
-                    if !input.is_final
-                        && let Ok(Some(ev)) = tokio::time::timeout(
-                            std::time::Duration::from_millis(900), next_user_intent(steer_rx)).await
-                    {
-                        transition = agenda::route(&input, &ev);
-                        if transition.is_none() {
-                            self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes);
+                    if !input.is_final {
+                        match await_pending_speech_or_cancel(
+                            steer_rx,
+                            &self.hub,
+                            std::time::Duration::from_millis(1500),
+                        )
+                        .await
+                        {
+                            PendingSpeechWake::Cancelled => {
+                                final_summary = "Cancelled by user.".into();
+                                break;
+                            }
+                            PendingSpeechWake::Event(ev) => {
+                                if !agenda::is_stale_revision(&input, &ev) {
+                                    transition = agenda::route(&input, &ev);
+                                    if transition.is_none() {
+                                        self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes);
+                                    }
+                                }
+                            }
+                            PendingSpeechWake::LostStream => {
+                                input.is_final = true;
+                                self.traces.finish_attempt(
+                                    &run_id,
+                                    attempt_id,
+                                    AttemptOutcome::Incomplete,
+                                    started.elapsed().as_millis() as u64,
+                                    Some("speech stream timed out on empty plan".into()),
+                                );
+                            }
                         }
                     }
                     if input.is_final {
@@ -3125,6 +3203,21 @@ impl AgentHarness {
                         while let Ok(ev) = steer_rx.try_recv() {
                             if ev.is_user_intent() {
                                 if agenda::is_stale_revision(&input, &ev) {
+                                    continue;
+                                }
+                                // D4.2: Standalone courtesy phrases ("Thank you.", "Nice") never
+                                // interrupt, append to the goal, or restart an active planner turn
+                                // unless an open draft slot is explicitly awaiting dictated text!
+                                if agenda::is_standalone_acknowledgment(&ev.text)
+                                    && !task_record.draft.as_ref().is_some_and(|d| d.awaiting_body)
+                                {
+                                    continue;
+                                }
+                                // Repeating the same pending intent (e.g. "my profile" 4 times while
+                                // the link is still pending) reuses the active in-flight turn!
+                                if agenda::is_same_pending_intent(&input.text, &ev.text)
+                                    && ev.utterance != input.utterance
+                                {
                                     continue;
                                 }
                                 if is_explicit_correction(&ev.text) {
@@ -3738,6 +3831,21 @@ impl AgentHarness {
                                 };
                                 if let Some(new_snap) = observed {
                                     self.record_snapshot_visit(&new_snap);
+                                    // D4.2: Observe live browser URL/tab/window so switching tabs or
+                                    // sites inside the same browser HWND immediately invalidates
+                                    // inherited draft/edit/send bindings!
+                                    let live_doc_url = new_snap
+                                        .nodes
+                                        .iter()
+                                        .find(|n| n.role == "doc")
+                                        .and_then(|n| n.value.as_deref());
+                                    task_record.observe_live_context(
+                                        new_snap.window.hwnd,
+                                        None,
+                                        live_doc_url,
+                                        Some(new_snap.window.title.as_str()),
+                                        None,
+                                    );
                                     let post_verdict = crate::plan_guard::verify_step_postcondition(
                                         &planned,
                                         last_snap.as_ref(),
@@ -4022,6 +4130,11 @@ impl AgentHarness {
                     input.revision = ev.revision.max(input.revision);
                     return;
                 }
+                // D4.2: Never append standalone courtesy acknowledgments ("Thank you.", "Nice")
+                // to an active goal!
+                if agenda::is_standalone_acknowledgment(&ev.text) {
+                    return;
+                }
                 apply_cumulative_voice_update(input, committed_prefix, ev);
                 self.traces.update_goal(run_id, &input.text);
                 self.live_status.write().goal = input.text.clone();
@@ -4059,6 +4172,28 @@ impl AgentHarness {
                 notes.push(format!("[SYSTEM]: {}", ev.text));
             }
         }
+    }
+}
+
+enum PendingSpeechWake {
+    Event(SteerEvent),
+    Cancelled,
+    LostStream,
+}
+
+async fn await_pending_speech_or_cancel(
+    rx: &mut tokio::sync::broadcast::Receiver<SteerEvent>,
+    hub: &SteeringHub,
+    timeout: Duration,
+) -> PendingSpeechWake {
+    tokio::select! {
+        biased;
+        _ = hub.cancelled() => PendingSpeechWake::Cancelled,
+        ev = next_user_intent(rx) => match ev {
+            Some(e) => PendingSpeechWake::Event(e),
+            None => PendingSpeechWake::LostStream,
+        },
+        _ = tokio::time::sleep(timeout) => PendingSpeechWake::LostStream,
     }
 }
 
