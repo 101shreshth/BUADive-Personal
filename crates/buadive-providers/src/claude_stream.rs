@@ -72,6 +72,9 @@ impl LiveClaudeProcess {
             cmd.env_clear()
                 .envs(account_env(&ProviderKind::Claude, client.account)?);
         }
+        if effort == ReasoningEffort::None {
+            cmd.env("MAX_THINKING_TOKENS", "0");
+        }
         #[cfg(windows)]
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
 
@@ -468,13 +471,20 @@ pub(crate) fn build_claude_stream_args(model: &str, effort: ReasoningEffort) -> 
         "--system-prompt".into(),
         compact_base_prompt(),
         "--effort".into(),
-        effort.as_str().into(),
+        claude_effort_arg(effort).into(),
     ];
     if !model.is_empty() && model != "default" {
         args.push("--model".into());
         args.push(model.to_string());
     }
     args
+}
+
+pub(crate) fn claude_effort_arg(effort: ReasoningEffort) -> &'static str {
+    match effort {
+        ReasoningEffort::None => "low",
+        other => other.as_str(),
+    }
 }
 
 pub(crate) fn build_claude_user_message(prompt_text: &str, images: &[ChatImage]) -> Value {
@@ -593,6 +603,8 @@ mod tests {
         assert!(args.contains(&"--disable-slash-commands".to_string()));
         assert!(args.contains(&"xhigh".to_string()));
         assert!(args.contains(&"claude-sonnet-5-6".to_string()));
+        let off_args = build_claude_stream_args("claude-sonnet-5-6", ReasoningEffort::None);
+        assert!(off_args.windows(2).any(|w| w == ["--effort", "low"]));
 
         let msg = build_claude_user_message(
             "Click Send",

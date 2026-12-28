@@ -213,7 +213,7 @@ impl WarmByokClient {
             "stream": true
         });
         if is_openai_reasoning_model(&req.model) {
-            body["reasoning_effort"] = json!(req.effort.as_str());
+            body["reasoning_effort"] = json!(openai_reasoning_effort(&req.model, req.effort));
         } else {
             body["temperature"] = json!(0.1);
         }
@@ -629,6 +629,16 @@ fn is_openai_reasoning_model(model: &str) -> bool {
         || m.starts_with("gpt-6")
 }
 
+fn openai_reasoning_effort(model: &str, effort: ReasoningEffort) -> &'static str {
+    if effort == ReasoningEffort::None {
+        let m = model.trim().to_ascii_lowercase();
+        if m.starts_with("o1") || m.starts_with("o3") || m.starts_with("o4") {
+            return "low";
+        }
+    }
+    effort.as_str()
+}
+
 fn gemini_thinking_budget(model: &str, effort: ReasoningEffort) -> Option<u32> {
     let m = model.trim().to_ascii_lowercase();
     if !(m.contains("2.5") || m.contains("gemini-3") || m.contains("gemini-4")) {
@@ -636,6 +646,7 @@ fn gemini_thinking_budget(model: &str, effort: ReasoningEffort) -> Option<u32> {
     }
     let is_flash = m.contains("flash") || m.contains("lite");
     Some(match effort {
+        ReasoningEffort::None => if is_flash { 0 } else { 128 },
         ReasoningEffort::Low => if is_flash { 0 } else { 256 },
         ReasoningEffort::Medium => 1024,
         ReasoningEffort::High => 4096,
@@ -649,6 +660,15 @@ mod tests {
     use crate::types::ChatImage;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    #[test]
+    fn no_think_mode_maps_cleanly_for_openai_and_gemini() {
+        assert_eq!(openai_reasoning_effort("gpt-5.4-mini", ReasoningEffort::None), "none");
+        assert_eq!(openai_reasoning_effort("gpt-6-luna", ReasoningEffort::None), "none");
+        assert_eq!(openai_reasoning_effort("o3-mini", ReasoningEffort::None), "low");
+        assert_eq!(gemini_thinking_budget("gemini-2.5-flash", ReasoningEffort::None), Some(0));
+        assert_eq!(gemini_thinking_budget("gemini-2.5-pro", ReasoningEffort::None), Some(128));
+    }
 
     async fn spawn_mock_http(
         responses: Vec<(&'static str, String)>,

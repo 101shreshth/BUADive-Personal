@@ -1,7 +1,7 @@
 use crate::discovery::{account_env, command_for_provider, resolve_executable, spawn_cli_command};
 use crate::types::{TurnDelta, TurnRequest, TurnResponse};
 use anyhow::{anyhow, Context, Result};
-use buadive_core::{ByokConfig, ProviderKind};
+use buadive_core::{ByokConfig, ProviderKind, ReasoningEffort};
 use base64::Engine;
 use serde_json::{json, Value};
 use std::process::Stdio;
@@ -121,7 +121,7 @@ pub async fn run_cli_turn_with_opts(
                 "--verbose".into(),
                 "--include-partial-messages".into(),
                 "--effort".into(),
-                req.effort.as_str().into(),
+                crate::claude_stream::claude_effort_arg(req.effort).into(),
             ]);
             if !req.model.is_empty() && req.model != "default" {
                 args.push("--model".into());
@@ -162,11 +162,13 @@ pub async fn run_cli_turn_with_opts(
                 "--no-memory".into(),
                 "--no-plan".into(),
                 "--no-subagents".into(),
-                "--reasoning-effort".into(),
-                req.effort.as_str().into(),
                 "--prompt-file".into(),
                 prompt_file.to_string_lossy().to_string(),
             ]);
+            if req.effort != ReasoningEffort::None {
+                args.push("--reasoning-effort".into());
+                args.push(req.effort.as_str().into());
+            }
             if let Some((ref sid, resuming)) = opts.resume_session {
                 if resuming {
                     args.push("--resume".into());
@@ -184,11 +186,16 @@ pub async fn run_cli_turn_with_opts(
             }
         }
         ProviderKind::Pi => {
+            let thinking = if req.effort == ReasoningEffort::None {
+                "off"
+            } else {
+                req.effort.as_str()
+            };
             args.extend([
                 "--print".into(),
                 "--no-tools".into(),
                 "--thinking".into(),
-                req.effort.as_str().into(),
+                thinking.into(),
             ]);
             if !req.model.is_empty() && req.model != "default" {
                 args.push("--model".into());
@@ -202,7 +209,11 @@ pub async fn run_cli_turn_with_opts(
     let mut cmd = spawn_cli_command(&exe, &arg_refs);
     cmd.current_dir(&workdir)
         .env_clear()
-        .envs(account_env(kind, account)?)
+        .envs(account_env(kind, account)?);
+    if matches!(kind, ProviderKind::Claude) && req.effort == ReasoningEffort::None {
+        cmd.env("MAX_THINKING_TOKENS", "0");
+    }
+    cmd
         .kill_on_drop(true)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

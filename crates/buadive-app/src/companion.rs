@@ -2190,10 +2190,13 @@ fn build_models_pane(s: &CompanionState, k: &Kit, #[cfg(target_os = "linux")] st
         .map(|p| p.models.clone())
         .filter(|m| !m.is_empty())
         .unwrap_or_else(|| fallback_models(&s.cfg_snapshot.provider));
-    let supported_efforts: Vec<ReasoningEffort> = if s.cfg_snapshot.provider.is_byok() {
+    let mut supported_efforts: Vec<ReasoningEffort> = if matches!(
+        s.cfg_snapshot.provider,
+        ProviderKind::AnthropicByok | ProviderKind::FreebuffByok
+    ) {
         Vec::new()
     } else {
-        provider_models
+        let model_efforts = provider_models
             .iter()
             .find(|m| m.id == s.cfg_snapshot.model)
             .map(|m| {
@@ -2202,24 +2205,50 @@ fn build_models_pane(s: &CompanionState, k: &Kit, #[cfg(target_os = "linux")] st
                     .filter_map(|e| ReasoningEffort::from_str_loose(e))
                     .collect::<Vec<_>>()
             })
-            .unwrap_or_else(|| {
-                active_provider
-                    .map(|p| {
-                        p.effort_levels
-                            .iter()
-                            .filter_map(|e| ReasoningEffort::from_str_loose(e))
-                            .collect()
-                    })
-                    .unwrap_or_else(|| {
-                        vec![
-                            ReasoningEffort::Low,
-                            ReasoningEffort::Medium,
-                            ReasoningEffort::High,
-                            ReasoningEffort::XHigh,
-                        ]
-                    })
-            })
+            .unwrap_or_default();
+        if !model_efforts.is_empty() {
+            model_efforts
+        } else if s.cfg_snapshot.provider.is_byok() {
+            active_provider
+                .map(|p| {
+                    p.effort_levels
+                        .iter()
+                        .filter_map(|e| ReasoningEffort::from_str_loose(e))
+                        .collect()
+                })
+                .unwrap_or_else(|| {
+                    vec![
+                        ReasoningEffort::None,
+                        ReasoningEffort::Low,
+                        ReasoningEffort::Medium,
+                        ReasoningEffort::High,
+                        ReasoningEffort::XHigh,
+                    ]
+                })
+        } else if provider_models.iter().any(|m| m.id == s.cfg_snapshot.model) {
+            Vec::new()
+        } else {
+            active_provider
+                .map(|p| {
+                    p.effort_levels
+                        .iter()
+                        .filter_map(|e| ReasoningEffort::from_str_loose(e))
+                        .collect()
+                })
+                .unwrap_or_else(|| {
+                    vec![
+                        ReasoningEffort::None,
+                        ReasoningEffort::Low,
+                        ReasoningEffort::Medium,
+                        ReasoningEffort::High,
+                        ReasoningEffort::XHigh,
+                    ]
+                })
+        }
     };
+    if !supported_efforts.is_empty() && !supported_efforts.contains(&ReasoningEffort::None) {
+        supported_efforts.insert(0, ReasoningEffort::None);
+    }
     let effort_labels: Vec<&'static str> = supported_efforts.iter().map(|e| e.label()).collect();
     let effort_idx = supported_efforts
         .iter()
@@ -2336,6 +2365,7 @@ fn build_models_pane(s: &CompanionState, k: &Kit, #[cfg(target_os = "linux")] st
                         s.cfg_snapshot.model = mid.clone();
                         s.model_edit = TextEdit::new(&mid);
                         if !sup_effs.is_empty()
+                            && s.cfg_snapshot.reasoning_effort != ReasoningEffort::None
                             && !sup_effs
                                 .iter()
                                 .any(|e| e.eq_ignore_ascii_case(s.cfg_snapshot.reasoning_effort.as_str()))

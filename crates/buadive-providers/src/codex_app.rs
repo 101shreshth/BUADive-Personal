@@ -790,7 +790,7 @@ fn normalize_codex_model(model: &str) -> String {
 
 fn codex_reasoning_summary(effort: ReasoningEffort) -> &'static str {
     match effort {
-        ReasoningEffort::Low => "none",
+        ReasoningEffort::None | ReasoningEffort::Low => "none",
         ReasoningEffort::Medium | ReasoningEffort::High | ReasoningEffort::XHigh => "concise",
     }
 }
@@ -910,6 +910,7 @@ mod tests {
 
     #[test]
     fn disables_reasoning_summary_on_low_for_min_latency_and_declines_approvals() {
+        assert_eq!(codex_reasoning_summary(ReasoningEffort::None), "none");
         assert_eq!(codex_reasoning_summary(ReasoningEffort::Low), "none");
         assert_eq!(codex_reasoning_summary(ReasoningEffort::Medium), "concise");
 

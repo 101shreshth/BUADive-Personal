@@ -135,6 +135,7 @@ impl ProviderKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ReasoningEffort {
+    None,
     Low,
     Medium,
     High,
@@ -144,6 +145,7 @@ pub enum ReasoningEffort {
 impl ReasoningEffort {
     pub fn as_str(&self) -> &'static str {
         match self {
+            ReasoningEffort::None => "none",
             ReasoningEffort::Low => "low",
             ReasoningEffort::Medium => "medium",
             ReasoningEffort::High => "high",
@@ -153,6 +155,7 @@ impl ReasoningEffort {
 
     pub fn label(&self) -> &'static str {
         match self {
+            ReasoningEffort::None => "Off",
             ReasoningEffort::Low => "Low",
             ReasoningEffort::Medium => "Medium",
             ReasoningEffort::High => "High",
@@ -162,6 +165,9 @@ impl ReasoningEffort {
 
     pub fn from_str_loose(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
+            "none" | "off" | "no" | "disabled" | "no-think" | "nothink" | "0" => {
+                Some(ReasoningEffort::None)
+            }
             "low" | "minimal" => Some(ReasoningEffort::Low),
             "medium" | "med" => Some(ReasoningEffort::Medium),
             "high" => Some(ReasoningEffort::High),
@@ -972,6 +978,18 @@ mod tests {
         let c: AppConfig = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
         assert!(c.api().openai_api_key.is_empty());
         assert_eq!(c.account_id(&ProviderKind::Codex), id);
+    }
+
+    #[test]
+    fn reasoning_effort_none_roundtrips_and_parses_aliases() {
+        for alias in ["none", "off", "Off", "no-think", "nothink", "disabled", "0"] {
+            assert_eq!(ReasoningEffort::from_str_loose(alias), Some(ReasoningEffort::None));
+        }
+        assert_eq!(ReasoningEffort::None.as_str(), "none");
+        assert_eq!(ReasoningEffort::None.label(), "Off");
+        let json = serde_json::to_string(&ReasoningEffort::None).unwrap();
+        assert_eq!(json, "\"none\"");
+        assert_eq!(serde_json::from_str::<ReasoningEffort>(&json).unwrap(), ReasoningEffort::None);
     }
 
     #[test]

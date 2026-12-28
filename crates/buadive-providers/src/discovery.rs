@@ -402,12 +402,12 @@ async fn discover_account(kind: ProviderKind, live_discover: bool, id: Option<uu
 
     let signed_in = login.as_ref().map(|v|v.0);
     let (supports_effort, effort_levels) = match kind {
-        ProviderKind::Antigravity => (true, vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()]),
-        ProviderKind::Codex => (true, vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()]),
-        ProviderKind::Claude => (true, vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()]),
-        ProviderKind::Grok => (true, vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()]),
-        ProviderKind::OpenCode | ProviderKind::Pi => (true, vec!["low".into(), "medium".into(), "high".into()]),
-        ProviderKind::OpenAiByok | ProviderKind::GeminiByok => (true, vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()]),
+        ProviderKind::Antigravity => (true, vec!["none".into(), "low".into(), "medium".into(), "high".into(), "xhigh".into()]),
+        ProviderKind::Codex => (true, vec!["none".into(), "low".into(), "medium".into(), "high".into(), "xhigh".into()]),
+        ProviderKind::Claude => (true, vec!["none".into(), "low".into(), "medium".into(), "high".into(), "xhigh".into()]),
+        ProviderKind::Grok => (true, vec!["none".into(), "low".into(), "medium".into(), "high".into(), "xhigh".into()]),
+        ProviderKind::OpenCode | ProviderKind::Pi => (true, vec!["none".into(), "low".into(), "medium".into(), "high".into()]),
+        ProviderKind::OpenAiByok | ProviderKind::GeminiByok => (true, vec!["none".into(), "low".into(), "medium".into(), "high".into(), "xhigh".into()]),
         _ => (false, vec![]),
     };
     let supports_vision = !matches!(kind, ProviderKind::Grok | ProviderKind::Kiro | ProviderKind::Pi);
@@ -622,7 +622,7 @@ pub fn parse_acp_session_models(sess: &Value) -> Vec<ModelInfo> {
     }
 
     let order_efforts = |list: &mut Vec<String>| {
-        const ORDER: &[&str] = &["low", "medium", "high", "xhigh"];
+        const ORDER: &[&str] = &["none", "low", "medium", "high", "xhigh"];
         list.sort_by_key(|e| ORDER.iter().position(|o| *o == e.as_str()).unwrap_or(99));
     };
 
@@ -641,6 +641,7 @@ pub fn parse_acp_session_models(sess: &Value) -> Vec<ModelInfo> {
                 for opt in arr {
                     if let Some(val) = opt.get("value").and_then(|v| v.as_str()) {
                         let mapped = match val.to_ascii_lowercase().as_str() {
+                            "none" | "off" => Some("none"),
                             "low" => Some("low"),
                             "medium" => Some("medium"),
                             "high" => Some("high"),
@@ -770,7 +771,7 @@ async fn probe_codex_models(exe: &Path, id: Option<uuid::Uuid>) -> Result<Option
                         .map(|effs| {
                             effs.iter()
                                 .filter_map(|e| e.get("reasoningEffort").and_then(|s| s.as_str()))
-                                .filter(|s| matches!(*s, "low" | "medium" | "high" | "xhigh"))
+                                .filter(|s| matches!(*s, "none" | "low" | "medium" | "high" | "xhigh"))
                                 .map(|s| s.to_string())
                                 .collect()
                         })
