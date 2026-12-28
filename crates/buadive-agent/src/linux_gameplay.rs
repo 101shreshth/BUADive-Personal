@@ -142,7 +142,7 @@ pub fn cookie_origin(snap: &UiSnapshot, opened: bool) -> bool {
         .iter()
         .filter(|n| n.role == "doc")
         .filter_map(|n| n.value.as_deref())
-        .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
+        .filter(|s| *s == "about:other" || s.starts_with("https://") || s.starts_with("http://"))
         .peekable();
     if docs.peek().is_some() {
         docs.all(cookie_url)
@@ -310,6 +310,27 @@ mod tests {
             assert!(!blocks_requested(&SteerEvent::text_final(s, 4)));
         }
     }
+    #[test]
+    fn current_document_overrides_navigation_history() {
+        let mut snap = UiSnapshot::default();
+        let mut opened = false;
+        assert!(!cookie_origin(&snap, opened));
+        let url = "https://orteil.dashnet.org/cookieclicker/";
+        track_origin(&mut opened, "open_url", &serde_json::json!({"url":url}));
+        assert!(cookie_origin(&snap, opened));
+        snap.nodes.push(buadive_uia::UiNode {
+            role: "doc".into(),
+            value: Some("about:other".into()),
+            ..Default::default()
+        });
+        assert!(!cookie_origin(&snap, opened));
+        track_origin(&mut opened, "switch_tab", &serde_json::json!({}));
+        snap.nodes[0].value = Some(url.into());
+        assert!(cookie_origin(&snap, opened));
+        snap.nodes.clear();
+        assert!(!cookie_origin(&snap, opened));
+    }
+
     #[test]
     fn reject_lookalike_cookie_origins() {
         assert!(cookie_url("https://orteil.dashnet.org/cookieclicker/"));

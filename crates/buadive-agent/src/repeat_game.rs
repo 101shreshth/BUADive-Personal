@@ -72,7 +72,7 @@ pub(crate) fn repeat_game_requested(goal: &str) -> bool {
     })
 }
 
-fn game_window(snap: &UiSnapshot) -> bool {
+pub(crate) fn game_window(snap: &UiSnapshot) -> bool {
     let window = &snap.window;
     let Some((score, title)) = window.title.split_once(' ') else {
         return false;
@@ -187,7 +187,7 @@ impl Pace {
         if let Some((last, since)) = self.seen {
             let elapsed = now.duration_since(since);
             ensure!(score >= last, "Game score dropped or tab changed");
-            if elapsed >= Duration::from_secs(3) {
+            if score == last && elapsed >= Duration::from_secs(3) {
                 return Ok(Decision::Stalled);
             }
             let delayed = elapsed >= Duration::from_millis(1500);
@@ -305,10 +305,13 @@ impl ToolExecutor {
                 x,
                 y,
                 &address,
+                pace.seen.and_then(|(score, _)| (pace.left == 0).then_some(score)),
                 |score, pixels| {
-                    ensure!(cookie_patch(pixels), "Game target changed or obscured");
                     let allow = pace.permit(score, Instant::now())?;
                     interrupt.check(hub)?;
+                    if allow == Decision::Tap {
+                        ensure!(cookie_patch(pixels), "Game target changed or obscured");
+                    }
                     stalled = allow == Decision::Stalled;
                     Ok(allow == Decision::Tap)
                 },
@@ -327,7 +330,7 @@ impl ToolExecutor {
                 count += 1;
             } else {
                 // Back off only when waiting for the game to acknowledge a burst.
-                tokio::time::sleep(Duration::from_millis(65)).await;
+                tokio::time::sleep(Duration::from_millis(40)).await;
             }
         }
     }
@@ -458,6 +461,15 @@ mod tests {
         assert_eq!(decide(4, 3200).unwrap(), Wait);
         assert!(decide(1, 3300).is_err());
         assert_eq!(decide(4, 6200).unwrap(), Stalled);
+    }
+
+    #[test]
+    fn score_update_at_the_deadline_restarts_cautiously() {
+        let mut pace = Pace::default();
+        let t = Instant::now();
+        pace.permit(2, t).unwrap();
+        assert_eq!(pace.permit(3, t + Duration::from_secs(3)).unwrap(), Decision::Tap);
+        assert_eq!(pace.burst, 1);
     }
 
     #[test]

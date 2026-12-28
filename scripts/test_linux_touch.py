@@ -169,7 +169,14 @@ class IndependentTap(unittest.TestCase):
             self.win["title"] = "3 cookies - Cookie Clicker — Zen Browser"
             t.dispatch("tap", ticket)
             self.assertEqual(t.device.tap.call_count, 2)
-            ticket, _, score = t.dispatch("prepare", *self.point, pinned)
+            with patch.object(t, "session") as session:
+                self.assertEqual(t.dispatch("prepare", *self.point, pinned, 3), (0, pinned, 3))
+                session.assert_not_called()
+                with self.assertRaises(RuntimeError):
+                    t.dispatch("tap", 0)
+                with self.assertRaises(RuntimeError):
+                    t.dispatch("prepare", *self.point, pinned, 4)
+            ticket, _, score = t.dispatch("prepare", *self.point, pinned, 2)
             self.assertEqual(score, 3)
             self.win["title"] = "Buy cookies"
             with self.assertRaises(RuntimeError):

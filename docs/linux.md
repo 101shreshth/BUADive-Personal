@@ -81,6 +81,22 @@ show progress without exposing accessible controls. A lightweight comparison
 of existing frames checks for visible changes following input. A passive screen
 capture alone cannot sustain a task.
 
+## Game controls
+
+For “play Cookie Clicker” on native Hyprland, BUA can repeat a verified
+independent tap on the big cookie. It starts with one tap and adjusts the
+burst size to the observed score. It checks the window and visual target
+before each contact and stops when the score stalls or focus changes.
+This requires the official browser game with its English numeric score
+title and recognizable artwork. A single or counted click request stays
+with the ordinary planner. Use Stop to interrupt play.
+
+For explicit falling-block play requests, the Linux controller looks for
+a visible 10×20 grid and a moving piece. It checks for movement after
+each short group of keys. Menus and unfamiliar boards use the planner.
+When streaming is available, a complete validated directional key can
+run before the final response. Reasoning text never supplies commands.
+
 ## Navigation and stop controls
 
 Try “switch to workspace 3”, “move this window to workspace 2”, “move tile left”, or “open app launcher”. These shortcuts wait for a complete utterance. Layout actions operate on the focused window. On standalone compositors the launcher search starts with fuzzel, wofi and rofi. A nonstandard launcher can be opened through a configured desktop shortcut.

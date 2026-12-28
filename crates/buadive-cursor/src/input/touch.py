@@ -58,7 +58,7 @@ class Touch:
     def send(self, kind, code, value):
         self.check(self.lib.libevdev_uinput_write_event(self.device, kind, code, value))
 
-    def tap(self, x, y):
+    def tap(self, x, y, duration=0.025):
         self.contact = self.contact % MAX + 1
         try:
             self.send(EV_KEY, BTN_TOUCH, 1)
@@ -67,7 +67,7 @@ class Touch:
             for code, value in [(MT_X, x), (MT_Y, y), (ABS_X, x), (ABS_Y, y)]:
                 self.send(EV_ABS, code, value)
             self.send(0, 0, 0)
-            time.sleep(0.025)
+            time.sleep(duration)
         finally:
             self.send(EV_KEY, BTN_TOUCH, 0)
             self.send(EV_ABS, TRACKING_ID, -1)
@@ -222,7 +222,10 @@ def dispatch(op, *args):
             "Stale touch target",
         )
         try:
-            device.tap(*coords)
+            if len(point) == 6 and point[-1]:
+                device.tap(*coords, duration=0.014)
+            else:
+                device.tap(*coords)
         except Exception:
             device.close()
             device = None
@@ -234,6 +237,17 @@ def dispatch(op, *args):
         and os.getenv("WAYLAND_DISPLAY"),
         "Independent tap requires Hyprland",
     )
+    if len(args) == 7:
+        # Score checks are read-only. Neither create a device nor issue a
+        # ticket until a fresh contact is due. A live target is still required.
+        args, waiting = args[:-1], args[-1]
+        if waiting is not None:
+            win = hypr("activewindow")
+            address = target(win, *args)
+            score, _ = game_score(win["title"])
+            require(score >= waiting, "Game score decreased")
+            if score == waiting:
+                return 0, address, score
     session()
     first = target(hypr("activewindow"), *args)
     if device is None:

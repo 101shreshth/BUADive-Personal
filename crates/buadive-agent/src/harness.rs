@@ -2076,7 +2076,11 @@ impl AgentHarness {
                         let is_paint_draw = snap.window.process_name.eq_ignore_ascii_case("mspaint.exe")
                             && drawing_request(&input.text);
                         let is_chess = is_chess_snap(snap);
-                        let res = if cfg!(target_os = "linux") && (is_chess || keyboard_game(snap)) {
+                        #[cfg(target_os = "linux")]
+                        let cookie_game = crate::executor::cookie_window(snap) && crate::executor::repeat_game_requested(&input.text);
+                        #[cfg(not(target_os = "linux"))]
+                        let cookie_game = false;
+                        let res = if cfg!(target_os = "linux") && (is_chess || keyboard_game(snap) || cookie_game) {
                             if visual_board.is_some() && round > 1 {
                                 buadive_cursor::ScreenResolution::P480
                             } else {
@@ -2189,7 +2193,12 @@ impl AgentHarness {
             if input.is_final && crate::executor::repeat_game_requested(&input.text)
                 && std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some_and(|s| !s.is_empty())
             {
-                turn_prompt.push_str("Use https://orteil.dashnet.org/cookieclicker/ for Cookie Clicker. When the game is visible, send one plain click with x,y at the center of the big cookie. BUA repeats that tap locally while the game responds. Do not plan a click loop or buy upgrades.\n");
+                if last_snap.as_ref().is_some_and(|s| crate::executor::cookie_window(s)
+                    && crate::linux_gameplay::cookie_origin(s, cookie_opened)) {
+                    turn_prompt.push_str("The score-bearing game is open. When the big cookie is visible and unobstructed, send one click with only screen x,y at its center. BUA can repeat a verified tap locally while the score advances. Clear menus first. Do not batch clicks or buy upgrades.\n");
+                } else if !cookie_opened {
+                    turn_prompt.push_str("Use open_url with https://orteil.dashnet.org/cookieclicker/ to establish the game target, then inspect the loaded game.\n");
+                }
             }
             #[cfg(target_os = "linux")]
             if crate::linux_gameplay::blocks_requested(&input) && last_snap.as_ref().is_some_and(keyboard_game) {
@@ -5632,7 +5641,9 @@ fn keyboard_game(snap: &UiSnapshot) -> bool {
 
 fn needs_canvas_vision(snap: &UiSnapshot, goal: &str, round: usize) -> bool {
     #[cfg(target_os = "linux")]
-    if keyboard_game(snap) { return true; }
+    if keyboard_game(snap) || (crate::executor::cookie_window(snap) && crate::executor::repeat_game_requested(goal)) {
+        return true;
+    }
     let interactive_count = snap.nodes.iter().filter(|n| n.is_interactive()).count();
     if interactive_count <= 8 || is_canvas_app_snap(snap) {
         return true;

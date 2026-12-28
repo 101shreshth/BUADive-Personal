@@ -148,6 +148,21 @@ class Atspi(unittest.TestCase):
             self.dispatch("act", key, "invoke", "")
         self.control.do_action.assert_not_called()
 
+    def test_game_document_identity_uses_metadata_never_web_text(self):
+        title = "1 cookie - Cookie Clicker"
+        self.clients[0]["title"] = title
+        self.frames[0].get_name.return_value = title
+        self.control.get_role_name.return_value = "document web"
+        self.control.get_interfaces.return_value = ["Text", "Document", "Component"]
+        url = "https://orteil.dashnet.org/cookieclicker"
+        self.worker["A"].Text.get_text.return_value = url
+        read = self.worker["A"].Document.get_document_attribute_value
+        read.return_value = "https://example.com/?private"
+        self.assertEqual(self.snapshot()[1][0]["value"], "about:other")
+        read.return_value = url + "/"
+        self.assertEqual(self.snapshot()[1][0]["value"], url)
+        self.worker["A"].Text.get_text.assert_not_called()
+
     def test_handles_follow_object_identity_not_title_or_order(self):
         self.clients[0]["title"] = "BUA Dive docs"
         self.clients.append(client("Beta", "0x2"))

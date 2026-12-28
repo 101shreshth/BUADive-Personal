@@ -239,7 +239,15 @@ def describe(obj, key, hwnd):
     if role in ("chk", "rad") or kind == "toggle button":
         actions.append("toggle")
     value = None
-    if not protected and "Text" in interfaces:
+    if role == "doc" and "Cookie Clicker" in (optional(roots[hwnd].get_name) or ""):
+        # Page text can contain a pasted URL. Use only document metadata for
+        # this check, and never expose another site's address to the planner.
+        if "Document" in interfaces:
+            url = optional(lambda: A.Document.get_document_attribute_value(obj, "DocURL"))
+            if url:
+                expected = "https://orteil.dashnet.org/cookieclicker"
+                value = expected if url.rstrip("/") == expected else "about:other"
+    elif not protected and "Text" in interfaces:
         value = optional(lambda: A.Text.get_text(obj, 0, min(obj.get_character_count(), 1000)))
     status = next(
         (
