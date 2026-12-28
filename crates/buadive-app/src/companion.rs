@@ -45,11 +45,6 @@ static ICON_MODELS: Icon = Icon {
     view: 16.,
     body: r#"<path d="M2 5h2m4 0h6M2 11h6m4 0h2" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/><g stroke="currentColor" stroke-width="1.3" fill="none"><circle cx="6" cy="5" r="2"/><circle cx="10" cy="11" r="2"/></g>"#,
 };
-static ICON_MODEL: Icon = Icon {
-    name: "dive-model",
-    view: 16.,
-    body: r#"<path d="M8 1.5 14 5 8 8.5 2 5 8 1.5ZM2 8l6 3.5L14 8M2 11l6 3.5 6-3.5" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
-};
 static ICON_NEXT: Icon = Icon {
     name: "dive-next",
     view: 16.,
@@ -1498,14 +1493,13 @@ fn build_sidebar(s: &CompanionState, k: &Kit, blurred: bool) -> El {
         .child(crate::art::sidebar_mark(34.))
         .child(text("BUA Dive").font(inter_style(18., 620.).lh(24.)).color(text_primary()));
 
-    let model = row().key("sidebar-model").w_full().h(56.).px(10.).gap(11.)
+    let model = row().key("sidebar-model").w_full().h(56.).px(11.).gap(8.)
         .items_center().radius(10.).hover(bg_hover()).role("button").label("Change model")
         .on_press(|s: &mut CompanionState| {
             s.menu_open = false;
             s.tab = ActiveTab::Models;
             s.settings_page = 0;
         })
-        .child(icon(&ICON_MODEL, 18.).color(accent()))
         .child(col().grow(1.).shrink().min_w(0.).gap(3.)
             .child(text(s.cfg_snapshot.model_effort_label()).truncate()
                 .font(inter_style(13.5, 550.).lh(17.)).color(text_primary()))
