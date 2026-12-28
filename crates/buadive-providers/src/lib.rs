@@ -9,6 +9,7 @@ pub mod engine;
 mod freebuff;
 #[cfg(target_os = "linux")]
 pub mod jev;
+pub mod local_reflex;
 pub mod readiness;
 pub mod ril;
 pub mod stream_parser;
@@ -18,8 +19,11 @@ pub use cli_runners::test_byok_connection;
 pub use decision::{AgentDecision, PlannedStep, extract_decision};
 pub use discovery::{clean_provider_env, discover_provider, probe_all_providers, resolve_executable};
 pub use engine::ProviderEngine;
+pub use local_reflex::{
+    discover_local_reflex, reflex_pack_dir, LocalReflexClient, LocalReflexReply, LocalReflexStatus,
+};
 pub use readiness::{ReadinessCache, ReadinessKey};
-pub use ril::RilStreamParser;
+pub use ril::{parse_reflex_ril, EscalateKind, ReflexDecision, RilStreamParser};
 pub use stream_parser::{
     is_allowed_tool, is_consequential_label, is_consequential_step, is_message_field,
     is_navigation_tool, is_reversible_early_stream_tool,

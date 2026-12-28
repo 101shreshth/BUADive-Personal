@@ -1,19 +1,101 @@
-//! Opt-in FlashCUA-inspired Real-time Interaction Language (RIL) compact action dialect (D4.6).
+//! FlashCUA-inspired Real-time Interaction Language (RIL v2) compact action dialect & streaming parser.
 //!
-//! Default OFF (`AppConfig::dive4_experiments.compact_ril_dialect == false`). JSON remains the
-//! primary wire format. When explicitly enabled per provider, lowers validated compact records
-//! such as `«click!e12>type!"hello \"world\"">key!return>scroll!down,4»` or `«click!511,413»`
-//! strictly into typed `PlannedStep` values checked by `validate_tool_schema` and `ExecutionGate`.
+//! Used natively by `Dive-Reflex-0.6B` (CPU GGUF + GBNF grammar) and optionally by System 1 cloud
+//! models (`AppConfig::dive4_experiments.compact_ril_dialect`). Lowers compact records such as:
+//! - `«click!e12>type!"hello">key!return»`
+//! - `«click!511,413»`
+//! - `«wait_speech!»`, `«noop!»`, `«stop!»`
+//! - `«confirm!click,e19»`
+//! - `«find!"red subscribe button"»`
+//! - `«escalate!vision,"canvas drawing"»` / `«escalate!plan,"multi-step formula"»`
+//! strictly into typed `PlannedStep` / `ReflexDecision` values checked by `validate_tool_schema`.
 
 use crate::decision::PlannedStep;
-use crate::stream_parser::{is_consequential_step, is_navigation_tool, validate_tool_schema, StreamParseEvent, StreamedAction};
+use crate::stream_parser::{
+    is_consequential_step, is_navigation_tool, validate_tool_schema, StreamParseEvent,
+    StreamedAction,
+};
 use serde_json::json;
 
 pub const MAX_RIL_BUFFER_BYTES: usize = 16 * 1024;
 pub const MAX_RIL_STEPS: usize = 16;
 
-/// Incremental, escape-aware streaming parser for opt-in RIL compact actions.
-/// Handles arbitrary chunk splits across UTF-8 characters, quotes, and backslash escapes (`\"`, `\\`, `\>`).
+/// Canonical system prompt shared by `Dive-Reflex-0.6B` (matches `training/dive_reflex/ril_schema.py` byte-for-byte).
+pub const REFLEX_SYSTEM_PROMPT: &str = "RIL desktop reflex. Emit ONLY one «...» command. Never think or explain.\n\
+Verbs: click!id|x,y | dbl!id | rclick!id | toggle!id | select!id | type!\"txt\" | \
+key!combo | scroll!dir,n[,id] | open!\"url\" | app!\"name\" | switch!\"target\" | \
+focus!\"win\" | app_ctrl!\"act\" | find!\"visual\" | confirm!act | wait_speech! | \
+noop! | stop! | escalate!vision|plan,\"why\" | done!\"msg\"";
+
+/// Canonical GBNF grammar for llama.cpp (`grammar` parameter) — guarantees 0.0% syntax error.
+pub const REFLEX_RIL_GBNF: &str = r#"
+root        ::= action (">" action){0,7} "»"
+action      ::= click | dbl | rclick | toggle | select | type-act | key-act | scroll
+              | open-act | app-act | switch-act | focus-act | app-ctrl | find-act
+              | confirm | wait-speech | noop | stop-act | escalate | done-act
+
+click       ::= "click!" target
+dbl         ::= "dbl!" target
+rclick      ::= "rclick!" target
+toggle      ::= "toggle!" eid
+select      ::= "select!" eid
+type-act    ::= "type!" qstr
+key-act     ::= "key!" keycombo
+scroll      ::= "scroll!" dir "," num ("," eid)?
+open-act    ::= "open!" qstr
+app-act     ::= "app!" qstr
+switch-act  ::= "switch!" qstr
+focus-act   ::= "focus!" qstr
+app-ctrl    ::= "app_ctrl!" ("\"stop_listening\"" | "\"hide_notch\"" | "\"show_notch\"" | "\"open_window\"")
+find-act    ::= "find!" qstr
+confirm     ::= "confirm!" ( "click," target | "dbl," target | "toggle," eid | "key," keycombo )
+wait-speech ::= "wait_speech!"
+noop        ::= "noop!"
+stop-act    ::= "stop!"
+escalate    ::= "escalate!" ("vision" | "plan") "," qstr
+done-act    ::= "done!" qstr
+
+target      ::= eid | num "," num
+eid         ::= "e" [0-9]{1,3}
+dir         ::= "up" | "down" | "left" | "right"
+num         ::= [0-9]{1,4}
+keycombo    ::= [a-z0-9+_]{1,32}
+qstr        ::= "\"" ( [^"\\»\n\r] | "\\" ["\\nt>»] ){0,240} "\""
+"#;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EscalateKind {
+    Vision,
+    Plan,
+}
+
+/// High-level semantic outcome of a `Dive-Reflex-0.6B` turn (Screen-to-Any-LLM Bridge).
+#[derive(Debug, Clone, PartialEq)]
+pub enum ReflexDecision {
+    /// Execute one or more validated desktop actions immediately on CPU (0 cloud calls!).
+    Actions {
+        steps: Vec<StreamedAction>,
+        done_summary: Option<String>,
+    },
+    /// Mid-sentence speech is still incomplete/ambiguous — hold cleanly until next speech update.
+    WaitSpeech,
+    /// Courtesy/aside phrase or UI still settling — do nothing.
+    Noop,
+    /// User issued an explicit Stop/Cancel command.
+    Stop,
+    /// Consequential action that MUST pass BUA Dive's un-bypassable Confirm dialog first.
+    Confirm(StreamedAction),
+    /// Target requires visual grounding (`Dive-Ground-0.5B` or cloud vision).
+    FindVisual(String),
+    /// Hand off cleanly to the user's configured Cloud LLM (System 1 / System 2).
+    Escalate { kind: EscalateKind, reason: String },
+    /// Task already finished with a concise answer.
+    Done(String),
+}
+
+/// Incremental, escape-aware streaming parser for RIL v2 compact actions.
+/// Supports arbitrary UTF-8 chunk splits AND emits live `type_chunks` while `type!"..."` streams
+/// (FlashCUA `live/ril.py` pattern).
 #[derive(Debug, Default)]
 pub struct RilStreamParser {
     buf: String,
@@ -24,6 +106,10 @@ pub struct RilStreamParser {
     in_quotes: bool,
     escaped: bool,
     current_token: String,
+    /// Pending live typed characters streamed inside `type!"..."` before the closing quote arrives.
+    pending_type_chunks: Vec<String>,
+    /// True when the current atom being accumulated is `type!"..."`.
+    in_type_string: bool,
 }
 
 impl RilStreamParser {
@@ -31,8 +117,21 @@ impl RilStreamParser {
         Self::default()
     }
 
+    /// Creates a parser already past the opening `«` (used when assistant prefill is locked to `«`).
+    pub fn prefilled_open() -> Self {
+        Self {
+            started: true,
+            ..Self::default()
+        }
+    }
+
     pub fn has_failed(&self) -> bool {
         self.failed
+    }
+
+    /// Drains any live character deltas streamed inside `type!"..."` since the last call.
+    pub fn drain_live_type_chunks(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.pending_type_chunks)
     }
 
     pub fn push_chunk(&mut self, chunk: &str) -> Vec<StreamParseEvent> {
@@ -47,6 +146,7 @@ impl RilStreamParser {
         }
         self.buf.push_str(chunk);
         let mut events = Vec::new();
+        let mut live_run = String::new();
 
         for ch in chunk.chars() {
             if !self.started {
@@ -68,14 +168,26 @@ impl RilStreamParser {
                 if self.escaped {
                     self.current_token.push('\\');
                     self.current_token.push(ch);
+                    if self.in_type_string {
+                        match ch {
+                            '"' | '\\' | '>' | '»' => live_run.push(ch),
+                            'n' => live_run.push('\n'),
+                            't' => live_run.push('\t'),
+                            _ => {}
+                        }
+                    }
                     self.escaped = false;
                 } else if ch == '\\' {
                     self.escaped = true;
                 } else if ch == '"' {
                     self.current_token.push('"');
                     self.in_quotes = false;
+                    self.in_type_string = false;
                 } else {
                     self.current_token.push(ch);
+                    if self.in_type_string {
+                        live_run.push(ch);
+                    }
                 }
                 continue;
             }
@@ -83,14 +195,21 @@ impl RilStreamParser {
             match ch {
                 '"' => {
                     self.in_quotes = true;
+                    self.in_type_string = self.current_token.trim().eq_ignore_ascii_case("type!");
                     self.current_token.push('"');
                 }
                 '>' => {
                     let atom = std::mem::take(&mut self.current_token);
                     if let Some(ev) = self.emit_atom(&atom) {
-                        let stop = matches!(ev, StreamParseEvent::Rejected { .. } | StreamParseEvent::Done { .. });
+                        let stop = matches!(
+                            ev,
+                            StreamParseEvent::Rejected { .. } | StreamParseEvent::Done { .. }
+                        );
                         events.push(ev);
                         if stop {
+                            if !live_run.is_empty() {
+                                self.pending_type_chunks.push(live_run);
+                            }
                             return events;
                         }
                     }
@@ -103,10 +222,16 @@ impl RilStreamParser {
                         }
                     }
                     self.finished = true;
+                    if !live_run.is_empty() {
+                        self.pending_type_chunks.push(live_run);
+                    }
                     return events;
                 }
                 _ => self.current_token.push(ch),
             }
+        }
+        if !live_run.is_empty() {
+            self.pending_type_chunks.push(live_run);
         }
         events
     }
@@ -146,130 +271,27 @@ impl RilStreamParser {
         let arg = arg_raw.trim();
         let next_seq = self.seq + 1;
 
-        let step = match verb.as_str() {
-            "done" => {
-                let summary = match parse_ril_string(arg) {
-                    Ok(s) => s,
-                    Err(reason) => {
-                        self.failed = true;
-                        return Some(StreamParseEvent::Rejected { reason });
-                    }
-                };
-                self.seq = next_seq;
-                self.finished = true;
-                return Some(StreamParseEvent::Done {
-                    seq: next_seq,
-                    summary,
-                });
-            }
-            "click" => {
-                if let Some((xs, ys)) = arg.split_once(',') {
-                    let (Ok(x), Ok(y)) = (xs.trim().parse::<i64>(), ys.trim().parse::<i64>()) else {
-                        self.failed = true;
-                        return Some(StreamParseEvent::Rejected {
-                            reason: format!("invalid RIL click coordinates: {arg}"),
-                        });
-                    };
-                    PlannedStep {
-                        tool: "click".into(),
-                        args: json!({"x": x, "y": y}),
-                    }
-                } else if arg.starts_with('"') {
-                    let name = match parse_ril_string(arg) {
-                        Ok(s) => s,
-                        Err(reason) => {
-                            self.failed = true;
-                            return Some(StreamParseEvent::Rejected { reason });
-                        }
-                    };
-                    PlannedStep {
-                        tool: "click".into(),
-                        args: json!({"name": name}),
-                    }
-                } else if !arg.is_empty() && arg.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-                    PlannedStep {
-                        tool: "click".into(),
-                        args: json!({"id": arg}),
-                    }
-                } else {
+        if verb == "done" {
+            let summary = match parse_ril_string(arg) {
+                Ok(s) => s,
+                Err(reason) => {
                     self.failed = true;
-                    return Some(StreamParseEvent::Rejected {
-                        reason: format!("invalid RIL click target: {arg}"),
-                    });
+                    return Some(StreamParseEvent::Rejected { reason });
                 }
-            }
-            "scroll" => {
-                let (dir, amt) = match arg.split_once(',') {
-                    Some((d, a)) => match a.trim().parse::<i64>() {
-                        Ok(n) if (1..=30).contains(&n) => (d.trim().to_ascii_lowercase(), n),
-                        _ => {
-                            self.failed = true;
-                            return Some(StreamParseEvent::Rejected {
-                                reason: format!("invalid RIL scroll amount: {arg}"),
-                            });
-                        }
-                    },
-                    None => (arg.to_ascii_lowercase(), 6),
-                };
-                if !matches!(dir.as_str(), "up" | "down" | "left" | "right") {
-                    self.failed = true;
-                    return Some(StreamParseEvent::Rejected {
-                        reason: format!("invalid RIL scroll direction: {dir}"),
-                    });
-                }
-                PlannedStep {
-                    tool: "scroll".into(),
-                    args: json!({"direction": dir, "amount": amt}),
-                }
-            }
-            "key" => {
-                if arg.is_empty() || arg.contains(char::is_whitespace) {
-                    self.failed = true;
-                    return Some(StreamParseEvent::Rejected {
-                        reason: format!("invalid RIL key: {arg}"),
-                    });
-                }
-                let keys = if arg.eq_ignore_ascii_case("return") {
-                    "enter"
-                } else {
-                    arg
-                };
-                PlannedStep {
-                    tool: "hotkey".into(),
-                    args: json!({"keys": keys}),
-                }
-            }
-            "type" => {
-                let text = match parse_ril_string(arg) {
-                    Ok(s) => s,
-                    Err(reason) => {
-                        self.failed = true;
-                        return Some(StreamParseEvent::Rejected { reason });
-                    }
-                };
-                PlannedStep {
-                    tool: "type_text".into(),
-                    args: json!({"text": text}),
-                }
-            }
-            "open" => {
-                let url = match parse_ril_string(arg) {
-                    Ok(s) => s,
-                    Err(reason) => {
-                        self.failed = true;
-                        return Some(StreamParseEvent::Rejected { reason });
-                    }
-                };
-                PlannedStep {
-                    tool: "open_url".into(),
-                    args: json!({"url": url}),
-                }
-            }
-            other => {
+            };
+            self.seq = next_seq;
+            self.finished = true;
+            return Some(StreamParseEvent::Done {
+                seq: next_seq,
+                summary,
+            });
+        }
+
+        let step = match lower_action_atom(&verb, arg) {
+            Ok(s) => s,
+            Err(reason) => {
                 self.failed = true;
-                return Some(StreamParseEvent::Rejected {
-                    reason: format!("disallowed RIL verb '{}'", other),
-                });
+                return Some(StreamParseEvent::Rejected { reason });
             }
         };
 
@@ -288,6 +310,254 @@ impl RilStreamParser {
             is_consequential,
         }))
     }
+}
+
+/// Parses a complete `Dive-Reflex-0.6B` RIL v2 reply (either `«...»` or prefill-tail `...»`)
+/// into a high-level `ReflexDecision` for the Screen-to-Any-LLM Bridge.
+pub fn parse_reflex_ril(raw: &str) -> Result<ReflexDecision, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("empty reflex RIL output".into());
+    }
+    let body = trimmed
+        .strip_prefix('«')
+        .unwrap_or(trimmed);
+    let body = match body.find('»') {
+        Some(end) => &body[..end],
+        None => return Err("missing closing '»' in reflex RIL".into()),
+    };
+    let atoms = split_ril_atoms(body)?;
+    if atoms.is_empty() || atoms.len() > MAX_RIL_STEPS {
+        return Err("invalid reflex RIL atom count".into());
+    }
+
+    // Check single-atom bridge/control directives first
+    if atoms.len() == 1 {
+        let (verb_raw, arg_raw) = atoms[0]
+            .split_once('!')
+            .ok_or_else(|| format!("missing '!' in {}", atoms[0]))?;
+        let verb = verb_raw.trim().to_ascii_lowercase();
+        let arg = arg_raw.trim();
+        match verb.as_str() {
+            "wait_speech" => return Ok(ReflexDecision::WaitSpeech),
+            "noop" => return Ok(ReflexDecision::Noop),
+            "stop" => return Ok(ReflexDecision::Stop),
+            "done" => return Ok(ReflexDecision::Done(parse_ril_string(arg)?)),
+            "find" => return Ok(ReflexDecision::FindVisual(parse_ril_string(arg)?)),
+            "escalate" => {
+                let (kind_s, why_s) = arg
+                    .split_once(',')
+                    .ok_or_else(|| format!("invalid escalate syntax: {arg}"))?;
+                let kind = match kind_s.trim().to_ascii_lowercase().as_str() {
+                    "vision" => EscalateKind::Vision,
+                    "plan" => EscalateKind::Plan,
+                    other => return Err(format!("unknown escalate kind '{other}'")),
+                };
+                let reason = parse_ril_string(why_s)?;
+                return Ok(ReflexDecision::Escalate { kind, reason });
+            }
+            "confirm" => {
+                let (sub, sub_arg) = arg
+                    .split_once(',')
+                    .ok_or_else(|| format!("invalid confirm syntax: {arg}"))?;
+                let step = lower_action_atom(&sub.trim().to_ascii_lowercase(), sub_arg.trim())?;
+                validate_tool_schema(&step.tool, &step.args)?;
+                let invalidates_elements = is_navigation_tool(&step.tool);
+                return Ok(ReflexDecision::Confirm(StreamedAction {
+                    seq: 1,
+                    step,
+                    invalidates_elements,
+                    is_consequential: true,
+                }));
+            }
+            _ => {}
+        }
+    }
+
+    let mut steps = Vec::with_capacity(atoms.len());
+    let mut done_summary = None;
+    for (idx, atom) in atoms.iter().enumerate() {
+        let (verb_raw, arg_raw) = atom
+            .split_once('!')
+            .ok_or_else(|| format!("missing '!' in {atom}"))?;
+        let verb = verb_raw.trim().to_ascii_lowercase();
+        let arg = arg_raw.trim();
+        if verb == "done" {
+            done_summary = Some(parse_ril_string(arg)?);
+            break;
+        }
+        let step = lower_action_atom(&verb, arg)?;
+        validate_tool_schema(&step.tool, &step.args)?;
+        let invalidates_elements = is_navigation_tool(&step.tool);
+        let is_consequential = is_consequential_step(&step.tool, &step.args);
+        steps.push(StreamedAction {
+            seq: (idx + 1) as u64,
+            step,
+            invalidates_elements,
+            is_consequential,
+        });
+    }
+    if steps.is_empty() {
+        if let Some(s) = done_summary {
+            return Ok(ReflexDecision::Done(s));
+        }
+        return Err("no executable steps in reflex RIL".into());
+    }
+    Ok(ReflexDecision::Actions {
+        steps,
+        done_summary,
+    })
+}
+
+fn lower_click_target(arg: &str, double: bool, right: bool) -> Result<PlannedStep, String> {
+    let mut obj = if let Some((xs, ys)) = arg.split_once(',') {
+        let (Ok(x), Ok(y)) = (xs.trim().parse::<i64>(), ys.trim().parse::<i64>()) else {
+            return Err(format!("invalid RIL click coordinates: {arg}"));
+        };
+        json!({"x": x, "y": y})
+    } else if arg.starts_with('"') {
+        let name = parse_ril_string(arg)?;
+        json!({"name": name})
+    } else if !arg.is_empty() && arg.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        json!({"id": arg})
+    } else {
+        return Err(format!("invalid RIL click target: {arg}"));
+    };
+    if double {
+        obj["double"] = json!(true);
+    }
+    if right {
+        obj["right"] = json!(true);
+    }
+    Ok(PlannedStep {
+        tool: "click".into(),
+        args: obj,
+    })
+}
+
+fn lower_action_atom(verb: &str, arg: &str) -> Result<PlannedStep, String> {
+    match verb {
+        "click" => lower_click_target(arg, false, false),
+        "dbl" => lower_click_target(arg, true, false),
+        "rclick" => lower_click_target(arg, false, true),
+        "toggle" => {
+            if arg.is_empty() || !arg.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                return Err(format!("invalid RIL toggle target: {arg}"));
+            }
+            Ok(PlannedStep {
+                tool: "toggle".into(),
+                args: json!({"id": arg}),
+            })
+        }
+        "select" => {
+            if arg.is_empty() || !arg.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                return Err(format!("invalid RIL select target: {arg}"));
+            }
+            Ok(PlannedStep {
+                tool: "select".into(),
+                args: json!({"id": arg}),
+            })
+        }
+        "scroll" => {
+            let parts: Vec<&str> = arg.split(',').map(str::trim).collect();
+            let dir = parts.first().copied().unwrap_or("").to_ascii_lowercase();
+            if !matches!(dir.as_str(), "up" | "down" | "left" | "right") {
+                return Err(format!("invalid RIL scroll direction: {dir}"));
+            }
+            let amt = match parts.get(1) {
+                Some(a) => match a.parse::<i64>() {
+                    Ok(n) if (1..=30).contains(&n) => n,
+                    _ => return Err(format!("invalid RIL scroll amount: {arg}")),
+                },
+                None => 6,
+            };
+            let mut obj = json!({"direction": dir, "amount": amt});
+            if let Some(eid) = parts.get(2).filter(|s| !s.is_empty()) {
+                obj["id"] = json!(eid);
+            }
+            Ok(PlannedStep {
+                tool: "scroll".into(),
+                args: obj,
+            })
+        }
+        "key" => {
+            if arg.is_empty() || arg.contains(char::is_whitespace) {
+                return Err(format!("invalid RIL key: {arg}"));
+            }
+            let keys = match arg.to_ascii_lowercase().as_str() {
+                "return" => "enter".to_string(),
+                "esc" => "escape".to_string(),
+                other => other.to_string(),
+            };
+            Ok(PlannedStep {
+                tool: "hotkey".into(),
+                args: json!({"keys": keys}),
+            })
+        }
+        "type" => Ok(PlannedStep {
+            tool: "type_text".into(),
+            args: json!({"text": parse_ril_string(arg)?}),
+        }),
+        "open" => Ok(PlannedStep {
+            tool: "open_url".into(),
+            args: json!({"url": parse_ril_string(arg)?}),
+        }),
+        "app" => Ok(PlannedStep {
+            tool: "open_app".into(),
+            args: json!({"app": parse_ril_string(arg)?}),
+        }),
+        "switch" => Ok(PlannedStep {
+            tool: "switch_tab".into(),
+            args: json!({"target": parse_ril_string(arg)?}),
+        }),
+        "focus" => Ok(PlannedStep {
+            tool: "window_control".into(),
+            args: json!({"action": "focus", "title": parse_ril_string(arg)?}),
+        }),
+        "app_ctrl" => Ok(PlannedStep {
+            tool: "app_control".into(),
+            args: json!({"action": parse_ril_string(arg)?}),
+        }),
+        other => Err(format!("disallowed RIL verb '{}'", other)),
+    }
+}
+
+fn split_ril_atoms(body: &str) -> Result<Vec<String>, String> {
+    let mut atoms = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for ch in body.chars() {
+        if in_quotes {
+            cur.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_quotes = false;
+            }
+        } else if ch == '"' {
+            in_quotes = true;
+            cur.push(ch);
+        } else if ch == '>' {
+            let trimmed = cur.trim().to_string();
+            if !trimmed.is_empty() {
+                atoms.push(trimmed);
+            }
+            cur.clear();
+        } else {
+            cur.push(ch);
+        }
+    }
+    if in_quotes || escaped {
+        return Err("unterminated quote or escape in RIL".into());
+    }
+    let tail = cur.trim().to_string();
+    if !tail.is_empty() {
+        atoms.push(tail);
+    }
+    Ok(atoms)
 }
 
 fn parse_ril_string(raw: &str) -> Result<String, String> {
@@ -328,8 +598,10 @@ mod tests {
         let e1 = p.push_chunk(r#"«click!e12>type!"hello \"a>b\" world"#);
         assert_eq!(e1.len(), 1);
         assert!(matches!(&e1[0], StreamParseEvent::Action(a) if a.seq == 1 && a.step.tool == "click" && a.step.args["id"] == "e12"));
+        // FlashCUA-style live type chunks already arrived BEFORE the closing quote!
+        assert_eq!(p.drain_live_type_chunks(), vec![r#"hello "a>b" world"#]);
 
-        let e2 = p.push_chunk(r#"">key!return>scroll!down,4>click!511,413»"#);
+        let e2 = p.push_chunk(r#"">key!return>scroll!down,4,e3>click!511,413»"#);
         assert_eq!(e2.len(), 4);
         match &e2[0] {
             StreamParseEvent::Action(a) => {
@@ -340,7 +612,7 @@ mod tests {
             other => panic!("unexpected: {other:?}"),
         }
         assert!(matches!(&e2[1], StreamParseEvent::Action(a) if a.step.tool == "hotkey" && a.step.args["keys"] == "enter"));
-        assert!(matches!(&e2[2], StreamParseEvent::Action(a) if a.step.tool == "scroll" && a.step.args["amount"] == 4));
+        assert!(matches!(&e2[2], StreamParseEvent::Action(a) if a.step.tool == "scroll" && a.step.args["amount"] == 4 && a.step.args["id"] == "e3"));
         assert!(matches!(&e2[3], StreamParseEvent::Action(a) if a.step.tool == "click" && a.step.args["x"] == 511 && a.step.args["y"] == 413));
         assert!(p.finish().is_empty());
 
@@ -356,5 +628,32 @@ mod tests {
         let bad = p3.push_chunk("«shell!\"rm -rf /\"»");
         assert!(matches!(bad.as_slice(), [StreamParseEvent::Rejected { .. }]));
         assert!(p3.has_failed());
+    }
+
+    #[test]
+    fn parses_reflex_v2_bridge_directives_and_batches() {
+        assert_eq!(parse_reflex_ril("wait_speech!»").unwrap(), ReflexDecision::WaitSpeech);
+        assert_eq!(parse_reflex_ril("«noop!»").unwrap(), ReflexDecision::Noop);
+        assert_eq!(parse_reflex_ril("«stop!»").unwrap(), ReflexDecision::Stop);
+        assert_eq!(
+            parse_reflex_ril(r#"«find!"red subscribe button"»"#).unwrap(),
+            ReflexDecision::FindVisual("red subscribe button".into())
+        );
+        assert_eq!(
+            parse_reflex_ril(r#"«escalate!plan,"spreadsheet formula"»"#).unwrap(),
+            ReflexDecision::Escalate {
+                kind: EscalateKind::Plan,
+                reason: "spreadsheet formula".into(),
+            }
+        );
+        assert!(matches!(
+            parse_reflex_ril("«confirm!click,e19»").unwrap(),
+            ReflexDecision::Confirm(a) if a.is_consequential && a.step.tool == "click" && a.step.args["id"] == "e19"
+        ));
+        assert!(matches!(
+            parse_reflex_ril(r#"click!e1>type!"BUADive">click!e2>toggle!e3>done!"Done"»"#).unwrap(),
+            ReflexDecision::Actions { steps, done_summary }
+            if steps.len() == 4 && done_summary.as_deref() == Some("Done")
+        ));
     }
 }
