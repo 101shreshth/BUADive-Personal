@@ -22,7 +22,7 @@ use rune::{
     KeyEvent, ScrollSpec, TextEdit, TextStyle, Titlebar, Tx,
 };
 use rune_kit::{
-    Button, ButtonSkin, ButtonVariant, ControlSize, Kit, SegmentedControl, Switch,
+    Button, ButtonSkin, ButtonVariant, ControlSize, IconButton, Kit, SegmentedControl, Switch,
     Select, SelectAppearance, SelectOption, SelectState, TextInput,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -65,6 +65,11 @@ static ICON_COPY: Icon = Icon {
     name: "buadive-copy",
     view: 16.0,
     body: r#"<rect x="5.5" y="5.5" width="7.5" height="7.5" rx="1.5" stroke="currentColor" stroke-width="1.25" fill="none"/><path d="M3.5 10.5H3A1.2 1.2 0 0 1 1.8 9.3V3A1.2 1.2 0 0 1 3 1.8H9.3A1.2 1.2 0 0 1 10.5 3V3.5" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" fill="none"/>"#,
+};
+static ICON_RUN: Icon = Icon {
+    name: "dive-run",
+    view: 16.,
+    body: r#"<path d="M8 13.5V2.5M2.75 7.75 8 2.5l5.25 5.25" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
 };
 static ICON_STOP: Icon = Icon {
     name: "buadive-stop",
@@ -1659,11 +1664,16 @@ fn composer(s: &CompanionState, k: &Kit, stack: bool) -> El {
         .label("Command prompt")
         .build(k);
 
-    let run_btn = Button::new(if s.live_status.running { "Send" } else { "Run" })
-        .control_size(ControlSize::Large)
-        .variant(ButtonVariant::Contrast)
+    let action = if s.live_status.running { "Send" } else { "Run" };
+    let run_btn = IconButton::new(&ICON_RUN)
+        .control_size(ControlSize::ExtraLarge)
+        .side(38.)
+        .skin(ButtonSkin::for_variant(k, ButtonVariant::Contrast).icon(k.c.icon_contrast))
+        .label(action)
+        .help(action)
         .on_press(|s: &mut CompanionState| s.submit_goal())
         .build(k)
+        .radius(19.)
         .key("btn-run");
 
     let mic_btn = Button::new(if s.voice_ui.listening { "Listening" } else { "Voice" })
