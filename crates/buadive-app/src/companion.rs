@@ -3741,7 +3741,6 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
         .run();
 }
 
-/// Renders the Rune UI headlessly to a PNG file (zero display required!) so we can visually inspect it.
 fn preview_runtime(state: CompanionState, size: (f32, f32), scale: f32) -> rune::Runtime<CompanionState> {
     let mut rt = rune::Runtime::new(state, view, size, rune::Env::new(true, scale));
     for font in FONTS {
@@ -3751,6 +3750,7 @@ fn preview_runtime(state: CompanionState, size: (f32, f32), scale: f32) -> rune:
     rt
 }
 
+/// Paint a sample companion window without starting the agent, voice or tray.
 pub fn render_headless_snap(out_path: &str, tab: ActiveTab, screen: &str) -> anyhow::Result<()> {
     use rune::render::cpu_boot::{CpuPainter, Scene, Target};
 
@@ -3934,6 +3934,21 @@ mod tests {
         assert_eq!(rt.state.settings_page, 1);
         rt.click("mobile-timeline");
         assert!(rt.find("composer-frame").is_some());
+    }
+
+    #[test]
+    fn provider_model_and_microphone_menus_open_above_settings() {
+        for (label, page) in [("Provider", 0), ("Model", 0), ("Input device", 1)] {
+            let mut state = CompanionState::preview_demo();
+            state.tab = ActiveTab::Models;
+            state.settings_page = page;
+            let mut rt = preview_runtime(state, (1140., 720.), 1.);
+            rt.frame(0.);
+            rt.click_by_role("combobox", label);
+            rt.frame(0.25);
+            assert!(rt.elements().iter().any(|e| e.role == "listbox"), "{label}");
+            assert!(rt.elements().iter().any(|e| e.role == "option"), "{label}");
+        }
     }
 
     #[test]
