@@ -741,6 +741,12 @@ impl AgentHarness {
                     flag.store(cfg.dom_event_steering, std::sync::atomic::Ordering::SeqCst);
                 }
                 let mut restore = None;
+                #[cfg(target_os = "linux")]
+                if let Change::Interrupt(next) | Change::Replace(next) = &change {
+                    if next.is_final {
+                        pending.retain(|old| !agenda::retires_game(&old.input.text, &next.text));
+                    }
+                }
                 match change {
                     Change::Stop => {
                         let cancel_t0 = Instant::now();
@@ -776,6 +782,11 @@ impl AgentHarness {
                         }
                         let mut next_restore = None;
                         while let Some(old) = pending.pop() {
+                            #[cfg(target_os = "linux")]
+                            if agenda::retires_game(&old.input.text, &input.text) {
+                                log("Retired stopped game", &old.input.text);
+                                continue;
+                            }
                             if last_snap
                                 .as_ref()
                                 .is_some_and(|s| crate::local::navigation_reached(&old.input.text, s))
