@@ -8,6 +8,7 @@ mod dive4_tests;
 pub mod arena;
 pub mod controller;
 pub mod executor;
+pub mod fixture;
 pub mod gate;
 pub mod harness;
 pub mod lens_flow;
