@@ -133,6 +133,7 @@ What differs on a Mac: the notch sits at the top of the main display, below the 
 
 - Press **Alt+Shift+Space** to toggle listening. Change it in **Settings → Controls** and click **Save**. Try `Ctrl+Shift+K`. If Windows rejects the shortcut, the current binding stays active. Right-click the tray icon to open or quit the app.
 - To keep the top notch off screen, turn on **Settings → Controls → Hide notch**. Shortcuts, the tray icon and **Esc** still work. Replies appear in the app's timeline.
+- On a Mac, turn on **Settings → Controls → Answers on screen** to have replies written on a blank part of the screen as they arrive, instead of in the notch. It also works with the notch hidden. Actions you can see, such as opening a site, are not announced. **Esc** hides a reply. It needs Screen Recording access to find a blank area.
 - To keep BUA Dive running when you close its window, turn on **Settings → Controls → Close to tray**. Both settings are off by default.
 - Launching BUA Dive while it is already running shows the running window instead of starting a second copy.
 - Listening continues across pauses. One mic session shares a timeline until Stop, a session change or a provider switch. Muting leaves the task running. Use **Stop** on the notch or **Esc** to cancel the task.

@@ -571,6 +571,9 @@ pub struct AppConfig {
     /// Keep the notch off screen. Shortcuts, the tray icon and Esc keep working.
     #[serde(default)]
     pub hide_notch: bool,
+    /// Write replies on a blank part of the screen instead of in the notch (macOS)
+    #[serde(default)]
+    pub answers_on_screen: bool,
     /// Closing the companion window hides it to the system tray and keeps the Dynamic Notch & hotkeys active
     #[serde(default = "default_true")]
     pub close_to_tray: bool,
@@ -615,6 +618,7 @@ impl Default for AppConfig {
             network_health_monitoring: true,
             notch_mode: NotchMode::Compact,
             hide_notch: false,
+            answers_on_screen: false,
             close_to_tray: true,
             launch_at_startup: false,
             excluded_apps: default_excluded_apps(),
@@ -629,6 +633,10 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    pub fn shows_answers_on_screen(&self) -> bool {
+        cfg!(target_os = "macos") && self.answers_on_screen
+    }
+
     pub fn is_app_excluded(&self, process_name: &str, window_title: &str) -> bool {
         is_excluded_app(&self.excluded_apps, process_name, window_title)
     }
@@ -866,10 +874,12 @@ mod tests {
         let mut old = serde_json::to_value(AppConfig::default()).unwrap();
         let fields = old.as_object_mut().unwrap();
         assert!(fields.remove("hide_notch").is_some());
+        assert!(fields.remove("answers_on_screen").is_some());
         assert!(fields.remove("close_to_tray").is_some());
         assert!(fields.remove("launch_at_startup").is_some());
         let mut cfg: AppConfig = serde_json::from_value(old).unwrap();
         assert!(!cfg.hide_notch);
+        assert!(!cfg.answers_on_screen);
         assert!(cfg.close_to_tray);
         assert!(!cfg.launch_at_startup);
         assert_eq!(cfg.voice.idle_unload_secs, 300);
