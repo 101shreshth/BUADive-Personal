@@ -1193,18 +1193,18 @@ fn welcome(s: &CompanionState, page: usize, k: &Kit, window: (f32, f32)) -> El {
             let light = 1. - (1. - (t / 1.25).clamp(0., 1.)).powi(4);
             let write = ((t - 0.16) / 1.18).clamp(0., 1.);
             let fade = ((t - 0.84) / 0.52).clamp(0., 1.);
-            center = center.child(crate::art::light(content_width.min(770.), light))
+            center = center.child(crate::art::light(content_width.min(600.), light))
                 .child(crate::art::signature(write))
-                .child(text("BUA Dive").font(inter_style(60., 630.).lh(72.)).color(text_primary()).opacity(fade))
-                .child(note("Speak a task. Watch it happen. Change your mind as you go.").opacity(fade))
+                .child(text("Bua Dive").font(inter_style(if small { 42. } else { 54. }, 610.).lh(62.)).color(text_primary()).opacity(fade))
+                .child(note("Speak or type a task. You can step in at any time.").opacity(fade))
                 .child(el().h(16.))
                 .child(next("Get started", "intro-go", 1));
         }
         1 => {
             center = center.child(crate::art::light(content_width.min(470.), 1.))
-                .child(heading("Give your computer a voice command."))
-                .child(note("Speech is transcribed locally on this computer. Cohere Transcribe 2 Nano (14 languages) is the recommended default."))
-                .child(note("Commands and screen context go to your chosen model for planning."))
+                .child(heading("Set up voice input"))
+                .child(note("Choose a language for local transcription. You can also continue with text."))
+                .child(note("Your chosen model receives commands and screen context."))
                 .child(el().h(6.))
                 .child(
                     speech_options(s, k, "welcome-speech-model", small),
@@ -1223,24 +1223,25 @@ fn welcome(s: &CompanionState, page: usize, k: &Kit, window: (f32, f32)) -> El {
             center = center.child(logo(84.)).child(heading("You’re in control."))
                 .child(note(&format!("{} toggles the microphone. {} ends the task.", s.cfg_snapshot.hotkeys.toggle_notch,
                     if s.cfg_snapshot.hide_notch { "Esc" } else { "Stop on the notch" })))
-                .child(note("Try saying “Open YouTube” or type a command below the timeline."))
+                .child(note("Try saying “Open YouTube” or type a task."))
                 .child(el().h(12.))
                 .child(note(&format!("{}  ·  {}", s.cfg_snapshot.model_pill_label(),
                     if available { "Provider detected" } else { "Choose one provider to get started" })))
                 .child(choices)
                 .child(text(s.connection_note.clone().unwrap_or_else(||
                     format!("{} Sign in with your own account.", crate::dependencies::INSTALL_NOTE).into()))
-                    .w(content_width.min(560.)).wrap().font(inter_style(12., 400.).lh(17.)).color(text_muted()))
-                .child(row().gap(12.).items_center()
+                    .w(content_width.min(560.)).wrap().align(rune::Align::Center)
+                    .font(inter_style(13., 420.).lh(19.)).color(text_muted()))
+                .child(row().w_full().flex_wrap().gap(12.).center()
                     .child(Button::new("Choose model").variant(ButtonVariant::Neutral).control_size(ControlSize::Large)
                         .on_press(|s: &mut CompanionState| s.finish_setup(true)).build(k).key("choose-model"))
-                    .child(Button::new("Open BUA Dive").variant(ButtonVariant::Contrast).control_size(ControlSize::Large)
+                    .child(Button::new("Open Bua Dive").variant(ButtonVariant::Contrast).control_size(ControlSize::Large)
                         .on_press(|s: &mut CompanionState| s.finish_setup(false)).build(k).key("finish")));
         }
     }
     if window.1 < 700. || small {
         center = col().grow(1.).shrink().min_h(0.).w_full()
-            .scroll(ScrollSpec::default()).child(center.py(10.));
+            .scroll(ScrollSpec::default()).clip_rounded(0.).child(center.py(10.));
     }
     let mut dots = row().w_full().h(if small { 40. } else { 68. }).center().gap(6.);
     for i in 0..3 {
