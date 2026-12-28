@@ -561,6 +561,7 @@ impl AgentHarness {
         let mut provider_blocked = false;
         let mut reminded_renderer = false;
         let mut last_action_report = String::new();
+        let mut retargeted_scroll = None;
         let mut last_tool_sig = String::new();
         let mut repeat_count = 0usize;
         let mut recovery_note = String::new();
@@ -1595,6 +1596,9 @@ impl AgentHarness {
                             recent_actions.push(format!("{}: {}", action.summary, action.output.chars().take(120).collect::<String>()));
                             total_actions_count += 1;
                             if recent_actions.len() > 10 { recent_actions.remove(0); }
+                            let retry_panel = tool == "scroll" && !action.observed_effect
+                                && should_retarget_scroll(last_snap.as_ref(), action.new_snapshot.as_ref(),
+                                    action.scroll_point, action.scroll_panel_rect);
                             last_action_report = action.output;
                             if let Some(ref s) = action.new_snapshot {
                                 self.record_snapshot_visit(s);
@@ -1607,6 +1611,18 @@ impl AgentHarness {
                                 break;
                             }
                             let verified_scroll = tool == "scroll" && action.observed_effect;
+                            let occurrence = (input.session, input.utterance);
+                            if retry_panel && !local_steered_in_flight && crate::local::is_scroll_command(&input.text)
+                                && retargeted_scroll != Some(occurrence) && !args["require_panel"].as_bool().unwrap_or(false)
+                            {
+                                // Start a normal gated attempt against the new tree. Drain corrections
+                                // before committing it and never replay the old coordinates.
+                                retargeted_scroll = Some(occurrence);
+                                self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::LocalDecision,
+                                    "Retarget scroll", "The active popup excludes the original point. Trying its live rows once."));
+                                last_action_report.clear();
+                                continue 'planning;
+                            }
                             if verify_navigation && !last_snap.as_ref()
                                 .is_some_and(|s| crate::local::navigation_reached(&input.text, s)) {
                                 // The invocation can return before the browser updates its document.
@@ -6003,4 +6019,34 @@ fn canvas_strokes_skip_only_redundant_settles() {
     assert!(needs_input_settle(true, "hotkey"));
     assert!(needs_input_settle(false, "drag"));
     assert!(needs_input_settle(true, "click"));
+}
+
+fn should_retarget_scroll(
+    before: Option<&UiSnapshot>,
+    after: Option<&UiSnapshot>,
+    point: Option<(i32, i32)>,
+    region: Option<buadive_uia::Rect>,
+) -> bool {
+    let (Some(old), Some(new), Some((x,y)), Some(previous)) = (before,after,point,region) else { return false };
+    let url = |snap: &UiSnapshot| snap.nodes.iter().find(|n| n.role == "doc").and_then(|n| n.value.clone());
+    if old.window.hwnd != new.window.hwnd || url(old) != url(new) { return false; }
+    let Ok((_, _, panel)) = crate::executor::resolve_scroll_target_detailed(new,None,None,None,true,None)
+        else { return false };
+    if x >= panel.left && x < panel.right && y >= panel.top && y < panel.bottom { return false; }
+    let rows = crate::verify::visible_panel_rows(new, panel);
+    // Don't repeat after a late animation, while replacing the panel, or at a possible boundary.
+    rows.len() >= 2 && rows == crate::verify::visible_panel_rows(old, panel)
+        && crate::verify::visible_panel_rows(old, previous) == crate::verify::visible_panel_rows(new, previous)
+}
+
+#[test]
+fn only_retarget_a_stationary_popup_after_a_miss_outside_it() {
+    use crate::fixture::{Dive4Fixture, FixtureScene};
+    let scene = Dive4Fixture::new(FixtureScene::SwitcherPopupOpen { mirrored:false }).snapshot();
+    let retry = |pt| should_retarget_scroll(Some(&scene),Some(&scene),Some(pt),Some(scene.window.rect));
+    assert!(retry((700,450)));
+    assert!(!retry((1550,350)));
+    let mut next = scene.clone();
+    next.window.hwnd += 1;
+    assert!(!should_retarget_scroll(Some(&scene),Some(&next),Some((700,450)),Some(scene.window.rect)));
 }
