@@ -9,9 +9,9 @@ use crate::task_record::{SendAuthVerdict, TaskRecord};
 use crate::verify::VerificationTracker;
 use anyhow::Result;
 use buadive_core::{
-    diagnose_provider_error, diagnose_slow_turn, AppConfig, FailureDiagnosis, RunTrace,
-    SteerEvent, SteerSource, SteeringHub, TraceEvent, TraceEventKind, TraceStore,
-    VerificationState,
+    diagnose_provider_error, diagnose_slow_turn, fnv1a_64, AppConfig, AttemptOutcome, AttemptSpan,
+    CorrelationIds, FailureDiagnosis, ImageSourceKind, ImageTelemetry, RunTrace, SteerEvent,
+    SteerSource, SteeringHub, TraceEvent, TraceEventKind, TraceStore, VerificationState,
 };
 use buadive_cursor::{emergency_release_all_inputs, DiveLensStore};
 use buadive_providers::{
@@ -298,11 +298,15 @@ impl AgentHarness {
             status.action_flash = None;
             status.output_updated_at = None;
         }
-        // RAII guard guarantees `live_status.running` ALWAYS resets to `false` on ANY early return,
-        // error, cancel, or unwind — the Notch Stop button and runner can NEVER get stuck!
+        // RAII guard guarantees `live_status.running` ALWAYS resets to `false` and any open
+        // D4.0 attempt span is closed explicitly as `Incomplete` on ANY early return, error,
+        // cancel, or unwind — the Notch Stop button and trace span can NEVER get stuck!
         struct RunActiveGuard {
             live_status: Arc<RwLock<LiveStatus>>,
             dom_watch_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
+            traces: TraceStore,
+            run_id: Arc<RwLock<Option<String>>>,
+            started: Instant,
         }
         impl Drop for RunActiveGuard {
             fn drop(&mut self) {
@@ -313,11 +317,23 @@ impl AgentHarness {
                 if let Some(ref flag) = self.dom_watch_flag {
                     flag.store(false, std::sync::atomic::Ordering::SeqCst);
                 }
+                if let Some(ref id) = *self.run_id.read() {
+                    self.traces.close_open_attempts(
+                        id,
+                        AttemptOutcome::Incomplete,
+                        self.started.elapsed().as_millis() as u64,
+                        "run exited with open attempt span",
+                    );
+                }
             }
         }
+        let guard_run_id: Arc<RwLock<Option<String>>> = Arc::new(RwLock::new(None));
         let _run_guard = RunActiveGuard {
             live_status: Arc::clone(&self.live_status),
             dom_watch_flag: self.dom_watch_flag.clone(),
+            traces: self.traces.clone(),
+            run_id: Arc::clone(&guard_run_id),
+            started,
         };
         if let Some(ref flag) = self.dom_watch_flag {
             flag.store(cfg.dom_event_steering, std::sync::atomic::Ordering::SeqCst);
@@ -332,6 +348,31 @@ impl AgentHarness {
         }).unwrap_or_else(|| (self.traces.start_run(RunTrace::new(
             &input.text, cfg.provider.id(), &cfg.model, cfg.reasoning_effort.as_str(),
         )), 0));
+        *guard_run_id.write() = Some(run_id.clone());
+        let attempt_id = self.traces.start_attempt(
+            &run_id,
+            CorrelationIds {
+                session_id: input.session,
+                utterance_id: input.utterance,
+                transcript_revision: Some(input.revision),
+                intent_generation: Some(self.hub.intent_generation()),
+                ..Default::default()
+            },
+        );
+        self.traces.update_attempt(&run_id, attempt_id, |s| {
+            if let Some(onset) = input.speech_onset_ms {
+                AttemptSpan::record_earliest(&mut s.audio_cue_ms, onset);
+            }
+            if let Some(lv) = input.last_voiced_ms {
+                s.last_voiced_ms = Some(lv);
+            }
+            if input.is_final {
+                AttemptSpan::record_earliest(&mut s.final_received_ms, started.elapsed().as_millis() as u64);
+            } else {
+                AttemptSpan::record_earliest(&mut s.partial_emitted_ms, started.elapsed().as_millis() as u64);
+                AttemptSpan::record_earliest(&mut s.usable_intent_ms, started.elapsed().as_millis() as u64);
+            }
+        });
 
         {
             let mut st = self.live_status.write();
@@ -437,11 +478,17 @@ impl AgentHarness {
         let mut saw_visual_on_last_turn: bool;
         let mut local_actions_count = 0usize;
         let mut streamed_actions_count = 0usize;
-        let mut screenshot_bytes_total = 0u64;
         let mut started_before_speech_end = false;
         let mut verification_state = VerificationState::Executed;
+        let mut full_uia_count = 0usize;
+        let mut targeted_uia_count = 0usize;
+        let mut local_cv_checks = 0usize;
+        let mut observation_wait_ms = 0u64;
         let mut active_lens_prompt: Option<String> = None;
         let mut pending_images: Vec<ChatImage> = Vec::new();
+        if last_snap.is_some() {
+            full_uia_count += 1;
+        }
 
         // Resolve any active Dive Lens visual selection ONCE (ShowMe / AssistMe / DoIt)
         if let Some(sel) = self.lens.current() {
@@ -457,7 +504,22 @@ impl AgentHarness {
             );
             active_lens_prompt = Some(resolved.prompt_block);
             if let Some(crop) = resolved.crop_image {
-                screenshot_bytes_total += crop.base64_data.len() as u64;
+                let encoded = crop.base64_data.len() as u64;
+                self.traces.record_image_telemetry(
+                    &run_id,
+                    ImageTelemetry {
+                        source: ImageSourceKind::LensCrop,
+                        step: offset,
+                        width: 0,
+                        height: 0,
+                        encoded_bytes: encoded,
+                        request_bytes: Some(encoded),
+                        hash_fnv64: fnv1a_64(crop.base64_data.as_bytes()),
+                        encode_ms: 0,
+                        provider_delivered: true,
+                        monotonic_ms: Some(started.elapsed().as_millis() as u64),
+                    },
+                );
                 pending_images.push(crop);
             }
         }
@@ -1065,6 +1127,7 @@ impl AgentHarness {
                             TraceEvent::new(step, TraceEventKind::LocalDecision, "Targeted UIA escalation", reason),
                         );
                         let hwnd = last_snap.as_ref().map_or(0, |s| s.window.hwnd);
+                        targeted_uia_count += 1;
                         if let Ok(extra_nodes) = self
                             .executor
                             .uia
@@ -1179,6 +1242,11 @@ impl AgentHarness {
                             let check_ms = if cached { ms } else { check.elapsed().as_millis() as u64 };
                             self.traces.update_metrics(&run_id, |m| {
                                 m.readiness_ms.get_or_insert(check_ms);
+                                m.readiness_cached.get_or_insert(cached);
+                            });
+                            self.traces.update_attempt(&run_id, attempt_id, |s| {
+                                s.readiness_cached.get_or_insert(cached);
+                                AttemptSpan::record_earliest(&mut s.readiness_ms, check_ms);
                             });
                             self.traces.push_event(
                                 &run_id,
@@ -1307,8 +1375,12 @@ impl AgentHarness {
                         }
                         let d_ms = started.elapsed().as_millis() as u64;
                         self.traces.update_metrics(&run_id, |m| {
-                            m.first_dispatch_ms = Some(d_ms);
+                            m.record_earliest_dispatch(d_ms);
                             m.started_before_speech_end |= started_before_speech_end;
+                        });
+                        self.traces.update_attempt(&run_id, attempt_id, |s| {
+                            AttemptSpan::record_earliest(&mut s.gate_decision_ms, d_ms);
+                            AttemptSpan::record_earliest(&mut s.native_input_ms, d_ms);
                         });
                     }
                     local_actions_count += 1;
@@ -1391,10 +1463,18 @@ impl AgentHarness {
                     match local_res {
                         Ok(action) => {
                             exec_total_ms += action.duration_ms;
-                            if !first_effect_recorded {
+                            observation_wait_ms += action.observation_ms;
+                            full_uia_count += action.uia_full_snapshots;
+                            if action.cv_checked {
+                                local_cv_checks += 1;
+                            }
+                            if action.observed_effect && !first_effect_recorded {
                                 first_effect_recorded = true;
                                 let eff_ms = started.elapsed().as_millis() as u64;
-                                self.traces.update_metrics(&run_id, |m| m.first_effect_ms = Some(eff_ms));
+                                self.traces.update_metrics(&run_id, |m| m.record_earliest_effect(eff_ms));
+                                self.traces.update_attempt(&run_id, attempt_id, |s| {
+                                    AttemptSpan::record_earliest(&mut s.first_effect_ms, eff_ms);
+                                });
                             }
                             task_record.record_effect(step, tool, &action.summary, VerificationState::Executed);
                             {
@@ -1631,9 +1711,25 @@ impl AgentHarness {
                     c.hide();
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(120)).await;
-                if let Some((img, note, detail)) =
+                if let Some((img, w, h, enc_ms, note, detail)) =
                     capture_visual_verify_frame(verify_passes, MAX_VISUAL_VERIFY_PASSES)
                 {
+                    let encoded = img.base64_data.len() as u64;
+                    self.traces.record_image_telemetry(
+                        &run_id,
+                        ImageTelemetry {
+                            source: ImageSourceKind::AutoVisualVerify,
+                            step,
+                            width: w,
+                            height: h,
+                            encoded_bytes: encoded,
+                            request_bytes: Some(encoded),
+                            hash_fnv64: fnv1a_64(img.base64_data.as_bytes()),
+                            encode_ms: enc_ms,
+                            provider_delivered: true,
+                            monotonic_ms: Some(started.elapsed().as_millis() as u64),
+                        },
+                    );
                     verification_frame = true;
                     auto_shot_note = format!("{}\n", note);
                     pending_images.push(img);
@@ -1678,7 +1774,9 @@ impl AgentHarness {
                         } else {
                             buadive_cursor::ScreenshotScope::Window
                         };
+                        let cap_t0 = Instant::now();
                         if let Ok(shot) = buadive_cursor::capture_screenshot(res, scope, &[]) {
+                            let enc_ms = cap_t0.elapsed().as_millis() as u64;
                             if is_paint_draw {
                                 paper = shot.blank_paper();
                             }
@@ -1698,6 +1796,22 @@ impl AgentHarness {
                                 shot.orig_top,
                                 shot.orig_height,
                                 shot.img_height.max(1),
+                            );
+                            let encoded = shot.base64_data.len() as u64;
+                            self.traces.record_image_telemetry(
+                                &run_id,
+                                ImageTelemetry {
+                                    source: ImageSourceKind::AutoCanvasFrame,
+                                    step,
+                                    width: shot.img_width,
+                                    height: shot.img_height,
+                                    encoded_bytes: encoded,
+                                    request_bytes: Some(encoded),
+                                    hash_fnv64: fnv1a_64(shot.base64_data.as_bytes()),
+                                    encode_ms: enc_ms,
+                                    provider_delivered: true,
+                                    monotonic_ms: Some(started.elapsed().as_millis() as u64),
+                                },
                             );
                             pending_images.push(ChatImage {
                                 mime_type: shot.mime_type,
@@ -1913,6 +2027,10 @@ impl AgentHarness {
             used_provider = true;
             provider_turns_in_session += 1;
             model_calls_count += 1;
+            let planner_req_ms = started.elapsed().as_millis() as u64;
+            self.traces.update_attempt(&run_id, attempt_id, |s| {
+                AttemptSpan::record_earliest(&mut s.planner_request_ms, planner_req_ms);
+            });
             let turn_plan_rev = exec_gate.next_plan_revision();
             let stream_enabled = cfg.streaming_execution
                 && ProviderEngine::capabilities(&cfg.provider).supports_streaming_actions;
@@ -1921,6 +2039,7 @@ impl AgentHarness {
             let traces_stream = self.traces.clone();
             let run_id_stream = run_id.clone();
             let stream_started = started;
+            let stream_attempt_id = attempt_id;
             let (stream_act_tx, mut stream_act_rx) = mpsc::unbounded_channel::<buadive_providers::StreamedAction>();
             let stream_watcher = tokio::spawn(async move {
                 let mut json = String::new();
@@ -1937,6 +2056,9 @@ impl AgentHarness {
                             let ms = stream_started.elapsed().as_millis() as u64;
                             traces_stream.update_metrics(&run_id_stream, |m| {
                                 m.first_output_ms.get_or_insert(ms);
+                            });
+                            traces_stream.update_attempt(&run_id_stream, stream_attempt_id, |s| {
+                                AttemptSpan::record_earliest(&mut s.first_token_ms, ms);
                             });
                         }
                         if json.len() <= 4096 {
@@ -1957,6 +2079,9 @@ impl AgentHarness {
                                             let ms = stream_started.elapsed().as_millis() as u64;
                                             traces_stream.update_metrics(&run_id_stream, |m| {
                                                 m.first_valid_command_ms.get_or_insert(ms);
+                                            });
+                                            traces_stream.update_attempt(&run_id_stream, stream_attempt_id, |s| {
+                                                AttemptSpan::record_earliest(&mut s.first_complete_action_ms, ms);
                                             });
                                         }
                                         let _ = stream_act_tx.send(act);
@@ -2065,7 +2190,11 @@ impl AgentHarness {
                             if !first_dispatch_recorded {
                                 first_dispatch_recorded = true;
                                 let d_ms = started.elapsed().as_millis() as u64;
-                                self.traces.update_metrics(&run_id, |m| m.first_dispatch_ms = Some(d_ms));
+                                self.traces.update_metrics(&run_id, |m| m.record_earliest_dispatch(d_ms));
+                                self.traces.update_attempt(&run_id, attempt_id, |s| {
+                                    AttemptSpan::record_earliest(&mut s.gate_decision_ms, d_ms);
+                                    AttemptSpan::record_earliest(&mut s.native_input_ms, d_ms);
+                                });
                             }
                             self.traces.push_event(
                                 &run_id,
@@ -2090,13 +2219,21 @@ impl AgentHarness {
                                 .await
                             {
                                 exec_total_ms += exec.duration_ms;
+                                observation_wait_ms += exec.observation_ms;
+                                full_uia_count += exec.uia_full_snapshots;
+                                if exec.cv_checked {
+                                    local_cv_checks += 1;
+                                }
                                 if is_mutating_desktop_tool(&exec.tool) {
                                     model_executed_actions += 1;
                                 }
-                                if !first_effect_recorded {
+                                if exec.observed_effect && !first_effect_recorded {
                                     first_effect_recorded = true;
                                     let e_ms = started.elapsed().as_millis() as u64;
-                                    self.traces.update_metrics(&run_id, |m| m.first_effect_ms = Some(e_ms));
+                                    self.traces.update_metrics(&run_id, |m| m.record_earliest_effect(e_ms));
+                                    self.traces.update_attempt(&run_id, attempt_id, |s| {
+                                        AttemptSpan::record_earliest(&mut s.first_effect_ms, e_ms);
+                                    });
                                 }
                                 streamed_batch_reports.push(format!("- {}: {}", exec.tool, exec.output));
                                 task_record.record_effect(step, &exec.tool, &exec.summary, VerificationState::Executed);
@@ -2490,9 +2627,25 @@ impl AgentHarness {
                             c.hide();
                         }
                         tokio::time::sleep(std::time::Duration::from_millis(120)).await;
-                        if let Some((img, note, detail)) =
+                        if let Some((img, w, h, enc_ms, note, detail)) =
                             capture_visual_verify_frame(verify_passes, MAX_VISUAL_VERIFY_PASSES)
                         {
+                            let encoded = img.base64_data.len() as u64;
+                            self.traces.record_image_telemetry(
+                                &run_id,
+                                ImageTelemetry {
+                                    source: ImageSourceKind::AutoVisualVerify,
+                                    step,
+                                    width: w,
+                                    height: h,
+                                    encoded_bytes: encoded,
+                                    request_bytes: Some(encoded),
+                                    hash_fnv64: fnv1a_64(img.base64_data.as_bytes()),
+                                    encode_ms: enc_ms,
+                                    provider_delivered: true,
+                                    monotonic_ms: Some(started.elapsed().as_millis() as u64),
+                                },
+                            );
                             pending_images.clear();
                             pending_images.push(img);
                             verification_frame = true;
@@ -2551,12 +2704,14 @@ impl AgentHarness {
                             .as_ref()
                             .map(crate::numbers::build_som_candidates)
                             .unwrap_or_default();
+                        let cap_t0 = Instant::now();
                         if let Ok((shot, applied)) = buadive_cursor::capture_screenshot_with_som(
                             buadive_cursor::ScreenResolution::P360,
                             buadive_cursor::ScreenshotScope::Window,
                             &[],
                             &cands,
                         ) {
+                            let enc_ms = cap_t0.elapsed().as_millis() as u64;
                             let legend = if !applied.is_empty() {
                                 if let Some(ref s) = last_snap {
                                     self.executor.numbers.set(s.window.hwnd, applied.clone());
@@ -2565,6 +2720,22 @@ impl AgentHarness {
                             } else {
                                 String::new()
                             };
+                            let encoded = shot.base64_data.len() as u64;
+                            self.traces.record_image_telemetry(
+                                &run_id,
+                                ImageTelemetry {
+                                    source: ImageSourceKind::MissingVisualCheck,
+                                    step,
+                                    width: shot.img_width,
+                                    height: shot.img_height,
+                                    encoded_bytes: encoded,
+                                    request_bytes: Some(encoded),
+                                    hash_fnv64: fnv1a_64(shot.base64_data.as_bytes()),
+                                    encode_ms: enc_ms,
+                                    provider_delivered: true,
+                                    monotonic_ms: Some(started.elapsed().as_millis() as u64),
+                                },
+                            );
                             pending_images.clear();
                             pending_images.push(ChatImage {
                                 mime_type: shot.mime_type,
@@ -3019,10 +3190,26 @@ impl AgentHarness {
                                     c.hide();
                                 }
                                 tokio::time::sleep(std::time::Duration::from_millis(120)).await;
-                                if let Some((img, note, detail)) = capture_visual_verify_frame(
+                                if let Some((img, w, h, enc_ms, note, detail)) = capture_visual_verify_frame(
                                     verify_passes,
                                     MAX_VISUAL_VERIFY_PASSES,
                                 ) {
+                                    let encoded = img.base64_data.len() as u64;
+                                    self.traces.record_image_telemetry(
+                                        &run_id,
+                                        ImageTelemetry {
+                                            source: ImageSourceKind::AutoVisualVerify,
+                                            step,
+                                            width: w,
+                                            height: h,
+                                            encoded_bytes: encoded,
+                                            request_bytes: Some(encoded),
+                                            hash_fnv64: fnv1a_64(img.base64_data.as_bytes()),
+                                            encode_ms: enc_ms,
+                                            provider_delivered: true,
+                                            monotonic_ms: Some(started.elapsed().as_millis() as u64),
+                                        },
+                                    );
                                     pending_images.clear();
                                     pending_images.push(img);
                                     verification_frame = true;
@@ -3185,6 +3372,16 @@ impl AgentHarness {
                                 }
                             }
                         }
+                        // Record first_dispatch_ms JUST BEFORE native execution starts (D4.0)!
+                        if !first_dispatch_recorded {
+                            first_dispatch_recorded = true;
+                            let d_ms = started.elapsed().as_millis() as u64;
+                            self.traces.update_metrics(&run_id, |m| m.record_earliest_dispatch(d_ms));
+                            self.traces.update_attempt(&run_id, attempt_id, |s| {
+                                AttemptSpan::record_earliest(&mut s.gate_decision_ms, d_ms);
+                                AttemptSpan::record_earliest(&mut s.native_input_ms, d_ms);
+                            });
+                        }
                         let observe_after = step_needs_observe[idx];
                         let is_watch_tool = matches!(planned.tool.as_str(), "wait" | "watch_dom");
                         let exec_res = {
@@ -3251,18 +3448,21 @@ impl AgentHarness {
                         match exec_res {
                             Ok(exec) => {
                                 exec_total_ms += exec.duration_ms;
+                                observation_wait_ms += exec.observation_ms;
+                                full_uia_count += exec.uia_full_snapshots;
+                                if exec.cv_checked {
+                                    local_cv_checks += 1;
+                                }
                                 if is_mutating_desktop_tool(&exec.tool) {
                                     model_executed_actions += 1;
                                 }
-                                if !first_dispatch_recorded {
-                                    first_dispatch_recorded = true;
-                                    let d_ms = started.elapsed().as_millis() as u64;
-                                    self.traces.update_metrics(&run_id, |m| m.first_dispatch_ms = Some(d_ms));
-                                }
-                                if !first_effect_recorded {
+                                if exec.observed_effect && !first_effect_recorded {
                                     first_effect_recorded = true;
                                     let e_ms = started.elapsed().as_millis() as u64;
-                                    self.traces.update_metrics(&run_id, |m| m.first_effect_ms = Some(e_ms));
+                                    self.traces.update_metrics(&run_id, |m| m.record_earliest_effect(e_ms));
+                                    self.traces.update_attempt(&run_id, attempt_id, |s| {
+                                        AttemptSpan::record_earliest(&mut s.first_effect_ms, e_ms);
+                                    });
                                 }
                                 task_record.record_effect(
                                     step,
@@ -3335,7 +3535,41 @@ impl AgentHarness {
                                     }
                                 }
                                 if let Some(ref img) = exec.attached_image {
-                                    screenshot_bytes_total += img.base64_data.len() as u64;
+                                    let (w, h, enc_ms, enc_bytes, src_kind) = match &exec.image_meta {
+                                        Some(meta) => (
+                                            meta.width,
+                                            meta.height,
+                                            meta.encode_ms,
+                                            meta.encoded_bytes,
+                                            if meta.is_snippet {
+                                                ImageSourceKind::Snippet
+                                            } else {
+                                                ImageSourceKind::ExplicitScreenshot
+                                            },
+                                        ),
+                                        None => (
+                                            0,
+                                            0,
+                                            0,
+                                            img.base64_data.len() as u64,
+                                            ImageSourceKind::ExplicitScreenshot,
+                                        ),
+                                    };
+                                    self.traces.record_image_telemetry(
+                                        &run_id,
+                                        ImageTelemetry {
+                                            source: src_kind,
+                                            step,
+                                            width: w,
+                                            height: h,
+                                            encoded_bytes: enc_bytes,
+                                            request_bytes: Some(enc_bytes),
+                                            hash_fnv64: fnv1a_64(img.base64_data.as_bytes()),
+                                            encode_ms: enc_ms,
+                                            provider_delivered: true,
+                                            monotonic_ms: Some(started.elapsed().as_millis() as u64),
+                                        },
+                                    );
                                 }
                                 if let Some(ref snap) = exec.new_snapshot {
                                     exec_gate.note_dom_refreshed();
@@ -3540,6 +3774,22 @@ impl AgentHarness {
         if final_success && verification_state == VerificationState::Executed {
             verification_state = VerificationState::Verified;
         }
+        let attempt_outcome = if self.hub.is_cancelled() {
+            AttemptOutcome::Cancelled
+        } else if verification_state == VerificationState::Blocked {
+            AttemptOutcome::Blocked
+        } else if final_success {
+            AttemptOutcome::Completed
+        } else {
+            AttemptOutcome::Failed
+        };
+        self.traces.finish_attempt(
+            &run_id,
+            attempt_id,
+            attempt_outcome,
+            total_ms,
+            Some(final_summary.clone()),
+        );
         let gstats = exec_gate.stats();
         self.traces.update_metrics(&run_id, |m| {
             m.execution_ms = Some(exec_total_ms);
@@ -3549,7 +3799,10 @@ impl AgentHarness {
             m.model_calls += model_calls_count;
             m.local_actions += local_actions_count;
             m.streamed_actions += streamed_actions_count;
-            m.screenshot_bytes += screenshot_bytes_total;
+            m.full_uia_count += full_uia_count;
+            m.targeted_uia_count += targeted_uia_count;
+            m.local_cv_checks += local_cv_checks;
+            m.observation_wait_ms += observation_wait_ms;
             m.stale_rejected += gstats.stale_rejected;
             m.duplicate_rejected += gstats.duplicate_rejected;
             m.started_before_speech_end |= started_before_speech_end;
@@ -3915,13 +4168,15 @@ fn is_visual_creation_batch(
 fn capture_visual_verify_frame(
     pass: usize,
     max_passes: usize,
-) -> Option<(ChatImage, String, String)> {
+) -> Option<(ChatImage, u32, u32, u64, String, String)> {
+    let cap_t0 = Instant::now();
     let shot = buadive_cursor::capture_screenshot(
         buadive_cursor::ScreenResolution::P360,
         buadive_cursor::ScreenshotScope::Window,
         &[],
     )
     .ok()?;
+    let enc_ms = cap_t0.elapsed().as_millis() as u64;
     let kb = (shot.size_bytes + 512) / 1024;
     let max_x = shot.orig_left + shot.orig_width as i32;
     let max_y = shot.orig_top + shot.orig_height as i32;
@@ -3964,6 +4219,9 @@ fn capture_visual_verify_frame(
             mime_type: shot.mime_type,
             base64_data: shot.base64_data,
         },
+        shot.img_width,
+        shot.img_height,
+        enc_ms,
         note,
         detail,
     ))
