@@ -218,15 +218,15 @@ def run_verifiable_grpo(
         output_dir=str(out_dir),
         learning_rate=lr,
         bf16=True,
-        per_device_train_batch_size=8,
+        per_device_train_batch_size=4,
         gradient_accumulation_steps=4,
-        num_generations=8,
-        max_prompt_length=640,
+        num_generations=4,
+        max_prompt_length=480,
         max_completion_length=48,
         max_steps=max_steps,
         beta=0.04,
         logging_steps=10,
-        save_steps=150,
+        save_steps=100,
         report_to="none",
         temperature=0.7,
     )
@@ -250,24 +250,35 @@ def main() -> None:
     ap.add_argument("--data-dir", type=Path, default=Path("/content/dive_reflex_data"))
     ap.add_argument("--out-dir", type=Path, default=Path("/content/dive_reflex_ckpt"))
     ap.add_argument("--epochs", type=float, default=2.0)
-    ap.add_argument("--batch-size", type=int, default=16)
-    ap.add_argument("--grad-accum", type=int, default=8)
+    ap.add_argument("--batch-size", type=int, default=4)
+    ap.add_argument("--grad-accum", type=int, default=32)
     ap.add_argument("--lr", type=float, default=5e-5)
-    ap.add_argument("--max-len", type=int, default=768)
+    ap.add_argument("--max-len", type=int, default=512)
+    ap.add_argument("--max-train-rows", type=int, default=0, help="Optional cap preserving all real HF Mind2Web rows")
     ap.add_argument("--run-grpo", action="store_true")
-    ap.add_argument("--grpo-steps", type=int, default=250)
+    ap.add_argument("--grpo-steps", type=int, default=120)
     ap.add_argument("--hf-repo", default="", help="Optional HF repo to push checkpoint, e.g. alisharjeell/dive-reflex-0.6b")
     args = ap.parse_args()
 
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     t0 = time.time()
-    print(f"[train_reflex] Loading {args.base_model} on {torch.cuda.get_device_name(0)}...")
+    print(f"[train_reflex] Loading {args.base_model} on {torch.cuda.get_device_name(0)}...", flush=True)
     tokenizer = AutoTokenizer.from_pretrained(args.base_model, trust_remote_code=True)
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token_id = tokenizer.eos_token_id
 
     train_rows = load_jsonl(args.data_dir / "train.jsonl")
     val_rows = load_jsonl(args.data_dir / "val.jsonl")
-    print(f"[train_reflex] Tokenizing train={len(train_rows)}, val={len(val_rows)}...")
+    if args.max_train_rows > 0 and len(train_rows) > args.max_train_rows:
+        # Preserve ALL real HF Mind2Web rows and balance the remainder across synthetic rows
+        hf_rows = [r for r in train_rows if r.get("category") == "hf_mind2web"]
+        synth_rows = [r for r in train_rows if r.get("category") != "hf_mind2web"]
+        keep_synth = max(0, args.max_train_rows - len(hf_rows))
+        train_rows = hf_rows + synth_rows[:keep_synth]
+        import random
+        random.Random(42).shuffle(train_rows)
+        print(f"[train_reflex] Capped train to {len(train_rows)} rows (kept all {len(hf_rows)} real Mind2Web rows)", flush=True)
+    print(f"[train_reflex] Tokenizing train={len(train_rows)}, val={len(val_rows)}...", flush=True)
     train_ds = build_sft_dataset(train_rows, tokenizer, max_len=args.max_len)
     val_ds = build_sft_dataset(val_rows[:1000], tokenizer, max_len=args.max_len)
 
@@ -300,13 +311,14 @@ def main() -> None:
         weight_decay=0.01,
         bf16=True,
         gradient_checkpointing=True,
-        logging_steps=25,
+        group_by_length=True,
+        logging_steps=20,
         eval_strategy="steps",
-        eval_steps=250,
+        eval_steps=200,
         save_strategy="steps",
-        save_steps=500,
+        save_steps=400,
         save_total_limit=2,
-        dataloader_num_workers=4,
+        dataloader_num_workers=2,
         report_to="none",
         optim="adamw_torch_fused",
     )

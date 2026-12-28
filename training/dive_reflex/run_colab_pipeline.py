@@ -47,24 +47,29 @@ def main() -> None:
     gguf_dir = Path("/content/dive_reflex_gguf")
 
     print("=== STEP 1: BUILD DATASET ===", flush=True)
-    run([
-        sys.executable, str(WORK / "build_dataset.py"),
-        "--out-dir", str(data_dir),
-        "--n-synth", "85000",
-        "--n-hf", "6500",
-        "--val-size", "3000",
-        "--grpo-size", "6000",
-    ], cwd=WORK)
+    if (data_dir / "train.jsonl").exists() and (data_dir / "val.jsonl").exists() and (data_dir / "imatrix_calib.txt").exists():
+        print(f"[colab] Reusing existing dataset in {data_dir}!", flush=True)
+    else:
+        run([
+            sys.executable, str(WORK / "build_dataset.py"),
+            "--out-dir", str(data_dir),
+            "--n-synth", "85000",
+            "--n-hf", "6500",
+            "--val-size", "3000",
+            "--grpo-size", "6000",
+        ], cwd=WORK)
 
     print("=== STEP 2: FULL-PARAM BF16 SFT + GRPO ===", flush=True)
+    os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
     import torch
     vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024**3) if torch.cuda.is_available() else 0
+    # Qwen3-0.6B has a 151,936 vocab: keep micro-batch modest so FP32 lm_head logits stay <1.3 GB!
     if vram_gb >= 38:
-        bs, ga = "32", "4"
-    elif vram_gb >= 20:
         bs, ga = "16", "8"
+    elif vram_gb >= 20:
+        bs, ga = "4", "32"
     else:
-        bs, ga = "8", "16"
+        bs, ga = "2", "64"
     print(f"[colab] Detected {vram_gb:.1f} GB VRAM -> batch_size={bs}, grad_accum={ga}", flush=True)
     train_cmd = [
         sys.executable, str(WORK / "train_reflex.py"),
@@ -75,9 +80,10 @@ def main() -> None:
         "--batch-size", bs,
         "--grad-accum", ga,
         "--lr", "5e-5",
-        "--max-len", "768",
+        "--max-len", "512",
+        "--max-train-rows", "38000",
         "--run-grpo",
-        "--grpo-steps", "160",
+        "--grpo-steps", "80",
     ]
     if hf_token:
         train_cmd.extend(["--hf-repo", "alisharjeell/dive-reflex-0.6b"])
