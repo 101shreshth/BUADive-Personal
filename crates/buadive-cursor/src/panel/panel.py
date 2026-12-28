@@ -34,6 +34,10 @@ if layer and layer.is_supported():
     layer.set_layer(win, layer.Layer.OVERLAY)
     layer.set_anchor(win, layer.Edge.TOP, True)
     layer.set_anchor(win, layer.Edge.LEFT, not notch)
+    if not notch:
+        # Overlay coordinates are relative to the whole output, including
+        # space reserved by desktop bars. The notch still uses the work area.
+        layer.set_exclusive_zone(win, -1)
 else:
     layer = None
 surface = None
