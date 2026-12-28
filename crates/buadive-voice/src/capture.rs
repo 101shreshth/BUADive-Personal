@@ -1019,6 +1019,10 @@ fn is_cancel_command(text: &str) -> bool {
         .collect::<String>()
         .trim()
         .to_ascii_lowercase();
+    // Translated Hold signals retain their existing steering semantics.
+    if matches!(clean.as_str(), "wait" | "hold on" | "hold up") {
+        return true;
+    }
     let clean = buadive_core::russian::command(&clean)
         .or_else(|| buadive_core::arabic::command(&clean))
         .or_else(|| buadive_core::indonesian::command(text).map(Into::into))
@@ -1029,7 +1033,7 @@ fn is_cancel_command(text: &str) -> bool {
     }
     let command = command.strip_suffix(" please").unwrap_or(command);
     matches!(command, "stop" | "cancel" | "abort" | "stop now" | "cancel that" | "stop it" | "stop that" | "stop this"
-        | "wait" | "hold on" | "hold up" | "never mind" | "nevermind" | "forget it"
+        | "never mind" | "nevermind" | "forget it"
         | "cancel all" | "stop everything" | "stop doing that" | "stop right now"
         | "dont do that" | "dont do it" | "do not do that" | "dont click" | "dont send it"
         | "i said stop" | "stop stop" | "stop stop stop" | "stop drawing" | "stop typing" | "stop clicking" | "cancel it" | "cancel this")
