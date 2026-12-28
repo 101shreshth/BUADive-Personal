@@ -21,7 +21,8 @@ pub use clipboard::{
 };
 pub use cv_watch::{
     capture_cv_frame, capture_cv_region, wait_for_visual_transition,
-    wait_for_visual_transition_cancellable, CvTransitionReport, FrameDelta, LumaFrame,
+    wait_for_visual_transition_cancellable, CropFrameMeta, CvTransitionReport, FrameDelta,
+    LumaFrame,
 };
 pub use input::{
     catmull_rom_resample, compute_eased_relative_steps, compute_relative_drag_steps,
