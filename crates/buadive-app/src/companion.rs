@@ -1062,10 +1062,10 @@ fn speech_options(s: &CompanionState, k: &Kit, id: &'static str, _compact: bool)
 fn welcome(s: &CompanionState, page: usize, k: &Kit, #[cfg(target_os = "linux")] window: (f32, f32)) -> El {
     #[cfg(not(target_os = "linux"))]
     let window = (f32::INFINITY, f32::INFINITY);
-    let available = (window.0 - 40.).max(0.);
+    let content_width = (window.0 - 40.).max(0.);
     let small = window.0 < 620.;
-    let wrap = |label: El| if available < 810. {
-        label.w(available).wrap().align(rune::Align::Center)
+    let wrap = |label: El| if content_width < 810. {
+        label.w(content_width).wrap().align(rune::Align::Center)
     } else { label };
     let mut center = col().w_full().grow(1.).center().gap(if small { 10. } else { 14. });
     let heading = |title: &str| wrap(text(title.to_owned())
@@ -1080,7 +1080,7 @@ fn welcome(s: &CompanionState, page: usize, k: &Kit, #[cfg(target_os = "linux")]
             let light = 1. - (1. - (t / 1.25).clamp(0., 1.)).powi(4);
             let write = ((t - 0.16) / 1.18).clamp(0., 1.);
             let fade = ((t - 0.84) / 0.52).clamp(0., 1.);
-            center = center.child(crate::art::light(available.min(770.), light))
+            center = center.child(crate::art::light(content_width.min(770.), light))
                 .child(crate::art::signature(write))
                 .child(text("BUA Dive").font(inter_style(60., 630.).lh(72.)).color(text_primary()).opacity(fade))
                 .child(note("Speak a task. Watch it happen. Change your mind as you go.").opacity(fade))
@@ -1088,7 +1088,7 @@ fn welcome(s: &CompanionState, page: usize, k: &Kit, #[cfg(target_os = "linux")]
                 .child(next("Get started", "intro-go", 1));
         }
         1 => {
-            center = center.child(crate::art::light(available.min(470.), 1.))
+            center = center.child(crate::art::light(content_width.min(470.), 1.))
                 .child(heading("Give your computer a voice command."))
                 .child(note("Speech is transcribed locally on this computer. Cohere Transcribe 2 Nano (14 languages) is the recommended default."))
                 .child(note("Commands and screen context go to your chosen model for planning."))
@@ -1117,7 +1117,7 @@ fn welcome(s: &CompanionState, page: usize, k: &Kit, #[cfg(target_os = "linux")]
                 .child(choices)
                 .child(text(s.connection_note.clone().unwrap_or_else(||
                     format!("{} Sign in with your own account.", crate::dependencies::INSTALL_NOTE).into()))
-                    .w(available.min(560.)).wrap().font(inter_style(12., 400.).lh(17.)).color(text_muted()))
+                    .w(content_width.min(560.)).wrap().font(inter_style(12., 400.).lh(17.)).color(text_muted()))
                 .child(row().gap(12.).items_center()
                     .child(Button::new("Choose model").variant(ButtonVariant::Neutral).control_size(ControlSize::Large)
                         .on_press(|s: &mut CompanionState| s.finish_setup(true)).build(k).key("choose-model"))
