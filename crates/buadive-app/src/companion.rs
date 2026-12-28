@@ -2248,7 +2248,7 @@ fn model_settings(s: &CompanionState, k: &Kit, stack: bool, overlays: &mut Vec<E
     let providers = Select::options("provider-picker", ProviderKind::all().iter()
         .map(|p| SelectOption::new(p.id(), p.short_name())))
         .label("Provider").current(Some(s.cfg_snapshot.provider.id()))
-        .appearance(SelectAppearance::Field).fill().control_size(ControlSize::Large)
+        .appearance(SelectAppearance::Field).fill().match_trigger_width().control_size(ControlSize::Large)
         .open_state(&s.provider_picker, |s: &mut CompanionState| &mut s.provider_picker)
         .on_choose(|s: &mut CompanionState, value, _| {
             if let Some(kind) = ProviderKind::all().iter().find(|p| p.id() == value) {
@@ -2260,7 +2260,7 @@ fn model_settings(s: &CompanionState, k: &Kit, stack: bool, overlays: &mut Vec<E
     let models = Select::options("model-picker", provider_models.iter()
         .map(|m| SelectOption::new(m.id.clone(), m.name.clone())))
         .label("Model").placeholder("Custom model").current(Some(&s.cfg_snapshot.model))
-        .appearance(SelectAppearance::Field).fill().control_size(ControlSize::Large)
+        .appearance(SelectAppearance::Field).fill().match_trigger_width().control_size(ControlSize::Large)
         .open_state(&s.model_picker, |s: &mut CompanionState| &mut s.model_picker)
         .on_choose(move |s: &mut CompanionState, value, _| {
             let Some(model) = provider_models.iter().find(|m| m.id == value) else { return };
@@ -2538,7 +2538,7 @@ fn voice_settings(s: &CompanionState, k: &Kit, stack: bool, overlays: &mut Vec<E
     let current = s.cfg_snapshot.voice.input_device.as_deref().unwrap_or_default().trim();
     let microphone = Select::options("microphone-picker", devices)
         .current(Some(current)).placeholder("Device unavailable").label("Input device")
-        .appearance(SelectAppearance::Field).fill().control_size(ControlSize::Large)
+        .appearance(SelectAppearance::Field).fill().match_trigger_width().control_size(ControlSize::Large)
         .open_state(&s.microphone_picker, |s: &mut CompanionState| &mut s.microphone_picker)
         .on_choose(|s: &mut CompanionState, name, _| {
             s.select_microphone((!name.is_empty()).then(|| name.to_owned()));
