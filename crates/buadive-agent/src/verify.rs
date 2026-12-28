@@ -141,7 +141,7 @@ pub fn verify_delayed_toggle(
     let want = target_name.trim().to_ascii_lowercase();
     let Some(node) = snap.nodes.iter().find(|n| {
         matches!(n.role.as_str(), "chk" | "btn" | "rad")
-            && n.name.trim().to_ascii_lowercase().contains(&want)
+            && n.name.trim().eq_ignore_ascii_case(&want)
     }) else {
         return if dt_ms < settle_budget_ms {
             VerificationCheck::checking(format!(
@@ -154,9 +154,9 @@ pub fn verify_delayed_toggle(
         };
     };
     let st = node.state.as_deref().unwrap_or("").to_ascii_lowercase();
-    let is_checked = st.contains("checked") && !st.contains("unchecked")
-        || st.contains("pressed")
-        || st.contains("selected");
+    let Some(is_checked) = checked_value(&st) else {
+        return VerificationCheck::uncertain("Toggle state is unavailable. Do not re-click.");
+    };
     if is_checked == expect_checked {
         VerificationCheck::verified(format!(
             "Toggle '{}' confirmed {} at dt={}ms.",
@@ -781,4 +781,12 @@ fn repeat_vision_crops_only_small_changes_in_the_same_window() {
     assert!(recheck_region(&baseline,&make(1,vec![255;CV_W*CV_H])).is_none());
     assert!(!can_crop_recheck(&serde_json::json!({"resolution":"480p"}), "inspect"));
     assert!(!can_crop_recheck(&serde_json::json!({}), "Take a screenshot"));
+}
+
+pub(crate) fn checked_value(state: &str) -> Option<bool> {
+    match state.trim().to_ascii_lowercase().as_str() {
+        "checked" | "pressed" | "selected" | "on" => Some(true),
+        "unchecked" | "unpressed" | "unselected" | "off" => Some(false),
+        _ => None,
+    }
 }

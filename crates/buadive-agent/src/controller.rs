@@ -247,7 +247,13 @@ pub fn decide_with_context(
         // 4c. Direct toggle ("toggle <target>" / "check <target>" / "uncheck <target>")
         if let Some(target) = extract_direct_toggle_target(cmd) {
             let ranked = rank_candidates(s, CandidateIntent::Toggle, &target);
-            return interpret_toggle_ranking(&target, ranked);
+            let mut decision = interpret_toggle_ranking(&target, ranked);
+            if let ControllerDecision::ExecuteLocal { args, .. } = &mut decision {
+                if cmd.starts_with("check ") || cmd.starts_with("uncheck ") {
+                    args["expect_checked"] = json!(cmd.starts_with("check "));
+                }
+            }
+            return decision;
         }
     }
 

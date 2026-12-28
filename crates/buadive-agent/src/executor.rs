@@ -913,6 +913,12 @@ impl ToolExecutor {
                 let node = last_snap
                     .and_then(|s| s.find_node(id, name))
                     .ok_or_else(|| anyhow!("toggle target not found"))?;
+                let wanted = args["expect_checked"].as_bool();
+                let current = node.state.as_deref().and_then(crate::verify::checked_value);
+                let already_set = wanted.is_some() && wanted == current;
+                if wanted.is_some() && current.is_none() {
+                    return Err(anyhow!("Cannot verify current toggle state. Refresh before changing it."));
+                }
                 summary = format!("Toggling \"{}\"", short_label(&node.name, 20));
                 if cfg.animate_cursor {
                     if let Some(ref animator) = self.cursor {
@@ -925,12 +931,16 @@ impl ToolExecutor {
                 if aborted_by_user {
                     output = "Aborted by user override.".into();
                 } else {
-                    match self.uia.toggle(&node.id).await {
-                        Ok(res) if res.used_pattern => output = res.message,
-                        _ => {
-                            let (cx, cy) = node.center();
-                            mouse_click(window, cx, cy, false, false)?;
-                            output = format!("Clicked to toggle \"{}\"", node.name);
+                    if already_set {
+                        output = format!("{} is already in the requested state", node.name);
+                    } else {
+                        match self.uia.toggle(&node.id).await {
+                            Ok(res) if res.used_pattern => output = res.message,
+                            _ => {
+                                let (cx, cy) = node.center();
+                                mouse_click(window, cx, cy, false, false)?;
+                                output = format!("Clicked to toggle \"{}\"", node.name);
+                            }
                         }
                     }
                 }

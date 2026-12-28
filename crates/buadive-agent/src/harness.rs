@@ -1580,6 +1580,21 @@ impl AgentHarness {
                     match local_res {
                         Ok(mut action) => {
                             track_scroll(&mut task_record, &mut action, last_snap.as_ref(), &args, exec_gate.dom_generation());
+                            if let (Some(wanted), Some(name)) = (args["expect_checked"].as_bool(), args["name"].as_str()) {
+                                if tool == "toggle" {
+                                    let check = |snap: &UiSnapshot| crate::verify::verify_delayed_toggle(
+                                        snap, name, wanted, action.duration_ms, 900);
+                                    if action.new_snapshot.as_ref().is_some_and(|s| check(s).state == VerificationState::Checking) {
+                                        full_uia_count += 1;
+                                        action.new_snapshot = tokio::select! {
+                                            _ = self.hub.cancelled() => continue 'planning,
+                                            snap = self.executor.uia.snapshot_foreground(90) => snap.ok(),
+                                        };
+                                    }
+                                    action.observed_effect = action.new_snapshot.as_ref().is_some_and(|s|
+                                        check(s).state == VerificationState::Verified);
+                                }
+                            }
                             observation.note(&action, &args);
                             exec_total_ms += action.duration_ms;
                             observation_wait_ms += action.observation_ms;
@@ -1620,6 +1635,11 @@ impl AgentHarness {
                             if self.hub.is_cancelled() || action.aborted_by_user {
                                 let _ = emergency_release_all_inputs();
                                 final_summary = "Cancelled by user.".into();
+                                break;
+                            }
+                            if tool == "toggle" && args["expect_checked"].is_boolean() && !action.observed_effect {
+                                verification_state = VerificationState::Uncertain;
+                                final_summary = "Could not confirm the requested toggle state. No second click was sent.".into();
                                 break;
                             }
                             let verified_scroll = tool == "scroll" && action.observed_effect;
