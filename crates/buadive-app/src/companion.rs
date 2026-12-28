@@ -1676,20 +1676,33 @@ fn composer(s: &CompanionState, k: &Kit, stack: bool) -> El {
         .radius(19.)
         .key("btn-run");
 
-    let mic_btn = Button::new(if s.voice_ui.listening { "Listening" } else { "Voice" })
-        .icon(&ICON_MIC)
-        .control_size(ControlSize::Large)
-        .skin(mic_skin)
-        .on_press(|s: &mut CompanionState| s.toggle_voice())
-        .build(k)
-        .key("btn-voice");
+    let voice = if s.voice_ui.listening { "Listening" } else { "Voice" };
+    let mic_btn = if stack {
+        IconButton::new(&ICON_MIC)
+            .control_size(ControlSize::ExtraLarge)
+            .side(38.)
+            .skin(mic_skin)
+            .label(voice)
+            .help(voice)
+            .on_press(|s: &mut CompanionState| s.toggle_voice())
+            .build(k)
+            .radius(19.)
+    } else {
+        Button::new(voice)
+            .icon(&ICON_MIC)
+            .control_size(ControlSize::Large)
+            .skin(mic_skin)
+            .on_press(|s: &mut CompanionState| s.toggle_voice())
+            .build(k)
+            .radius(14.)
+    }.key("btn-voice");
 
     let (run_btn, mic_btn) = (run_btn.press_scale(0.96), mic_btn.press_scale(0.96));
     let mut top_row = row()
         .w_full()
         .gap(8.0)
         .items_center();
-    let field = if stack {
+    let field = if stack && s.live_status.running {
         top_row = top_row.child(el().grow(1.));
         Some(input)
     } else {
@@ -1811,8 +1824,10 @@ fn composer(s: &CompanionState, k: &Kit, stack: bool) -> El {
     if let Some(msg) = message {
         panel = panel.child(text(msg.clone()).font(inter_style(13., 440.).lh(18.)).color(text_muted()).truncate().help(msg.clone()));
     }
-    if let Some(input) = field {
+    if stack {
         panel = panel.px(12.).pb(12.);
+    }
+    if let Some(input) = field {
         top_row = col().w_full().gap(8.).child(input).child(top_row);
     }
     let frame = top_row.key("composer-frame").pl(16.).pr(9.).py(9.)
