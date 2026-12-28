@@ -1149,22 +1149,29 @@ fn welcome_marker() -> std::path::PathBuf {
     AppConfig::config_path().with_file_name("welcome-v1")
 }
 
-fn speech_options(s: &CompanionState, k: &Kit, id: &'static str, _compact: bool) -> El {
-    if _compact {
-        let mut choices = row().key(id).w_full().flex_wrap().center().gap(6.);
-        for model in SpeechModel::ALL {
-            let skin = if model == s.speech_model { ButtonVariant::Contrast } else { ButtonVariant::Neutral };
-            choices = choices.child(Button::new(model.languages()).control_size(ControlSize::Small).variant(skin)
-                .on_press(move |s: &mut CompanionState| s.choose_speech_model(model))
-                .build(k).key(format!("speech-{}", model.languages())));
-        }
-        return choices;
+fn speech_label(model: SpeechModel) -> &'static str {
+    match model {
+        SpeechModel::Cohere2Nano => "14 languages",
+        SpeechModel::Moonshine => "English",
+        SpeechModel::GigaAm => "Russian + English",
+        SpeechModel::Qwen3Asr => "Indonesian + English",
+        SpeechModel::WhisperUrdu => "Urdu (Pakistan)",
     }
-    SegmentedControl::new(&SpeechModel::ALL.map(SpeechModel::languages),
-        SpeechModel::ALL.iter().position(|m| *m == s.speech_model))
-        .key(id).fit()
-        .on_pick(|s: &mut CompanionState, idx: usize, _| s.choose_speech_model(SpeechModel::ALL[idx]))
-        .build(k)
+}
+
+fn speech_options(s: &CompanionState, k: &Kit, id: &'static str, compact: bool) -> El {
+    let mut choices = row().key(id).w_full().flex_wrap().gap(6.);
+    if compact || s.setup_page.is_some() {
+        choices = choices.justify_center();
+    }
+    for model in SpeechModel::ALL {
+        let skin = if model == s.speech_model { ButtonVariant::Contrast } else { ButtonVariant::Neutral };
+        choices = choices.child(Button::new(speech_label(model)).help(model.label())
+            .control_size(ControlSize::Regular).variant(skin)
+            .on_press(move |s: &mut CompanionState| s.choose_speech_model(model))
+            .build(k).key(format!("speech-{}", model.languages())));
+    }
+    choices
 }
 
 fn welcome(s: &CompanionState, page: usize, k: &Kit, window: (f32, f32)) -> El {
@@ -1399,7 +1406,7 @@ fn speech_model_banner(s: &CompanionState, k: &Kit) -> Option<El> {
                             s.setup_error
                                 .clone()
                                 .unwrap_or_else(|| format!("{} speech recognition on this computer ({} MB).",
-                                    s.speech_model.languages(), crate::install::download_mb(s.speech_model, true))),
+                                    speech_label(s.speech_model), crate::install::download_mb(s.speech_model, true))),
                         )
                         .font(inter_style(11.5, 400.0).lh(15.0))
                         .color(text_muted())
@@ -2064,7 +2071,7 @@ fn voice_setup(s: &CompanionState, k: &Kit) -> El {
             let mb = crate::install::download_mb(SpeechModel::Cohere2Nano, runtime_ready);
             panel = panel
                 .child(
-                    Button::new(&format!("Upgrade to Cohere Transcribe 2 Nano  ·  {mb} MB"))
+                    Button::new(&format!("Install Cohere 2 Nano  ·  {mb} MB"))
                         .variant(ButtonVariant::Contrast)
                         .control_size(ControlSize::Regular)
                         .on_press(|s: &mut CompanionState| {
@@ -2074,7 +2081,7 @@ fn voice_setup(s: &CompanionState, k: &Kit) -> El {
                         .build(k)
                         .key("upgrade-cohere2"),
                 )
-                .child(field_label("2x faster on CPU, half the English word errors of Moonshine, 14 languages."));
+                .child(field_label("Cohere supports 14 languages and runs locally."));
         }
         return panel;
     }
@@ -2083,20 +2090,20 @@ fn voice_setup(s: &CompanionState, k: &Kit) -> El {
         return panel.child(field_label("Checking speech files…"));
     }
     if let Some(error) = &s.setup_error {
-        panel = panel.child(text(error.clone()).w(440.).wrap().color(text_muted()));
+        panel = panel.child(text(error.clone()).w_full().max_w(440.).wrap().color(warning_color()));
     }
     let runtime_ready = std::path::Path::new(&s.cfg_snapshot.voice.transcribe_dll_path).is_file()
         && std::path::Path::new(&s.cfg_snapshot.voice.vad_model_path).is_file();
     let label = if s.setup_error.is_some() {
         format!("Retry {model} download")
     } else {
-        format!("Install {model}  ·  {} MB", crate::install::download_mb(s.speech_model, runtime_ready))
+        format!("Download  ·  {} MB", crate::install::download_mb(s.speech_model, runtime_ready))
     };
     panel.child(Button::new(&label)
         .variant(ButtonVariant::Contrast).control_size(ControlSize::Large)
         .on_press(|s: &mut CompanionState| s.install_voice()).build(k).key("install-voice"))
         .child(field_label(&format!(
-            "{model} ({}), Silero VAD and speech libraries",
+            "{model} ({}) with voice detection and speech libraries",
             s.speech_model.quant_label()
         )))
 }
@@ -2612,7 +2619,7 @@ fn voice_settings(s: &CompanionState, k: &Kit, stack: bool, overlays: &mut Vec<E
                                     .color(text_primary()),
                             )
                             .child(
-                                text("Frees local STT RAM after inactivity and reloads automatically when you press the shortcut.")
+                                text("Free memory after a pause. The shortcut reloads the model.")
                                     .font(inter_style(11.5, 400.0).lh(15.0))
                                     .color(text_dim())
                                     .wrap(),
