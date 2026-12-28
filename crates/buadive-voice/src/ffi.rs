@@ -167,6 +167,7 @@ enum SttModelFamily {
     ParakeetNemotron,
     GigaAm,
     Qwen3Asr,
+    WhisperUrdu,
     Generic,
 }
 
@@ -180,14 +181,14 @@ impl SttModelFamily {
             // Wait 500 ms before the first Cohere 2 partial so clicks/breaths never trigger junk.
             Self::CohereTranscribe2 => 8_000,
             // Below about a second Qwen3 turns Indonesian speech into unrelated words.
-            Self::Qwen3Asr => 16_000,
+            Self::Qwen3Asr | Self::WhisperUrdu => 16_000,
             _ => 0,
         }
     }
 
     /// Has no usable streaming mode here, so partials come from repeated `transcribe_run()` calls.
     fn is_windowed(self) -> bool {
-        matches!(self, Self::CohereTranscribe2 | Self::MoonshineStreaming | Self::GigaAm | Self::Qwen3Asr)
+        matches!(self, Self::CohereTranscribe2 | Self::MoonshineStreaming | Self::GigaAm | Self::Qwen3Asr | Self::WhisperUrdu)
     }
 
     /// Moonshine is English-only and GigaAM detects its two languages itself. Both reject a language tag.
@@ -195,6 +196,7 @@ impl SttModelFamily {
     /// Qwen3 accepts one, but with "id" it translates some English speech into Indonesian.
     fn language(self, cohere_vietnamese: bool) -> Option<&'static CStr> {
         match self {
+            Self::WhisperUrdu => Some(c"ur"),
             Self::CohereTranscribe2 if cohere_vietnamese => Some(c"vi"),
             Self::CohereTranscribe2 | Self::MoonshineStreaming | Self::GigaAm | Self::Qwen3Asr => None,
             Self::ParakeetNemotron | Self::Generic => Some(c"en"),
@@ -229,7 +231,7 @@ impl SttModelFamily {
         } else {
             16_000 // 1000ms @ 16kHz
         };
-        if self == Self::Qwen3Asr || self.uses_cohere_tail() {
+        if matches!(self, Self::Qwen3Asr | Self::WhisperUrdu) || self.uses_cohere_tail() {
             base.max((last_decode.as_secs_f64() * 1.5 * 16_000.0) as usize)
         } else {
             base
@@ -266,6 +268,8 @@ fn detect_model_family_and_label(model_path: &Path) -> (SttModelFamily, String) 
     } else if lower.contains("gigaam") {
         let label = if lower.contains("v4") { "GigaAM v4" } else { "GigaAM" };
         (SttModelFamily::GigaAm, label.to_string())
+    } else if lower == "whisper-small-q5_k_m" {
+        (SttModelFamily::WhisperUrdu, "Whisper Small (Urdu, Pakistan)".to_string())
     } else if lower.contains("qwen3-asr") {
         (SttModelFamily::Qwen3Asr, "Qwen3-ASR".to_string())
     } else if lower.contains("nemotron") {
@@ -590,7 +594,7 @@ impl TranscribeEngine {
     /// Fuzzy name matching only knows which English words to leave alone, so it could turn an
     /// Indonesian word into a similar app name.
     pub fn allows_fuzzy_names(&self) -> bool {
-        self.model_family != SttModelFamily::Qwen3Asr
+        !matches!(self.model_family, SttModelFamily::Qwen3Asr | SttModelFamily::WhisperUrdu)
     }
 
     fn uses_windowed_run(&self) -> bool {
@@ -676,6 +680,7 @@ impl TranscribeEngine {
                 SttModelFamily::CohereTranscribe2
                 | SttModelFamily::GigaAm
                 | SttModelFamily::Qwen3Asr
+                | SttModelFamily::WhisperUrdu
                 | SttModelFamily::Generic => {}
             }
 
@@ -963,6 +968,16 @@ mod tests {
         assert!(qwen.has_transcript(TRANSCRIBE_ERR_OUTPUT_REPETITION));
         assert!(!moonshine.has_transcript(TRANSCRIBE_ERR_OUTPUT_REPETITION));
         assert!(!qwen.has_transcript(TRANSCRIBE_ERR_OUTPUT_REPETITION - 1));
+    }
+
+    #[test]
+    fn urdu_model_transcribes_with_source_language_even_after_switching_from_vietnamese() {
+        let path = Path::new("whisper-small-Q5_K_M.gguf");
+        let (family, _) = detect_model_family_and_label(path);
+        assert!(family.is_windowed());
+        assert_eq!(family.language(false), Some(c"ur"));
+        assert_eq!(family.language(true), Some(c"ur"));
+        assert_eq!(family.first_decode_len(), 16_000);
     }
 
     #[test]
