@@ -30,15 +30,30 @@ use std::sync::Arc;
 use std::time::Duration;
 
 // Crisp 16x16 minimal Lucide-style vector icons
+static ICON_NEW: Icon = Icon {
+    name: "dive-add",
+    view: 16.,
+    body: r#"<path d="M8 3v10M3 8h10" stroke="currentColor" stroke-width="1.45" stroke-linecap="round"/>"#,
+};
 static ICON_TIMELINE: Icon = Icon {
-    name: "buadive-timeline",
-    view: 16.0,
-    body: r#"<path d="M3 4.5H13M3 8H10.5M3 11.5H12" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/>"#,
+    name: "dive-history",
+    view: 16.,
+    body: r#"<path d="M2 6a6 6 0 1 1 .55 5M2 2.5V6h3.5M8 4.8V8l2.25 1.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
 };
 static ICON_MODELS: Icon = Icon {
-    name: "buadive-models",
-    view: 16.0,
-    body: r#"<rect x="2.5" y="2.5" width="4.5" height="4.5" rx="1.2" stroke="currentColor" stroke-width="1.25" fill="none"/><rect x="9" y="2.5" width="4.5" height="4.5" rx="1.2" stroke="currentColor" stroke-width="1.25" fill="none"/><rect x="2.5" y="9" width="4.5" height="4.5" rx="1.2" stroke="currentColor" stroke-width="1.25" fill="none"/><rect x="9" y="9" width="4.5" height="4.5" rx="1.2" stroke="currentColor" stroke-width="1.25" fill="none"/>"#,
+    name: "dive-settings",
+    view: 16.,
+    body: r#"<path d="M2 5h2m4 0h6M2 11h6m4 0h2" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/><g stroke="currentColor" stroke-width="1.3" fill="none"><circle cx="6" cy="5" r="2"/><circle cx="10" cy="11" r="2"/></g>"#,
+};
+static ICON_MODEL: Icon = Icon {
+    name: "dive-model",
+    view: 16.,
+    body: r#"<path d="M8 1.5 14 5 8 8.5 2 5 8 1.5ZM2 8l6 3.5L14 8M2 11l6 3.5 6-3.5" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};
+static ICON_NEXT: Icon = Icon {
+    name: "dive-next",
+    view: 16.,
+    body: r#"<path d="m6.5 4 4 4-4 4" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
 };
 #[allow(dead_code)]
 static ICON_TESTS: Icon = Icon {
