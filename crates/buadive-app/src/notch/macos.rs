@@ -15,7 +15,10 @@ use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 pub(super) use buadive_cursor::panel::escape_down;
 
 const FRAME: Duration = Duration::from_millis(16);
-/// Re-centers the notch after a display change.
+// Only poll between frames on multi-display setups. Keep the slower refresh for
+// display reconfiguration, menu bar changes and single-display desktops.
+const POINTER_CHECK: Duration = Duration::from_millis(100);
+static FOLLOW_BOUNDS: Mutex<Option<NSRect>> = Mutex::new(None);
 const IDLE_CHECK: Duration = Duration::from_millis(1500);
 
 /// The panel lives on the main thread, so there is nothing to carry around here.
@@ -95,8 +98,37 @@ impl NotchView {
     }
 }
 
+// AppKit uses global points with the Y axis pointing up. Include the top and
+// left edges so a pointer on a shared edge belongs to exactly one display.
+fn contains_pointer(bounds: NSRect, point: NSPoint) -> bool {
+    point.x >= bounds.origin.x && point.x < bounds.origin.x + bounds.size.width
+        && point.y > bounds.origin.y && point.y <= bounds.origin.y + bounds.size.height
+}
+
+fn pointer_screen(mtm: MainThreadMarker) -> Option<Retained<NSScreen>> {
+    let screens = NSScreen::screens(mtm);
+    let primary = screens.firstObject()?;
+    let mut bounds = FOLLOW_BOUNDS.lock();
+    if screens.count() < 2 {
+        *bounds = None;
+        return Some(primary);
+    }
+    // Don't chase the temporary cursor moves used by desktop automation.
+    let synthetic = buadive_cursor::input::is_synthetic_pointer_active();
+    let point = NSEvent::mouseLocation();
+    let screen = screens.into_iter().find(|screen| {
+        if synthetic && bounds.is_some() {
+            Some(screen.frame()) == *bounds
+        } else {
+            contains_pointer(screen.frame(), point)
+        }
+    }).unwrap_or(primary);
+    *bounds = Some(screen.frame());
+    Some(screen)
+}
+
 fn create(mtm: MainThreadMarker, open_companion: Arc<AtomicBool>, quit: Arc<AtomicBool>) {
-    if let Some(screen) = NSScreen::screens(mtm).firstObject() {
+    if let Some(screen) = pointer_screen(mtm) {
         BACKING_SCALE.store((screen.backingScaleFactor() as f32).to_bits(), Ordering::Relaxed);
     }
     let panel = new_panel(mtm, "BUADive Dynamic Notch");
@@ -152,10 +184,23 @@ pub(super) fn run_notch_window(shared: Arc<NotchShared>) -> Result<()> {
     let mut next_check = Instant::now();
     loop {
         let animating = state_slot().lock().as_ref().is_some_and(|st| st.timer_running);
-        let deadline = if animating { next_frame } else { next_check };
+        let deadline = if animating {
+            next_frame
+        } else if FOLLOW_BOUNDS.lock().is_some() {
+            next_check.min(Instant::now() + POINTER_CHECK)
+        } else {
+            next_check
+        };
         match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok(input) => handle(input),
             Err(RecvTimeoutError::Timeout) => {
+                if !animating && Instant::now() < next_check {
+                    if buadive_cursor::input::is_synthetic_pointer_active()
+                        || FOLLOW_BOUNDS.lock().is_none_or(|rect| contains_pointer(rect, NSEvent::mouseLocation()))
+                    {
+                        continue;
+                    }
+                }
                 if let Some(st) = state_slot().lock().as_mut() {
                     st.scale = f32::from_bits(BACKING_SCALE.load(Ordering::Relaxed)).max(1.0);
                 }
@@ -226,6 +271,7 @@ pub(super) fn ensure_timer(_: Window, st: &mut NotchWindowState, run: bool) {
 
 /// The next frame shows the panel again.
 pub(super) fn hide(_: Window) {
+    *FOLLOW_BOUNDS.lock() = None;
     on_main(|_| {
         UI.with_borrow(|ui| {
             if let Some((panel, _)) = ui {
@@ -242,7 +288,7 @@ pub(super) fn present(_: Window, frame: &Pixmap, scale: f32) {
     }
     on_main(|mtm| {
         let Some((frame, scale)) = NEXT_FRAME.lock().take() else { return };
-        let Some(screen) = NSScreen::screens(mtm).firstObject() else { return };
+        let Some(screen) = pointer_screen(mtm) else { return };
         let backing = (screen.backingScaleFactor() as f32).max(1.0);
         if BACKING_SCALE.swap(backing.to_bits(), Ordering::Relaxed) != backing.to_bits() {
             wake();
@@ -334,5 +380,23 @@ mod tests {
         let at = |camera| below_camera(screen, camera, NSSize::new(166.0, 26.0)).origin;
         assert_eq!((at(0.0).x, at(0.0).y), (673.0, 956.0));
         assert_eq!(at(32.0).y, 924.0);
+    }
+
+    #[test]
+    fn follows_side_by_side_and_stacked_displays() {
+        let rect = |x, y| NSRect::new(NSPoint::new(x, y), NSSize::new(1440., 900.));
+        let displays = [rect(0., 0.), rect(-1440., 0.), rect(0., 900.), rect(0., -900.)];
+        for (x, y, expected) in [
+            (-1., 500., 1), (0., 500., 0), (900., 900., 0), (900., 901., 2),
+            (400., 0., 3), (400., 1., 0), (-1440., 900., 1),
+        ] {
+            let matches: Vec<_> = displays.iter().enumerate()
+                .filter(|(_, rect)| contains_pointer(**rect, NSPoint::new(x, y)))
+                .map(|(index, _)| index).collect();
+            assert_eq!(matches, [expected]);
+        }
+        let size = NSSize::new(166., 26.);
+        assert_eq!(below_camera(displays[1], 0., size).origin, NSPoint::new(-803., 874.));
+        assert_eq!(below_camera(displays[2], 42., size).origin, NSPoint::new(637., 1732.));
     }
 }
