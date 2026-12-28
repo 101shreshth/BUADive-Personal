@@ -280,7 +280,6 @@ fn d42_profile_repeat_deduplicates_scroll_repeat_runs_twice_and_tab_switch_inval
 }
 
 #[test]
-#[ignore = "D4.3: a longer inset sidebar can beat a focused popup"]
 fn scroll_lands_in_focused_popup_despite_dense_sidebar() {
     use buadive_uia::{Rect, UiNode, UiSnapshot};
     let mut snap = UiSnapshot::default();
