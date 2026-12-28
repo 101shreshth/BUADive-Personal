@@ -193,8 +193,9 @@ impl SttModelFamily {
     /// Moonshine is English-only and GigaAM detects its two languages itself. Both reject a language tag.
     /// Cohere 2 detects its 14 languages when there is none.
     /// Qwen3 accepts one, but with "id" it translates some English speech into Indonesian.
-    fn language(self) -> Option<&'static CStr> {
+    fn language(self, cohere_vietnamese: bool) -> Option<&'static CStr> {
         match self {
+            Self::CohereTranscribe2 if cohere_vietnamese => Some(c"vi"),
             Self::CohereTranscribe2 | Self::MoonshineStreaming | Self::GigaAm | Self::Qwen3Asr => None,
             Self::ParakeetNemotron | Self::Generic => Some(c"en"),
         }
@@ -342,6 +343,7 @@ pub struct TranscribeEngine {
     session: *mut c_void,
     version: String,
     model_family: SttModelFamily,
+    cohere_vietnamese: bool,
     model_label: String,
     fn_status_string: FnStatusString,
     fn_run_params_init: FnRunParamsInit,
@@ -366,6 +368,17 @@ pub struct TranscribeEngine {
 unsafe impl Send for TranscribeEngine {}
 
 impl TranscribeEngine {
+    pub fn load_for_voice(cfg: &buadive_core::VoiceConfig) -> Result<Self> {
+        let mut engine = Self::load(
+            Path::new(&cfg.transcribe_dll_path),
+            Path::new(&cfg.stt_model_path),
+            cfg.n_threads,
+            cfg.use_vulkan,
+        )?;
+        engine.cohere_vietnamese = cfg.cohere_vietnamese;
+        Ok(engine)
+    }
+
     pub fn load(dll_path: &Path, model_path: &Path, n_threads: i32, use_vulkan: bool) -> Result<Self> {
         if !dll_path.is_file() {
             return Err(anyhow!("Speech library not found at {}", dll_path.display()));
@@ -478,6 +491,7 @@ impl TranscribeEngine {
                 session,
                 version,
                 model_family,
+                cohere_vietnamese: false,
                 model_label,
                 fn_status_string,
                 fn_run_params_init,
@@ -533,7 +547,7 @@ impl TranscribeEngine {
         unsafe {
             let mut run_params = std::mem::zeroed::<TranscribeRunParams>();
             (self.fn_run_params_init)(&mut run_params);
-            if let Some(language) = self.model_family.language() {
+            if let Some(language) = self.model_family.language(self.cohere_vietnamese) {
                 run_params.language = language.as_ptr();
             }
             let rc = fn_run(
@@ -568,7 +582,7 @@ impl TranscribeEngine {
         unsafe {
             let mut run_params = std::mem::zeroed::<TranscribeRunParams>();
             (self.fn_run_params_init)(&mut run_params);
-            if let Some(language) = self.model_family.language() {
+            if let Some(language) = self.model_family.language(self.cohere_vietnamese) {
                 run_params.language = language.as_ptr();
             }
 
@@ -867,7 +881,7 @@ mod tests {
     fn qwen3_detects_the_language_and_decodes_short_windows() {
         let qwen = SttModelFamily::Qwen3Asr;
         assert!(qwen.is_windowed());
-        assert_eq!(qwen.language(), None, "a fixed language makes it translate");
+        assert_eq!(qwen.language(false), None, "a fixed language makes it translate");
         assert_eq!(qwen.first_decode_len(), 16_000);
         assert_eq!(qwen.max_window_len(), 128_000);
     }
@@ -882,6 +896,17 @@ mod tests {
     }
 
     #[test]
+    fn vietnamese_only_changes_cohere_source_language() {
+        assert_eq!(SttModelFamily::CohereTranscribe2.language(true), Some(c"vi"));
+        for family in [
+            SttModelFamily::MoonshineStreaming, SttModelFamily::GigaAm,
+            SttModelFamily::Qwen3Asr, SttModelFamily::ParakeetNemotron, SttModelFamily::Generic,
+        ] {
+            assert_eq!(family.language(true), family.language(false));
+        }
+    }
+
+    #[test]
     fn the_other_models_keep_their_language_and_window() {
         for (family, windowed, language) in [
             (SttModelFamily::CohereTranscribe2, true, None),
@@ -890,7 +915,7 @@ mod tests {
             (SttModelFamily::ParakeetNemotron, false, Some(c"en")),
             (SttModelFamily::Generic, false, Some(c"en")),
         ] {
-            assert_eq!((family.is_windowed(), family.language()), (windowed, language), "{family:?}");
+            assert_eq!((family.is_windowed(), family.language(false)), (windowed, language), "{family:?}");
             assert_eq!(family.max_window_len(), 192_000, "{family:?}");
         }
     }

@@ -37,3 +37,6 @@ pub fn to_english(raw: &str) -> Option<String> {
         .or_else(|| arabic::interpret(raw))
         .or_else(|| indonesian::command(raw).map(Into::into))
 }
+
+#[cfg(target_os = "linux")]
+pub mod linux;

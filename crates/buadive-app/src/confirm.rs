@@ -709,7 +709,7 @@ pub fn request_human_confirmation(req: &ConfirmRequest) -> ConfirmOutcome {
 }
 
 /// Return answers "Deny", so a key pressed as the dialog appears can't approve anything.
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 fn confirm_script(req: &ConfirmRequest) -> String {
     let body = req
         .format_body()
@@ -723,7 +723,7 @@ fn confirm_script(req: &ConfirmRequest) -> String {
 
 /// Shows the confirmation prompt with live voice Yes/No approval, Stop/Esc cancellation,
 /// and a 1-click "Bypass all" button.
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 pub fn request_human_confirmation_live(
     req: &ConfirmRequest,
     _voice: Option<VoiceEngine>,
@@ -879,7 +879,7 @@ mod tests {
         assert_eq!(classify_voice_approval("Itu apa ya?"), None);
     }
 
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
     #[test]
     fn return_denies_in_the_mac_dialog() {
         let script = confirm_script(&ConfirmRequest {
@@ -911,5 +911,82 @@ mod tests {
             assert_eq!(buadive_cursor::confirm_dialog_hwnd(), 0x7777);
         }
         assert_eq!(buadive_cursor::confirm_dialog_hwnd(), 0);
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn request_human_confirmation_live(
+    req: &ConfirmRequest,
+    voice: Option<VoiceEngine>,
+    hub: Option<SteeringHub>,
+) -> ConfirmOutcome {
+    use std::{io::Write, process::Stdio};
+    let mut started_mic_temporarily = false;
+    if let Some(v) = &voice {
+        v.set_confirm_intercept(true);
+        if !v.is_listening() && v.ui_state().ready {
+            v.start_listening();
+            started_mic_temporarily = true;
+        }
+    }
+    let _guard = ConfirmGuard {
+        voice: voice.clone(),
+        started_mic_temporarily,
+    };
+    let request = || -> anyhow::Result<i32> {
+        let mut child = buadive_core::linux::python(
+            r#"
+import gi, sys
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk
+dialog = Gtk.MessageDialog(message_type=Gtk.MessageType.QUESTION, text="BUA Dive — Confirm")
+dialog.set_title("BUA Dive — Confirm")
+dialog.format_secondary_text(sys.stdin.read())
+dialog.add_button("Bypass all", 12)
+dialog.add_button("Deny", 10)
+dialog.add_button("Allow", 11)
+dialog.set_default_response(10)
+dialog.set_keep_above(True)
+answer = dialog.run()
+sys.exit(answer if answer in (11, 12) else 10)
+"#,
+        )
+        .stdin(Stdio::piped())
+        .spawn()?;
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(req.format_body().as_bytes())?;
+        loop {
+            if hub.as_ref().is_some_and(|h| h.is_cancelled()) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Ok(10);
+            }
+            if let Some(choice) = voice
+                .as_ref()
+                .and_then(|v| classify_voice_approval(&v.confirm_transcript()))
+            {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Ok(match choice {
+                    ConfirmOutcome::Approved => 11,
+                    ConfirmOutcome::BypassAll => 12,
+                    _ => 10,
+                });
+            }
+            if let Some(status) = child.try_wait()? {
+                return Ok(status.code().unwrap_or(10));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        }
+    };
+    buadive_cursor::set_confirm_dialog_hwnd(-1);
+    let response = request();
+    match response {
+        Ok(11) => ConfirmOutcome::Approved,
+        Ok(12) => ConfirmOutcome::BypassAll,
+        _ => ConfirmOutcome::Denied,
     }
 }
