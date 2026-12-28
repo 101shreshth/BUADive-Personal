@@ -102,6 +102,16 @@ pub struct CompactedMemory {
     pub covered_turns: usize,
     pub covered_actions: usize,
     pub elapsed_ms: u64,
+    /// Monotonic intent generation active when this background compaction snapshot was taken (D4.6).
+    /// Any handoff whose watermark predates a later user correction is rejected cleanly!
+    pub watermark_intent_generation: u64,
+}
+
+impl CompactedMemory {
+    /// Returns true only when this compaction summary has not been invalidated by a newer correction.
+    pub fn is_fresh_for_generation(&self, current_intent_generation: u64) -> bool {
+        self.watermark_intent_generation >= current_intent_generation
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -885,6 +895,7 @@ impl AgentHarness {
                     let bg_model = cfg.model.clone();
                     let snap_turns = total_history_turns;
                     let snap_actions = total_actions_count;
+                    let snap_intent_gen = self.hub.intent_generation();
                     tokio::spawn(async move {
                         let t0 = Instant::now();
                         if let Ok(Some(summary)) = bg_providers
@@ -904,6 +915,7 @@ impl AgentHarness {
                                     covered_turns: snap_turns,
                                     covered_actions: snap_actions,
                                     elapsed_ms: t0.elapsed().as_millis() as u64,
+                                    watermark_intent_generation: snap_intent_gen,
                                 });
                             }
                         }
@@ -919,20 +931,36 @@ impl AgentHarness {
                 provider_turns_in_session = 0;
                 precompact_launched = false;
                 if let Some(ready) = precompact_slot.write().take() {
-                    let detail = format!(
-                        "Swapped pre-compacted summary (0ms main-loop stall · background {}ms · covered {} turns, {} actions)",
-                        ready.elapsed_ms, ready.covered_turns, ready.covered_actions
-                    );
-                    self.traces.push_event(
-                        &run_id,
-                        TraceEvent::new(
-                            step,
-                            TraceEventKind::ContextHandoff,
-                            "Pre-compacted context swapped (0ms stall)",
-                            detail,
-                        ),
-                    );
-                    compacted_memory = Some(ready);
+                    if ready.is_fresh_for_generation(self.hub.intent_generation()) {
+                        let detail = format!(
+                            "Swapped pre-compacted summary (0ms main-loop stall · background {}ms · covered {} turns, {} actions)",
+                            ready.elapsed_ms, ready.covered_turns, ready.covered_actions
+                        );
+                        self.traces.push_event(
+                            &run_id,
+                            TraceEvent::new(
+                                step,
+                                TraceEventKind::ContextHandoff,
+                                "Pre-compacted context swapped (0ms stall)",
+                                detail,
+                            ),
+                        );
+                        compacted_memory = Some(ready);
+                    } else {
+                        self.traces.push_event(
+                            &run_id,
+                            TraceEvent::new(
+                                step,
+                                TraceEventKind::StatusUpdate,
+                                "Rejected stale compaction watermark",
+                                format!(
+                                    "Discarded background compaction from intent gen {} (current gen {})",
+                                    ready.watermark_intent_generation,
+                                    self.hub.intent_generation()
+                                ),
+                            ),
+                        );
+                    }
                 }
             }
 
@@ -1971,7 +1999,9 @@ impl AgentHarness {
                 // by a task transition or cross-turn continuation!
                 if needs_session {
                     if let Some(ready) = precompact_slot.write().take() {
-                        compacted_memory = Some(ready);
+                        if ready.is_fresh_for_generation(self.hub.intent_generation()) {
+                            compacted_memory = Some(ready);
+                        }
                     }
                 }
                 let session_mem = format_session_memory_block(
@@ -4139,7 +4169,9 @@ impl AgentHarness {
         // Promote any background pre-compaction that completed before the run ended so the NEXT
         // utterance in this continuous session inherits it immediately!
         if let Some(ready) = precompact_slot.write().take() {
-            compacted_memory = Some(ready);
+            if ready.is_fresh_for_generation(self.hub.intent_generation()) {
+                compacted_memory = Some(ready);
+            }
         }
 
         let mut history = prior_history;
@@ -5436,6 +5468,7 @@ mod tests {
             covered_turns: 2,
             covered_actions: 2,
             elapsed_ms: 950,
+            watermark_intent_generation: 0,
         };
         let rendered = format_session_memory_block(Some(&compacted), &history, 4, &actions, 4, true);
         assert!(rendered.contains("[PRE-COMPACTED SESSION SUMMARY (through turn 2)]"));
