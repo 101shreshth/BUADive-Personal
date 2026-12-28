@@ -120,7 +120,6 @@ fn unsafe_or_incomplete_prefix_does_not_qualify_for_local_execution() {
 
 // Remove each ignore as its implementation lands. Run explicitly against V3 to reproduce the misses.
 #[test]
-#[ignore = "D4.1: a replacement with no word-count increase is currently suppressed"]
 fn same_length_correction_emits_a_new_revision_before_silence() {
     let mut speech = IncrementalWordSteerer::new(3);
     let old = partial(&mut speech, "Go to X.");
@@ -130,7 +129,6 @@ fn same_length_correction_emits_a_new_revision_before_silence() {
 }
 
 #[test]
-#[ignore = "D4.1: same-utterance changes currently bypass the revision check"]
 fn replacing_a_target_invalidates_the_pending_plan() {
     let mut speech = IncrementalWordSteerer::new(3);
     let old = partial(&mut speech, "Go to X.");
@@ -139,6 +137,60 @@ fn replacing_a_target_invalidates_the_pending_plan() {
         .in_utterance(1)
         .with_revision(old.revision + 1);
     assert!(agenda::revises_plan(&old, &corrected));
+}
+
+#[test]
+fn d41_unchanged_final_shortened_hypothesis_target_suffix_and_late_token_fence() {
+    // 1. Unchanged final allocates strictly higher revision without revising plan!
+    let mut speech = IncrementalWordSteerer::new(3);
+    let p1 = partial(&mut speech, "Open YouTube now.");
+    let fin = speech
+        .finalize_utterance(&p1.text)
+        .expect("unchanged final still emits UtteranceEnd");
+    assert!(!fin.text_changed);
+    assert!(fin.revision > p1.revision);
+    let end_ev = SteerEvent::utterance_end(fin.full, fin.word_count, fin.revision)
+        .in_session(1)
+        .in_utterance(1);
+    assert!(!agenda::revises_plan(&p1, &end_ev));
+    assert!(agenda::route(&p1, &end_ev).is_none());
+
+    // 2. Shortened hypothesis invalidates pending plan immediately!
+    let mut s2 = IncrementalWordSteerer::new(3);
+    let long_p = partial(&mut s2, "Open YouTube and go to studio.");
+    let short_p = partial(&mut s2, "Open Excalidraw.");
+    assert!(short_p.revision > long_p.revision);
+    assert!(agenda::revises_plan(&long_p, &short_p));
+
+    // 3. Target-changing suffix ("Open YouTube" -> "Open YouTube Studio") invalidates plan,
+    //    whereas additive clause ("Open YouTube and show" -> "...my channels.") preserves it!
+    let yt_base = SteerEvent::voice_partial("Open YouTube", "Open YouTube", 2)
+        .in_session(1)
+        .in_utterance(5)
+        .with_revision(1);
+    let yt_studio = SteerEvent::voice_final("Open YouTube Studio", 3)
+        .in_session(1)
+        .in_utterance(5)
+        .with_revision(2);
+    assert!(agenda::revises_plan(&yt_base, &yt_studio));
+
+    // 4. Out-of-order old revision is rejected as stale and cannot revive invalidated work!
+    assert!(agenda::is_stale_revision(&yt_studio, &yt_base));
+    assert!(!agenda::revises_plan(&yt_studio, &yt_base));
+
+    // 5. Late provider token from superseded intent_generation is fenced at the ExecutionGate!
+    let hub = buadive_core::SteeringHub::new();
+    let old_gen = hub.intent_generation();
+    let new_gen = hub.bump_intent_generation();
+    let mut gate = ExecutionGate::new();
+    assert_eq!(
+        gate.check_intent_generation(old_gen, new_gen),
+        GateVerdict::RejectStaleIntentGeneration {
+            expected: new_gen,
+            got: old_gen,
+        }
+    );
+    assert_eq!(gate.check_intent_generation(new_gen, new_gen), GateVerdict::Allow);
 }
 
 #[test]
