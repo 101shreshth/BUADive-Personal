@@ -89,7 +89,7 @@ static ICON_WIN_CLOSE: Icon = Icon {
 
 // Companion palette. The overlay owns its own colours and text metrics.
 fn bg_void() -> Color { Color::srgb(0x000000) }
-fn bg_sidebar() -> Color { Color::srgb(0x0C0C0E) }
+fn bg_sidebar() -> Color { Color::srgb(0x050506) }
 fn bg_surface() -> Color { Color::srgb(0x0F0F11) }
 fn bg_elevated() -> Color { Color::srgb(0x18181B) }
 fn bg_hover() -> Color { Color::srgb(0x242427) }
@@ -1615,9 +1615,9 @@ fn build_sidebar(s: &CompanionState, k: &Kit, blurred: bool) -> El {
     let footer = footer.child(shortcut_button).child(model);
 
     let sidebar = if blurred && cfg!(target_os = "macos") {
-        col().fill(bg_sidebar().alpha(0.82)).system_material(rune::SystemMaterial::Sidebar)
+        col().fill(bg_sidebar().alpha(0.90)).system_material(rune::SystemMaterial::Sidebar)
     } else if blurred {
-        col().fill(bg_sidebar().alpha(0.79))
+        col().fill(bg_sidebar().alpha(0.88))
     } else {
         col().gradient(Color::srgb(0x121214), Color::srgb(0x0D0D0F))
     };
