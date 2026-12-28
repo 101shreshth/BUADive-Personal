@@ -117,3 +117,84 @@ fn unsafe_or_incomplete_prefix_does_not_qualify_for_local_execution() {
         );
     }
 }
+
+// Remove each ignore as its implementation lands. Run explicitly against V3 to reproduce the misses.
+#[test]
+#[ignore = "D4.1: a replacement with no word-count increase is currently suppressed"]
+fn same_length_correction_emits_a_new_revision_before_silence() {
+    let mut speech = IncrementalWordSteerer::new(3);
+    let old = partial(&mut speech, "Go to X.");
+    let new = partial(&mut speech, "Go to Excalidraw.");
+    assert_eq!(new.text, "Go to Excalidraw.");
+    assert!(new.revision > old.revision);
+}
+
+#[test]
+#[ignore = "D4.1: same-utterance changes currently bypass the revision check"]
+fn replacing_a_target_invalidates_the_pending_plan() {
+    let mut speech = IncrementalWordSteerer::new(3);
+    let old = partial(&mut speech, "Go to X.");
+    let corrected = SteerEvent::voice_final("Go to Excalidraw.", 3)
+        .in_session(1)
+        .in_utterance(1)
+        .with_revision(old.revision + 1);
+    assert!(agenda::revises_plan(&old, &corrected));
+}
+
+#[test]
+#[ignore = "D4.2: thanks currently pauses an ongoing drawing"]
+fn acknowledgement_does_not_interrupt_a_drawing() {
+    let drawing = SteerEvent::voice_final("Draw a house.", 3)
+        .in_session(1)
+        .in_utterance(1);
+    let thanks = SteerEvent::voice_final("Thank you.", 2)
+        .in_session(1)
+        .in_utterance(2);
+    let change = agenda::route(&drawing, &thanks);
+    assert!(
+        change.is_none(),
+        "acknowledgment stole the active task: {change:?}"
+    );
+}
+
+#[test]
+#[ignore = "D4.3: a longer inset sidebar can beat a focused popup"]
+fn scroll_lands_in_focused_popup_despite_dense_sidebar() {
+    use buadive_uia::{Rect, UiNode, UiSnapshot};
+    let mut snap = UiSnapshot::default();
+    snap.window.rect = Rect {
+        left: 0,
+        top: 0,
+        right: 3072,
+        bottom: 1920,
+    };
+    // Same role on both sides, no ScrollPattern or Menu layer. Mirror to rule out x-based fixes.
+    for (sidebar, popup) in [(408, 2540), (2540, 408)] {
+        snap.nodes.clear();
+        for (left, count) in [(sidebar, 12), (popup, 6)] {
+            for i in 0..count {
+                let top = 260 + 72 * i;
+                snap.nodes.push(UiNode {
+                    id: format!("e{}", snap.nodes.len() + 1),
+                    role: "item".into(),
+                    name: format!("Row {i}"),
+                    is_enabled: true,
+                    has_focus: left == popup && i == 2,
+                    rect: Rect {
+                        left,
+                        top,
+                        right: left + 320,
+                        bottom: top + 64,
+                    },
+                    ..Default::default()
+                });
+            }
+        }
+        let ((x, y), _) =
+            crate::executor::resolve_scroll_target_point(&snap, None, None, None).unwrap();
+        assert!(
+            (popup..popup + 320).contains(&x) && (260..684).contains(&y),
+            "scroll at ({x}, {y}) missed focused list starting at {popup}"
+        );
+    }
+}
