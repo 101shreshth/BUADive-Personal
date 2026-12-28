@@ -22,6 +22,11 @@ fn shared_uia() -> UiaEngine {
     UIA.get_or_init(|| UiaEngine::start().expect("UiaEngine::start"))
         .clone()
 }
+
+async fn desktop_guard() -> tokio::sync::MutexGuard<'static, ()> {
+    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(())).lock().await
+}
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 
@@ -233,6 +238,7 @@ async fn unreachable_endpoint_blocks_local_launch_with_clear_network_diagnosis()
 
 #[tokio::test(flavor = "multi_thread")]
 async fn warm_mini_actions_execute_locally_with_zero_model_calls_and_fast_latency() {
+    let _guard = desktop_guard().await;
     let hub = SteeringHub::new();
     let traces = TraceStore::new();
     let providers = ProviderEngine::new();
@@ -262,10 +268,11 @@ async fn warm_mini_actions_execute_locally_with_zero_model_calls_and_fast_latenc
         42,
     );
 
-    // Measure real local mini-action latency on Windows (scroll down/up, press escape)
+    // Measure real local mini-action latency on Windows without assuming the arbitrary
+    // foreground desktop window happens to be mid-scroll in both directions.
     for (cmd, expected_tool) in [
-        ("Scroll down", "scroll"),
-        ("Scroll up", "scroll"),
+        ("Page down", "hotkey"),
+        ("Page up", "hotkey"),
         ("Press escape", "hotkey"),
     ] {
         let out = harness.run_task(cmd, cfg.clone(), None).await.unwrap();
@@ -290,10 +297,31 @@ async fn warm_mini_actions_execute_locally_with_zero_model_calls_and_fast_latenc
             run.metrics.model_calls
         );
     }
+
+    // Verified local scroll dispatches locally first (and honestly escalates only if the
+    // arbitrary foreground window did not move visible UIA rows).
+    let scroll_out = harness.run_task("Scroll down", cfg.clone(), None).await.unwrap();
+    let scroll_run = traces.get_run(&scroll_out.run_id).unwrap();
+    assert_eq!(scroll_run.metrics.local_actions, 1, "expected local scroll attempt");
+    assert!(
+        scroll_run
+            .events
+            .iter()
+            .any(|e| e.kind == TraceEventKind::ToolCall && e.tool_name.as_deref() == Some("scroll")),
+        "expected local scroll tool call"
+    );
+    assert!(
+        scroll_run
+            .events
+            .iter()
+            .any(|e| e.kind == TraceEventKind::ToolResult && e.duration_ms.is_some()),
+        "expected timed local scroll result"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn mid_way_stop_redirect_and_tool_interruption_complete_in_milliseconds() {
+    let _guard = desktop_guard().await;
     use buadive_core::SteerEvent;
     use std::time::Instant;
 
@@ -416,7 +444,7 @@ async fn mid_way_stop_redirect_and_tool_interruption_complete_in_milliseconds() 
         tokio::time::sleep(Duration::from_millis(30)).await;
         *redir_slot.lock() = Some(Instant::now());
         hub2_steer.send(
-            SteerEvent::voice_final("Actually scratch that, scroll down", 5)
+            SteerEvent::voice_final("Actually scratch that, press escape", 5)
                 .in_session(77)
                 .in_utterance(2),
         );
@@ -432,7 +460,7 @@ async fn mid_way_stop_redirect_and_tool_interruption_complete_in_milliseconds() 
     let redir_ms = redir_sent_at.lock().unwrap().elapsed().as_millis() as u64;
     let run2 = traces2.get_run(&out2.run_id).unwrap();
     eprintln!(
-        "[INTERRUPT BENCH 2] Mid-turn redirect -> local scroll: {} ms (local_actions={}, model_calls={})",
+        "[INTERRUPT BENCH 2] Mid-turn redirect -> local hotkey: {} ms (local_actions={}, model_calls={})",
         redir_ms, run2.metrics.local_actions, run2.metrics.model_calls
     );
     assert!(out2.success, "mid-turn redirect failed: {}", out2.summary);
@@ -440,8 +468,8 @@ async fn mid_way_stop_redirect_and_tool_interruption_complete_in_milliseconds() 
     assert!(
         run2.events
             .iter()
-            .any(|e| e.kind == TraceEventKind::ToolCall && e.tool_name.as_deref() == Some("scroll")),
-        "expected redirected local scroll action"
+            .any(|e| e.kind == TraceEventKind::ToolCall && e.tool_name.as_deref() == Some("hotkey")),
+        "expected redirected local hotkey action"
     );
     assert!(redir_ms < 250, "mid-turn redirect took {} ms (expected <250ms)", redir_ms);
     srv2.abort();
@@ -587,6 +615,7 @@ async fn offline_first_turn_retries_and_recovers_without_desktop_actions() {
 /// Runs a 30-step plan, says `follow_up` during the first step, and returns the steps that ran and
 /// the second model request.
 async fn steps_run_after(follow_up: &str) -> (usize, String) {
+    let _guard = desktop_guard().await;
     const STEPS: usize = 30;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -674,4 +703,127 @@ async fn a_change_stops_queued_steps_but_an_added_clause_does_not() {
     eprintln!("[QUEUE] added clause: {ran} of 30 steps ran");
     assert_eq!(ran, 30, "an added clause must not stop the queued steps");
     assert!(request.contains("use blue for the boxes"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn streamed_actions_pair_results_and_split_drawing_merges_without_ghost_task() {
+    let _guard = desktop_guard().await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let requests = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+    let seen = Arc::clone(&requests);
+
+    let server = tokio::spawn(async move {
+        for turn in 0..2 {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(sock);
+            let body = read_http_request(&mut reader).await;
+            seen.lock().push(body);
+            let mut sock = reader.into_inner();
+            let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+            sock.write_all(headers.as_bytes()).await.unwrap();
+            if turn == 0 {
+                let c1 = sse_chunk(
+                    "{\"seq\":1,\"op\":\"list_apps\",\"args\":{\"query\":\"paint\"}}\n",
+                );
+                sock.write_all(c1.as_bytes()).await.unwrap();
+                sock.flush().await.unwrap();
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                let c2 = sse_chunk(
+                    "{\"seq\":2,\"op\":\"hotkey\",\"args\":{\"keys\":\"escape\"}}\n",
+                );
+                sock.write_all(c2.as_bytes()).await.unwrap();
+            } else {
+                let c = sse_chunk("{\"done\":\"Drew the two-story house.\"}");
+                sock.write_all(c.as_bytes()).await.unwrap();
+            }
+            sock.write_all(b"data: [DONE]\n\n").await.unwrap();
+            sock.flush().await.unwrap();
+        }
+    });
+
+    let hub = SteeringHub::new();
+    let traces = TraceStore::new();
+    let providers = ProviderEngine::new();
+    let harness = AgentHarness::new(
+        providers.clone(),
+        ToolExecutor::new(shared_uia(), None, AppCatalog::new_indexed()),
+        traces.clone(),
+        hub.clone(),
+    );
+
+    let mut cfg = AppConfig::default();
+    cfg.provider = ProviderKind::OpenAiByok;
+    cfg.model = "dive41-loopback".into();
+    cfg.reasoning_effort = ReasoningEffort::Low;
+    cfg.byok.openai_base_url = format!("http://{addr}");
+    cfg.byok.openai_api_key = "test-key".into();
+    cfg.animate_cursor = false;
+    cfg.streaming_execution = true;
+    cfg.network_health_monitoring = false;
+    providers.for_account(cfg.account_id(&cfg.provider)).mark_ready(
+        &cfg.provider,
+        cfg.api(),
+        &cfg.model,
+        cfg.reasoning_effort,
+        15,
+    );
+
+    let steer = hub.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        steer.send(
+            buadive_core::SteerEvent::voice_final("Two-story house.", 2)
+                .in_session(55)
+                .in_utterance(2),
+        );
+    });
+
+    let mut rx = hub.subscribe();
+    let start = buadive_core::SteerEvent::voice_final("Draw me a...", 3)
+        .in_session(55)
+        .in_utterance(1);
+    let out = tokio::time::timeout(
+        Duration::from_secs(15),
+        harness.run_with_events(start, cfg, None, None, &mut rx),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    server.await.unwrap();
+
+    assert!(out.success, "split drawing failed: {}", out.summary);
+    let seen_reqs = requests.lock();
+    assert_eq!(seen_reqs.len(), 2, "expected turn 1 plan + turn 2 completion");
+    assert!(
+        seen_reqs[0].contains("Draw me a Two-story house."),
+        "merged goal missing from request: {}",
+        seen_reqs[0]
+    );
+
+    let run = traces.get_run(&out.run_id).unwrap();
+    assert!(
+        !run.events.iter().any(|e| e.title == "Paused task" || e.title == "Resuming task"),
+        "split drawing must not stack or resume a ghost task"
+    );
+    let stream_calls = run
+        .events
+        .iter()
+        .filter(|e| e.kind == TraceEventKind::StreamAction)
+        .count();
+    let stream_results = run
+        .events
+        .iter()
+        .filter(|e| e.kind == TraceEventKind::ToolResult && e.title.starts_with("Stream"))
+        .count();
+    assert_eq!(stream_calls, 1, "expected 1 StreamAction");
+    assert_eq!(stream_results, 1, "every StreamAction must emit a paired ToolResult with timing");
+    assert!(
+        run.events
+            .iter()
+            .find(|e| e.kind == TraceEventKind::ToolResult && e.title.starts_with("Stream"))
+            .and_then(|e| e.duration_ms)
+            .is_some(),
+        "streamed ToolResult must record duration_ms"
+    );
 }

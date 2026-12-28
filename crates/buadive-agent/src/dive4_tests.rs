@@ -702,6 +702,12 @@ fn competing_insights_scopes_wait_for_the_video_qualifier() {
     let snap = UiSnapshot { nodes:vec![menu, UiNode { name:"Latest video performance".into(), ..Default::default() }, card], ..Default::default() };
     let partial = SteerEvent::voice_partial("Can you click insights?", "insights", 4);
     assert!(matches!(decide(&partial, Some(&snap), None), ControllerDecision::WaitForSpeech {..}));
+    let mid_partial = SteerEvent::voice_partial(
+        "Can you click insights for this latest?",
+        "for this latest?",
+        7,
+    );
+    assert!(matches!(decide(&mid_partial, Some(&snap), None), ControllerDecision::WaitForSpeech {..}));
     for (goal,id) in [("Can you click insights?", "e34"), ("Can you click insights for this latest performing video?", "e62")] {
         let ev = SteerEvent::voice_final(goal,goal.split_whitespace().count());
         assert!(matches!(decide(&ev, Some(&snap), None), ControllerDecision::ExecuteLocal {args,..} if args["id"] == id));
@@ -718,4 +724,66 @@ fn live_reply_binding_does_not_clear_or_submit_the_wrong_draft() {
     assert!(crate::controller::bind_reply_draft("reply to @different", &scene, &mut args).is_err());
     args["press_enter"] = true.into();
     assert!(crate::controller::bind_reply_draft("reply to @target_author", &scene, &mut args).is_err());
+}
+
+#[test]
+fn recorded_v4_session_sequences_route_through_steerer_agenda_and_controller() {
+    use crate::controller::{decide, ControllerDecision, EvidenceNeed};
+    use buadive_uia::{Rect, UiNode, UiSnapshot};
+
+    // 1. Split drawing after destructive erase: erase is flagged destructive, fragment merges cleanly.
+    assert!(agenda::is_destructive_goal("Can you erase this drawing and?"));
+    let frag = SteerEvent::voice_final("Draw me a...", 3).in_session(7).in_utterance(19);
+    let noun = SteerEvent::voice_final("Two-story house.", 2).in_session(7).in_utterance(20);
+    assert!(agenda::unfinished_request(&frag.text));
+    assert!(agenda::route(&frag, &noun).is_none());
+
+    // 2. Repeated scroll utterances replace active scroll; affirmative "No, scroll down." routes locally;
+    //    negated "No, don't scroll down." stays inert.
+    let s1 = SteerEvent::voice_final("Scroll down.", 2).in_session(7).in_utterance(4);
+    let s2_p = SteerEvent::voice_partial("Scroll down.", "Scroll down.", 2)
+        .in_session(7)
+        .in_utterance(5);
+    let s2_f = SteerEvent::voice_final("Scroll down.", 2).in_session(7).in_utterance(5);
+    assert!(matches!(agenda::route(&s1, &s2_p), Some(agenda::Change::Replace(_))));
+    assert!(agenda::route(&s2_p, &s2_f).is_none());
+    let corr = SteerEvent::voice_final("No, scroll down.", 3).in_session(7).in_utterance(16);
+    assert!(matches!(
+        decide(&corr, None, None),
+        ControllerDecision::ExecuteLocal { tool: "scroll", .. }
+    ));
+    let neg = SteerEvent::voice_final("No, don't scroll down.", 4).in_session(7).in_utterance(17);
+    assert!(!matches!(
+        decide(&neg, None, None),
+        ControllerDecision::ExecuteLocal { .. }
+    ));
+
+    // 3. Spoken contributions question escalates to TargetedUia before vision, then annotates locally.
+    let contrib_q = SteerEvent::voice_final(
+        "Uh, can you show me where I can see the number of contributions in the last year?",
+        17,
+    );
+    let empty_profile = UiSnapshot::default();
+    assert!(matches!(
+        decide(&contrib_q, Some(&empty_profile), None),
+        ControllerDecision::GatherEvidence {
+            need: EvidenceNeed::TargetedUia { name_hint: Some(ref hint), .. },
+            ..
+        } if hint == "contributions in the last year"
+    ));
+    let populated = UiSnapshot {
+        nodes: vec![UiNode {
+            id: "q1".into(),
+            role: "text".into(),
+            name: "1,234 contributions in the last year".into(),
+            is_enabled: true,
+            rect: Rect { left: 890, top: 717, right: 1445, bottom: 789 },
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    assert!(matches!(
+        decide(&contrib_q, Some(&populated), None),
+        ControllerDecision::ExecuteLocal { tool: "annotate_screen", ref args, .. } if args["id"] == "q1"
+    ));
 }
