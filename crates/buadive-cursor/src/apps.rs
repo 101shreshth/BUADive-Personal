@@ -11,6 +11,9 @@ mod platform;
 #[cfg(target_os = "macos")]
 #[path = "apps/macos.rs"]
 mod platform;
+#[cfg(target_os = "linux")]
+#[path = "apps/linux.rs"]
+mod platform;
 
 use platform::shell_execute;
 
@@ -336,9 +339,13 @@ mod tests {
     fn fast_catalog_indexes_builtins_and_resolves_known_folders() {
         let cat = AppCatalog::default();
         cat.refresh_fast();
-        let calc = cat.search(Some("calc"), 3);
+        #[cfg(target_os = "linux")]
+        let (query, name) = ("File Manager", "File Manager");
+        #[cfg(not(target_os = "linux"))]
+        let (query, name) = ("calc", "Calculator");
+        let calc = cat.search(Some(query), 3);
         assert!(!calc.is_empty());
-        assert_eq!(calc[0].name, "Calculator");
+        assert_eq!(calc[0].name, name);
 
         let desktop = AppCatalog::resolve_known_path("Desktop");
         assert!(desktop.ends_with("Desktop"));

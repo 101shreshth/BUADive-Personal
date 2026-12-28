@@ -269,12 +269,7 @@ fn run_with_config(
     let mut active_backend_label = String::new();
     let mut unloaded_for_idle = false;
     if cfg.enabled {
-        match TranscribeEngine::load(
-            Path::new(&cfg.transcribe_dll_path),
-            Path::new(&cfg.stt_model_path),
-            cfg.n_threads,
-            cfg.use_vulkan,
-        ) {
+        match TranscribeEngine::load_for_voice(cfg) {
             Ok(eng) => {
                 let label = format!("{} (transcribe.cpp {})", eng.model_label(), eng.version());
                 tracing::info!("Local STT ready: {}", label);
@@ -338,12 +333,7 @@ fn run_with_config(
                     st.backend_label = "Loading speech model…".into();
                     st.last_error = None;
                 }
-                match TranscribeEngine::load(
-                    Path::new(&cfg.transcribe_dll_path),
-                    Path::new(&cfg.stt_model_path),
-                    cfg.n_threads,
-                    cfg.use_vulkan,
-                ) {
+                match TranscribeEngine::load_for_voice(cfg) {
                     Ok(eng) => {
                         let label = format!("{} (transcribe.cpp {})", eng.model_label(), eng.version());
                         tracing::info!("Reloaded local STT on shortcut wake: {}", label);
