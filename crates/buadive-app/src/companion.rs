@@ -2641,6 +2641,18 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                     ),
             )
             .child(toggle_row(
+                "Floating notch",
+                "Show a rounded panel with a gap at the top of the screen.",
+                s.cfg_snapshot.floating_notch,
+                "sw-floating-notch",
+                |s: &mut CompanionState| {
+                    s.cfg_snapshot.floating_notch = !s.cfg_snapshot.floating_notch;
+                    s.commit_config(true);
+                    crate::notch::wake();
+                },
+                k,
+            ))
+            .child(toggle_row(
                 "Hide notch",
                 &format!("Keep the top notch off screen. Shortcuts, the {TRAY} icon and Esc to stop still work."),
                 s.cfg_snapshot.hide_notch,
