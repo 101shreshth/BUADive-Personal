@@ -1475,7 +1475,7 @@ pub fn view(s: &CompanionState, cx: &mut Cx<CompanionState>) -> El {
             }
         }
         ActiveTab::Models => build_models_pane(s, &k, layout.stack),
-        ActiveTab::Tests => build_timeline_pane(s, &k, layout.stack),
+        ActiveTab::Tests => build_tests_pane(s, &k),
     });
     if layout.compact {
         root.child(content)
@@ -1817,12 +1817,7 @@ fn build_timeline_pane(s: &CompanionState, k: &Kit, stack: bool) -> El {
         .and_then(|id| s.runs.iter().find(|r| r.run_id == id))
         .or_else(|| s.runs.last());
 
-    let Some(run) = selected else {
-        return col().grow(1.).w_full().center().gap(12.)
-            .child(crate::art::light(460., 1.))
-            .child(text("What can I do for you?").font(inter_style(25., 560.)).color(text_primary()))
-            .child(field_label(&format!("Type below or press {} to speak.", s.cfg_snapshot.hotkeys.toggle_notch)));
-    };
+    let Some(run) = selected else { return el() };
 
     let run_id = run.run_id.clone();
     let json_id = run_id.clone();
@@ -3019,7 +3014,6 @@ fn control_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
     col().w_full().gap(16.).child(appearance).child(tasks).child(safety).child(other)
 }
 
-#[allow(dead_code)]
 fn build_tests_pane(s: &CompanionState, k: &Kit) -> El {
     let busy = s.test_running;
     let header = row()
@@ -3173,6 +3167,7 @@ fn build_tests_pane(s: &CompanionState, k: &Kit) -> El {
                         .variant(ButtonVariant::GhostMuted)
                         .control_size(ControlSize::Small)
                         .on_press(move |s: &mut CompanionState| {
+                            s.fresh_session = false;
                             s.selected_run_id = Some(rid.clone());
                             s.tab = ActiveTab::Timeline;
                         })
