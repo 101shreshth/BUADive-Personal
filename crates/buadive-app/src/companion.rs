@@ -1339,7 +1339,7 @@ pub fn view(s: &CompanionState, _cx: &mut Cx<CompanionState>) -> El {
                 .min_h(0.0)
                 .child(timeline())
                 .child(build_top_composer(s, &k, #[cfg(target_os = "linux")] layout.stack)),
-            ActiveTab::Models => build_models_pane(s, &k),
+            ActiveTab::Models => build_models_pane(s, &k, #[cfg(target_os = "linux")] layout.stack),
             ActiveTab::Tests => build_timeline_pane(s, &k),
         });
         let wide = |content: El| row().w_full().grow(1.).shrink().min_h(0.).fill(bg_void())
@@ -1710,12 +1710,13 @@ fn build_top_composer(s: &CompanionState, k: &Kit, #[cfg(target_os = "linux")] s
         .w_full()
         .gap(8.0)
         .items_center();
-    let mut field = Some(input);
-    if stack {
+    let field = if stack {
         top_row = top_row.child(el().grow(1.));
+        Some(input)
     } else {
-        top_row = top_row.child(el().grow(1.).shrink().min_w(0.).child(field.take().unwrap()));
-    }
+        top_row = top_row.child(el().grow(1.).shrink().min_w(0.).child(input));
+        None
+    };
     top_row = top_row.child(mic_btn).child(run_btn);
 
     if s.live_status.running {
@@ -2114,7 +2115,12 @@ fn voice_setup(s: &CompanionState, k: &Kit) -> El {
         )))
 }
 
-fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
+fn build_models_pane(s: &CompanionState, k: &Kit, #[cfg(target_os = "linux")] stack: bool) -> El {
+    #[cfg(not(target_os = "linux"))]
+    let stack = false;
+    let line = || if stack { col().w_full().gap(8.) } else { row().w_full().items_center().justify_between().gap(12.) };
+    let label_column = || if stack { col().w_full() } else { col().grow(1.).shrink().min_w(0.) };
+
     let active_provider = s.providers.iter().find(|p| p.kind == s.cfg_snapshot.provider);
     let provider_models: Vec<ModelInfo> = active_provider
         .map(|p| p.models.clone())
@@ -2296,15 +2302,9 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
             .child(prov_chips)
             .child(accounts::picker(s, k, &s.cfg_snapshot.provider, "model"))
             .child(
-                row()
-                    .w_full()
-                    .gap(12.0)
-                    .items_center()
+                (if stack { col().w_full().gap(8.) } else { row().w_full().gap(12.).items_center() })
                     .child(
-                        col()
-                            .grow(1.0)
-                            .shrink()
-                            .min_w(0.0)
+                        label_column()
                             .gap(4.0)
                             .child(field_label("Model ID"))
                             .child(
@@ -2469,20 +2469,20 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
         );
     }
 
-    let mic_level_pct = (s.voice_ui.rms_level * 1800.0).clamp(4.0, 140.0);
+    let meter_width = if stack { 70.0 } else { 140.0 };
+    let mic_level_pct = (s.voice_ui.rms_level * 1800.0).clamp(4.0, meter_width);
+    let mic_name = |label: String| if cfg!(target_os = "linux") {
+        text(label).grow(1.).shrink().min_w(0.)
+    } else { text(label) };
     let voice_card = section_card(
         "Microphone",
         col()
             .w_full()
             .gap(10.0)
             .child(
-                row()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .gap(10.0)
+                (if stack { col().w_full().gap(8.) } else { row().w_full().items_center().justify_between().gap(10.) })
                     .child(
-                        row()
+                        (if cfg!(target_os = "linux") { row().grow(1.).shrink().min_w(0.) } else { row() })
                             .gap(8.0)
                             .items_center()
                             .child(pill_badge(
@@ -2490,7 +2490,7 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                                 if s.voice_ui.listening { text_primary() } else { text_primary() },
                             ))
                             .child(
-                                text(if s.voice_ui.mic_name.is_empty() {
+                                mic_name(if s.voice_ui.mic_name.is_empty() {
                                     "Waiting for microphone...".to_string()
                                 } else {
                                     format!("Active: {}", s.voice_ui.mic_name)
@@ -2501,7 +2501,7 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                             )
                             .child(
                                 row()
-                                    .w(140.0)
+                                    .w(meter_width)
                                     .h(6.0)
                                     .radius(3.0)
                                     .fill(bg_code())
@@ -2592,16 +2592,9 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                 k,
             ))
             .child(
-                row()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .gap(12.0)
+                line()
                     .child(
-                        col()
-                            .grow(1.0)
-                            .shrink()
-                            .min_w(0.0)
+                        label_column()
                             .gap(2.0)
                             .child(
                                 text("Unload speech model when idle")
@@ -2647,16 +2640,9 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
             .w_full()
             .gap(10.0)
             .child(
-                row()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .gap(12.0)
+                line()
                     .child(
-                        col()
-                            .grow(1.0)
-                            .shrink()
-                            .min_w(0.0)
+                        label_column()
                             .gap(2.0)
                             .child(
                                 text("Notch style")
@@ -2721,8 +2707,8 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                 k,
             ))
             .child(toggle_row(
-                (if cfg!(target_os = "linux") { "Start at login" } else { "Start with Windows" }),
-                (if cfg!(target_os = "linux") { "Launch quietly in the background (notch + tray) when you sign in." } else { "Launch quietly in the background (notch + tray) when you sign in to Windows." }),
+                if cfg!(target_os = "linux") { "Start at login" } else { "Start with Windows" },
+                if cfg!(target_os = "linux") { "Launch quietly in the background (notch + tray) when you sign in." } else { "Launch quietly in the background (notch + tray) when you sign in to Windows." },
                 s.cfg_snapshot.launch_at_startup,
                 "sw-launch-startup",
                 |s: &mut CompanionState| {
@@ -2792,7 +2778,7 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
             ))
             .child(toggle_row(
                 "Pointer-independent mode",
-                (if cfg!(target_os = "linux") { "Never move the real cursor; explain if a gesture needs foreground pointer." } else { "Never move the real Windows cursor; explain if a gesture needs foreground pointer." }),
+                if cfg!(target_os = "linux") { "Never move the real cursor; explain if a gesture needs foreground pointer." } else { "Never move the real Windows cursor; explain if a gesture needs foreground pointer." },
                 s.cfg_snapshot.pointer_independent_mode,
                 "sw-ptr-indep",
                 |s: &mut CompanionState| {
@@ -2984,8 +2970,21 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
         .gap(16.0)
         .scroll(ScrollSpec::default())
         .child(header)
-        .child(SegmentedControl::new(&["Model", "Voice", "Controls", "Providers", "Updates"], Some(s.settings_page))
-            .key("settings-section").fit().on_pick(|s: &mut CompanionState, page, _| s.settings_page = page).build(k))
+        .child({
+            let pages = ["Model", "Voice", "Controls", "Providers", "Updates"];
+            if stack {
+                let mut tabs = row().w_full().flex_wrap().gap(5.);
+                for (idx, title) in pages.iter().enumerate() {
+                    let style = if s.settings_page == idx { ButtonVariant::Contrast } else { ButtonVariant::Neutral };
+                    tabs = tabs.child(Button::new(*title).variant(style).control_size(ControlSize::Small)
+                        .on_press(move |s: &mut CompanionState| s.settings_page = idx).build(k).key(format!("settings-page-{idx}")));
+                }
+                tabs
+            } else {
+                SegmentedControl::new(&pages, Some(s.settings_page))
+                    .key("settings-section").fit().on_pick(|s: &mut CompanionState, page, _| s.settings_page = page).build(k)
+            }
+        })
         .child(match s.settings_page {
             1 => col().w_full().gap(16.).child(voice_card).child(voice_setup(s,k))
                 .child(Button::new("Review setup").variant(ButtonVariant::GhostMuted)
@@ -3285,9 +3284,10 @@ fn toggle_row(
                         .color(text_primary()),
                 )
                 .child(
-                    text(subtitle.to_string())
-                        .font(inter_style(11.5, 400.0).lh(15.0))
-                        .color(text_dim()),
+                    {
+                        let detail = text(subtitle.to_string()).font(inter_style(11.5, 400.0).lh(15.0)).color(text_dim());
+                        if cfg!(target_os = "linux") { detail.w_full().wrap() } else { detail }
+                    },
                 ),
         )
         .child(
