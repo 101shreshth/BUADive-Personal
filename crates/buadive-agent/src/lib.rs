@@ -7,6 +7,7 @@ mod local;
 mod dive4_tests;
 pub mod arena;
 pub mod controller;
+pub mod draft_stream;
 pub mod executor;
 pub mod fixture;
 pub mod gate;
