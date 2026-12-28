@@ -933,7 +933,11 @@ impl AgentHarness {
                 if ev.source == SteerSource::DomChange {
                     dom_steers.push(ev);
                 } else {
+                    if agenda::is_stale_revision(&input, &ev) {
+                        continue;
+                    }
                     if let Some(change) = agenda::route(&input, &ev) {
+                        self.hub.bump_intent_generation();
                         transition = Some(change);
                         continue 'planning;
                     }
@@ -1347,12 +1351,18 @@ impl AgentHarness {
                     let tool = launch.tool;
                     let args = launch.args;
                     let has_trailing = has_more || launch.has_trailing_clause;
+                    let local_intent_gen = self.hub.intent_generation();
                     let local_rev = exec_gate.next_plan_revision();
                     let local_key = ActionKey {
                         run_id: run_id.clone(),
                         plan_revision: local_rev,
                         seq: 1,
                     };
+                    if exec_gate.check_intent_generation(local_intent_gen, self.hub.intent_generation())
+                        != GateVerdict::Allow
+                    {
+                        continue;
+                    }
                     let verdict = exec_gate.check_and_commit(&DispatchCheck {
                         key: local_key,
                         action_cancel_generation: cancel_epoch,
@@ -1405,6 +1415,15 @@ impl AgentHarness {
                         .await
                         .ok()
                         .and_then(|r| r.ok());
+                        // D4.1 §4: Re-check intent & cancel generation AFTER blocking lookup!
+                        if self.hub.is_cancelled()
+                            || exec_gate.check_intent_generation(
+                                local_intent_gen,
+                                self.hub.intent_generation(),
+                            ) != GateVerdict::Allow
+                        {
+                            continue;
+                        }
                     }
                     // Standalone local mini-actions (scroll, pause/play, hotkey, direct click with no
                     // trailing clause) don't need a 400-700ms post-action CV+UIA capture — finish in ~15-35ms!
@@ -2098,6 +2117,7 @@ impl AgentHarness {
             let turn_started_final = input.is_final;
             let turn_started_words = input.word_count;
             let planned_for = input.clone();
+            let turn_intent_gen = self.hub.intent_generation();
             let mut plan_revised = false;
             let turn_is_verify = self.live_status.read().activity == Activity::Verifying;
             // DIVE3 §3.4: Speculatively score the top pressable UIA candidate while the planner streams
@@ -2171,6 +2191,15 @@ impl AgentHarness {
                             plan_revision: turn_plan_rev,
                             seq: s_act.seq,
                         };
+                        // D4.1 §4: Re-check intent generation right before streamed native dispatch!
+                        if plan_revised
+                            || exec_gate.check_intent_generation(
+                                turn_intent_gen,
+                                self.hub.intent_generation(),
+                            ) != GateVerdict::Allow
+                        {
+                            continue;
+                        }
                         let verdict = exec_gate.check_and_commit(&DispatchCheck {
                             key: skey,
                             action_cancel_generation: cancel_epoch,
@@ -2275,15 +2304,24 @@ impl AgentHarness {
                         }
                         if let Ok(ev) = ev_res {
                             if ev.is_user_intent() {
+                                if agenda::is_stale_revision(&input, &ev) {
+                                    continue;
+                                }
                                 let correction = is_explicit_correction(&ev.text);
                                 let same_session = ev.session.is_some() && ev.session == input.session;
                                 if let Some(change) = agenda::route(&input, &ev) {
+                                    // D4.1 §4: Publish latest intent generation BEFORE awaiting provider cancel!
+                                    self.hub.bump_intent_generation();
                                     transition = Some(change);
                                     let _ = tokio::time::timeout(std::time::Duration::from_millis(800),
                                         providers.cancel_inflight(&cfg.provider)).await;
                                     break None;
                                 }
-                                plan_revised |= agenda::revises_plan(&planned_for, &ev);
+                                let revised_now = agenda::revises_plan(&planned_for, &ev);
+                                if revised_now || correction {
+                                    self.hub.bump_intent_generation();
+                                }
+                                plan_revised |= revised_now;
                                 self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes);
                                 interrupted_by_steer = Some(input.clone());
                                 // Streamed actions already ran, so keep this turn and its reports.
@@ -2298,9 +2336,9 @@ impl AgentHarness {
                                 let preempt_for_local = last_action_report.is_empty()
                                     && pinned_hwnd.is_none()
                                     && crate::local::early_launch(&input, Some(&self.executor.apps)).is_some();
-                                if correction || restart_for_revision || obsolete_tiny_partial || preempt_for_local || (!ev.extends(&input) && !same_session) {
-                                    // Explicit reversal/correction, local fast-path preemption, or tiny <6w
-                                    // partial superseded by full utterance: cancel obsolete turn immediately!
+                                if correction || restart_for_revision || obsolete_tiny_partial || preempt_for_local || (!ev.extends(&input) && !same_session && ev.text_changed) {
+                                    // Publish generation before awaiting cancel so queued streamed actions fail!
+                                    self.hub.bump_intent_generation();
                                     let _ = tokio::time::timeout(
                                         std::time::Duration::from_millis(800),
                                         providers.cancel_inflight(&cfg.provider),
@@ -2973,21 +3011,32 @@ impl AgentHarness {
                                 .as_ref()
                                 .filter(|t| t.valid)
                                 .map(|t| t.to_window_binding());
-                            let verdict = exec_gate.check_and_commit(&DispatchCheck {
-                                key: step_key,
-                                action_cancel_generation: cancel_epoch,
-                                current_cancel_generation: self.hub.cancel_epoch(),
-                                action_dom_generation: exec_gate.dom_generation(),
-                                provider_ready: model_ready,
-                                tool: &planned.tool,
-                                args: &planned.args,
-                                bound_window: bound_win.as_ref(),
-                                current_window: cur_win.as_ref(),
-                                consequential_authorized: task_record
-                                    .draft
-                                    .as_ref()
-                                    .map_or(true, |d| !d.held_by_user),
-                            });
+                            let verdict = if exec_gate.check_intent_generation(
+                                turn_intent_gen,
+                                self.hub.intent_generation(),
+                            ) != GateVerdict::Allow
+                            {
+                                GateVerdict::RejectStaleIntentGeneration {
+                                    expected: self.hub.intent_generation(),
+                                    got: turn_intent_gen,
+                                }
+                            } else {
+                                exec_gate.check_and_commit(&DispatchCheck {
+                                    key: step_key,
+                                    action_cancel_generation: cancel_epoch,
+                                    current_cancel_generation: self.hub.cancel_epoch(),
+                                    action_dom_generation: exec_gate.dom_generation(),
+                                    provider_ready: model_ready,
+                                    tool: &planned.tool,
+                                    args: &planned.args,
+                                    bound_window: bound_win.as_ref(),
+                                    current_window: cur_win.as_ref(),
+                                    consequential_authorized: task_record
+                                        .draft
+                                        .as_ref()
+                                        .map_or(true, |d| !d.held_by_user),
+                                })
+                            };
                             match verdict {
                                 GateVerdict::Allow => {
                                     if idx == 0 && planned.tool == "click" {
@@ -3047,7 +3096,8 @@ impl AgentHarness {
                                         }
                                     }
                                 }
-                                GateVerdict::RejectStaleGeneration { .. } => {
+                                GateVerdict::RejectStaleGeneration { .. }
+                                | GateVerdict::RejectStaleIntentGeneration { .. } => {
                                     aborted = true;
                                     break;
                                 }
@@ -3074,14 +3124,23 @@ impl AgentHarness {
                         let mut hard_redirect = false;
                         while let Ok(ev) = steer_rx.try_recv() {
                             if ev.is_user_intent() {
+                                if agenda::is_stale_revision(&input, &ev) {
+                                    continue;
+                                }
                                 if is_explicit_correction(&ev.text) {
                                     hard_redirect = true;
+                                    self.hub.bump_intent_generation();
                                 }
                                 if let Some(change) = agenda::route(&input, &ev) {
+                                    self.hub.bump_intent_generation();
                                     transition = Some(change);
                                     continue 'planning;
                                 }
-                                plan_revised |= agenda::revises_plan(&planned_for, &ev);
+                                let revised_now = agenda::revises_plan(&planned_for, &ev);
+                                if revised_now {
+                                    self.hub.bump_intent_generation();
+                                }
+                                plan_revised |= revised_now;
                                 self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes);
                                 interrupted_by_steer = Some(input.clone());
                             }
@@ -3957,6 +4016,12 @@ impl AgentHarness {
             | SteerSource::VoiceFinal
             | SteerSource::TextPartial
             | SteerSource::TextFinal => {
+                // D4.1 §3: Unchanged UtteranceEnd marks speech final without duplicating goal/notes!
+                if !ev.text_changed || ev.signal == buadive_core::SteerSignal::UtteranceEnd {
+                    input.is_final = true;
+                    input.revision = ev.revision.max(input.revision);
+                    return;
+                }
                 apply_cumulative_voice_update(input, committed_prefix, ev);
                 self.traces.update_goal(run_id, &input.text);
                 self.live_status.write().goal = input.text.clone();
