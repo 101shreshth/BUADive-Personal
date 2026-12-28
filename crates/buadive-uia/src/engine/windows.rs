@@ -1286,6 +1286,7 @@ fn role_to_control_type_id(role: &str) -> Option<i32> {
         "item" | "listitem" => Some(UIA_ListItemControlTypeId.0),
         "doc" | "document" => Some(UIA_DocumentControlTypeId.0),
         "text" => Some(UIA_TextControlTypeId.0),
+        "group" => Some(UIA_GroupControlTypeId.0),
         "slider" => Some(UIA_SliderControlTypeId.0),
         _ => None,
     }

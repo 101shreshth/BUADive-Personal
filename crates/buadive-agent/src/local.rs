@@ -950,13 +950,29 @@ pub(crate) fn contextual_scroll_followup(
 /// or `"My profile"` or `"Open my profile"` matching `"Your profile"` inside an open menu
 /// with ZERO planner calls! Never matches consequential controls (`Sign out`, `Delete`, `Send`).
 pub(crate) fn competing_menu_scopes(goal: &str, snap: &UiSnapshot) -> bool {
-    let Some(hit) = click_unique_menu_link(goal, snap) else { return false };
-    let label = hit.args["name"].as_str().unwrap_or("").to_lowercase();
-    !label.is_empty() && snap.nodes.iter().any(|n| {
-        n.is_enabled && !n.rect.is_empty() && matches!(n.role.as_str(), "link" | "btn" | "menu" | "tab")
-            && !n.name.eq_ignore_ascii_case(&label)
-            && contains_phrase(&n.name.to_lowercase(), &label)
-    })
+    let has_competing = |candidate: &str| {
+        let Some(hit) = click_unique_menu_link(candidate, snap) else { return false };
+        let label = hit.args["name"].as_str().unwrap_or("").to_lowercase();
+        !label.is_empty() && snap.nodes.iter().any(|n| {
+            n.is_enabled && !n.rect.is_empty() && matches!(n.role.as_str(), "link" | "btn" | "menu" | "tab")
+                && !n.name.eq_ignore_ascii_case(&label)
+                && contains_phrase(&n.name.to_lowercase(), &label)
+        })
+    };
+    if has_competing(goal) {
+        return true;
+    }
+    // Hold mid-sentence scope qualifiers (e.g. "Can you click insights for this latest?")
+    // locally until the utterance finalizes instead of starting a planner turn mid-phrase.
+    let cmd = command(goal);
+    for sep in [" for ", " on ", " of ", " in ", " under "] {
+        if let Some((prefix, tail)) = cmd.split_once(sep) {
+            if !tail.trim().is_empty() && has_competing(prefix) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 pub(crate) fn navigation_reached(goal: &str, snap: &UiSnapshot) -> bool {

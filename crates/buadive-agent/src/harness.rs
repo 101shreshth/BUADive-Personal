@@ -722,6 +722,7 @@ impl AgentHarness {
                         continue;
                     }
                     Change::Discard | Change::Finished => {
+                        let finished = matches!(change, Change::Finished);
                         if final_success {
                             prior_history.push(SessionTurn { goal: input.text.clone(), summary: final_summary.clone() });
                             total_history_turns += 1;
@@ -731,8 +732,27 @@ impl AgentHarness {
                         } else {
                             log("Discarded current task", &input.text);
                         }
-                        let Some(old) = pending.pop() else {
-                            final_summary = "Discarded the current task.".into();
+                        let mut next_restore = None;
+                        while let Some(old) = pending.pop() {
+                            if last_snap
+                                .as_ref()
+                                .is_some_and(|s| crate::local::navigation_reached(&old.input.text, s))
+                            {
+                                log("Retired completed paused navigation", &old.input.text);
+                                continue;
+                            }
+                            next_restore = Some(old);
+                            break;
+                        }
+                        let Some(old) = next_restore else {
+                            if finished {
+                                self.traces.push_event(
+                                    &run_id,
+                                    TraceEvent::new(step, TraceEventKind::RunCompleted, "Done", &final_summary),
+                                );
+                            } else {
+                                final_summary = "Discarded the current task.".into();
+                            }
                             break;
                         };
                         restore = Some(old);
@@ -2571,7 +2591,11 @@ impl AgentHarness {
                                 let preempt_for_local = last_action_report.is_empty()
                                     && streamed_batch_reports.is_empty() && pinned_hwnd.is_none()
                                     && (crate::local::early_launch(&input, Some(&self.executor.apps)).is_some()
-                                        || (input.is_final && crate::local::location_query(&input.text).is_some()));
+                                        || (input.is_final
+                                            && (crate::local::location_query(&input.text).is_some()
+                                                || last_snap.as_ref().is_some_and(|s| {
+                                                    crate::local::latest_video_insights(&input.text, s).is_some()
+                                                }))));
                                 if correction || restart_for_revision || obsolete_tiny_partial || preempt_for_local || (!ev.extends(&input) && !same_session && ev.text_changed) {
                                     // Publish generation before awaiting cancel so queued streamed actions fail!
                                     self.hub.bump_intent_generation();
