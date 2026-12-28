@@ -64,6 +64,9 @@ pub struct SteerEvent {
     /// (target replacement, cancellation, or reversal). Simple additive extensions retain it.
     #[serde(default)]
     pub intent_generation: u64,
+    /// Queue boundary for Stop, independent of plan revisions within a task.
+    #[serde(skip)]
+    pub queued_epoch: Option<u64>,
     /// Whether this event's transcript text changed relative to the previous emitted event
     /// in the same utterance (false on unchanged final end-of-utterance confirmations).
     #[serde(default = "default_true_bool")]
@@ -105,6 +108,7 @@ impl SteerEvent {
             utterance: None,
             revision: 1,
             intent_generation: 0,
+            queued_epoch: None,
             text_changed: true,
             source: SteerSource::VoicePartial,
             text,
@@ -130,6 +134,7 @@ impl SteerEvent {
             utterance: None,
             revision: 1,
             intent_generation: 0,
+            queued_epoch: None,
             text_changed: true,
             source: SteerSource::VoiceFinal,
             text,
@@ -158,6 +163,7 @@ impl SteerEvent {
             utterance: None,
             revision,
             intent_generation: 0,
+            queued_epoch: None,
             text_changed: false,
             source: SteerSource::VoiceFinal,
             text,
@@ -183,6 +189,7 @@ impl SteerEvent {
             utterance: None,
             revision: 1,
             intent_generation: 0,
+            queued_epoch: None,
             text_changed: true,
             source: SteerSource::TextPartial,
             text,
@@ -208,6 +215,7 @@ impl SteerEvent {
             utterance: None,
             revision: 1,
             intent_generation: 0,
+            queued_epoch: None,
             text_changed: true,
             source: SteerSource::TextFinal,
             text,
@@ -233,6 +241,7 @@ impl SteerEvent {
             utterance: None,
             revision: 0,
             intent_generation: 0,
+            queued_epoch: None,
             text_changed: true,
             source: SteerSource::DomChange,
             text,
@@ -258,6 +267,7 @@ impl SteerEvent {
             utterance: None,
             revision: 0,
             intent_generation: 0,
+            queued_epoch: None,
             text_changed: true,
             source: SteerSource::SystemRecovery,
             text: raw_s.clone(),
@@ -434,7 +444,8 @@ impl SteeringHub {
         self.tx.subscribe()
     }
 
-    pub fn send(&self, event: SteerEvent) {
+    pub fn send(&self, mut event: SteerEvent) {
+        event.queued_epoch.get_or_insert_with(|| self.cancel_epoch());
         let _ = self.tx.send(event);
     }
 
@@ -588,4 +599,17 @@ fn intent_generation_advances_on_cancel_and_utterance_end_preserves_unchanged_fl
     assert_eq!(end.revision, 3);
     assert_eq!(end.audio_sample_offset, Some(24_000));
     assert_eq!(end.last_voiced_ms, Some(1450));
+}
+
+#[test]
+fn stop_invalidates_queued_commands_even_after_reset() {
+    let hub = SteeringHub::new();
+    let mut rx = hub.subscribe();
+    hub.send(SteerEvent::voice_final("open files", 2));
+    hub.request_cancel();
+    hub.reset_for_run();
+    assert_ne!(rx.try_recv().unwrap().queued_epoch, Some(hub.cancel_epoch()));
+    assert_eq!(rx.try_recv().unwrap().signal, SteerSignal::Stop);
+    hub.send(SteerEvent::text_final("new command", 2));
+    assert_eq!(rx.try_recv().unwrap().queued_epoch, Some(hub.cancel_epoch()));
 }

@@ -1,3 +1,4 @@
+pub mod audience;
 pub mod capture;
 pub mod corrector;
 #[cfg(target_os = "macos")]

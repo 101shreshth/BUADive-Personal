@@ -799,7 +799,10 @@ fn run_continuous_listening(
                 let trimmed = text.trim();
                 if !trimmed.is_empty() && trimmed != last_partial {
                     last_partial = trimmed.to_string();
-                    ui.write().partial_transcript = last_partial.clone();
+                    let addressed = crate::audience::addressed(trimmed);
+                    if addressed {
+                        ui.write().partial_transcript = last_partial.clone();
+                    }
 
                     // While the confirmation card is waiting for a spoken Yes/No, route speech
                     // exclusively to the confirm prompt without launching a separate agent task.
@@ -810,8 +813,8 @@ fn run_continuous_listening(
                         hub.request_cancel();
                     } else if speech_guard.is_likely_self_echo(&last_partial, false) {
                         // Ignore our own spoken playback echo
-                    } else if speech_epoch != hub.cancel_epoch() {
-                        // Discard the rest of an utterance interrupted by Stop.
+                    } else if !addressed || speech_epoch != hub.cancel_epoch() {
+                        // Never launch a partial command from ambient conversation.
                     } else {
                         let corrected_out = if contextual_correction {
                             corrector.correct_with(&last_partial, fuzzy_names)
@@ -853,6 +856,7 @@ fn run_continuous_listening(
                                     if let Some(lv) = last_voiced_ms {
                                         ev = ev.with_last_voiced_ms(lv);
                                     }
+                                    ev.queued_epoch = Some(speech_epoch);
                                     hub.send(ev);
                                     break;
                                 }
@@ -864,6 +868,7 @@ fn run_continuous_listening(
                                     if let Some(onset) = utterance_onset_ms {
                                         ev = ev.with_speech_onset_ms(onset);
                                     }
+                                    ev.queued_epoch = Some(speech_epoch);
                                     hub.send(ev);
                                     break;
                                 }
@@ -899,6 +904,7 @@ fn run_continuous_listening(
                                     if let Some(lv) = last_voiced_ms {
                                         ev = ev.with_last_voiced_ms(lv);
                                     }
+                                    ev.queued_epoch = Some(speech_epoch);
                                     hub.send(ev);
                                 }
                                 SteerDecision::None | SteerDecision::Finalize { .. } => break,
@@ -929,10 +935,13 @@ fn run_continuous_listening(
                     } else {
                         ui.write().partial_transcript.clear();
                     }
-                } else if !chosen_raw.is_empty() && !is_filler_noise(&chosen_raw) {
-                    let is_stop = is_cancel_command(&chosen_raw);
-                    let spk = speaker_verifier.verify(&utterance_pcm, is_stop);
-                    let echo = speech_guard.is_likely_self_echo(&chosen_raw, is_stop);
+                } else if is_cancel_command(&chosen_raw) {
+                    if speech_epoch == hub.cancel_epoch() { hub.request_cancel(); }
+                } else if !chosen_raw.is_empty() && !is_filler_noise(&chosen_raw)
+                    && !crate::audience::side_conversation(&chosen_raw)
+                {
+                    let spk = speaker_verifier.verify(&utterance_pcm, false);
+                    let echo = speech_guard.is_likely_self_echo(&chosen_raw, false);
                     let corr = if contextual_correction {
                         corrector.correct_with(&chosen_raw, fuzzy_names)
                     } else {
@@ -943,20 +952,7 @@ fn run_continuous_listening(
                         }
                     };
                     let chosen = corr.corrected;
-                    tracing::info!(
-                        "Voice utterance finalized: {:?} (speaker={:?}, echo={})",
-                        chosen,
-                        spk,
-                        echo
-                    );
-                    {
-                        let mut st = ui.write();
-                        st.last_heard = chosen.clone();
-                        st.partial_transcript.clear();
-                    }
-                    if is_stop {
-                        hub.request_cancel();
-                    } else if echo || !spk.should_accept_for_capture() {
+                    if echo || !spk.should_accept_for_capture() {
                         tracing::debug!("Ignored utterance (echo={} speaker={:?})", echo, spk);
                     } else if let Some(commands) = buadive_core::app_command::parse(&chosen_raw)
                         .filter(|_| !steerer.has_started())
@@ -967,6 +963,7 @@ fn run_continuous_listening(
                     } else if speech_epoch != hub.cancel_epoch() {
                         // Stop must also suppress a late confirmation after cancellation.
                     } else if let Some(fin) = steerer.finalize_utterance(&chosen) {
+                        ui.write().last_heard = chosen.clone();
                         // D4.1 §3: Revision was allocated BEFORE reset. Even if final text
                         // equals the last emitted partial (`!fin.text_changed`), emit one
                         // explicit UtteranceEnd event so pending states wake immediately without
@@ -991,11 +988,11 @@ fn run_continuous_listening(
                         if let Some(lv) = last_voiced_ms {
                             ev = ev.with_last_voiced_ms(lv);
                         }
+                        ev.queued_epoch = Some(speech_epoch);
                         hub.send(ev);
                     }
-                } else {
-                    ui.write().partial_transcript.clear();
                 }
+                ui.write().partial_transcript.clear();
 
                 // Reset ONLY this utterance and STAY ALWAYS LISTENING!
                 stt.reset();
@@ -1027,17 +1024,20 @@ fn is_cancel_command(text: &str) -> bool {
         .or_else(|| buadive_core::indonesian::command(text).map(Into::into))
         .unwrap_or(clean);
     let mut command = clean.as_str();
-    while let Some(rest) = ["okay ", "ok ", "hey ", "no ", "wait ", "please ", "just "].iter().find_map(|p| command.strip_prefix(p)) {
+    while let Some(rest) = ["okay ", "ok ", "hey ", "no ", "wait ", "please ", "just ", "skydive ", "sky dive ", "bua dive ", "buadive ", "dive "].iter().find_map(|p| command.strip_prefix(p)) {
         command = rest.trim_start();
     }
     let command = command.strip_suffix(" please").unwrap_or(command);
     matches!(command, "stop" | "cancel" | "abort" | "stop now" | "cancel that" | "stop it" | "stop that" | "stop this"
-        | "stop stop" | "stop stop stop" | "stop drawing" | "stop typing" | "stop clicking" | "cancel it" | "cancel this")
+        | "wait" | "hold on" | "hold up" | "never mind" | "nevermind" | "forget it"
+        | "cancel all" | "stop everything" | "stop doing that" | "stop right now"
+        | "dont do that" | "dont do it" | "do not do that" | "dont click" | "dont send it"
+        | "i said stop" | "stop stop" | "stop stop stop" | "stop drawing" | "stop typing" | "stop clicking" | "cancel it" | "cancel this")
 }
 
 #[test]
 fn natural_stop_phrases_cancel_but_other_uses_of_stop_do_not() {
-    for text in ["Stop.", "Okay, stop.", "No, wait, stop it!", "Stop please", "stop drawing"] {
+    for text in ["Stop.", "Okay, stop.", "No, wait, stop it!", "Stop please", "stop drawing", "Hey Skydive, stop!", "Wait!", "Never mind.", "Don't do that", "Stop everything"] {
         assert!(is_cancel_command(text), "{text}");
     }
     for text in ["Stop the music", "Don't stop", "Open the bus stop page", "Okay"] {

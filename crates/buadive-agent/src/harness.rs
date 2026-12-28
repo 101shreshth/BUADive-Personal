@@ -307,6 +307,10 @@ impl AgentHarness {
             let mut status = self.live_status.write();
             anyhow::ensure!(!status.running, "Another task is already active");
             self.hub.reset_for_run();
+            anyhow::ensure!(
+                input.queued_epoch.is_none_or(|epoch| epoch == self.hub.cancel_epoch()),
+                "Cancelled by user."
+            );
             status.running = true;
             status.activity = Activity::Reading;
             status.output_text.clear();
@@ -577,6 +581,7 @@ impl AgentHarness {
         const MAX_VISUAL_VERIFY_PASSES: usize = 2;
         let mut final_success = false;
         let mut final_quiet = false;
+        let mut silent = false;
         let mut final_summary = String::new();
         let mut steps_taken = 0usize;
         let mut committed_prefix = String::new();
@@ -2068,6 +2073,13 @@ impl AgentHarness {
 
             // Build compact prompt for this step
             let mut turn_prompt = String::with_capacity(2048);
+            let spoken = matches!(input.source, SteerSource::VoiceFinal | SteerSource::VoicePartial);
+            if spoken && round == 1 {
+                turn_prompt.push_str(r#"This is live microphone speech. Decide who is being addressed before acting.
+Treat natural requests, follow-ups and direct greetings to Skydive or BUA Dive as addressed to you.
+For background conversation, quoted instructions, or speech directed to someone else, return only {"quiet":true,"done":"IGNORE_SPEECH"}. Do not inspect, act or acknowledge it.
+"#);
+            }
             if let Some(tag) = observation.for_prompt() {
                 turn_prompt.push_str(&tag);
                 turn_prompt.push('\n');
@@ -2286,7 +2298,10 @@ impl AgentHarness {
                 AttemptSpan::record_earliest(&mut s.planner_request_ms, planner_req_ms);
             });
             let turn_plan_rev = exec_gate.next_plan_revision();
-            let stream_enabled = cfg.streaming_execution
+            // Do not publish a draft or dispatch speculative tools before a
+            // voice turn has resolved whether it was addressed to the agent.
+            let check_audience = spoken && round == 1 && !buadive_voice::audience::addressed(&input.text);
+            let stream_enabled = cfg.streaming_execution && !check_audience
                 && ProviderEngine::capabilities(&cfg.provider).supports_streaming_actions;
             let (delta_tx, mut delta_rx) = mpsc::unbounded_channel::<TurnDelta>();
             let status_arc = Arc::clone(&self.live_status);
@@ -2296,7 +2311,7 @@ impl AgentHarness {
             let stream_attempt_id = attempt_id;
             status_arc.write().draft_text.clear();
             // Only stream answers that will not be held back for more speech or a game still in play.
-            let stream_answer = cfg.shows_answers_on_screen() && input.is_final && !continuous_mode
+            let stream_answer = !check_audience && cfg.shows_answers_on_screen() && input.is_final && !continuous_mode
                 && !last_snap.as_ref().is_some_and(|s| should_reject_premature_chess_done(s, &input.text));
             let (stream_act_tx, mut stream_act_rx) = mpsc::unbounded_channel::<buadive_providers::StreamedAction>();
             let stream_watcher = tokio::spawn(async move {
@@ -2827,6 +2842,14 @@ impl AgentHarness {
             }
             match decision {
                 AgentDecision::Done { thought, summary, quiet } => {
+                    if spoken && model_executed_actions == 0 && local_actions_count == 0
+                        && streamed_actions_count == 0 && silent_voice_reply(&summary)
+                    {
+                        silent = true;
+                        final_success = true;
+                        final_quiet = true;
+                        break;
+                    }
                     if let Some(th) = thought {
                         self.traces.push_event(
                             &run_id,
@@ -4281,7 +4304,7 @@ impl AgentHarness {
         if self.hub.is_cancelled() && final_summary.is_empty() {
             final_summary = "Cancelled by user.".into();
         }
-        if final_summary.is_empty() {
+        if !silent && final_summary.is_empty() {
             final_summary = format!("Reached max steps ({}).", cfg.max_steps);
         }
 
@@ -4341,10 +4364,20 @@ impl AgentHarness {
             st.offline_retry = None;
             st.activity = Activity::Idle;
             if !final_success { st.action_flash = None; }
-            st.publish_reply(&final_summary);
+            if silent || self.hub.is_cancelled() {
+                st.draft_text.clear();
+                st.thinking_text.clear();
+                st.output_text.clear();
+                st.output_updated_at = None;
+                st.action_flash = None;
+            } else {
+                st.publish_reply(&final_summary);
+            }
             let stopped = matches!(final_summary.as_str(), "Cancelled by user." | "Stopped by user.");
             st.output_quiet = stopped || (final_success && final_quiet && !mentions_problem(&final_summary));
-            st.status_text = if final_success {
+            st.status_text = if silent {
+                String::new()
+            } else if final_success {
                 format!("Done ({}ms): {}", total_ms, final_summary)
             } else {
                 final_summary.clone()
@@ -5456,6 +5489,18 @@ fn provider_limit(raw: &str, provider: &str) -> Option<String> {
         Some(delay) => format!("{provider} {label}. Resets in {delay}. Switch providers or retry later."),
         None => format!("{provider} {label}. Switch providers or retry later."),
     })
+}
+
+fn silent_voice_reply(summary: &str) -> bool {
+    matches!(summary.trim().trim_end_matches(['.', '!']).to_ascii_lowercase().as_str(),
+        "ignore_speech" | "no action taken" | "no action needed" | "nothing to do")
+}
+
+#[test]
+fn silent_voice_replies_do_not_hide_action_failures() {
+    assert!(silent_voice_reply("IGNORE_SPEECH"));
+    assert!(silent_voice_reply("No action taken."));
+    assert!(!silent_voice_reply("No action taken. Access denied."));
 }
 
 fn is_placeholder_done(summary: &str) -> bool {
