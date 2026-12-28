@@ -986,9 +986,13 @@ impl AgentHarness {
                 let warm_kind = cfg.provider.clone();
                 let warm_model = cfg.model.clone();
                 let warm_effort = cfg.reasoning_effort;
+                #[cfg(target_os = "linux")]
+                let prompt = standby_system_prompt(&cfg);
                 tokio::spawn(async move {
+                    #[cfg(not(target_os = "linux"))]
+                    let prompt = system_prompt();
                     let _ = warm_providers
-                        .warm_up_session(warm_kind, &warm_model, warm_effort, system_prompt())
+                        .warm_up_session(warm_kind, &warm_model, warm_effort, &prompt)
                         .await;
                 });
 
@@ -4938,10 +4942,13 @@ impl AgentHarness {
         if provider_blocked {
             used_provider = false;
         }
-        if used_provider && should_prewarm_standby_session(provider_turns_in_session, PRECOMPACT_TRIGGER_TURN) {
-            // Pre-warm the NEXT standby ACP session only when approaching context rollover,
-            // so consecutive follow-up commands reuse the active session instead of spawning
-            // an unused session after every command (Issue #25).
+        // Preserve the active session between short commands (issue #25).
+        let prewarm = used_provider
+            && should_prewarm_standby_session(provider_turns_in_session, PRECOMPACT_TRIGGER_TURN);
+        // Stop detaches the Codex thread. Replenish it while idle on Linux.
+        #[cfg(target_os = "linux")]
+        let prewarm = prewarm || (used_provider && replenish_stopped_codex(&cfg.provider, self.hub.is_cancelled()));
+        if prewarm {
             let bg_providers = providers.clone();
             let bg_provider = cfg.provider.clone();
             let bg_model = cfg.model.clone();
@@ -6341,6 +6348,12 @@ fn mentions_problem(summary: &str) -> bool {
     })
 }
 
+/// Match the normal turn instructions so the first turn can reuse the standby thread.
+#[cfg(target_os = "linux")]
+pub fn standby_system_prompt(cfg: &AppConfig) -> String {
+    build_turn_system_prompt(cfg, &cfg.model, cfg.reasoning_effort)
+}
+
 fn build_turn_system_prompt(cfg: &AppConfig, model: &str, effort: buadive_core::ReasoningEffort) -> String {
     let base = crate::model_profile::ModelPromptProfile::for_model(&cfg.provider, model, effort)
         .build_system_prompt(system_prompt());
@@ -6349,6 +6362,11 @@ fn build_turn_system_prompt(cfg: &AppConfig, model: &str, effort: buadive_core::
     } else {
         base
     }
+}
+
+#[cfg(target_os = "linux")]
+fn replenish_stopped_codex(provider: &buadive_core::ProviderKind, stopped: bool) -> bool {
+    stopped && *provider == buadive_core::ProviderKind::Codex
 }
 
 fn should_prewarm_standby_session(turns_in_session: usize, precompact_trigger_turn: usize) -> bool {
@@ -7368,6 +7386,15 @@ fn view_baseline_survives_intervening_turns_and_ignores_failed_delivery() {
     // Session reset clears prior delivered baseline.
     let _ = vb.take_for_turn(true);
     assert!(vb.delivered().is_none());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn only_stopped_codex_needs_an_early_standby() {
+    use buadive_core::ProviderKind;
+    assert!(replenish_stopped_codex(&ProviderKind::Codex, true));
+    assert!(!replenish_stopped_codex(&ProviderKind::Codex, false));
+    assert!(!replenish_stopped_codex(&ProviderKind::Claude, true));
 }
 
 #[test]
