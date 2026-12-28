@@ -627,3 +627,66 @@ fn d45_streaming_dispatches_safe_bound_actions_before_eof_holds_risky_ones_and_n
     // Replaying seq 1 when the envelope closes MUST be rejected!
     assert!(gate.already_executed(&key1));
 }
+
+#[test]
+fn d46_opt_in_flags_default_off_ril_escapes_draft_graphemes_focus_and_compaction_watermark() {
+    use crate::draft_stream::{
+        DraftChunkDecision, DraftStreamHalt, DraftSurfaceKind, GuardedDraftStreamer,
+        LiveEditorCheck,
+    };
+    use crate::harness::CompactedMemory;
+    use buadive_core::AppConfig;
+    use buadive_providers::{RilStreamParser, StreamParseEvent};
+
+    // 1. All D4.6 experiments default strictly OFF!
+    let cfg = AppConfig::default();
+    assert!(!cfg.dive4_experiments.compact_ril_dialect);
+    assert!(!cfg.dive4_experiments.streaming_draft_text);
+    assert!(!cfg.dive4_experiments.visual_history_compaction);
+    assert!(!cfg.dive4_experiments.shadow_routing_mode);
+
+    // 2. RIL compact parser handles split escaped delimiter without escape or corruption!
+    let mut ril = RilStreamParser::new();
+    let p1 = ril.push_chunk("«click!e12>type!\"hello \\");
+    assert_eq!(p1.len(), 1);
+    let p2 = ril.push_chunk("\">inside\" > scroll!down,4»");
+    assert_eq!(p2.len(), 2);
+    assert!(matches!(
+        &p2[0],
+        StreamParseEvent::Action(a) if a.step.tool == "type_text" && a.step.args["text"] == "hello \">inside"
+    ));
+    assert!(matches!(
+        &p2[1],
+        StreamParseEvent::Action(a) if a.step.tool == "scroll" && a.step.args["amount"] == 4
+    ));
+
+    // 3. GuardedDraftStreamer buffers split Unicode grapheme & halts immediately on focus loss!
+    let mut ds =
+        GuardedDraftStreamer::try_new(DraftSurfaceKind::LocalScratchEditor, 55, "ed1", 2, 0)
+            .unwrap();
+    let mut live = LiveEditorCheck {
+        hwnd: 55,
+        editor_id: "ed1".into(),
+        has_focus: true,
+        intent_generation: 2,
+        current_text_len_chars: 0,
+    };
+    assert_eq!(ds.push_chunk("re\u{0301}sume", &live), DraftChunkDecision::Emit("re\u{0301}sum".into()));
+    live.current_text_len_chars = 6;
+    live.has_focus = false; // focus changes mid-draft!
+    assert_eq!(
+        ds.push_chunk("\u{0301}", &live),
+        DraftChunkDecision::Halt(DraftStreamHalt::FocusChanged)
+    );
+
+    // 4. Obsolete compaction watermark predating a correction is rejected!
+    let stale = CompactedMemory {
+        summary: "Old summary before correction".into(),
+        covered_turns: 4,
+        covered_actions: 7,
+        elapsed_ms: 420,
+        watermark_intent_generation: 3,
+    };
+    assert!(!stale.is_fresh_for_generation(4));
+    assert!(stale.is_fresh_for_generation(3));
+}
