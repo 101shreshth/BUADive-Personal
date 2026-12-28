@@ -319,3 +319,145 @@ fn scroll_lands_in_focused_popup_despite_dense_sidebar() {
         );
     }
 }
+
+#[test]
+fn d43_more_down_reuses_verified_panel_profile_link_resolves_locally_and_nested_editor_binds_safely() {
+    use crate::controller::{decide_with_context, resolve_nested_reply_editor};
+    use crate::fixture::{Dive4Fixture, FixtureScene, FIXTURE_HWND};
+    use crate::task_record::{
+        EditorRollbackDecision, NestedEditorBinding, TaskRecord, VerifiedScrollTarget,
+    };
+    use crate::verify::{verify_panel_scroll, PanelScrollOutcome};
+    use buadive_uia::{Rect, UiNode, UiSnapshot};
+
+    // 1. Contextual "More down." resolves locally ONLY when a verified scroll panel exists!
+    let fx_popup = Dive4Fixture::new(FixtureScene::SwitcherPopupOpen { mirrored: false });
+    let snap_popup = fx_popup.snapshot();
+    let more_down = SteerEvent::voice_final("More down.", 2).in_session(1).in_utterance(1);
+    assert!(
+        !matches!(
+            decide_with_context(&more_down, Some(&snap_popup), None, None),
+            ControllerDecision::ExecuteLocal { .. }
+        ),
+        "ambiguous 'more down' without prior verified scroll must NOT scroll randomly"
+    );
+    let verified = VerifiedScrollTarget {
+        hwnd: FIXTURE_HWND,
+        document_url: None,
+        left: 1420,
+        top: 180,
+        right: 1740,
+        bottom: 564,
+        point_x: 1580,
+        point_y: 372,
+        last_direction: "down".into(),
+        visible_rows: vec!["Channel 0".into(), "Channel 1".into()],
+        opener_name: Some("Accounts".into()),
+        generation: 1,
+        verified_at_ms: 100,
+        consecutive_unchanged: 0,
+    };
+    match decide_with_context(&more_down, Some(&snap_popup), None, Some(&verified)) {
+        ControllerDecision::ExecuteLocal { tool, args, .. } => {
+            assert_eq!(tool, "scroll");
+            assert_eq!(args["direction"], "down");
+            assert_eq!(args["x"], 1580);
+            assert_eq!(args["y"], 372);
+            assert_eq!(args["require_panel"], true);
+        }
+        other => panic!("expected local verified-panel scroll for 'More down.', got {other:?}"),
+    }
+
+    // 2. Unresolved panel with require_panel=true NEVER substitutes window_center!
+    let mut empty_snap = UiSnapshot::default();
+    empty_snap.window.rect = Rect { left: -1920, top: 0, right: 0, bottom: 1080 }; // negative monitor!
+    assert!(crate::executor::resolve_scroll_target_detailed(
+        &empty_snap,
+        None,
+        None,
+        None,
+        true,
+        None,
+    )
+    .is_err());
+
+    // 3. Unique menu link ("Your profile") resolves locally for "Click my profile." (0 planner calls!)
+    let fx_prof = Dive4Fixture::new(FixtureScene::ProfileMenuOpen);
+    let snap_prof = fx_prof.snapshot();
+    let click_prof = SteerEvent::voice_final("Click my profile.", 3).in_session(1).in_utterance(2);
+    match decide_with_context(&click_prof, Some(&snap_prof), None, None) {
+        ControllerDecision::ExecuteLocal { tool, args, .. } => {
+            assert_eq!(tool, "click");
+            assert_eq!(args["name"], "Your profile");
+        }
+        other => panic!("expected local click on 'Your profile', got {other:?}"),
+    }
+
+    // 4. Panel-scoped scroll verification ignores background feed movement behind static popup
+    //    and distinguishes MissedTarget vs AtBoundary vs Moved!
+    let panel_rect = Rect { left: 1420, top: 180, right: 1740, bottom: 564 };
+    let mut after_bg_only = snap_popup.clone();
+    after_bg_only.nodes.push(UiNode {
+        id: "bg99".into(),
+        role: "text".into(),
+        name: "Animated Background Video Tick 42".into(),
+        rect: Rect { left: 100, top: 100, right: 900, bottom: 500 },
+        is_enabled: true,
+        ..Default::default()
+    });
+    assert!(matches!(
+        verify_panel_scroll(&snap_popup, &after_bg_only, panel_rect, "down", false, 0),
+        PanelScrollOutcome::MissedTarget { .. }
+    ));
+    assert!(matches!(
+        verify_panel_scroll(&snap_popup, &after_bg_only, panel_rect, "down", true, 1),
+        PanelScrollOutcome::AtBoundary { .. }
+    ));
+    let mut fx_moved = Dive4Fixture::new(FixtureScene::SwitcherPopupOpen { mirrored: false });
+    let _ = fx_moved.apply_input(FIXTURE_HWND, "scroll", &serde_json::json!({"direction": "down"}));
+    assert!(matches!(
+        verify_panel_scroll(&snap_popup, &fx_moved.snapshot(), panel_rect, "down", false, 0),
+        PanelScrollOutcome::Moved { .. }
+    ));
+
+    // 5. Identical-label editors ("Add a comment…") bind strictly to the nested reply editor
+    //    and rollback restores prior text ONLY if unmodified while preserving user edits!
+    let fx_reply = Dive4Fixture::new(FixtureScene::NestedReplyEditors);
+    let snap_reply = fx_reply.snapshot();
+    let chosen = resolve_nested_reply_editor(&snap_reply, Some("target_author"), Some("@target_author"))
+        .expect("should resolve nested reply editor");
+    assert!(chosen.id.ends_with("e3"), "picked main editor {} instead of nested reply e3", chosen.id);
+
+    let mut rec = TaskRecord::from_utterance(&click_prof);
+    rec.bind_nested_editor(NestedEditorBinding {
+        node_id: chosen.id.clone(),
+        label: chosen.name.clone(),
+        parent_anchor: "Replying to @target_author".into(),
+        mention_hint: Some("@target_author".into()),
+        hwnd: FIXTURE_HWND,
+        document_url: Some("https://www.linkedin.com/feed/".into()),
+        pre_edit_value: String::new(),
+        dive_written_value: Some("Great post!".into()),
+        valid: true,
+    });
+    assert_eq!(
+        rec.evaluate_editor_rollback(FIXTURE_HWND, Some("https://www.linkedin.com/feed/"), "Great post!"),
+        EditorRollbackDecision::RestorePrior(String::new())
+    );
+    // If user edited the draft, preserve user edit!
+    assert_eq!(
+        rec.evaluate_editor_rollback(
+            FIXTURE_HWND,
+            Some("https://www.linkedin.com/feed/"),
+            "Great post! Adding my own note"
+        ),
+        EditorRollbackDecision::PreserveUserEdit {
+            current: "Great post! Adding my own note".into()
+        }
+    );
+    // If document changed, refuse rollback!
+    assert_eq!(
+        rec.evaluate_editor_rollback(FIXTURE_HWND, Some("https://github.com/"), "Great post!"),
+        EditorRollbackDecision::BindingInvalidated
+    );
+}
