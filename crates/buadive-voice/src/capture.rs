@@ -809,11 +809,14 @@ fn run_continuous_listening(
                     if confirm_intercept.load(Ordering::Relaxed) {
                         *confirm_transcript.write() = last_partial.clone();
                     } else if is_cancel_command(&last_partial) {
-                        tracing::info!("Voice cancel keyword detected: {:?}", last_partial);
-                        hub.request_cancel();
+                        if speech_epoch == hub.cancel_epoch() {
+                            tracing::info!("Voice cancel keyword detected");
+                            hub.request_cancel();
+                        }
                     } else if speech_guard.is_likely_self_echo(&last_partial, false) {
                         // Ignore our own spoken playback echo
-                    } else if !addressed || speech_epoch != hub.cancel_epoch() {
+                    } else if !crate::audience::can_steer_early(trimmed)
+                        || speaker_verifier.requires_verification() || speech_epoch != hub.cancel_epoch() {
                         // Never launch a partial command from ambient conversation.
                     } else {
                         let corrected_out = if contextual_correction {

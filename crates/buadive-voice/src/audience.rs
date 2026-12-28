@@ -11,8 +11,16 @@ fn words(raw: &str) -> String {
 }
 
 pub fn addressed(raw: &str) -> bool {
-    let clean = words(raw);
-    let mut rest = clean.as_str();
+    payload(&words(raw)).is_some()
+}
+
+pub fn can_steer_early(raw: &str) -> bool {
+    // One tentative word after the name can still be a misdecoded Stop.
+    payload(&words(raw)).is_some_and(|s| s.split_whitespace().count() >= 2)
+}
+
+fn payload(clean: &str) -> Option<&str> {
+    let mut rest = clean;
     while let Some(tail) = ["uh ", "um ", "hey ", "ok ", "okay ", "hi ", "hello ", "yo "]
         .iter()
         .find_map(|prefix| rest.strip_prefix(prefix))
@@ -21,7 +29,10 @@ pub fn addressed(raw: &str) -> bool {
     }
     ["skydive", "sky dive", "bua dive", "buadive", "dive"]
         .iter()
-        .any(|name| rest == *name || rest.strip_prefix(name).is_some_and(|s| s.starts_with(' ')))
+        .find_map(|name| {
+            let tail = rest.strip_prefix(name)?;
+            if tail.is_empty() { Some("") } else { tail.strip_prefix(' ') }
+        })
 }
 
 pub fn side_conversation(raw: &str) -> bool {
@@ -184,5 +195,9 @@ mod tests {
         }
         assert!(addressed("Uh, hey Sky Dive!"));
         assert!(!addressed("We talked about Skydive"));
+        assert!(!can_steer_early("Okay, Skydive. Star."));
+        assert!(!can_steer_early("Hey Sky Dive, stop"));
+        assert!(!can_steer_early("Open the first link"));
+        assert!(can_steer_early("Hey Skydive, open Firefox"));
     }
 }
