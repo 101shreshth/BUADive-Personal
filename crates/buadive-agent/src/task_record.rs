@@ -45,6 +45,12 @@ pub struct TargetBinding {
     pub window_title: String,
     /// Specific conversation header, channel name, or document title (e.g. "Ahmed", "Niko Omilana").
     pub entity_identity: String,
+    /// Active browser document URL or site origin when bound (changes invalidate even with same HWND!).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document_url: Option<String>,
+    /// Specific editor / input identity bound for draft edits (e.g. parent comment + node id).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub editor_identity: Option<String>,
     pub valid: bool,
 }
 
@@ -58,11 +64,40 @@ impl TargetBinding {
     }
 
     pub fn matches_live(&self, current_hwnd: isize, current_entity: Option<&str>) -> bool {
+        self.matches_live_context(current_hwnd, current_entity, None, None, None)
+    }
+
+    /// Strict D4.2 binding check: a different site/document URL, browser tab title, recipient,
+    /// or editor invalidates inherited edit/send permissions EVEN IF `window_hwnd` is unchanged!
+    pub fn matches_live_context(
+        &self,
+        current_hwnd: isize,
+        current_entity: Option<&str>,
+        current_url: Option<&str>,
+        current_title: Option<&str>,
+        current_editor: Option<&str>,
+    ) -> bool {
         if !self.valid {
             return false;
         }
         if self.window_hwnd != 0 && current_hwnd != 0 && self.window_hwnd != current_hwnd {
             return false;
+        }
+        if let (Some(bound_url), Some(live_url)) = (self.document_url.as_deref(), current_url) {
+            if !bound_url.trim().is_empty()
+                && !live_url.trim().is_empty()
+                && !bound_url.trim().eq_ignore_ascii_case(live_url.trim())
+            {
+                return false;
+            }
+        }
+        if let Some(live_title) = current_title {
+            if !self.window_title.trim().is_empty()
+                && !live_title.trim().is_empty()
+                && !self.window_title.trim().eq_ignore_ascii_case(live_title.trim())
+            {
+                return false;
+            }
         }
         if !self.entity_identity.is_empty() {
             match current_entity {
@@ -74,8 +109,27 @@ impl TargetBinding {
                 _ => return false,
             }
         }
+        if let (Some(bound_ed), Some(live_ed)) = (self.editor_identity.as_deref(), current_editor) {
+            if !bound_ed.trim().is_empty()
+                && !live_ed.trim().is_empty()
+                && !bound_ed.trim().eq_ignore_ascii_case(live_ed.trim())
+            {
+                return false;
+            }
+        }
         true
     }
+}
+
+/// Scoped action deduplication ledger (D4.2): scopes deduplication to `(intent, target, occurrence)`.
+/// Repeating `"my profile"` while pending reuses the single pending navigation; repeating
+/// `"scroll down"` after completion increments `occurrence` and executes a second scroll!
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IntentOccurrence {
+    pub intent: String,
+    pub target: String,
+    pub occurrence: u64,
+    pub completed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -150,6 +204,8 @@ pub struct TaskRecord {
     pub draft: Option<DraftSlot>,
     pub completed_effects: Vec<CommittedEffect>,
     #[serde(default)]
+    pub intent_ledger: Vec<IntentOccurrence>,
+    #[serde(default)]
     pub canvas_shapes: Vec<CanvasShapeRecord>,
     pub unresolved_steps: Vec<String>,
     pub verification_state: VerificationState,
@@ -167,6 +223,7 @@ impl TaskRecord {
             bound_target: None,
             draft: None,
             completed_effects: Vec::new(),
+            intent_ledger: Vec::new(),
             canvas_shapes: Vec::new(),
             unresolved_steps: Vec::new(),
             verification_state: VerificationState::Executed,
@@ -261,18 +318,106 @@ impl TaskRecord {
         window_title: impl Into<String>,
         entity_identity: impl Into<String>,
     ) {
+        self.bind_target_context(hwnd, process_name, window_title, entity_identity, None, None);
+    }
+
+    /// Binds full D4.2/D4.3 target context including document URL and specific editor identity.
+    pub fn bind_target_context(
+        &mut self,
+        hwnd: isize,
+        process_name: impl Into<String>,
+        window_title: impl Into<String>,
+        entity_identity: impl Into<String>,
+        document_url: Option<String>,
+        editor_identity: Option<String>,
+    ) {
         let entity = entity_identity.into();
         self.bound_target = Some(TargetBinding {
             window_hwnd: hwnd,
             process_name: process_name.into(),
             window_title: window_title.into(),
             entity_identity: entity.clone(),
+            document_url,
+            editor_identity,
             valid: true,
         });
         if let Some(ref mut draft) = self.draft {
             if draft.target_identity.is_empty() {
                 draft.target_identity = entity;
             }
+        }
+    }
+
+    /// Observes live browser tab/document/editor context and invalidates inherited edit/send
+    /// permissions even when `window_hwnd` is unchanged (e.g. user switched browser tabs!).
+    pub fn observe_live_context(
+        &mut self,
+        current_hwnd: isize,
+        current_entity: Option<&str>,
+        current_url: Option<&str>,
+        current_title: Option<&str>,
+        current_editor: Option<&str>,
+    ) -> bool {
+        if let Some(ref mut target) = self.bound_target {
+            if !target.matches_live_context(
+                current_hwnd,
+                current_entity,
+                current_url,
+                current_title,
+                current_editor,
+            ) {
+                target.valid = false;
+                if let Some(ref mut draft) = self.draft {
+                    draft.authorized_to_send = false;
+                }
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Begins a scoped `(intent, target, occurrence)` entry. Returns `None` if an identical
+    /// `(intent, target)` is ALREADY pending (suppressing duplicate repeated profile requests),
+    /// or `Some(occurrence)` for a new/subsequent occurrence (e.g. a 2nd scroll after the 1st finished!).
+    pub fn begin_scoped_intent(&mut self, intent: &str, target: &str) -> Option<u64> {
+        let intent_n = intent.trim().to_ascii_lowercase();
+        let target_n = target.trim().to_ascii_lowercase();
+        if self
+            .intent_ledger
+            .iter()
+            .any(|e| !e.completed && e.intent == intent_n && e.target == target_n)
+        {
+            return None;
+        }
+        let next_occ = self
+            .intent_ledger
+            .iter()
+            .filter(|e| e.intent == intent_n && e.target == target_n)
+            .map(|e| e.occurrence)
+            .max()
+            .unwrap_or(0)
+            + 1;
+        self.intent_ledger.push(IntentOccurrence {
+            intent: intent_n,
+            target: target_n,
+            occurrence: next_occ,
+            completed: false,
+        });
+        if self.intent_ledger.len() > 32 {
+            self.intent_ledger.remove(0);
+        }
+        Some(next_occ)
+    }
+
+    /// Marks the active `(intent, target, occurrence)` completed so a later intentional repeat
+    /// (like saying `"scroll down"` a second time) dispatches as occurrence `N + 1`!
+    pub fn complete_scoped_intent(&mut self, intent: &str, target: &str, occurrence: u64) {
+        let intent_n = intent.trim().to_ascii_lowercase();
+        let target_n = target.trim().to_ascii_lowercase();
+        if let Some(entry) = self.intent_ledger.iter_mut().rev().find(|e| {
+            e.intent == intent_n && e.target == target_n && e.occurrence == occurrence
+        }) {
+            entry.completed = true;
         }
     }
 
