@@ -3,7 +3,7 @@
 import os
 import time
 import subprocess
-from collections import deque
+from collections import Counter, defaultdict, deque, namedtuple
 import gi
 
 gi.require_version("Atspi", "2.0")
@@ -12,6 +12,7 @@ from gi.repository import Atspi as A, GLib
 A.init()
 A.set_timeout(300, 500)
 S = A.StateType
+Target = namedtuple("Target", "obj hwnd owner address role name")
 cache = {}
 roots = {}
 clients_by_id = {}
@@ -34,8 +35,16 @@ roles = {
 }
 
 
+def optional(read, default=None):
+    """Some toolkits expose an interface but reject individual D-Bus calls."""
+    try:
+        return read()
+    except GLib.Error:
+        return default
+
+
 def children(obj):
-    for i in range(min(obj.get_child_count(), 1500)):
+    for i in range(min(optional(obj.get_child_count, 0), 1500)):
         try:
             child = obj.get_child_at_index(i)
             if child:
@@ -44,17 +53,18 @@ def children(obj):
             continue
 
 
-def bounds(obj, hwnd=None):
-    if "Component" in obj.get_interfaces():
-        if hwnd in clients_by_id:
-            r = obj.get_extents(A.CoordType.WINDOW)
-            x, y = clients_by_id[hwnd]["at"]
-            r.x += x
-            r.y += y
-        else:
-            r = obj.get_extents(A.CoordType.SCREEN)
-        if abs(r.x) < 100000 and abs(r.y) < 100000:
-            return dict(left=r.x, top=r.y, right=r.x + r.width, bottom=r.y + r.height)
+def bounds(obj, hwnd=None, interfaces=None):
+    if interfaces is None:
+        interfaces = optional(obj.get_interfaces) or ()
+    if "Component" in interfaces:
+        client = clients_by_id.get(hwnd)
+        coord = A.CoordType.WINDOW if client else A.CoordType.SCREEN
+        r = optional(lambda: obj.get_extents(coord))
+        if r and 0 < r.width < 100000 and 0 < r.height < 100000:
+            x, y = client["at"] if client else (0, 0)
+            x, y = x + r.x, y + r.y
+            if abs(x) < 100000 and abs(y) < 100000:
+                return dict(left=x, top=y, right=x + r.width, bottom=y + r.height)
     return dict(left=0, top=0, right=0, bottom=0)
 
 
@@ -62,16 +72,23 @@ def windows():
     roots.clear()
     result = []
     for app in children(A.get_desktop(0)):
+        pid = optional(app.get_process_id)
+        if not pid or pid <= 0 or pid == os.getppid():
+            continue
         try:
-            pid = app.get_process_id()
+            process = os.path.basename(os.readlink(f"/proc/{pid}/exe"))
+        except OSError:
+            process = optional(app.get_name) or ""
+        if process.lower() == "buadive":
+            continue
+        for i, win in enumerate(children(app), 1):
             try:
-                process = os.path.basename(os.readlink(f"/proc/{pid}/exe"))
-            except OSError:
-                process = app.get_name()
-            for i, win in enumerate(children(app), 1):
                 state = win.get_state_set()
-                title = win.get_name() or ""
-                if title.startswith(("BUA Dive", "BUADive ")) and title != "BUADive Sandbox Target":
+                title = optional(win.get_name) or ""
+                if title in (
+                    "BUA Dive Answer", "BUADive Cursor", "BUADive Dynamic Notch", "BUADive Dive Lens",
+                    "BUADive Annotations", "BUADive Screen Annotations",
+                ):
                     continue
                 handle = (pid << 16) | i
                 roots[handle] = win
@@ -80,15 +97,15 @@ def windows():
                         hwnd=handle,
                         title=title,
                         process_name=process,
-                        class_name=win.get_role_name(),
+                        class_name=optional(win.get_role_name) or "",
                         rect=bounds(win),
                         is_minimized=state.contains(S.ICONIFIED),
                         is_maximized=False,
                         is_foreground=state.contains(S.ACTIVE),
                     )
                 )
-        except GLib.Error:
-            continue
+            except GLib.Error:
+                continue
     if os.getenv("HYPRLAND_INSTANCE_SIGNATURE"):
         merge_hypr(result)
     return result
@@ -97,21 +114,30 @@ def windows():
 def merge_hypr(windows):
     clients_by_id.clear()
     active = json.loads(run("hyprctl", "-j", "activewindow")).get("address")
+    clients = [
+        c for c in json.loads(run("hyprctl", "-j", "clients"))
+        if c["mapped"] and c["pid"] != os.getppid() and c["class"].lower() != "buadive"
+    ]
+    by_pid = defaultdict(list)
     for win in windows:
         win["is_foreground"] = False
-    for c in json.loads(run("hyprctl", "-j", "clients")):
-        title = c["title"]
-        if not c["mapped"] or title.startswith("BUA Dive") or c["class"].lower() == "buadive":
-            continue
+        by_pid[win["hwnd"] >> 16].append(win)
+    pid_count = Counter(c["pid"] for c in clients)
+    title_count = Counter((c["pid"], c["title"]) for c in clients)
+    for c in clients:
+        title = c["title"] or ""
         pid = c["pid"]
-        win = next(
-            (
-                w
-                for w in windows
-                if w["hwnd"] >> 16 == pid and w["title"] == title and w["hwnd"] not in clients_by_id
-            ),
-            None,
-        )
+        candidates = by_pid[pid]
+        exact = [w for w in candidates if title and w["title"] == title]
+        win = None
+        if len(exact) == 1 and title_count[pid, title] == 1:
+            win = exact[0]
+        elif not exact and pid_count[pid] == 1:
+            # Chromium can add a browser suffix or change a tab title between
+            # reads. Never guess which of several windows owns an accessible.
+            frames = [w for w in candidates if w["class_name"] in ("frame", "window", "dialog")]
+            if len(frames) == 1:
+                win = frames[0]
         if not win:
             win = dict(
                 hwnd=-int(c["address"], 16),
@@ -124,20 +150,31 @@ def merge_hypr(windows):
         x, y = c["at"]
         w, h = c["size"]
         win.update(
+            title=title or win["title"],
+            process_name=win["process_name"] or c["class"],
             rect=dict(left=x, top=y, right=x + w, bottom=y + h),
             is_minimized=c["workspace"]["name"] == "special:buadive",
             is_maximized=c["fullscreen"] == 1,
             is_foreground=c["address"] == active,
         )
+    # Don't expose an ambiguous window again under its accessibility ordinal.
+    # In particular, a previously pinned handle may have lost its association.
+    for hwnd in list(roots):
+        if hwnd >> 16 in pid_count and hwnd not in clients_by_id:
+            del roots[hwnd]
+    windows[:] = [w for w in windows if w["hwnd"] in clients_by_id or w["hwnd"] in roots]
 
 
 def describe(obj, key, hwnd):
     state = obj.get_state_set().contains
-    kind = obj.get_role_name()
+    kind = obj.get_role_name() or ""
+    if not kind or state(S.DEFUNCT):
+        return None
     protected = kind == "password text"
     role = "edit" if state(S.EDITABLE) else roles.get(kind, kind)
     actions = []
-    if "Action" in obj.get_interfaces() and obj.get_n_actions():
+    interfaces = optional(obj.get_interfaces) or ()
+    if "Action" in interfaces and optional(obj.get_n_actions):
         actions.append("invoke")
     if state(S.EDITABLE) and not protected:
         actions.append("value")
@@ -148,8 +185,8 @@ def describe(obj, key, hwnd):
     if role in ("chk", "rad") or kind == "toggle button":
         actions.append("toggle")
     value = None
-    if not protected and "Text" in obj.get_interfaces():
-        value = A.Text.get_text(obj, 0, min(obj.get_character_count(), 1000))
+    if not protected and "Text" in interfaces:
+        value = optional(lambda: A.Text.get_text(obj, 0, min(obj.get_character_count(), 1000)))
     status = next(
         (
             name
@@ -164,7 +201,7 @@ def describe(obj, key, hwnd):
     )
     return dict(
         id=key,
-        name=(obj.get_name() or "")[:512],
+        name=(optional(obj.get_name) or "")[:512],
         role=role,
         value=value,
         state=status,
@@ -172,7 +209,7 @@ def describe(obj, key, hwnd):
         actions=actions,
         is_enabled=state(S.ENABLED),
         has_focus=state(S.FOCUSED),
-        rect=bounds(obj, hwnd)
+        rect=bounds(obj, hwnd, interfaces)
         if state(S.SHOWING)
         else dict.fromkeys(("left", "top", "right", "bottom"), 0),
     )
@@ -189,7 +226,9 @@ def matches(n, mode, arg):
     if mode == "region":
         r = n["rect"]
         return (
-            r["left"] <= arg["right"]
+            r["left"] < r["right"]
+            and r["top"] < r["bottom"]
+            and r["left"] <= arg["right"]
             and r["right"] >= arg["left"]
             and r["top"] <= arg["bottom"]
             and r["bottom"] >= arg["top"]
@@ -201,11 +240,33 @@ def foreground(wins):
     return next((w["hwnd"] for w in wins if w["is_foreground"]), None)
 
 
+def live_target(key):
+    target = cache.get(key)
+    if not target:
+        raise RuntimeError("Stale AT-SPI target")
+    # Window ordinals can be reused after a close. Check both the accessible
+    # identity and the compositor binding before reading or acting on an ID.
+    windows()
+    if (
+        target.owner != roots.get(target.hwnd)
+        or target.address != clients_by_id.get(target.hwnd, {}).get("address")
+    ):
+        del cache[key]
+        raise RuntimeError("Stale AT-SPI window")
+    target.obj.clear_cache()
+    node = describe(target.obj, key, target.hwnd)
+    if not node or node["role"] != target.role or node["name"] != target.name:
+        del cache[key]
+        raise RuntimeError("Stale AT-SPI control")
+    return target, node
+
+
 def nodes(hwnd, limit, mode, arg, *, wins=None, read_only=False):
     global serial
     observe = read_only or (mode == "observe" and arg)
     if mode == "subtree":
-        root, hwnd = cache[arg]
+        target, _ = live_target(arg)
+        root, hwnd = target.obj, target.hwnd
     else:
         # Reuse only the window list fetched within this same worker request.
         if wins is None:
@@ -219,8 +280,8 @@ def nodes(hwnd, limit, mode, arg, *, wins=None, read_only=False):
     # Cache IDs are monotonic, the FIFO below is bounded, and dispatch rechecks
     # each accessible before use. Drop references to windows that have closed.
     if mode == "observe" and not observe:
-        for key, (_, owner) in list(cache.items()):
-            if owner not in roots:
+        for key, target in list(cache.items()):
+            if target.owner != roots.get(target.hwnd):
                 del cache[key]
     queue = deque([root])
     deadline = time.monotonic() + (0.7 if mode == "focus" else 1.5)
@@ -240,7 +301,7 @@ def nodes(hwnd, limit, mode, arg, *, wins=None, read_only=False):
             ):
                 continue
             n = describe(obj, "", hwnd)
-            if not matches(n, mode, arg) or not (
+            if not n or not matches(n, mode, arg) or not (
                 n["name"] or n["value"] or n["actions"] or n["has_focus"]
             ):
                 continue
@@ -251,7 +312,10 @@ def nodes(hwnd, limit, mode, arg, *, wins=None, read_only=False):
                 n["id"] = f"e{serial}"
                 if len(cache) >= 5000:
                     cache.pop(next(iter(cache)))
-                cache[n["id"]] = obj, hwnd
+                cache[n["id"]] = Target(
+                    obj, hwnd, roots[hwnd], clients_by_id.get(hwnd, {}).get("address"),
+                    n["role"], n["name"],
+                )
             result.append(n)
         except GLib.Error:
             continue
@@ -349,14 +413,8 @@ def dispatch(op, *args):
         return manage(*args)
     if op == "nodes":
         return nodes(*args)
-    key = args[0]
-    if key not in cache:
-        raise RuntimeError("Stale AT-SPI target")
-    obj, hwnd = cache[key]
-    if os.getenv("HYPRLAND_INSTANCE_SIGNATURE"):
-        windows()
-    obj.clear_cache()
-    node = describe(obj, key, hwnd)
+    target, node = live_target(args[0])
+    obj = target.obj
     if op == "live":
         return node
     if node["is_protected"]:
