@@ -1442,15 +1442,15 @@ fn speech_model_banner(s: &CompanionState, k: &Kit) -> Option<El> {
     )
 }
 
-pub fn view(s: &CompanionState, _cx: &mut Cx<CompanionState>) -> El {
+pub fn view(s: &CompanionState, cx: &mut Cx<CompanionState>) -> El {
     let k = companion_kit();
 
-    let layout = layout::Layout::new(_cx.window_size());
+    let layout = layout::Layout::new(cx.window_size());
     let root = col().w_full().h_full();
     if let Some(page) = s.setup_page {
         return root.fill(bg_void())
             .child(build_custom_titlebar(s))
-            .child(welcome(s, page, &k, _cx.window_size()).grow(1.).shrink().min_h(0.));
+            .child(welcome(s, page, &k, cx.window_size()).grow(1.).shrink().min_h(0.));
     }
 
     let mut content = col().key("workspace").grow(1.).shrink().min_w(0.).h_full()
@@ -1468,7 +1468,7 @@ pub fn view(s: &CompanionState, _cx: &mut Cx<CompanionState>) -> El {
         ActiveTab::Timeline => {
             let input = composer(s, &k, layout.stack);
             if s.runs.is_empty() || (s.fresh_session && !s.live_status.running) {
-                layout.home(s, !_cx.is_reduced_motion() && _cx.window_focused(), input)
+                layout.home(s, !cx.is_reduced_motion() && cx.window_focused(), input)
             } else {
                 col().w_full().grow(1.).shrink().min_h(0.)
                     .child(build_timeline_pane(s, &k, layout.stack)).child(input)
@@ -1480,7 +1480,9 @@ pub fn view(s: &CompanionState, _cx: &mut Cx<CompanionState>) -> El {
     if layout.compact {
         root.child(content)
     } else {
-        row().w_full().h_full().child(build_sidebar(s, &k, _cx.window_backdrop().is_active())).child(content)
+        let glass = (cx.window_backdrop().is_active() || cfg!(target_os = "macos"))
+            && !cx.system_reduced_transparency();
+        row().w_full().h_full().child(build_sidebar(s, &k, glass)).child(content)
     }
 }
 
@@ -1612,10 +1614,10 @@ fn build_sidebar(s: &CompanionState, k: &Kit, blurred: bool) -> El {
     }
     let footer = footer.child(shortcut_button).child(model);
 
-    let sidebar = if blurred {
-        col().fill(bg_sidebar().alpha(0.79))
-    } else if cfg!(target_os = "macos") {
+    let sidebar = if blurred && cfg!(target_os = "macos") {
         col().fill(bg_sidebar().alpha(0.82)).system_material(rune::SystemMaterial::Sidebar)
+    } else if blurred {
+        col().fill(bg_sidebar().alpha(0.79))
     } else {
         col().gradient(Color::srgb(0x121214), Color::srgb(0x0D0D0F))
     };
