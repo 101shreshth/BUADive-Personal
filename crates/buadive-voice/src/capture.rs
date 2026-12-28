@@ -616,7 +616,8 @@ fn run_continuous_listening(
     let session = crate::steerer::next_session();
     let mut utterance = session;
     let mut utterance_onset_ms: Option<u64> = None;
-    let mut sent_partial = String::new();
+    let mut last_voiced_ms: Option<u64> = None;
+    let mut session_samples_16k: u64 = 0;
     let mut speech_epoch = hub.cancel_epoch();
     let mut stream_active = false;
     let mut last_partial = String::new();
@@ -659,8 +660,12 @@ fn run_continuous_listening(
         acc.extend_from_slice(&chunk);
         while acc.len() >= 512 {
             let frame: Vec<f32> = acc.drain(..512).collect();
+            session_samples_16k = session_samples_16k.saturating_add(512);
             let (voiced, rms, _prob, ended) = vad.process(&frame);
             let now_ms = session_clock.elapsed().as_millis() as u64;
+            if voiced {
+                last_voiced_ms = Some(now_ms);
+            }
             let frame_seq = ring.push(now_ms, rms, voiced, frame.clone());
 
             {
@@ -678,8 +683,8 @@ fn run_continuous_listening(
                     stream_active = true;
                     utterance = crate::steerer::next_session();
                     utterance_onset_ms = Some(now_ms);
+                    last_voiced_ms = Some(now_ms);
                     utterance_pcm.clear();
-                    sent_partial.clear();
                     speech_epoch = hub.cancel_epoch();
                     steerer.reset();
                     last_partial.clear();
@@ -718,6 +723,8 @@ fn run_continuous_listening(
             // Feed clean un-distorted 16kHz PCM directly to local STT (Moonshine's CMVN frontend
             // and Nemotron's log-mel frontend handle low-RMS mics cleanly without pumping AGC).
             if let Ok(text) = stt.feed_voiced(&frame, voiced) {
+                // D4.1 §2: Preserve trailing decoder boundary information BEFORE trimming!
+                let had_trailing_ws = text.ends_with(char::is_whitespace);
                 let trimmed = text.trim();
                 if !trimmed.is_empty() && trimmed != last_partial {
                     last_partial = trimmed.to_string();
@@ -744,9 +751,16 @@ fn run_continuous_listening(
                                 applied_replacements: Vec::new(),
                             }
                         };
+                        let steerer_input = if had_trailing_ws
+                            && !corrected_out.corrected.ends_with(char::is_whitespace)
+                        {
+                            format!("{} ", corrected_out.corrected)
+                        } else {
+                            corrected_out.corrected.clone()
+                        };
                         loop {
                             let (decision, signal) =
-                                steerer.on_partial_adaptive(&corrected_out.corrected, false);
+                                steerer.on_partial_adaptive(&steerer_input, false);
                             match decision {
                                 SteerDecision::Stop { .. } => {
                                     hub.request_cancel();
@@ -758,10 +772,15 @@ fn run_continuous_listening(
                                         .in_session(session)
                                         .in_utterance(utterance)
                                         .with_revision(steerer.revision())
+                                        .with_intent_generation(hub.intent_generation())
+                                        .with_audio_sample_offset(session_samples_16k)
                                         .with_signal(SteerSignal::Hold)
                                         .with_raw_transcript(corrected_out.raw_transcript.clone());
                                     if let Some(onset) = utterance_onset_ms {
                                         ev = ev.with_speech_onset_ms(onset);
+                                    }
+                                    if let Some(lv) = last_voiced_ms {
+                                        ev = ev.with_last_voiced_ms(lv);
                                     }
                                     hub.send(ev);
                                     break;
@@ -769,7 +788,8 @@ fn run_continuous_listening(
                                 SteerDecision::PrepareSession { raw } => {
                                     let mut ev = SteerEvent::prepare_session(raw)
                                         .in_session(session)
-                                        .in_utterance(utterance);
+                                        .in_utterance(utterance)
+                                        .with_audio_sample_offset(session_samples_16k);
                                     if let Some(onset) = utterance_onset_ms {
                                         ev = ev.with_speech_onset_ms(onset);
                                     }
@@ -783,21 +803,30 @@ fn run_continuous_listening(
                                     ..
                                 } => {
                                     tracing::info!(
-                                        "Voice steer ({} words, {:?}): full={:?} delta={:?}",
+                                        "Voice steer ({} words, {:?}, rev={}): full={:?} delta={:?}",
                                         word_count,
                                         signal,
+                                        steerer.revision(),
                                         full,
                                         delta
                                     );
-                                    sent_partial = full.clone();
                                     let mut ev = SteerEvent::voice_partial(full, delta, word_count)
                                         .in_session(session)
                                         .in_utterance(utterance)
                                         .with_revision(steerer.revision())
+                                        .with_intent_generation(hub.intent_generation())
+                                        .with_prefix_tail(
+                                            steerer.stable_prefix(),
+                                            steerer.provisional_tail(),
+                                        )
+                                        .with_audio_sample_offset(session_samples_16k)
                                         .with_signal(signal)
                                         .with_raw_transcript(corrected_out.raw_transcript.clone());
                                     if let Some(onset) = utterance_onset_ms {
                                         ev = ev.with_speech_onset_ms(onset);
+                                    }
+                                    if let Some(lv) = last_voiced_ms {
+                                        ev = ev.with_last_voiced_ms(lv);
                                     }
                                     hub.send(ev);
                                 }
@@ -858,23 +887,32 @@ fn run_continuous_listening(
                         hub.request_cancel();
                     } else if echo || !spk.should_accept_for_capture() {
                         tracing::debug!("Ignored utterance (echo={} speaker={:?})", echo, spk);
-                    } else if speech_epoch != hub.cancel_epoch()
-                        || same_transcript(&chosen, &sent_partial)
-                    {
+                    } else if speech_epoch != hub.cancel_epoch() {
                         // Stop must also suppress a late confirmation after cancellation.
-                    } else if let SteerDecision::Finalize {
-                        full, word_count, ..
-                    } = steerer.on_final(&chosen)
-                    {
-                        let sig = classify_speech_signal(&full);
-                        let mut ev = SteerEvent::voice_final(full, word_count)
+                    } else if let Some(fin) = steerer.finalize_utterance(&chosen) {
+                        // D4.1 §3: Revision was allocated BEFORE reset. Even if final text
+                        // equals the last emitted partial (`!fin.text_changed`), emit one
+                        // explicit UtteranceEnd event so pending states wake immediately without
+                        // scheduling duplicate work.
+                        let mut ev = if fin.text_changed {
+                            let sig = classify_speech_signal(&fin.full);
+                            SteerEvent::voice_final(fin.full, fin.word_count)
+                                .with_revision(fin.revision)
+                                .with_signal(sig)
+                        } else {
+                            SteerEvent::utterance_end(fin.full, fin.word_count, fin.revision)
+                        };
+                        ev = ev
                             .in_session(session)
                             .in_utterance(utterance)
-                            .with_revision(steerer.revision() + 1)
-                            .with_signal(sig)
+                            .with_intent_generation(hub.intent_generation())
+                            .with_audio_sample_offset(session_samples_16k)
                             .with_raw_transcript(corr.raw_transcript);
                         if let Some(onset) = utterance_onset_ms {
                             ev = ev.with_speech_onset_ms(onset);
+                        }
+                        if let Some(lv) = last_voiced_ms {
+                            ev = ev.with_last_voiced_ms(lv);
                         }
                         hub.send(ev);
                     }
@@ -888,6 +926,7 @@ fn run_continuous_listening(
                 vad.reset_utterance();
                 utterance_pcm.clear();
                 utterance_onset_ms = None;
+                last_voiced_ms = None;
                 last_partial.clear();
                 stream_active = false;
                 speech_frames = 0;
@@ -927,6 +966,7 @@ fn natural_stop_phrases_cancel_but_other_uses_of_stop_do_not() {
     }
 }
 
+#[cfg(test)]
 fn same_transcript(a: &str, b: &str) -> bool {
     let normalized = |s: &str| s.trim().trim_end_matches(['.', '?', '!', ',']).to_lowercase();
     normalized(a) == normalized(b)
