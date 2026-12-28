@@ -1703,7 +1703,7 @@ fn build_sidebar(s: &CompanionState, k: &Kit) -> El {
                 .items_center()
                 .justify_between()
                 .child(
-                    text("RECENT")
+                    text("Recent")
                         .font(inter_style(10.0, 600.0).lh(12.0))
                         .color(text_dim()),
                 )
@@ -1848,7 +1848,7 @@ fn build_top_composer(s: &CompanionState, k: &Kit, #[cfg(target_os = "linux")] s
                 .radius(10.)
                 .border(1., border_strong())
                 .child(
-                    text("CLI STARTUP")
+                    text("Starting")
                         .font(inter_style(10.5, 650.))
                         .color(text_primary()),
                 )
@@ -1974,9 +1974,9 @@ fn build_timeline_pane(s: &CompanionState, k: &Kit) -> El {
             .on_press(move |s: &mut CompanionState| {
                 if let Some(r) = s.runs.iter().find(|r| r.run_id == run_id) { s.copy_text(&r.to_markdown(), "Markdown"); }
             }).build(k).key("copy-md"))
-        .child(Button::new("JSON").variant(ButtonVariant::GhostMuted)
+        .child(Button::new("Copy data").help("Copy run as JSON").variant(ButtonVariant::GhostMuted)
             .on_press(move |s: &mut CompanionState| {
-                if let Some(r) = s.runs.iter().find(|r| r.run_id == json_id) { s.copy_text(&r.to_json_pretty(), "JSON"); }
+                if let Some(r) = s.runs.iter().find(|r| r.run_id == json_id) { s.copy_text(&r.to_json_pretty(), "run data"); }
             }).build(k).key("copy-json"));
 
     let mut feed = col().w_full().px(24.0).py(16.0).gap(10.0);
@@ -2006,22 +2006,22 @@ fn build_timeline_pane(s: &CompanionState, k: &Kit) -> El {
             continue;
         }
         let (accent, tag) = match ev.kind {
-            TraceEventKind::ContextHandoff => (text_primary(), "HANDOFF"),
-            TraceEventKind::ReadinessCheck => (text_muted(), "READY"),
-            TraceEventKind::LocalDecision => (text_primary(), "LOCAL"),
-            TraceEventKind::WordSteer | TraceEventKind::UserUtterance => (text_primary(), "3-WORD STEER"),
-            TraceEventKind::DomChangeSteer => (text_primary(), "DOM EVENT"),
-            TraceEventKind::DomSnapshot => (text_muted(), "UIA DOM"),
-            TraceEventKind::ModelThought => (text_primary(), "THOUGHT"),
-            TraceEventKind::StreamAction => (text_primary(), "STREAM"),
-            TraceEventKind::ToolCall => (text_primary(), "TOOL CALL"),
-            TraceEventKind::ToolResult => (text_primary(), "RESULT"),
-            TraceEventKind::Verification => (text_primary(), "VERIFY"),
-            TraceEventKind::LensSelection => (text_primary(), "LENS"),
-            TraceEventKind::Error => (text_primary(), "ERROR"),
-            TraceEventKind::RunCompleted => (text_primary(), "COMPLETED"),
-            TraceEventKind::RunCancelled => (text_primary(), "CANCELLED"),
-            _ => (text_muted(), "INFO"),
+            TraceEventKind::ContextHandoff => (text_primary(), "Handoff"),
+            TraceEventKind::ReadinessCheck => (text_muted(), "Ready"),
+            TraceEventKind::LocalDecision => (text_primary(), "Local"),
+            TraceEventKind::WordSteer | TraceEventKind::UserUtterance => (text_primary(), "Voice or text"),
+            TraceEventKind::DomChangeSteer => (text_primary(), "Screen change"),
+            TraceEventKind::DomSnapshot => (text_muted(), "Screen snapshot"),
+            TraceEventKind::ModelThought => (text_primary(), "Thought"),
+            TraceEventKind::StreamAction => (text_primary(), "Stream"),
+            TraceEventKind::ToolCall => (text_primary(), "Tool call"),
+            TraceEventKind::ToolResult => (text_primary(), "Result"),
+            TraceEventKind::Verification => (text_primary(), "Verification"),
+            TraceEventKind::LensSelection => (text_primary(), "Lens"),
+            TraceEventKind::Error => (text_primary(), "Error"),
+            TraceEventKind::RunCompleted => (text_primary(), "Completed"),
+            TraceEventKind::RunCancelled => (text_primary(), "Cancelled"),
+            _ => (text_muted(), "Info"),
         };
 
         let event_id = ev.id.clone();
@@ -2040,7 +2040,7 @@ fn build_timeline_pane(s: &CompanionState, k: &Kit) -> El {
                     .w_full()
                     .gap(8.0)
                     .items_center()
-                    .child(pill_badge(&format!("S{} · {}", ev.step, tag), accent))
+                    .child(pill_badge(&format!("Step {} · {}", ev.step, tag), accent))
                     .child(
                         text(ev.title.clone())
                             .font(inter_style(13.0, 600.0).lh(17.0))
@@ -2595,7 +2595,7 @@ fn build_models_pane(s: &CompanionState, k: &Kit, #[cfg(target_os = "linux")] st
                         let choices = supported_efforts.clone();
                         col()
                             .gap(4.0)
-                            .child(field_label("Reasoning Effort"))
+                            .child(field_label("Reasoning effort"))
                             .child(
                                 SegmentedControl::new(&effort_labels, Some(effort_idx))
                                     .key("seg-effort")
@@ -2760,7 +2760,7 @@ fn build_models_pane(s: &CompanionState, k: &Kit, #[cfg(target_os = "linux")] st
                             .gap(8.0)
                             .items_center()
                             .child(pill_badge(
-                                if s.voice_ui.listening { "ALWAYS ON" } else { "MUTED" },
+                                if s.voice_ui.listening { "Listening" } else { "Muted" },
                                 if s.voice_ui.listening { text_primary() } else { text_primary() },
                             ))
                             .child(
@@ -3457,7 +3457,7 @@ fn build_tests_pane(s: &CompanionState, k: &Kit) -> El {
                 .w_full()
                 .gap(8.0)
                 .items_center()
-                .child(pill_badge(if r.passed { "PASS" } else { "FAIL" }, accent))
+                .child(pill_badge(if r.passed { "Passed" } else { "Failed" }, accent))
                 .child(
                     text(r.name.clone())
                         .font(inter_style(13.0, 600.0).lh(17.0))
@@ -3642,28 +3642,28 @@ fn build_byok_config_section(s: &CompanionState, k: &Kit) -> El {
     let (key_label, key_placeholder, url_placeholder, key_edit, kind) =
         match s.cfg_snapshot.provider {
             ProviderKind::OpenAiByok => (
-                "OpenAI API Key",
+                "OpenAI API key",
                 "sk-...",
                 "https://api.openai.com/v1 (optional proxy/compatible endpoint)",
                 &s.openai_key_edit,
                 ProviderKind::OpenAiByok,
             ),
             ProviderKind::AnthropicByok => (
-                "Anthropic API Key",
+                "Anthropic API key",
                 "sk-ant-...",
                 "https://api.anthropic.com (optional proxy/gateway URL)",
                 &s.anthropic_key_edit,
                 ProviderKind::AnthropicByok,
             ),
             ProviderKind::FreebuffByok => (
-                "Codebuff API Key",
+                "Codebuff API key",
                 "codebuff.com/api-keys",
                 "",
                 &s.freebuff_key_edit,
                 ProviderKind::FreebuffByok,
             ),
             _ => (
-                "Gemini API Key",
+                "Gemini API key",
                 "AIza...",
                 "https://generativelanguage.googleapis.com (optional URL override)",
                 &s.gemini_key_edit,
@@ -3771,7 +3771,7 @@ fn build_byok_config_section(s: &CompanionState, k: &Kit) -> El {
                         .shrink()
                         .min_w(0.0)
                         .gap(4.0)
-                        .child(field_label(if kind == ProviderKind::FreebuffByok { "Freebuff CLI credits unavailable" } else { "Base URL Override (Optional)" }))
+                        .child(field_label(if kind == ProviderKind::FreebuffByok { "Freebuff CLI credits unavailable" } else { "Custom endpoint (optional)" }))
                         .child(url_input),
                 ),
         )
