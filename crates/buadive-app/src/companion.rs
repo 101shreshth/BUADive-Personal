@@ -2462,6 +2462,29 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                     ),
             )
             .child(mic_chips)
+            .children(cfg!(target_os = "macos").then(|| {
+                row()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap(10.0)
+                    .child(
+                        text("Sound from this Mac is left out. To leave out other people and noise, start listening and choose Voice Isolation.")
+                            .font(inter_style(12.0, 400.0).lh(15.0))
+                            .color(text_muted()),
+                    )
+                    .child(
+                        Button::new("Voice Isolation")
+                            .variant(ButtonVariant::GhostMuted)
+                            .control_size(ControlSize::Small)
+                            .on_press(|_: &mut CompanionState| {
+                                #[cfg(target_os = "macos")]
+                                buadive_voice::show_microphone_modes();
+                            })
+                            .build(k)
+                            .key("btn-mic-modes"),
+                    )
+            }))
             .child(
                 row()
                     .w_full()

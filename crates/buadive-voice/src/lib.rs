@@ -1,5 +1,7 @@
 pub mod capture;
 pub mod corrector;
+#[cfg(target_os = "macos")]
+mod echo;
 pub mod ffi;
 pub mod resampler;
 pub mod ring;
@@ -11,6 +13,8 @@ pub mod vad;
 
 pub use capture::{list_input_devices, probe_microphone, VoiceEngine, VoiceUiState};
 pub use corrector::{ContextSpeechCorrector, CorrectionContext, CorrectionOutcome};
+#[cfg(target_os = "macos")]
+pub use echo::show_microphone_modes;
 pub use ffi::TranscribeEngine;
 pub use resampler::Resampler16k;
 pub use ring::{AudioRingBuffer, TimestampedFrame};
