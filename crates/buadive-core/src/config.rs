@@ -602,6 +602,10 @@ pub struct AppConfig {
     /// Disable skills and MCP only for Codex CLI and Claude Code sessions launched by BUA Dive.
     #[serde(default)]
     pub cli_isolation: bool,
+    /// Master one-click Ultra-Fast preset enabling zero-think Off effort, 0 ms glide, CLI isolation,
+    /// Codex Fast, early navigation, and guarded local Dive-Reflex-0.6B + OneJev-0.8B models.
+    #[serde(default)]
+    pub ultra_fast_mode: bool,
     /// Enable local sub-1B CPU reflex model (`Dive-Reflex-0.6B`) before cloud LLM calls when installed.
     #[serde(default)]
     pub local_reflex_enabled: bool,
@@ -692,6 +696,7 @@ impl Default for AppConfig {
             reasoning_effort: ReasoningEffort::Low,
             codex_fast: false,
             cli_isolation: false,
+            ultra_fast_mode: false,
             local_reflex_enabled: false,
             onejev_enabled: false,
             realtime_mode: false,
@@ -732,6 +737,30 @@ impl Default for AppConfig {
 impl AppConfig {
     pub fn codex_fast_enabled(&self) -> bool {
         self.provider == ProviderKind::Codex && self.codex_fast
+    }
+
+    /// Toggles the master Ultra-Fast preset across all low-latency settings at once.
+    pub fn set_ultra_fast_mode(&mut self, enabled: bool) {
+        self.ultra_fast_mode = enabled;
+        if enabled {
+            self.reasoning_effort = ReasoningEffort::None;
+            self.realtime_mode = true;
+            self.cli_isolation = true;
+            self.speculative_thought_nav = true;
+            self.local_reflex_enabled = true;
+            self.onejev_enabled = true;
+            if self.provider == ProviderKind::Codex {
+                self.codex_fast = true;
+            }
+        } else {
+            self.realtime_mode = false;
+            self.speculative_thought_nav = false;
+            self.local_reflex_enabled = false;
+            self.onejev_enabled = false;
+            if self.reasoning_effort == ReasoningEffort::None {
+                self.reasoning_effort = ReasoningEffort::Low;
+            }
+        }
     }
 
     pub fn cli_isolation_enabled(&self) -> bool {

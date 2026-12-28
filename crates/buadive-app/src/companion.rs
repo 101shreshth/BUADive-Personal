@@ -200,6 +200,10 @@ pub struct CompanionState {
     setup_error: Option<String>,
     onejev_installing: Option<u8>,
     onejev_error: Option<String>,
+    reflex_installing: Option<u8>,
+    reflex_error: Option<String>,
+    ultra_fast_installing: Option<u8>,
+    ultra_fast_error: Option<String>,
     setup_page: Option<usize>,
     intro_seconds: f32,
     toast: Option<String>,
@@ -270,6 +274,10 @@ impl CompanionState {
             setup_error: None,
             onejev_installing: None,
             onejev_error: None,
+            reflex_installing: None,
+            reflex_error: None,
+            ultra_fast_installing: None,
+            ultra_fast_error: None,
             setup_page: (!welcome_marker().is_file()).then_some(0),
             intro_seconds: 0.,
             selected_run_id: None,
@@ -411,6 +419,10 @@ impl CompanionState {
             setup_error: None,
             onejev_installing: None,
             onejev_error: None,
+            reflex_installing: None,
+            reflex_error: None,
+            ultra_fast_installing: None,
+            ultra_fast_error: None,
             setup_page: None,
             intro_seconds: 3.,
             selected_run_id: Some(rid.clone()),
@@ -792,6 +804,98 @@ impl CompanionState {
                     }
                     Ok((None, None)) => {}
                     Err(e) => s.setup_error = Some(format!("{e:#}")),
+                }
+            });
+        });
+    }
+
+    fn toggle_ultra_fast(&mut self) {
+        let next = !self.cfg_snapshot.ultra_fast_mode;
+        self.cfg_snapshot.set_ultra_fast_mode(next);
+        self.commit_config(true);
+        self.reset_session();
+        if next {
+            let missing_mb = crate::install::ultra_fast_missing_mb();
+            if missing_mb > 0 {
+                self.toast = Some(format!(
+                    "Ultra-Fast mode on — download the local pack ({missing_mb} MB) below for instant CPU reflex"
+                ));
+            } else {
+                self.toast = Some("Ultra-Fast mode enabled".into());
+                if let Some(ref deps) = self.deps {
+                    let reflex = deps.harness.local_reflex.clone();
+                    deps.runtime.spawn(async move {
+                        let _ = reflex.warm_up().await;
+                    });
+                }
+            }
+            self.prewarm_selected_provider();
+        } else {
+            self.toast = Some("Ultra-Fast mode disabled".into());
+        }
+    }
+
+    fn install_reflex(&mut self) {
+        let (Some(deps), Some(handle)) = (self.deps.clone(), self.app_handle.clone()) else { return };
+        if self.reflex_installing.is_some() || self.ultra_fast_installing.is_some() { return; }
+        self.reflex_installing = Some(0);
+        self.reflex_error = None;
+        let warm_reflex = deps.harness.local_reflex.clone();
+        deps.runtime.spawn(async move {
+            let result = crate::install::download_reflex(|percent| {
+                handle.update(move |s, _| {
+                    s.reflex_installing = Some(percent);
+                });
+            })
+            .await;
+            if result.is_ok() {
+                let _ = warm_reflex.warm_up().await;
+            }
+            handle.update(move |s, _| {
+                s.reflex_installing = None;
+                match result {
+                    Ok(_) => {
+                        s.cfg_snapshot.local_reflex_enabled = true;
+                        s.commit_config(true);
+                        s.toast = Some("Dive Reflex 0.6B installed and warm".into());
+                    }
+                    Err(e) => {
+                        s.reflex_error = Some(format!("{e:#}"));
+                    }
+                }
+            });
+        });
+    }
+
+    fn install_ultra_fast_packs(&mut self) {
+        let (Some(deps), Some(handle)) = (self.deps.clone(), self.app_handle.clone()) else { return };
+        if self.ultra_fast_installing.is_some() || self.reflex_installing.is_some() || self.onejev_installing.is_some() {
+            return;
+        }
+        self.ultra_fast_installing = Some(0);
+        self.ultra_fast_error = None;
+        let warm_reflex = deps.harness.local_reflex.clone();
+        deps.runtime.spawn(async move {
+            let result = crate::install::download_ultra_fast_packs(|percent| {
+                handle.update(move |s, _| {
+                    s.ultra_fast_installing = Some(percent);
+                });
+            })
+            .await;
+            if result.is_ok() {
+                let _ = warm_reflex.warm_up().await;
+            }
+            handle.update(move |s, _| {
+                s.ultra_fast_installing = None;
+                match result {
+                    Ok(_) => {
+                        s.cfg_snapshot.set_ultra_fast_mode(true);
+                        s.commit_config(true);
+                        s.toast = Some("Ultra-Fast local models installed and ready".into());
+                    }
+                    Err(e) => {
+                        s.ultra_fast_error = Some(format!("{e:#}"));
+                    }
                 }
             });
         });
@@ -2173,7 +2277,7 @@ fn build_models_pane(s: &CompanionState, k: &Kit, stack: bool) -> El {
             3 => provider_settings(s, k, stack),
             4 => {
                 let ready = crate::updates::ready();
-                let busy = s.live_status.running || s.voice_ui.listening || s.test_running || s.connecting.is_some() || s.installing.is_some() || s.onejev_installing.is_some();
+                let busy = s.live_status.running || s.voice_ui.listening || s.test_running || s.connecting.is_some() || s.installing.is_some() || s.onejev_installing.is_some() || s.reflex_installing.is_some() || s.ultra_fast_installing.is_some();
                 section_card("App updates", col().w_full().gap(16.)
                     .child(row().w_full().items_center().gap(12.)
                         .child(crate::art::sidebar_mark(30.))
@@ -2307,6 +2411,108 @@ fn model_settings(s: &CompanionState, k: &Kit, stack: bool, overlays: &mut Vec<E
 
     let (execution, local_models) = {
         let mut options = col().w_full().gap(12.0);
+        let reflex_status = buadive_providers::discover_local_reflex();
+        let onejev_status = buadive_providers::discover_onejev();
+        let missing_mb = crate::install::ultra_fast_missing_mb();
+        let ultra_sub = if s.cfg_snapshot.ultra_fast_mode && missing_mb == 0 && reflex_status.server_exe.is_some() {
+            "Active · Off reasoning, 0 ms glide, extension skip, Codex Fast, early navigation, and guarded local models."
+        } else {
+            "One switch for max speed: Off reasoning, 0 ms cursor glide, personal-extension skip, Codex Fast, early navigation, and guarded local models."
+        };
+        options = options.child(toggle_row(
+            "Ultra-Fast mode",
+            ultra_sub,
+            s.cfg_snapshot.ultra_fast_mode,
+            "sw-ultra-fast",
+            |s: &mut CompanionState| s.toggle_ultra_fast(),
+            k,
+        ));
+        if let Some(p) = s.ultra_fast_installing {
+            options = options.child(
+                row()
+                    .w_full()
+                    .px(12.0)
+                    .py(10.0)
+                    .radius(8.0)
+                    .fill(bg_surface())
+                    .border(1.0, border_subtle())
+                    .items_center()
+                    .justify_between()
+                    .gap(12.0)
+                    .child(
+                        text(format!("Downloading Ultra-Fast packs · {p}%"))
+                            .font(inter_style(12.5, 500.0).lh(16.0))
+                            .color(text_primary()),
+                    )
+                    .child(
+                        row()
+                            .w(140.0)
+                            .h(5.0)
+                            .radius(2.5)
+                            .fill(bg_hover())
+                            .child(el().w(1.4 * p as f32).h(5.0).radius(2.5).fill(text_primary())),
+                    ),
+            );
+        } else if s.cfg_snapshot.ultra_fast_mode && (missing_mb > 0 || reflex_status.server_exe.is_none()) {
+            let mut missing_names = Vec::new();
+            if reflex_status.model_path.is_none() {
+                missing_names.push(format!("Dive Reflex 0.6B ({} MB)", crate::install::reflex_download_mb()));
+            }
+            if !onejev_status.is_installed() {
+                missing_names.push(format!("OneJev 0.8B ({} MB)", crate::install::onejev_download_mb()));
+            }
+            let detail = s.ultra_fast_error.clone().unwrap_or_else(|| {
+                if !missing_names.is_empty() && reflex_status.server_exe.is_none() {
+                    format!(
+                        "Missing: {}. Also install llama.cpp (winget install ggml.llamacpp) to run local models.",
+                        missing_names.join(" + ")
+                    )
+                } else if !missing_names.is_empty() {
+                    format!("Local models not downloaded yet: {}.", missing_names.join(" + "))
+                } else {
+                    "Local models are downloaded, but llama-server was not found (install ggml.llamacpp).".into()
+                }
+            });
+            let mut prompt_bar = row()
+                .w_full()
+                .px(12.0)
+                .py(10.0)
+                .radius(8.0)
+                .fill(bg_surface())
+                .border(1.0, border_subtle())
+                .items_center()
+                .justify_between()
+                .gap(12.0)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            text("Download Ultra-Fast local models")
+                                .font(inter_style(12.5, 500.0).lh(16.0))
+                                .color(text_primary()),
+                        )
+                        .child(
+                            text(detail)
+                                .font(inter_style(11.5, 400.0).lh(15.0))
+                                .color(text_muted())
+                                .wrap(),
+                        ),
+                );
+            if missing_mb > 0 {
+                prompt_bar = prompt_bar.child(
+                    Button::new(&format!("Download ({missing_mb} MB)"))
+                        .variant(ButtonVariant::Contrast)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut CompanionState| s.install_ultra_fast_packs())
+                        .build(k)
+                        .key("btn-install-ultra-fast"),
+                );
+            }
+            options = options.child(prompt_bar);
+        }
         if s.cfg_snapshot.provider == ProviderKind::Codex {
             options = options.child(toggle_row(
                 "Codex Fast mode",
@@ -2334,8 +2540,77 @@ fn model_settings(s: &CompanionState, k: &Kit, stack: bool, overlays: &mut Vec<E
                 k,
             ));
         }
-        let reflex_status = buadive_providers::discover_local_reflex().summary();
-        let onejev_status = buadive_providers::discover_onejev();
+        let reflex_row = if let Some(p) = s.reflex_installing {
+            row()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap(12.0)
+                .child(
+                    text(format!("Installing Dive Reflex 0.6B · {p}%"))
+                        .font(inter_style(12.5, 500.0).lh(16.0))
+                        .color(text_primary()),
+                )
+                .child(
+                    row()
+                        .w(140.0)
+                        .h(5.0)
+                        .radius(2.5)
+                        .fill(bg_hover())
+                        .child(el().w(1.4 * p as f32).h(5.0).radius(2.5).fill(text_primary())),
+                )
+        } else if reflex_status.model_path.is_none() {
+            let sub = s.reflex_error.clone().unwrap_or_else(|| {
+                format!(
+                    "Guarded offline CPU reflex for instant routine desktop commands. Download size is {} MB.",
+                    crate::install::reflex_download_mb()
+                )
+            });
+            row()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap(12.0)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            text("Dive Reflex 0.6B")
+                                .font(inter_style(12.5, 500.0).lh(16.0))
+                                .color(text_primary()),
+                        )
+                        .child(
+                            text(sub)
+                                .font(inter_style(11.5, 400.0).lh(15.0))
+                                .color(text_muted())
+                                .wrap(),
+                        ),
+                )
+                .child(
+                    Button::new("Install Reflex")
+                        .variant(ButtonVariant::Contrast)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut CompanionState| s.install_reflex())
+                        .build(k)
+                        .key("btn-install-reflex"),
+                )
+        } else {
+            let summary = reflex_status.summary();
+            toggle_row(
+                "Dive Reflex 0.6B",
+                &summary,
+                s.cfg_snapshot.local_reflex_enabled,
+                "sw-local-reflex",
+                |s: &mut CompanionState| {
+                    s.cfg_snapshot.local_reflex_enabled = !s.cfg_snapshot.local_reflex_enabled;
+                    s.commit_config(true);
+                },
+                k,
+            )
+        };
         let onejev_row = if let Some(p) = s.onejev_installing {
             row()
                 .w_full()
@@ -2408,17 +2683,7 @@ fn model_settings(s: &CompanionState, k: &Kit, stack: bool, overlays: &mut Vec<E
             )
         };
         let local_models = col().w_full().gap(12.)
-            .child(toggle_row(
-                "Dive Reflex 0.6B",
-                &reflex_status,
-                s.cfg_snapshot.local_reflex_enabled,
-                "sw-local-reflex",
-                |s: &mut CompanionState| {
-                    s.cfg_snapshot.local_reflex_enabled = !s.cfg_snapshot.local_reflex_enabled;
-                    s.commit_config(true);
-                },
-                k,
-            ))
+            .child(reflex_row)
             .child(onejev_row);
         options = options.child(toggle_row(
                 "Real-time mode",

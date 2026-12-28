@@ -42,7 +42,28 @@ fn model_file(model: SpeechModel) -> PinnedFile {
     }
 }
 
-/// Pinned immutable Hugging Face files for `OmniJev/OneJev-0.8B` (GGUF Q4_K_M + mmproj-Q8_0, 752 MB total).
+/// Pinned immutable Hugging Face files for `Dive-Reflex-0.6B` (domain-imatrix GGUF Q4_K_M + GBNF, 378 MB).
+const REFLEX_FILES: [PinnedFile; 2] = [
+    (
+        "dive-reflex-0.6b-Q4_K_M.gguf",
+        "https://huggingface.co/alisharjeell/dive-reflex-0.6b-gguf/resolve/96c731cf7c293beb2a19d89d8ac44c5e2aeb7e77/dive-reflex-0.6b-Q4_K_M.gguf",
+        396_710_688,
+        "d9dd88d35ca1f8e4cfe5508b11ac233b6abfa2a21590388d606010ba2359e829",
+    ),
+    (
+        "dive_ril.gbnf",
+        "https://huggingface.co/alisharjeell/dive-reflex-0.6b-gguf/resolve/96c731cf7c293beb2a19d89d8ac44c5e2aeb7e77/dive_ril.gbnf",
+        1_290,
+        "0fb3b192c0987cfadc65eb20ac0b751868715851646701ab8f415a84070104b4",
+    ),
+];
+
+/// Download size of the pinned `Dive-Reflex-0.6B` Q4_K_M CPU pack in MiB (~378 MiB).
+pub fn reflex_download_mb() -> u64 {
+    REFLEX_FILES.iter().map(|f| f.2).sum::<u64>() >> 20
+}
+
+/// Pinned immutable Hugging Face files for `OmniJev/OneJev-0.8B` (GGUF Q4_K_M + mmproj-Q8_0, 751 MB total).
 const ONEJEV_FILES: [PinnedFile; 2] = [
     (
         buadive_providers::onejev::ONEJEV_MODEL_FILE,
@@ -58,29 +79,40 @@ const ONEJEV_FILES: [PinnedFile; 2] = [
     ),
 ];
 
-/// Download size of the pinned `OneJev-0.8B` Vision + Text GGUF pack in MiB (~752 MiB).
+/// Download size of the pinned `OneJev-0.8B` Vision + Text GGUF pack in MiB (~751 MiB).
 pub fn onejev_download_mb() -> u64 {
     ONEJEV_FILES.iter().map(|f| f.2).sum::<u64>() >> 20
 }
 
-/// One-click SHA-256-verified installer for `OmniJev/OneJev-0.8B` (GGUF Q4_K_M + vision mmproj)
-/// into `%LOCALAPPDATA%\BUADive-Computer\onejev-pack\`. Skips files already on disk with matching size.
-pub async fn download_onejev(mut progress: impl FnMut(u8)) -> Result<PathBuf> {
-    let dir = buadive_providers::onejev_pack_dir()
-        .context("Missing local application folder for onejev-pack")?;
-    tokio::fs::create_dir_all(&dir).await?;
+/// Total missing download size in MiB across both Ultra-Fast local model packs (`Dive-Reflex-0.6B` + `OneJev-0.8B`).
+pub fn ultra_fast_missing_mb() -> u64 {
+    let mut bytes = 0u64;
+    if buadive_providers::discover_local_reflex().model_path.is_none() {
+        bytes += REFLEX_FILES.iter().map(|f| f.2).sum::<u64>();
+    }
+    if !buadive_providers::discover_onejev().is_installed() {
+        bytes += ONEJEV_FILES.iter().map(|f| f.2).sum::<u64>();
+    }
+    bytes >> 20
+}
 
+async fn download_pinned_set(
+    dir: &Path,
+    files: &[PinnedFile],
+    mut progress: impl FnMut(u8),
+) -> Result<()> {
+    tokio::fs::create_dir_all(dir).await?;
     let client = reqwest::Client::builder()
         .https_only(true)
         .connect_timeout(std::time::Duration::from_secs(20))
         .read_timeout(std::time::Duration::from_secs(90))
         .build()?;
 
-    let total: u64 = ONEJEV_FILES.iter().map(|f| f.2).sum();
+    let total: u64 = files.iter().map(|f| f.2).sum::<u64>().max(1);
     let mut received = 0u64;
     let mut percent = 0u8;
 
-    for (name, url, size, hash) in ONEJEV_FILES {
+    for &(name, url, size, hash) in files {
         let dest = dir.join(name);
         if dest.is_file()
             && std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0) == size
@@ -119,7 +151,59 @@ pub async fn download_onejev(mut progress: impl FnMut(u8)) -> Result<PathBuf> {
         received += size;
     }
     progress(100);
+    Ok(())
+}
+
+/// One-click SHA-256-verified installer for `Dive-Reflex-0.6B` (`Q4_K_M` + `dive_ril.gbnf`).
+pub async fn download_reflex(progress: impl FnMut(u8)) -> Result<PathBuf> {
+    let dir = buadive_providers::reflex_pack_dir()
+        .context("Missing local application folder for reflex-pack")?;
+    download_pinned_set(&dir, &REFLEX_FILES, progress).await?;
     Ok(dir)
+}
+
+/// One-click SHA-256-verified installer for `OmniJev/OneJev-0.8B` (GGUF Q4_K_M + vision mmproj)
+/// into `%LOCALAPPDATA%\BUADive-Computer\onejev-pack\`. Skips files already on disk with matching size.
+pub async fn download_onejev(progress: impl FnMut(u8)) -> Result<PathBuf> {
+    let dir = buadive_providers::onejev_pack_dir()
+        .context("Missing local application folder for onejev-pack")?;
+    download_pinned_set(&dir, &ONEJEV_FILES, progress).await?;
+    Ok(dir)
+}
+
+/// Downloads any missing Ultra-Fast local model packs (`Dive-Reflex-0.6B` and/or `OneJev-0.8B`)
+/// with one combined 0-100% progress bar and full SHA-256 verification.
+pub async fn download_ultra_fast_packs(mut progress: impl FnMut(u8)) -> Result<()> {
+    let need_reflex = buadive_providers::discover_local_reflex().model_path.is_none();
+    let need_onejev = !buadive_providers::discover_onejev().is_installed();
+    let reflex_bytes: u64 = if need_reflex { REFLEX_FILES.iter().map(|f| f.2).sum() } else { 0 };
+    let onejev_bytes: u64 = if need_onejev { ONEJEV_FILES.iter().map(|f| f.2).sum() } else { 0 };
+    let total = (reflex_bytes + onejev_bytes).max(1);
+    let mut last_pct = 0u8;
+
+    if need_reflex {
+        download_reflex(|p| {
+            let scaled = ((reflex_bytes * p as u64 / 100) * 100 / total).min(100) as u8;
+            if scaled != last_pct {
+                progress(scaled);
+                last_pct = scaled;
+            }
+        })
+        .await?;
+    }
+    if need_onejev {
+        download_onejev(|p| {
+            let done = reflex_bytes + (onejev_bytes * p as u64 / 100);
+            let scaled = ((done * 100) / total).min(100) as u8;
+            if scaled != last_pct {
+                progress(scaled);
+                last_pct = scaled;
+            }
+        })
+        .await?;
+    }
+    progress(100);
+    Ok(())
 }
 
 /// Download size in MiB, with or without the speech runtime.
@@ -308,9 +392,10 @@ fn every_speech_model_has_a_pinned_download() {
     assert_eq!(download_mb(SpeechModel::GigaAm, true), 243);
     assert_eq!(download_mb(SpeechModel::Qwen3Asr, true), 562);
     assert_eq!(onejev_download_mb(), 751);
-    for (name, url, size, hash) in ONEJEV_FILES {
+    assert_eq!(reflex_download_mb(), 378);
+    for (name, url, size, hash) in ONEJEV_FILES.into_iter().chain(REFLEX_FILES) {
         assert!(url.starts_with("https://huggingface.co/") && url.ends_with(name) && !url.contains("/main/"));
-        assert!(size > 100 << 20 && hash.len() == 64);
+        assert!(size > 0 && hash.len() == 64);
     }
 }
 
