@@ -116,6 +116,16 @@ pub struct AttemptSpan {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub planner_request_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_ms: Option<u64>,
+    #[serde(default)]
+    pub thinking_chars: usize,
+    #[serde(default)]
+    pub thinking_stall: bool,
+    #[serde(default)]
+    pub speculative_prefetches: usize,
+    #[serde(default)]
+    pub local_reflex_used: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_token_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_complete_action_ms: Option<u64>,

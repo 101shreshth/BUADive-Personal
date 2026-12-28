@@ -214,8 +214,14 @@ impl WarmByokClient {
         });
         if is_openai_reasoning_model(&req.model) {
             body["reasoning_effort"] = json!(openai_reasoning_effort(&req.model, req.effort));
+            if req.effort == ReasoningEffort::None {
+                body["max_completion_tokens"] = json!(byok_max_output_tokens(&req.prompt));
+            }
         } else {
             body["temperature"] = json!(0.1);
+            if req.effort == ReasoningEffort::None {
+                body["max_tokens"] = json!(byok_max_output_tokens(&req.prompt));
+            }
         }
 
         let resp = self
@@ -272,12 +278,20 @@ impl WarmByokClient {
         messages.push(json!({ "role": "user", "content": content }));
 
         // Mark system prompt with Anthropic ephemeral prompt caching for ~90% TTFT/token savings!
+        let max_tok = if req.effort == ReasoningEffort::None {
+            byok_max_output_tokens(&req.prompt)
+        } else {
+            4096
+        };
         let mut body = json!({
             "model": req.model,
-            "max_tokens": 4096,
+            "max_tokens": max_tok,
             "stream": true,
             "messages": messages
         });
+        if req.effort == ReasoningEffort::None {
+            body["thinking"] = json!({ "type": "disabled" });
+        }
         if !req.system_prompt.is_empty() {
             body["system"] = json!([{
                 "type": "text",
@@ -336,6 +350,10 @@ impl WarmByokClient {
         let mut gen_cfg = json!({ "temperature": 0.1 });
         if let Some(budget) = gemini_thinking_budget(&req.model, req.effort) {
             gen_cfg["thinkingConfig"] = json!({ "thinkingBudget": budget });
+        }
+        if req.effort == ReasoningEffort::None {
+            gen_cfg["maxOutputTokens"] = json!(byok_max_output_tokens(&req.prompt));
+            gen_cfg["responseMimeType"] = json!("application/json");
         }
 
         let mut body = json!({
@@ -627,6 +645,21 @@ fn is_openai_reasoning_model(model: &str) -> bool {
         || m.starts_with("o4")
         || m.starts_with("gpt-5")
         || m.starts_with("gpt-6")
+}
+
+fn byok_max_output_tokens(prompt: &str) -> u32 {
+    let low = prompt.to_ascii_lowercase();
+    if low.contains("draw_strokes")
+        || low.contains("mspaint")
+        || low.contains("blender")
+        || low.contains("excalidraw")
+        || low.contains("essay")
+        || low.contains("story")
+    {
+        2048
+    } else {
+        512
+    }
 }
 
 fn openai_reasoning_effort(model: &str, effort: ReasoningEffort) -> &'static str {
