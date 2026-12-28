@@ -380,6 +380,10 @@ unsafe extern "system" fn notch_wnd_proc(
             }
             LRESULT(0)
         }
+        windows::Win32::UI::WindowsAndMessaging::WM_SETTINGCHANGE => {
+            keep_notch_always_on_top(hwnd, true);
+            LRESULT(0)
+        }
         WM_DISPLAYCHANGE => {
             keep_notch_always_on_top(hwnd, true);
             LRESULT(0)
@@ -489,12 +493,13 @@ pub(super) fn escape_down() -> bool {
     unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) < 0 }
 }
 
-pub(super) fn present(hwnd: Window, frame: &Pixmap, _scale: f32) {
+pub(super) fn present(hwnd: Window, frame: &Pixmap, scale: f32, floating: bool) {
     let x = (unsafe { GetSystemMetrics(SM_CXSCREEN) } - frame.width() as i32) / 2;
-    present_layered(hwnd, x, 0, frame);
+    let gap = if floating { (FLOATING_GAP * scale).round() as i32 } else { 0 };
+    present_layered(hwnd, x, gap, frame, floating);
 }
 
-fn present_layered(hwnd: HWND, screen_x: i32, screen_y: i32, pixmap: &Pixmap) {
+fn present_layered(hwnd: HWND, screen_x: i32, screen_y: i32, pixmap: &Pixmap, floating: bool) {
     let w = pixmap.width() as i32;
     let h = pixmap.height() as i32;
     unsafe {
@@ -529,7 +534,21 @@ fn present_layered(hwnd: HWND, screen_x: i32, screen_y: i32, pixmap: &Pixmap) {
             d[3] = s[3];
         }
         let old = SelectObject(mem_dc, hbmp);
-        let dst_pt = POINT { x: screen_x, y: screen_y };
+        let mut dst_pt = POINT { x: screen_x, y: screen_y };
+        // Only floating panels need to clear a top-docked taskbar.
+        if floating {
+            use windows::Win32::Graphics::Gdi::{
+                GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+            };
+            let monitor = MonitorFromPoint(dst_pt, MONITOR_DEFAULTTONEAREST);
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(monitor, &mut info).as_bool() {
+                dst_pt.y += info.rcWork.top - info.rcMonitor.top;
+            }
+        }
         let size = SIZE { cx: w, cy: h };
         let src_pt = POINT { x: 0, y: 0 };
         let blend = BLENDFUNCTION {

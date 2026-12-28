@@ -34,8 +34,14 @@ enum Input {
 
 static INPUT: OnceLock<Sender<Input>> = OnceLock::new();
 static BACKING_SCALE: AtomicU32 = AtomicU32::new(0);
+// Keep the panel placement in sync with the rounded or flat pixels it displays.
+struct NotchFrame {
+    pixels: Pixmap,
+    floating: bool,
+}
+
 /// Only the newest frame matters when the main thread falls behind.
-static NEXT_FRAME: Mutex<Option<(Pixmap, f32)>> = Mutex::new(None);
+static NEXT_FRAME: Mutex<Option<(NotchFrame, f32)>> = Mutex::new(None);
 static HOTKEY: Mutex<Option<(AppHandle<CompanionState>, Option<ShortcutId>)>> = Mutex::new(None);
 
 thread_local! {
@@ -235,9 +241,10 @@ pub(super) fn hide(_: Window) {
     });
 }
 
-pub(super) fn present(_: Window, frame: &Pixmap, scale: f32) {
+pub(super) fn present(_: Window, frame: &Pixmap, scale: f32, floating: bool) {
     let scale = scale.max(1.0);
-    if NEXT_FRAME.lock().replace((frame.clone(), scale)).is_some() {
+    let frame = NotchFrame { pixels: frame.clone(), floating };
+    if NEXT_FRAME.lock().replace((frame, scale)).is_some() {
         return; // The main thread has yet to draw the frame this one replaces.
     }
     on_main(|mtm| {
@@ -247,9 +254,17 @@ pub(super) fn present(_: Window, frame: &Pixmap, scale: f32) {
         if BACKING_SCALE.swap(backing.to_bits(), Ordering::Relaxed) != backing.to_bits() {
             wake();
         }
+        let NotchFrame { pixels: frame, floating } = frame;
         let Some(image) = image_from_pixmap(&frame) else { return };
         let size = NSSize::new(frame.width() as f64 / scale as f64, frame.height() as f64 / scale as f64);
-        let rect = below_camera(screen.frame(), screen.safeAreaInsets().top, size);
+        let bounds = screen.frame();
+        let camera = screen.safeAreaInsets().top;
+        let inset = if floating {
+            floating_inset(bounds, screen.visibleFrame(), camera)
+        } else {
+            camera
+        };
+        let rect = below_camera(bounds, inset, size);
         UI.with_borrow(|ui| {
             if let Some((panel, _)) = ui {
                 show_image(panel, rect, &image, 1.0);
@@ -261,10 +276,15 @@ pub(super) fn present(_: Window, frame: &Pixmap, scale: f32) {
     });
 }
 
-/// Top center of the screen, hanging from the camera housing on Macs that have one.
-fn below_camera(screen: NSRect, camera: f64, size: NSSize) -> NSRect {
+fn floating_inset(screen: NSRect, visible: NSRect, camera: f64) -> f64 {
+    let top = |rect: NSRect| rect.origin.y + rect.size.height;
+    camera.max(top(screen) - top(visible)) + f64::from(FLOATING_GAP)
+}
+
+/// Keep the top edge fixed as the panel expands.
+fn below_camera(screen: NSRect, inset: f64, size: NSSize) -> NSRect {
     let x = screen.origin.x + (screen.size.width - size.width) / 2.0;
-    let y = screen.origin.y + screen.size.height - camera - size.height;
+    let y = screen.origin.y + screen.size.height - inset - size.height;
     NSRect::new(NSPoint::new(x, y), size)
 }
 
@@ -326,6 +346,16 @@ mod tests {
         for invalid in ["", "Alt", "A", "Alt+Shift+X+Y", "Ctrl+Ctrl+K", "Alt+Unknown"] {
             assert!(parse_hotkey(invalid).is_err(), "{invalid}");
         }
+    }
+
+    #[test]
+    fn floating_clears_menu_and_camera_even_with_a_dock() {
+        let screen = NSRect::new(NSPoint::new(0., 100.), NSSize::new(1512., 982.));
+        let visible = NSRect::new(NSPoint::new(0., 160.), NSSize::new(1512., 885.));
+        assert_eq!(floating_inset(screen, visible, 32.), 47.);
+        assert_eq!(floating_inset(screen, visible, 0.), 47.);
+        assert_eq!(floating_inset(screen, screen, 32.), 42.);
+        assert_eq!(floating_inset(screen, screen, 0.), 10.);
     }
 
     #[test]
