@@ -62,7 +62,14 @@ pub fn can_steer_early(raw: &str, active: bool) -> bool {
     if let Some(request) = payload(&line) {
         return request.split_whitespace().count() >= 2;
     }
-    active && instruction(&line) && !side_conversation(raw)
+    let eligible = if active { instruction(&line) } else { site_clause(&line).is_some() };
+    eligible && !side_conversation(raw)
+}
+
+// Display an intended request even when its destination is incomplete or
+// the action must wait for final speech. Never display a bystander's aside.
+pub(crate) fn show_partial(raw: &str, active: bool, user_activated: bool) -> bool {
+    addressed(raw) || ((active || user_activated) && instruction(&words(raw)) && !side_conversation(raw))
 }
 
 /// Check the final text independently. A rejected partial can otherwise
@@ -149,13 +156,34 @@ pub fn direct_request(raw: &str) -> bool {
     imperative(&words(raw)) && !side_conversation(raw)
 }
 
+// Two-word, fixed destinations only. In particular, "Open YouTube" alone
+// may still become "Open YouTube Music". Never stream the search terms.
+fn site_clause(line: &str) -> Option<&str> {
+    let (head, rest) = line.split_once(" and").or_else(|| line.split_once(" then"))?;
+    if !matches!(head, "open youtube" | "launch youtube" | "open github" | "launch github") {
+        return None;
+    }
+    if rest.is_empty() {
+        return Some(head);
+    }
+    let tail = rest.strip_prefix(' ')?;
+    let tail = tail.strip_prefix("then ").unwrap_or(tail);
+    matches!(tail.split_whitespace().next(), Some("search" | "find" | "show")).then_some(head)
+}
+
 /// Require agreement across distinct recognizer updates and an explicit
 /// clause break. Only the first clause may be dispatched before finalization.
-pub(crate) fn navigation_head(previous: &str, current: &str) -> Option<String> {
+pub(crate) fn navigation_head(previous: &str, current: &str, user_activated: bool) -> Option<String> {
     if current.contains(['-', '+']) || previous.contains(['-', '+']) {
         return None; // Never normalize a relative workspace number to an absolute one.
     }
     let line = words(current);
+    let before = words(previous);
+    if let Some(head) = site_clause(&line) {
+        return (user_activated && can_steer_early(current, false) && direct_request(previous) && before != line
+            && (before == head || site_clause(&before) == Some(head)))
+            .then(|| head.to_string());
+    }
     let (head, next) = line.split_once(" and ").or_else(|| line.split_once(" then "))?;
     let next = next.strip_prefix("then ").unwrap_or(next);
     if !imperative(next) || !direct_request(current)
@@ -163,7 +191,6 @@ pub(crate) fn navigation_head(previous: &str, current: &str) -> Option<String> {
     {
         return None;
     }
-    let before = words(previous);
     let old_tail = before.strip_prefix(head)?;
     if !matches!(old_tail.split_whitespace().next(), None | Some("and" | "then")) {
         return None;
@@ -366,18 +393,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn idle_sites_require_distinct_matching_updates_and_a_boundary() {
+        let boundary = "Open YouTube and";
+        let full = "Open YouTube and search for cats";
+        for active in [false, true] {
+            assert!(can_steer_early(boundary, active));
+            assert!(can_steer_early(full, active));
+            assert!(!can_steer_early("I told him to open YouTube", active));
+            assert!(!show_partial("Hey Sam, open YouTube", active, true));
+        }
+        assert_eq!(navigation_head(boundary, full, true).as_deref(), Some("open youtube"));
+        assert_eq!(navigation_head("Launch GitHub", "Launch GitHub then find a project", true)
+            .as_deref(), Some("launch github"));
+        for prev in ["", "Open GitHub", "Open YouTube Music", boundary, "I told him to open YouTube"] {
+            assert!(navigation_head(prev, boundary, true).is_none(), "{prev}");
+        }
+        for text in ["Open YouTube", "Open YouTube Studio and", "Open YouTube and actually no",
+            "Open YouTube and then delete a video", "Open Docs and", "Open YouTube and send it",
+            "Buy a subscription and", "Open a link and", "Open YouTube or GitHub"]
+        {
+            assert!(!can_steer_early(text, false), "{text}");
+            assert!(navigation_head("Open YouTube", text, true).is_none(), "{text}");
+        }
+    }
+
+    #[test]
     fn early_navigation_needs_stability_and_a_real_next_clause() {
         let prior = "Go to workspace two.";
         let next = "Go to workspace two and open Firefox";
-        assert_eq!(navigation_head(prior, next).as_deref(), Some("go to workspace two"));
-        assert!(navigation_head("Go to workspace three", next).is_none());
-        assert!(navigation_head("Go to workspace twenty", next).is_none());
-        assert!(navigation_head("Go to workspace -2", "Go to workspace -2 and open mail").is_none());
+        assert_eq!(navigation_head(prior, next, false).as_deref(), Some("go to workspace two"));
+        assert!(navigation_head("Go to workspace three", next, true).is_none());
+        assert!(navigation_head("Go to workspace twenty", next, true).is_none());
+        assert!(navigation_head("Go to workspace -2", "Go to workspace -2 and open mail", true).is_none());
         for text in ["Go to workspace two", "Go to workspace two and", "Go to workspace two or four",
             "Go to workspace two and actually no", "I told him to go to workspace two and open mail",
             "Switch to next workspace and open mail", "Move this window to workspace two and open mail"]
         {
-            assert!(navigation_head(prior, text).is_none(), "{text}");
+            assert!(navigation_head(prior, text, true).is_none(), "{text}");
         }
     }
 

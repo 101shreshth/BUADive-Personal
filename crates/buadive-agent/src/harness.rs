@@ -1659,9 +1659,11 @@ impl AgentHarness {
                     #[cfg(target_os = "linux")]
                     let started_on_partial = !input.is_final;
                     #[cfg(target_os = "linux")]
-                    let early_workspace = started_on_partial && tool == "window_control"
-                        && args["action"] == "workspace"
-                        && input.signal == buadive_core::SteerSignal::DirectLocal;
+                    let early_navigation = started_on_partial
+                        && input.source == SteerSource::VoicePartial
+                        && input.signal == buadive_core::SteerSignal::DirectLocal
+                        && ((tool == "window_control" && args["action"] == "workspace")
+                            || (tool == "open_url" && controller::early_navigation_request(&input.text)));
                     let mut local_steered_in_flight = false;
                     let local_started = Instant::now();
                     let local_res = {
@@ -1812,7 +1814,7 @@ impl AgentHarness {
                             let wait_for_end = verified_scroll;
                             let timeout = Duration::from_millis(1600);
                             #[cfg(target_os = "linux")]
-                            let (wait_for_end, timeout) = if early_workspace {
+                            let (wait_for_end, timeout) = if early_navigation {
                                 // Capture caps an utterance at 900 × 32 ms. Do not start
                                 // a planner turn for an already executed first clause.
                                 (true, Duration::from_secs(30))
@@ -1829,7 +1831,7 @@ impl AgentHarness {
                                         task_record.ingest_utterance(&input);
                                     }
                                     #[cfg(target_os = "linux")]
-                                    PendingSpeechWake::LostStream if early_workspace => {
+                                    PendingSpeechWake::LostStream if early_navigation => {
                                         final_quiet = true;
                                         final_summary = std::mem::take(&mut last_action_report);
                                         break 'planning;
@@ -1874,6 +1876,12 @@ impl AgentHarness {
                                 };
                             }
                             if redirected {
+                                #[cfg(target_os = "linux")]
+                                if early_navigation && tool == "open_url" {
+                                    // A cumulative final still names the opening action. Keep
+                                    // the completed dispatch recorded even for an empty result.
+                                    last_action_report.push_str("\nThe initial site was opened during speech. Continue with the remaining request without reopening that page.");
+                                }
                                 if last_snap.is_none() {
                                     last_snap = self.executor.uia.snapshot_foreground(90).await.ok();
                                     if last_snap.is_some() { exec_gate.note_dom_refreshed(); }

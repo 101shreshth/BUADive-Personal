@@ -98,6 +98,26 @@ pub fn short_navigation_request(text: &str) -> bool {
 #[cfg(target_os = "linux")]
 pub fn early_navigation_request(text: &str) -> bool {
     crate::local::absolute_workspace(text).is_some()
+        || matches!(crate::local::launch_with_catalog_state(text, false, None),
+            Some(("open_url", args)) if matches!(args["url"].as_str(),
+                Some("https://www.youtube.com/" | "https://github.com/")))
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn early_sites_must_resolve_to_an_allowlisted_home_page() {
+    for head in ["open youtube", "launch github"] {
+        assert!(early_navigation_request(head), "{head}");
+        let event = SteerEvent::voice_partial(head, head, 2).with_signal(SteerSignal::DirectLocal);
+        let action = crate::local::early_launch(&event, None).unwrap();
+        assert_eq!(action.tool, "open_url");
+        assert!(action.has_trailing_clause);
+    }
+    for text in ["Open Docs", "Open YouTube Music", "Open example.com", "Open the first link",
+        "Send a message", "Delete all", "I told him to open YouTube"]
+    {
+        assert!(!early_navigation_request(text), "{text}");
+    }
 }
 
 #[cfg(target_os = "linux")]
