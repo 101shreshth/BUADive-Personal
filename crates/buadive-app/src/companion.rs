@@ -2168,8 +2168,9 @@ fn build_models_pane(s: &CompanionState, k: &Kit, stack: bool) -> El {
     col().grow(1.).shrink().min_h(0.).w_full()
         .child(col().px(inset).pt(12.).gap(12.).w_full().child(header).child(tabs))
         .child(body)
+        .children(s.toast.as_ref().map(|t| text(t.clone()).font(inter_style(13., 450.)).color(text_muted())
+            .px(inset).py(10.).w_full().truncate().help(t.clone())))
         .children(overlays)
-        .children(s.toast.as_ref().map(|t| field_label(t).px(inset).py(10.).truncate()))
 }
 
 fn model_settings(s: &CompanionState, k: &Kit, stack: bool, overlays: &mut Vec<El>) -> El {
@@ -3359,8 +3360,8 @@ fn build_byok_config_section(s: &CompanionState, k: &Kit, stack: bool) -> El {
 
     let status_el = if let Some((ok, ref msg)) = s.byok_test_status {
         text(msg.clone())
-            .font(inter_style(11.5, 500.0).lh(15.0))
-            .color(if ok { Color::srgb(0x4ADE80) } else { Color::srgb(0xF87171) })
+            .font(inter_style(12.5, 500.).lh(17.))
+            .color(if ok { success_color() } else { warning_color() })
             .truncate()
             .grow(1.0)
             .shrink()
