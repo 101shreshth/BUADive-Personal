@@ -621,10 +621,14 @@ pub struct AppConfig {
     pub dive4_experiments: Dive4ExperimentsConfig,
     pub hotkeys: HotkeyConfig,
     pub voice: VoiceConfig,
-    /// Ask TypeSafe Jev about ambiguous final transcripts. The API key stays in the environment.
+    /// Ask TypeSafe Jev about ambiguous final transcripts. Credentials stay outside the profile.
     #[cfg(target_os = "linux")]
     #[serde(default)]
     pub jev_voice_filter: bool,
+    /// Independently opt into text-only navigation classification after local rules miss.
+    #[cfg(target_os = "linux")]
+    #[serde(default)]
+    pub jev_navigation: bool,
     pub byok: ByokConfig,
 }
 
@@ -661,6 +665,8 @@ impl Default for AppConfig {
             voice: VoiceConfig::default(),
             #[cfg(target_os = "linux")]
             jev_voice_filter: false,
+            #[cfg(target_os = "linux")]
+            jev_navigation: false,
             byok: ByokConfig::default(),
         }
     }
@@ -863,11 +869,19 @@ mod tests {
         let mut old = serde_json::to_value(AppConfig::default()).unwrap();
         assert_eq!(old["jev_voice_filter"], false);
         old.as_object_mut().unwrap().remove("jev_voice_filter");
+        old.as_object_mut().unwrap().remove("jev_navigation");
         let mut cfg: AppConfig = serde_json::from_value(old).unwrap();
-        assert!(!cfg.jev_voice_filter);
+        assert!(!cfg.jev_voice_filter && !cfg.jev_navigation);
         cfg.jev_voice_filter = true;
         let saved = serde_json::to_value(cfg).unwrap();
-        assert!(serde_json::from_value::<AppConfig>(saved).unwrap().jev_voice_filter);
+        let mut cfg = serde_json::from_value::<AppConfig>(saved).unwrap();
+        assert!(cfg.jev_voice_filter && !cfg.jev_navigation);
+        cfg.jev_navigation = true;
+        cfg.jev_voice_filter = false;
+        let saved = serde_json::to_value(cfg).unwrap();
+        assert_eq!(saved["jev_navigation"], true);
+        assert_eq!(saved["jev_voice_filter"], false);
+        assert!(saved.get("typesafe_api_key").is_none());
     }
 
     #[test]

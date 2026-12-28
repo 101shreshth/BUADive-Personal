@@ -708,6 +708,10 @@ impl AgentHarness {
             cfg.reasoning_effort,
             readiness_ttl,
         );
+        #[cfg(target_os = "linux")]
+        let mut jev_hint = None;
+        #[cfg(target_os = "linux")]
+        let mut tried_jev = false;
         let mut bot_game: Option<crate::bot::Game> = None;
         let mut progress = Progress::default();
         let mut escalation = crate::model_profile::EscalationTracker::new(2);
@@ -1344,6 +1348,35 @@ impl AgentHarness {
                             .then(|| crate::local::click_visible_button(&input.text, last_snap.as_ref()?))
                             .flatten()
                     });
+                // Only classify an unresolved, complete request. Cache the hint over
+                // the one cold-readiness retry, never over a change of intent.
+                #[cfg(target_os = "linux")]
+                let (direct, jev_route) = if direct.is_none() && cfg.jev_navigation
+                    && round == 1 && !first_dispatch_recorded && !cfg.controller_observation_mode
+                    && matches!(ctrl_decision, ControllerDecision::ConsultPlanner { .. })
+                    && pending.is_empty() && steer_notes.is_empty() && recovery_note.is_empty()
+                {
+                    if !tried_jev && steer_rx.is_empty() {
+                        tried_jev = true;
+                        let began = Instant::now();
+                        jev_hint = crate::jev_navigation::classify(&input, &cfg, last_snap.as_ref(), &self.hub).await;
+                        if let Some(hint) = &jev_hint {
+                            self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::LocalDecision,
+                                "Jev navigation", hint.launch.tool).with_duration(began.elapsed().as_millis() as u64));
+                        }
+                        if self.hub.is_cancelled() || !steer_rx.is_empty() {
+                            round = round.saturating_sub(1);
+                            continue 'planning;
+                        }
+                    }
+                    match jev_hint.as_ref().filter(|h| h.applies(&input, &self.hub)) {
+                        Some(h) if self.executor.approval_label(h.launch.tool, &h.launch.args, last_snap.as_ref()).is_none()
+                            => (Some(h.launch.clone()), true),
+                        _ => (None, false),
+                    }
+                } else { (direct, false) };
+                #[cfg(not(target_os = "linux"))]
+                let jev_route = false;
                 if !model_ready
                     && (direct.is_some()
                         || crate::bot::requested(&input.text)
@@ -1430,7 +1463,7 @@ impl AgentHarness {
                             }
                             model_ready = true;
                             self.live_status.write().thinking_text.clear();
-                            if direct.is_some() && needs_session {
+                            if direct.is_some() && needs_session && !jev_route {
                                 // Overlap SYSTEM_PROMPT thread/session warm-up with local app/URL launch
                                 // only when a fresh session is actually needed, using the exact turn prompt!
                                 let warm_p = providers.clone();
@@ -1538,6 +1571,34 @@ impl AgentHarness {
                             break;
                         }
                     }
+                    #[cfg(target_os = "linux")]
+                    let (bound, current) = if jev_route {
+                        let hint = jev_hint.take().expect("only accepted hints are dispatched");
+                        let current = if let Some(bound) = &hint.window {
+                            let live = tokio::select! {
+                                biased;
+                                _ = self.hub.cancelled() => continue 'planning,
+                                res = tokio::time::timeout(Duration::from_millis(150),
+                                    self.executor.uia.foreground_window_info()) => res.ok().and_then(Result::ok),
+                            };
+                            let live = live.filter(|w| w.is_foreground && w.hwnd == bound.hwnd
+                                && w.process_name == bound.process_name && w.title == bound.title
+                                && !cfg.is_app_excluded(&w.process_name, &w.title));
+                            let Some(w) = live else {
+                                final_summary = "The active window changed before navigation.".into();
+                                verification_state = VerificationState::Blocked;
+                                break 'planning;
+                            };
+                            Some(WindowBinding { hwnd: w.hwnd, process_name: w.process_name, title: w.title })
+                        } else { None };
+                        if !hint.applies(&input, &self.hub) || !steer_rx.is_empty() {
+                            round = round.saturating_sub(1);
+                            continue 'planning;
+                        }
+                        (hint.window, current)
+                    } else { (None, None) };
+                    #[cfg(not(target_os = "linux"))]
+                    let (bound, current): (Option<WindowBinding>, Option<WindowBinding>) = (None, None);
                     let local_intent_gen = self.hub.intent_generation();
                     let local_rev = exec_gate.next_plan_revision();
                     let local_key = ActionKey {
@@ -1558,8 +1619,8 @@ impl AgentHarness {
                         provider_ready: model_ready,
                         tool,
                         args: &args,
-                        bound_window: None,
-                        current_window: None,
+                        bound_window: bound.as_ref(),
+                        current_window: current.as_ref(),
                         consequential_authorized: false,
                     });
                     if verdict != GateVerdict::Allow {
@@ -1807,7 +1868,7 @@ impl AgentHarness {
                                     && crate::local::early_launch(&input, Some(&self.executor.apps))
                                         .is_some_and(|a| !a.has_trailing_clause && a.tool == tool && a.args == args);
                                 redirected |= if verified_scroll {
-                                    !crate::local::is_scroll_command(&input.text)
+                                    !jev_route && !crate::local::is_scroll_command(&input.text)
                                 } else {
                                     (has_trailing && !confirmed_launch) || local_steered_in_flight || tool == "scroll"
                                 };

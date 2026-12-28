@@ -3,6 +3,8 @@ mod bot;
 mod search;
 mod agenda;
 mod local;
+#[cfg(target_os = "linux")]
+mod jev_navigation;
 #[cfg(test)]
 mod dive4_tests;
 pub mod arena;
