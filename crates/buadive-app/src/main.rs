@@ -358,6 +358,7 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
     let Some(instance) = instance::claim(&AppConfig::config_path()).map(Arc::new) else {
         return Ok(());
     };
+    updates::cleanup_stale();
     // Both calls show the system prompt once. The timeline reports a missing permission.
     #[cfg(target_os = "macos")]
     {
@@ -545,13 +546,20 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
     });
 
     companion::run_rune_companion(deps);
+    tracing::info!("Companion exited cleanly; running shutdown and pending update finish");
 
     notch::release_shortcut();
     instance.release();
     voice.shutdown();
-    rt.block_on(providers.shutdown_all());
+    let _ = rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(3), providers.shutdown_all()).await
+    });
+    rt.shutdown_timeout(Duration::from_secs(1));
     let result = updates::finish();
-    if let Err(e) = &result { package::report_error(e); }
+    if let Err(e) = &result {
+        tracing::error!("Update finish failed: {e:#}");
+        package::report_error(e);
+    }
     result
 }
 

@@ -248,6 +248,7 @@ unsafe extern "system" fn notch_wnd_proc(
 ) -> LRESULT {
     match msg {
         RELEASE_HOTKEY => {
+            NOTCH_HWND.store(0, Ordering::Release);
             let old = ACTIVE_KEY.swap(0, Ordering::AcqRel);
             if old != 0 {
                 let _ = unsafe { UnregisterHotKey(hwnd, old) };
@@ -256,6 +257,8 @@ unsafe extern "system" fn notch_wnd_proc(
                 let _ = unsafe { UnregisterHotKey(hwnd, HOTKEY_LENS_ID) };
             }
             remove_tray_icon(hwnd);
+            let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+            let _ = unsafe { DestroyWindow(hwnd) };
             LRESULT(0)
         }
         REBIND => {
