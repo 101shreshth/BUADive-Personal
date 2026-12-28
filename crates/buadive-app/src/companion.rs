@@ -4165,7 +4165,6 @@ pub fn render_headless_snap(out_path: &str, tab: ActiveTab, screen: &str) -> any
     let w_pt = 1180.0f32;
     let h_pt = 740.0f32;
     let scale = 1.5f32;
-    #[cfg(target_os = "linux")]
     let (w_pt, h_pt, scale) = match std::env::var("BUADIVE_SNAP_SIZE") {
         Ok(value) => {
             let (w, h) = value.split_once('x').ok_or_else(|| anyhow::anyhow!("Expected WIDTHxHEIGHT"))?;
