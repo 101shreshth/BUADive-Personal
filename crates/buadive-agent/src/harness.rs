@@ -700,6 +700,9 @@ impl AgentHarness {
         );
         let mut bot_game: Option<crate::bot::Game> = None;
         let mut progress = Progress::default();
+        #[cfg(target_os = "linux")]
+        let mut cookie_opened = false;
+
         let mut escalation = crate::model_profile::EscalationTracker::new(2);
         let app_notes = buadive_core::AppNotesStore::load();
         'planning: loop {
@@ -720,6 +723,8 @@ impl AgentHarness {
             }
             if let Some(change) = transition.take() {
                 bot_game = None;
+                #[cfg(target_os = "linux")]
+                { cookie_opened = false; }
                 let step = offset + steps_taken;
                 let log = |title: &str, detail: &str| self.traces.push_event(&run_id,
                     TraceEvent::new(step, TraceEventKind::StatusUpdate, title, detail));
@@ -1282,6 +1287,11 @@ impl AgentHarness {
                     _ => {}
                 }
 
+                #[cfg(target_os = "linux")]
+                let live_board = crate::linux_gameplay::blocks_requested(&input)
+                    && last_snap.as_ref().is_some_and(|s| crate::linux_gameplay::eligible(s, &cfg));
+                #[cfg(not(target_os = "linux"))]
+                let live_board = false;
                 let prefix = pending_launch.filter(|(first, _)| input.extends(first)
                     && !agenda::revises_plan(first, &input));
                 let has_more = prefix.is_some();
@@ -1326,7 +1336,7 @@ impl AgentHarness {
                             .flatten()
                     });
                 if !model_ready
-                    && (direct.is_some()
+                    && (direct.is_some() || live_board
                         || crate::bot::requested(&input.text)
                         || crate::tictactoe::requested(&input.text))
                 {
@@ -1629,6 +1639,8 @@ impl AgentHarness {
                     };
                     match local_res {
                         Ok(mut action) => {
+                            #[cfg(target_os = "linux")]
+                            crate::linux_gameplay::track_origin(&mut cookie_opened, tool, &args);
                             track_scroll(&mut task_record, &mut action, last_snap.as_ref(), &args, exec_gate.dom_generation());
                             if !self
                                 .settle_delayed_toggle(
@@ -1781,6 +1793,53 @@ impl AgentHarness {
 
             if last_snap.is_none() && pinned_hwnd.is_none() {
                 last_snap = self.executor.uia.snapshot_foreground(90).await.ok();
+            }
+
+            #[cfg(target_os = "linux")]
+            if pinned_hwnd.is_none() && model_ready && crate::linux_gameplay::blocks_requested(&input)
+                && let Some(snap) = last_snap.as_ref()
+                && crate::linux_gameplay::eligible(snap, &cfg)
+            {
+                let moves = tokio::select! {
+                    biased;
+                    _ = self.hub.cancelled() => {
+                        exec_gate.on_cancel();
+                        final_summary = "Cancelled by user.".into();
+                        break 'planning;
+                    }
+                    Some(ev) = crate::linux_gameplay::next_instruction(steer_rx) => {
+                        transition = agenda::route(&input, &ev);
+                        if transition.is_none() {
+                            self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes);
+                        }
+                        last_snap = None;
+                        pending_images.clear();
+                        continue 'planning;
+                    }
+                    outcome = crate::linux_gameplay::play(&self.executor, &self.hub, &cfg, snap, model_ready,
+                        &mut exec_gate, &run_id, || {
+                            self.set_status_text("Playing · Stop to interrupt");
+                            self.traces.update_metrics(&run_id, |m| {
+                                m.first_dispatch_ms.get_or_insert(started.elapsed().as_millis() as u64);
+                            });
+                        }) => outcome,
+                };
+                match moves {
+                    Ok(0) => {} // Menus and unfamiliar boards still need the planner.
+                    Ok(n) => {
+                        local_actions_count += n;
+                        last_action_report = format!("Played {n} keys locally. The board stopped responding or changed. Check the current screen before acting. Do not restart a finished game.");
+                        self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::ToolResult,
+                            "Local game controls", &last_action_report));
+                        pending_images.clear();
+                        last_snap = self.executor.uia.snapshot_foreground(90).await.ok();
+                        if last_snap.is_some() { exec_gate.note_dom_refreshed(); }
+                    }
+                    Err(e) => {
+                        final_summary = format!("Stopped game controls. {e}");
+                        break 'planning;
+                    }
+                }
             }
 
             // Near-instant local Google Tic-Tac-Toe player (0 LLM calls per move, ~2s full game!)
@@ -2126,6 +2185,16 @@ impl AgentHarness {
             if last_snap.as_ref().is_some_and(keyboard_game) {
                 turn_prompt.push_str("When asked to play, try the requested game immediately. Slow reactions alone are no reason to ask again. For a moving board, use one short batch of plain game keys followed by a screenshot of the playfield in that same batch. Reassess the new piece before the next batch. Never search the page, navigate away or restart an active game.\n");
             }
+            #[cfg(target_os = "linux")]
+            if input.is_final && crate::executor::repeat_game_requested(&input.text)
+                && std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some_and(|s| !s.is_empty())
+            {
+                turn_prompt.push_str("Use https://orteil.dashnet.org/cookieclicker/ for Cookie Clicker. When the game is visible, send one plain click with x,y at the center of the big cookie. BUA repeats that tap locally while the game responds. Do not plan a click loop or buy upgrades.\n");
+            }
+            #[cfg(target_os = "linux")]
+            if crate::linux_gameplay::blocks_requested(&input) && last_snap.as_ref().is_some_and(keyboard_game) {
+                turn_prompt.push_str("Emit steps first. Send each directional hotkey as a complete object immediately, with one key per step. No introductory text.\n");
+            }
             if let Some(packet) = handoff_packet.take() {
                 turn_prompt.push_str(&packet);
                 turn_prompt.push('\n');
@@ -2355,6 +2424,14 @@ impl AgentHarness {
             let (stream_act_tx, mut stream_act_rx) = mpsc::unbounded_channel::<buadive_providers::StreamedAction>();
             #[cfg(target_os = "linux")]
             let steps_first = matches!(cfg.provider, buadive_core::ProviderKind::Codex | buadive_core::ProviderKind::Claude);
+            #[cfg(target_os = "linux")]
+            let mut preflight = last_snap.as_ref().filter(|s| stream_enabled && steps_first && model_ready
+                && pinned_hwnd.is_none() && crate::linux_gameplay::blocks_requested(&input)
+                && crate::linux_gameplay::eligible(s, &cfg)).map(|s| s.window.clone());
+            #[cfg(target_os = "linux")]
+            let directions = Arc::new(std::sync::atomic::AtomicBool::new(preflight.is_some()));
+            #[cfg(target_os = "linux")]
+            let directions_bg = Arc::clone(&directions);
             let stream_watcher = tokio::spawn(async move {
                 let mut json = String::new();
                 let mut answer = String::new();
@@ -2367,6 +2444,17 @@ impl AgentHarness {
                 while let Some(d) = delta_rx.recv().await {
                     if status_arc.read().activity == Activity::StartingCli {
                         status_arc.write().activity = Activity::Thinking;
+                    }
+                    // A reasoning event can overlap a read-only focus check with generation.
+                    // No reasoning or incomplete output is ever interpreted as an action.
+                    #[cfg(target_os = "linux")]
+                    if matches!(&d, TurnDelta::Thought(_)) && let Some(expected) = preflight.take() {
+                        let valid = Arc::clone(&directions_bg);
+                        tokio::task::spawn_blocking(move || {
+                            if !buadive_uia::foreground_window().is_some_and(|w| crate::linux_gameplay::same_window(&expected, &w)) {
+                                valid.store(false, std::sync::atomic::Ordering::Release);
+                            }
+                        });
                     }
                     if let TurnDelta::Text(t) = d {
                         if !first_out && !t.trim().is_empty() {
@@ -2488,9 +2576,15 @@ impl AgentHarness {
                         if !early.accepts(s_act.seq) || dom_changed_mid_turn || plan_revised {
                             continue;
                         }
+                        #[cfg(target_os = "linux")]
+                        let game_direction = directions.load(std::sync::atomic::Ordering::Acquire)
+                            && s_act.is_game_direction() && early.sent.iter().all(|s| s.tool == "hotkey")
+                            && !self.hub.is_paused() && steer_rx.is_empty();
+                        #[cfg(not(target_os = "linux"))]
+                        let game_direction = false;
                         if s_act.is_consequential
                             || streamed_in_turn >= MAX_STREAMED_CHAIN
-                            || !crate::plan_guard::is_safe_early_stream_action(
+                            || !game_direction && !crate::plan_guard::is_safe_early_stream_action(
                                 &s_act.step,
                                 last_snap.as_ref(),
                             )
@@ -2500,7 +2594,7 @@ impl AgentHarness {
                         }
                         // Deduplicate identical consecutive streamed actions (e.g. duplicate switch_tab!)
                         let s_sig = format!("{}:{}", s_act.step.tool, s_act.step.args);
-                        if last_streamed_sig.as_deref() == Some(s_sig.as_str()) {
+                        if !game_direction && last_streamed_sig.as_deref() == Some(s_sig.as_str()) {
                             continue;
                         }
                         // Safe early streaming dispatch (DIVE2.md §3): executes validated complete
@@ -2531,6 +2625,12 @@ impl AgentHarness {
                             let Ok(Ok(w)) = tokio::time::timeout(
                                 Duration::from_millis(150), self.executor.uia.foreground_window_info()
                             ).await else { continue; };
+                            if game_direction && (!directions.load(std::sync::atomic::Ordering::Acquire)
+                                || !crate::linux_gameplay::same_window(&snap.window, &w)
+                                || buadive_cursor::confirm_dialog_hwnd() != 0
+                                || self.hub.is_paused() || !steer_rx.is_empty()) {
+                                continue;
+                            }
                             let live = WindowBinding { hwnd: w.hwnd, process_name: w.process_name, title: w.title };
                             if self.hub.is_cancelled() || live.hwnd == 0 || !expected.matches(&live) {
                                 continue;
@@ -2592,13 +2692,15 @@ impl AgentHarness {
                             let stream_started = Instant::now();
                             let streamed = self
                                 .executor
-                                .execute_observed(
+                                .execute_batch_step(
                                     &s_act.step.tool,
                                     &s_act.step.args,
                                     last_snap.as_ref(),
                                     &cfg,
-                                    true,
+                                    !game_direction,
                                     Some(self.hub.clone()),
+                                    #[cfg(target_os = "linux")]
+                                    game_direction,
                                 )
                                 .await;
                             if let Ok(mut exec) = streamed {
@@ -2607,6 +2709,8 @@ impl AgentHarness {
                                     self.hub.request_cancel();
                                     continue;
                                 }
+                                #[cfg(target_os = "linux")]
+                                crate::linux_gameplay::track_origin(&mut cookie_opened, &s_act.step.tool, &s_act.step.args);
                                 track_scroll(&mut task_record, &mut exec, last_snap.as_ref(), &s_act.step.args,
                                     exec_gate.dom_generation());
                                 self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::ToolResult,
@@ -3874,7 +3978,7 @@ impl AgentHarness {
                                 || planned.args.get("watch_id").is_some()
                                 || planned.args.get("watch_name").is_some());
                         let sig = format!("{}:{}", planned.tool, planned.args);
-                        if sig == last_tool_sig && !is_passive_watch {
+                        if sig == last_tool_sig && !is_passive_watch && !key_frame_batch {
                             repeat_count += 1;
                             if repeat_count >= 2 {
                                 escalation.record_stuck(&cfg.stuck_escalation_model);
@@ -3929,11 +4033,28 @@ impl AgentHarness {
                         }
                         // Ask only now that the arguments are final, so the dialog names the control
                         // that will really be clicked.
+                        #[cfg(target_os = "linux")]
+                        let repeat_game = planned.tool == "click" && input.is_final && model_ready
+                            && pinned_hwnd.is_none() && crate::executor::repeat_game_requested(&input.text)
+                            && std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some_and(|s| !s.is_empty())
+                            && last_snap.as_ref().is_some_and(|s| {
+                                !cfg.is_app_excluded(&s.window.process_name, &s.window.title)
+                                    && crate::linux_gameplay::cookie_origin(s, cookie_opened)
+                                    && crate::executor::repeat_game_target(&planned.args, s)
+                            });
                         let approval = if cfg.confirm_dialog_enabled && pinned_hwnd.is_none() {
                             self.executor.approval_label(&planned.tool, &planned.args, last_snap.as_ref())
                         } else {
                             None
                         };
+                        #[cfg(target_os = "linux")]
+                        let approval = if repeat_game && approval.is_some() {
+                            if self.confirm_handler.is_none() {
+                                final_summary = "Repeated taps need confirmation.".into();
+                                break 'planning;
+                            }
+                            Some("Repeat taps on the big cookie while the game responds, until Stop".to_owned())
+                        } else { approval };
                         if let Some(label) = approval {
                             if let Some(ref handler) = self.confirm_handler {
                                 let h = Arc::clone(handler);
@@ -4009,6 +4130,39 @@ impl AgentHarness {
                                 AttemptSpan::record_earliest(&mut s.native_input_ms, d_ms);
                             });
                         }
+                        #[cfg(target_os = "linux")]
+                        if repeat_game {
+                            self.set_status_text("Tapping the cookie · Stop to interrupt");
+                            let repeated = tokio::select! {
+                                biased;
+                                _ = self.hub.cancelled() => {
+                                    exec_gate.on_cancel();
+                                    final_summary = "Cancelled by user.".into();
+                                    break 'planning;
+                                }
+                                Some(ev) = crate::linux_gameplay::next_instruction(steer_rx) => {
+                                    transition = agenda::route(&input, &ev);
+                                    if transition.is_none() {
+                                        self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes);
+                                    }
+                                    last_snap = None;
+                                    pending_images.clear();
+                                    continue 'planning;
+                                }
+                                result = self.executor.repeat_game_click(&input.text, &planned.args, last_snap.as_ref(), &self.hub) => result,
+                            };
+                            match repeated {
+                                Some(Ok(n)) => {
+                                    local_actions_count += n;
+                                    final_summary = format!("Stopped after {n} taps because the cookie count stopped changing.");
+                                }
+                                Some(Err(e)) => final_summary = format!("Stopped tapping. {e}"),
+                                None => final_summary = "The game target changed.".into(),
+                            }
+                            self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::ToolResult,
+                                "Game taps ended", &final_summary));
+                            break 'planning;
+                        }
                         let observe_after = step_needs_observe[idx];
                         let is_watch_tool = matches!(planned.tool.as_str(), "wait" | "watch_dom");
                         let action_started = Instant::now();
@@ -4077,6 +4231,8 @@ impl AgentHarness {
                         };
                         match exec_res {
                             Ok(mut exec) => {
+                                #[cfg(target_os = "linux")]
+                                crate::linux_gameplay::track_origin(&mut cookie_opened, &planned.tool, &planned.args);
                                 track_scroll(&mut task_record, &mut exec, last_snap.as_ref(), &planned.args,
                                     exec_gate.dom_generation());
                                 if !self

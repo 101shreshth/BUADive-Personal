@@ -20,6 +20,12 @@ use serde_json::Value;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "linux")]
+#[path = "repeat_game.rs"]
+mod repeat_game;
+#[cfg(target_os = "linux")]
+pub(crate) use repeat_game::{repeat_game_requested, repeat_game_target};
+
 #[derive(Debug, Clone)]
 pub struct ExecutedImageMeta {
     #[cfg(target_os = "linux")]

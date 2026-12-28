@@ -4,7 +4,7 @@ import importlib.util
 import os
 import unittest
 from pathlib import Path
-from unittest.mock import patch, Mock
+from unittest.mock import patch, Mock, MagicMock
 
 src = Path(__file__).resolve().parents[1] / "crates/buadive-cursor/src/input/touch.py"
 spec = importlib.util.spec_from_file_location("touch", src)
@@ -47,6 +47,23 @@ class IndependentTap(unittest.TestCase):
             self.win, [self.mon], list(others), self.layers, out, *self.point[-2:]
         )
 
+    def test_hot_window_checks_use_local_read_only_queries(self):
+        conn = MagicMock()
+        conn.makefile.return_value.__enter__.return_value.read.return_value = b'{"address":"0xff"}'
+        with (
+            patch.dict(os.environ, XDG_RUNTIME_DIR="/fake", HYPRLAND_INSTANCE_SIGNATURE="fake"),
+            patch.object(t.socket, "socket") as sock,
+            patch.object(t.subprocess, "check_output", return_value=b'{"address":"0xbb"}') as fallback,
+        ):
+            sock.return_value.__enter__.return_value = conn
+            self.assertEqual(t.hypr("activewindow"), {"address": "0xff"})
+            conn.connect.assert_called_once_with("/fake/hypr/fake/.socket.sock")
+            conn.sendall.assert_called_once_with(b"j/activewindow")
+            fallback.assert_not_called()
+            conn.connect.side_effect = OSError("no IPC")
+            self.assertEqual(t.hypr("activewindow"), {"address": "0xbb"})
+            fallback.assert_called_once_with(["hyprctl", "-j", "activewindow"], timeout=0.6)
+
     def test_fractional_scale_and_negative_origin(self):
         self.assertEqual(
             self.position(), (round(1177.5 * 65535 / 2580), round(850.5 * 65535 / 1080))
@@ -86,6 +103,31 @@ class IndependentTap(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.position()
 
+    def test_scored_game_contacts_pin_title_suffix_window_and_geometry(self):
+        self.win["title"] = "0 cookies - Cookie Clicker — Zen Browser"
+        self.point[1] = self.win["title"]
+        point = [*self.point, self.win["address"]]
+        self.win["title"] = "1 cookie - Cookie Clicker — Zen Browser"
+        self.assertEqual(t.target(self.win, *point), self.win["address"])
+        with self.assertRaises(RuntimeError):
+            t.target(self.win, *self.point)  # Ordinary tap still requires an exact title.
+        point[1] = self.win["title"]
+        self.win["title"] = "1,002 cookies - Cookie Clicker — Zen Browser"
+        self.assertEqual(t.target(self.win, *point), self.win["address"])
+        for change in (
+            dict(title="0 cookies - Cookie Clicker — Zen Browser"),
+            dict(title="3 cookies - Cookie Clicker — Other Browser"),
+            dict(title="3 cookies - Cookie Clicker Store — Zen Browser"),
+            dict(title="Accept cookies"),
+            dict(at=[23, 71]),
+            dict(hidden=True),
+        ):
+            with self.assertRaises(RuntimeError):
+                t.target(dict(self.win, **change), *point)
+        point[0] = (224 << 16) | 1
+        with self.assertRaises(RuntimeError):
+            t.target(dict(self.win, address="0xbee"), *point)
+
     def test_prepare_requires_separate_commit_and_revalidates(self):
         def query(op, *args):
             if op == "getoption":
@@ -119,6 +161,20 @@ class IndependentTap(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 t.dispatch("tap", ticket)
             self.assertEqual(t.device.tap.call_count, 1)
+
+            self.win["title"] = "0 cookies - Cookie Clicker — Zen Browser"
+            self.point[1] = self.win["title"]
+            ticket, pinned, score = t.dispatch("prepare", *self.point, "")
+            self.assertEqual((pinned, score), ("0x1af", 0))
+            self.win["title"] = "3 cookies - Cookie Clicker — Zen Browser"
+            t.dispatch("tap", ticket)
+            self.assertEqual(t.device.tap.call_count, 2)
+            ticket, _, score = t.dispatch("prepare", *self.point, pinned)
+            self.assertEqual(score, 3)
+            self.win["title"] = "Buy cookies"
+            with self.assertRaises(RuntimeError):
+                t.dispatch("tap", ticket)
+            self.assertEqual(t.device.tap.call_count, 2)
 
     def test_releases_contact_after_write_error(self):
         dev = t.Touch.__new__(t.Touch)

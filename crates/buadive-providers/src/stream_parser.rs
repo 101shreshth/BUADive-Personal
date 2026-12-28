@@ -13,6 +13,20 @@ pub struct StreamedAction {
     pub is_consequential: bool,
 }
 
+#[cfg(target_os = "linux")]
+impl StreamedAction {
+    /// Syntax only. The caller must separately authorize gameplay and recheck
+    /// the live foreground window, intent and cancellation for every press.
+    pub fn is_game_direction(&self) -> bool {
+        self.step.tool == "hotkey"
+            && self.step.args.as_object().is_some_and(|args| {
+                args.len() == 1 && args.get("keys").and_then(Value::as_str).is_some_and(|key| {
+                    ["left", "right", "up"].iter().any(|k| key.eq_ignore_ascii_case(k))
+                })
+            })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum StreamParseEvent {
     Thought(String),
@@ -37,7 +51,7 @@ enum StreamMode {
 /// numbers, and rejects conflicting sequences or trailing prose after a terminal action.
 pub struct StreamingActionParser {
     #[cfg(target_os = "linux")]
-    steps_first: bool,
+    cli_step: Option<ObjectScan>,
     buffer: String,
     mode: StreamMode,
     scan_pos: usize,
@@ -59,7 +73,7 @@ impl StreamingActionParser {
     pub fn new() -> Self {
         Self {
             #[cfg(target_os = "linux")]
-            steps_first: false,
+            cli_step: None,
             buffer: String::new(),
             mode: StreamMode::Undecided,
             scan_pos: 0,
@@ -76,7 +90,7 @@ impl StreamingActionParser {
     /// are still handled by the normal buffered decision parser.
     #[cfg(target_os = "linux")]
     pub fn steps_first() -> Self {
-        Self { steps_first: true, thought_emitted: true, ..Self::new() }
+        Self { cli_step: Some(ObjectScan::default()), thought_emitted: true, ..Self::new() }
     }
 
     pub fn has_failed(&self) -> bool {
@@ -147,7 +161,7 @@ impl StreamingActionParser {
             return;
         }
         #[cfg(target_os = "linux")]
-        if self.steps_first {
+        if self.cli_step.is_some() {
             // Never scan prose, a quoted example or a thought for tool names.
             let Some(rest) = self.buffer.trim_start().strip_prefix('{')
                 .and_then(|s| s.trim_start().strip_prefix("\"steps\""))
@@ -302,7 +316,7 @@ impl StreamingActionParser {
             let rest = &self.buffer[self.scan_pos..];
             let trimmed = rest.trim_start_matches([' ', '\t', '\r', '\n', ',']);
             #[cfg(target_os = "linux")]
-            if self.steps_first {
+            if self.cli_step.is_some() {
                 if trimmed.is_empty() || trimmed.starts_with(']') {
                     return;
                 }
@@ -329,7 +343,23 @@ impl StreamingActionParser {
                 });
                 break;
             }
-            let Some(end) = find_complete_json_object(rest) else {
+            // CLI deltas often split even a single key over several chunks.
+            // Scan only new bytes, and emit the object before the next comma.
+            #[cfg(target_os = "linux")]
+            let end = match self.cli_step.as_mut() {
+                Some(scan) => scan.advance(rest),
+                None => find_complete_json_object(rest),
+            };
+            #[cfg(not(target_os = "linux"))]
+            let end = find_complete_json_object(rest);
+            let Some(end) = end else {
+                #[cfg(target_os = "linux")]
+                if self.cli_step.is_some() && rest.len() > MAX_STREAM_RECORD_BYTES {
+                    self.failed = true;
+                    out.push(StreamParseEvent::Rejected {
+                        reason: "streamed step exceeded max record size".into(),
+                    });
+                }
                 // Incomplete step still streaming; buffer until its closing '}' arrives!
                 break;
             };
@@ -368,14 +398,24 @@ impl StreamingActionParser {
             return;
         };
         #[cfg(target_os = "linux")]
-        if self.steps_first && (!obj.contains_key("tool")
-            || !obj.get("args").is_some_and(Value::is_object)
-            || obj.keys().any(|k| !matches!(k.as_str(), "tool" | "args" | "seq"))
-            || obj.get("seq").is_some_and(|v| v.as_u64() != Some(self.next_implicit_seq)))
-        {
-            self.failed = true;
-            out.push(StreamParseEvent::Rejected { reason: "Expected the next complete tool step".into() });
-            return;
+        if let Some(scan) = &mut self.cli_step {
+            // serde_json::Value keeps the last duplicate field. Do not act on
+            // an ambiguous tool or key. Only args may contain an object here.
+            let fields = std::mem::take(scan).fields;
+            let args = obj.get("args").and_then(Value::as_object);
+            // A plain screenshot needs no arguments. The buffered parser also
+            // defaults an omitted arguments field to an empty object.
+            let plain_shot = val["tool"] == "screenshot" && !obj.contains_key("args");
+            if !val["tool"].is_string()
+                || (args.is_none() && !plain_shot)
+                || fields != obj.len() + args.map_or(0, Map::len)
+                || obj.keys().any(|k| !matches!(k.as_str(), "tool" | "args" | "seq"))
+                || obj.get("seq").is_some_and(|v| v.as_u64() != Some(self.next_implicit_seq))
+            {
+                self.failed = true;
+                out.push(StreamParseEvent::Rejected { reason: "Expected the next complete tool step".into() });
+                return;
+            }
         }
 
         // Optional thought/plan-only JSONL header record (e.g. `{"thought":"..."}`)
@@ -722,40 +762,46 @@ pub fn is_consequential_step(tool: &str, args: &Value) -> bool {
     }
 }
 
-fn find_complete_json_object(s: &str) -> Option<usize> {
-    let bytes = s.as_bytes();
-    if bytes.first() != Some(&b'{') {
-        return None;
-    }
-    let mut depth = 0i32;
-    let mut in_str = false;
-    let mut esc = false;
-    for (i, &b) in bytes.iter().enumerate() {
-        if esc {
-            esc = false;
-            continue;
+#[derive(Default)]
+struct ObjectScan {
+    offset: usize,
+    depth: usize,
+    quoted: bool,
+    escaped: bool,
+    #[cfg(target_os = "linux")]
+    fields: usize,
+}
+
+impl ObjectScan {
+    fn advance(&mut self, s: &str) -> Option<usize> {
+        if !s.starts_with('{') {
+            return None;
         }
-        if in_str {
-            if b == b'\\' {
-                esc = true;
-            } else if b == b'"' {
-                in_str = false;
-            }
-            continue;
-        }
-        match b {
-            b'"' => in_str = true,
-            b'{' => depth += 1,
-            b'}' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(i);
+        for &byte in &s.as_bytes()[self.offset..] {
+            self.offset += 1;
+            match byte {
+                _ if self.escaped => self.escaped = false,
+                b'\\' if self.quoted => self.escaped = true,
+                b'"' => self.quoted = !self.quoted,
+                _ if self.quoted => {}
+                #[cfg(target_os = "linux")]
+                b':' if self.depth <= 2 => self.fields += 1,
+                b'{' => self.depth += 1,
+                b'}' => {
+                    self.depth -= 1;
+                    if self.depth == 0 {
+                        return Some(self.offset - 1);
+                    }
                 }
+                _ => {}
             }
-            _ => {}
         }
+        None
     }
-    None
+}
+
+fn find_complete_json_object(s: &str) -> Option<usize> {
+    ObjectScan::default().advance(s)
 }
 
 fn extract_thought_field(raw: &str) -> Option<String> {
@@ -772,6 +818,73 @@ fn extract_thought_field(raw: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cli_repeated_keys_and_frame_keep_their_order_at_every_split() {
+        let steps = [
+            r#"{"tool":"hotkey","args":{"keys":"left"}}"#,
+            r#"{"tool":"hotkey","args":{"keys":"left"}}"#,
+            r#"{"args":{"keys":"Up"},"seq":3,"tool":"hotkey"}"#,
+            r#"{"tool":"hotkey","args":{"keys":"right"}}"#,
+            r#"{"tool":"screenshot"}"#,
+        ];
+        let prefix = r#"{"steps":["#;
+        let batch = format!("{}{}]}}", prefix, steps.join(","));
+        for split in 0..=batch.len() {
+            let mut parser = StreamingActionParser::steps_first();
+            let mut events = parser.push_chunk(&batch[..split]);
+            let mut limit = prefix.len();
+            let completed = steps.iter().take_while(|step| {
+                limit += step.len() + 1;
+                limit - 1 <= split
+            }).count();
+            assert_eq!(events.len(), completed, "delayed or premature dispatch at byte {split}");
+            events.extend(parser.push_chunk(&batch[split..]));
+            assert!(parser.finish().is_empty());
+            assert!(!parser.has_failed());
+            assert_eq!(events.len(), steps.len());
+            for (i, event) in events.iter().enumerate() {
+                let StreamParseEvent::Action(action) = event else { panic!("{event:?}") };
+                assert_eq!(action.seq, i as u64 + 1);
+                assert_eq!(action.is_game_direction(), i < 4);
+                if i < 4 {
+                    assert_eq!(action.step.args["keys"], ["left", "left", "Up", "right"][i]);
+                } else {
+                    assert_eq!(action.step.tool, "screenshot");
+                    assert_eq!(action.step.args, serde_json::json!({}));
+                }
+                assert!(!is_reversible_early_stream_tool(&action.step.tool, &action.step.args));
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cli_directions_exclude_shortcuts_drop_typing_holds_and_target_overrides() {
+        for args in [
+            r#"{"keys":"down"}"#, r#"{"keys":"space"}"#, r#"{"keys":"enter"}"#,
+            r#"{"keys":"z"}"#, r#"{"keys":"alt+left"}"#, r#"{"keys":"left,right"}"#,
+            r#"{"keys":"right","x":1,"y":2}"#, r#"{"keys":"up","repeat":3}"#,
+            r#"{"combo":"up"}"#, r#"{"keys":["left"]}"#,
+        ] {
+            let mut parser = StreamingActionParser::steps_first();
+            let wire = format!(r#"{{"steps":[{{"tool":"hotkey","args":{args}}}]}}"#);
+            assert!(!parser.push_chunk(&wire).iter().any(|e| {
+                matches!(e, StreamParseEvent::Action(action) if action.is_game_direction())
+            }), "{args}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cli_fragmented_nested_values_do_not_hide_or_invent_directions() {
+        let batch = r#"{"steps":[{"tool":"screenshot","args":{"region":[1,2,3,4],"note":"a \"}: { \\","extra":{"n":1}}},{"tool":"hotkey","args":{"keys":"left"}}]}"#;
+        let mut parser = StreamingActionParser::steps_first();
+        let records = batch.chars().flat_map(|ch| parser.push_chunk(&ch.to_string())).collect::<Vec<_>>();
+        assert!(matches!(records.as_slice(), [StreamParseEvent::Action(frame), StreamParseEvent::Action(key)]
+            if frame.step.tool == "screenshot" && !frame.is_game_direction() && key.is_game_direction()));
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn cli_dispatches_only_complete_steps_across_arbitrary_chunk_boundaries() {
@@ -799,6 +912,9 @@ mod tests {
             r#"{"steps":[{"seq":2,"tool":"list_apps","args":{}}]}"#,
             r#"{"steps":[,{"tool":"list_apps","args":{}}]}"#,
             r#"{"steps":[{"tool":"list_apps","thought":"example","args":{}}]}"#,
+            r#"{"steps":[{"tool":"screenshot","tool":"hotkey","args":{"keys":"left"}}]}"#,
+            r#"{"steps":[{"tool":"hotkey","args":{"keys":"enter","keys":"left"}}]}"#,
+            r#"{"steps":[{"tool":"hotkey","args":{"keys":"left"},"args":{"keys":"up"}}]}"#,
             r#"{"steps":[{"tool":"list_apps","args":{}"#,
         ] {
             let mut parser = StreamingActionParser::steps_first();

@@ -3,6 +3,8 @@
 import ctypes as c
 import json
 import os
+import re
+import socket
 import subprocess
 import time
 
@@ -73,6 +75,21 @@ class Touch:
 
 
 def hypr(*args):
+    # These are all read-only compositor queries. Use the same local JSON
+    # protocol as hyprctl, avoiding a subprocess for each individual check.
+    runtime = os.environ.get("XDG_RUNTIME_DIR", "")
+    instance = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE", "")
+    if os.path.isabs(runtime) and instance and "/" not in instance:
+        path = os.path.join(runtime, "hypr", instance, ".socket.sock")
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+                conn.settimeout(0.15)
+                conn.connect(path)
+                conn.sendall(("j/" + " ".join(args)).encode())
+                with conn.makefile("rb") as stream:
+                    return json.loads(stream.read(4 << 20))
+        except (OSError, ValueError):
+            pass
     return json.loads(subprocess.check_output(["hyprctl", "-j", *args], timeout=0.6))
 
 
@@ -85,7 +102,13 @@ def inside(x, y, left, top, width, height):
     return left <= x < left + width and top <= y < top + height
 
 
-def target(win, hwnd, title, bounds, x, y):
+def game_score(title):
+    match = re.fullmatch(r"([0-9]{1,3}(?:,[0-9]{3})+|[0-9]+) cookies? - (Cookie Clicker(?: [—-] .+)?)", title)
+    require(match is not None, "Missing game score")
+    return int(match[1].replace(",", "")), match[2]
+
+
+def target(win, hwnd, title, bounds, x, y, score_address=None):
     require(
         win
         and win.get("mapped")
@@ -96,9 +119,18 @@ def target(win, hwnd, title, bounds, x, y):
         "Touch needs a visible native Wayland window",
     )
     same = -int(win["address"], 16) == hwnd if hwnd < 0 else win["pid"] == hwnd >> 16
+    title_matches = win["title"] == title
+    if score_address is not None:
+        # Only the opt-in game loop can accept an increasing counter. Keep the
+        # exact title (including the browser suffix) for all ordinary taps.
+        before, suffix = game_score(title)
+        after, live_suffix = game_score(win["title"])
+        title_matches = (not score_address or score_address == win["address"]) and (
+            after >= before and suffix == live_suffix
+        )
     require(
         same
-        and win["title"] == title
+        and title_matches
         and win["at"] + win["size"] == bounds
         and inside(x, y, *bounds),
         "Target changed before tap. Refresh the window.",
@@ -203,7 +235,7 @@ def dispatch(op, *args):
         "Independent tap requires Hyprland",
     )
     session()
-    target(hypr("activewindow"), *args)
+    first = target(hypr("activewindow"), *args)
     if device is None:
         device = Touch()
     try:
@@ -221,12 +253,20 @@ def dispatch(op, *args):
         output = hypr("getoption", "input:touchdevice:output")["str"]
         win = hypr("activewindow")
         address = target(win, *args)
+        require(first == address, "Window changed during touch preparation")
         coords = position(
-            win, hypr("monitors"), hypr("clients"), hypr("layers"), output, *args[-2:]
+            win, hypr("monitors"), hypr("clients"), hypr("layers"), output, *args[3:5]
         )
         session()
         # The Rust executor checks Stop and the approval state between the two
         # phases. Never queue a delayed input when the caller has gone away.
+        if len(args) == 6:
+            # Bind the commit to this sample too, so a reset or tab change
+            # between the frame check and contact cannot lower the score.
+            score, _ = game_score(win["title"])
+            args = (args[0], win["title"], *args[2:])
+            pending = time.monotonic_ns(), address, args, coords
+            return pending[0], address, score
         pending = time.monotonic_ns(), address, args, coords
         return pending[0]
     except Exception:
