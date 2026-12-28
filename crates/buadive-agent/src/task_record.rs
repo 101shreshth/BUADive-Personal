@@ -132,6 +132,89 @@ pub struct IntentOccurrence {
     pub completed: bool,
 }
 
+/// Remembers the latest verified scroll panel/popup so contextual follow-ups like `"More down."`
+/// reuse the exact bound panel locally without calling the planner (D4.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifiedScrollTarget {
+    pub hwnd: isize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document_url: Option<String>,
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+    pub point_x: i32,
+    pub point_y: i32,
+    pub last_direction: String,
+    #[serde(default)]
+    pub visible_rows: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opener_name: Option<String>,
+    pub generation: u64,
+    pub verified_at_ms: u64,
+    #[serde(default)]
+    pub consecutive_unchanged: usize,
+}
+
+impl VerifiedScrollTarget {
+    pub fn rect(&self) -> buadive_uia::Rect {
+        buadive_uia::Rect {
+            left: self.left,
+            top: self.top,
+            right: self.right,
+            bottom: self.bottom,
+        }
+    }
+
+    pub fn point(&self) -> (i32, i32) {
+        (self.point_x, self.point_y)
+    }
+
+    pub fn matches_context(&self, hwnd: isize, doc_url: Option<&str>, now_ms: u64, ttl_ms: u64) -> bool {
+        if self.hwnd != 0 && hwnd != 0 && self.hwnd != hwnd {
+            return false;
+        }
+        if now_ms.saturating_sub(self.verified_at_ms) > ttl_ms {
+            return false;
+        }
+        if let (Some(bound), Some(live)) = (self.document_url.as_deref(), doc_url) {
+            if !bound.trim().is_empty()
+                && !live.trim().is_empty()
+                && !bound.trim().eq_ignore_ascii_case(live.trim())
+            {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Parent-anchored binding for a nested reply/comment editor (D4.3 §4).
+/// Tracks pre-edit value and exact Dive-written text so safe correction rollback NEVER erases
+/// user edits or targets a sibling editor with the same label!
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NestedEditorBinding {
+    pub node_id: String,
+    pub label: String,
+    pub parent_anchor: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mention_hint: Option<String>,
+    pub hwnd: isize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document_url: Option<String>,
+    pub pre_edit_value: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dive_written_value: Option<String>,
+    pub valid: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EditorRollbackDecision {
+    RestorePrior(String),
+    PreserveUserEdit { current: String },
+    BindingInvalidated,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommittedEffect {
     pub step: usize,
@@ -201,6 +284,10 @@ pub struct TaskRecord {
     pub source_utterances: Vec<UtteranceRecord>,
     pub dependencies: Vec<String>,
     pub bound_target: Option<TargetBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_scroll: Option<VerifiedScrollTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nested_editor: Option<NestedEditorBinding>,
     pub draft: Option<DraftSlot>,
     pub completed_effects: Vec<CommittedEffect>,
     #[serde(default)]
@@ -221,6 +308,8 @@ impl TaskRecord {
             source_utterances: Vec::new(),
             dependencies: Vec::new(),
             bound_target: None,
+            verified_scroll: None,
+            nested_editor: None,
             draft: None,
             completed_effects: Vec::new(),
             intent_ledger: Vec::new(),
@@ -358,6 +447,28 @@ impl TaskRecord {
         current_title: Option<&str>,
         current_editor: Option<&str>,
     ) -> bool {
+        if let Some(ref scroll) = self.verified_scroll {
+            let hwnd_mismatch = scroll.hwnd != 0 && current_hwnd != 0 && scroll.hwnd != current_hwnd;
+            let url_mismatch = scroll
+                .document_url
+                .as_deref()
+                .zip(current_url)
+                .is_some_and(|(a, b)| !a.trim().is_empty() && !b.trim().is_empty() && !a.trim().eq_ignore_ascii_case(b.trim()));
+            if hwnd_mismatch || url_mismatch {
+                self.verified_scroll = None;
+            }
+        }
+        if let Some(ref mut ed) = self.nested_editor {
+            let hwnd_mismatch = ed.hwnd != 0 && current_hwnd != 0 && ed.hwnd != current_hwnd;
+            let url_mismatch = ed
+                .document_url
+                .as_deref()
+                .zip(current_url)
+                .is_some_and(|(a, b)| !a.trim().is_empty() && !b.trim().is_empty() && !a.trim().eq_ignore_ascii_case(b.trim()));
+            if hwnd_mismatch || url_mismatch {
+                ed.valid = false;
+            }
+        }
         if let Some(ref mut target) = self.bound_target {
             if !target.matches_live_context(
                 current_hwnd,
@@ -374,6 +485,62 @@ impl TaskRecord {
             }
         }
         true
+    }
+
+    pub fn record_verified_scroll(&mut self, target: VerifiedScrollTarget) {
+        self.verified_scroll = Some(target);
+    }
+
+    pub fn active_scroll_target(
+        &self,
+        hwnd: isize,
+        doc_url: Option<&str>,
+        now_ms: u64,
+        ttl_ms: u64,
+    ) -> Option<&VerifiedScrollTarget> {
+        self.verified_scroll
+            .as_ref()
+            .filter(|t| t.matches_context(hwnd, doc_url, now_ms, ttl_ms))
+    }
+
+    pub fn invalidate_scroll_target(&mut self) {
+        self.verified_scroll = None;
+    }
+
+    pub fn bind_nested_editor(&mut self, binding: NestedEditorBinding) {
+        self.nested_editor = Some(binding);
+    }
+
+    /// Safe D4.3 correction cleanup: restores `pre_edit_value` ONLY when the original editor
+    /// binding is still valid AND the live editor value still matches Dive's exact written text!
+    pub fn evaluate_editor_rollback(
+        &self,
+        live_hwnd: isize,
+        live_doc_url: Option<&str>,
+        live_value: &str,
+    ) -> EditorRollbackDecision {
+        let Some(ref ed) = self.nested_editor else {
+            return EditorRollbackDecision::BindingInvalidated;
+        };
+        if !ed.valid || (ed.hwnd != 0 && live_hwnd != 0 && ed.hwnd != live_hwnd) {
+            return EditorRollbackDecision::BindingInvalidated;
+        }
+        if let (Some(bound_url), Some(cur_url)) = (ed.document_url.as_deref(), live_doc_url) {
+            if !bound_url.trim().is_empty()
+                && !cur_url.trim().is_empty()
+                && !bound_url.trim().eq_ignore_ascii_case(cur_url.trim())
+            {
+                return EditorRollbackDecision::BindingInvalidated;
+            }
+        }
+        match ed.dive_written_value.as_deref() {
+            Some(written) if live_value == written => {
+                EditorRollbackDecision::RestorePrior(ed.pre_edit_value.clone())
+            }
+            _ => EditorRollbackDecision::PreserveUserEdit {
+                current: live_value.to_string(),
+            },
+        }
     }
 
     /// Begins a scoped `(intent, target, occurrence)` entry. Returns `None` if an identical
