@@ -292,7 +292,7 @@ def main() -> None:
 
     model = AutoModelForCausalLM.from_pretrained(
         args.base_model,
-        torch_dtype=torch.bfloat16,
+        dtype=torch.bfloat16,
         attn_implementation=attn_impl,
         trust_remote_code=True,
     )
@@ -311,7 +311,6 @@ def main() -> None:
         weight_decay=0.01,
         bf16=True,
         gradient_checkpointing=True,
-        group_by_length=True,
         logging_steps=20,
         eval_strategy="steps",
         eval_steps=200,
@@ -349,7 +348,7 @@ def main() -> None:
             torch.cuda.empty_cache()
             grpo_rows = load_jsonl(args.data_dir / "grpo_hard.jsonl")
             grpo_dir = run_verifiable_grpo(final_sft, grpo_rows, args.out_dir / "grpo", max_steps=args.grpo_steps)
-            grpo_model = AutoModelForCausalLM.from_pretrained(grpo_dir, torch_dtype=torch.bfloat16, device_map="auto")
+            grpo_model = AutoModelForCausalLM.from_pretrained(grpo_dir, dtype=torch.bfloat16, device_map="auto")
             grpo_metrics = evaluate_model(grpo_model, tokenizer, val_rows, max_eval=800)
             print("[GRPO METRICS]", json.dumps(grpo_metrics, indent=2), flush=True)
             (args.out_dir / "grpo_metrics.json").write_text(json.dumps(grpo_metrics, indent=2))
