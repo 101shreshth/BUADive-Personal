@@ -24,6 +24,7 @@ fn wide_null(s: &str) -> Vec<u16> {
 }
 
 /// Formats the quoted Registry command line launching BUA Dive in background tray + notch mode.
+#[allow(dead_code)]
 pub fn startup_command(exe: &Path) -> String {
     format!("\"{}\" gui --background", exe.display())
 }

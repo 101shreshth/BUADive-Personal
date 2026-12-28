@@ -12,7 +12,6 @@
 //!   (`Y` = Allow, `N` / `Esc` = Deny)
 
 use buadive_core::SteeringHub;
-#[cfg(windows)]
 use buadive_cursor::set_confirm_dialog_hwnd;
 use buadive_cursor::typography::{draw_text, inter, measure_text};
 use buadive_voice::VoiceEngine;
@@ -93,6 +92,7 @@ impl ConfirmRequest {
 }
 
 /// Classifies a live spoken phrase heard while the confirmation card is active.
+#[allow(dead_code)]
 pub fn classify_voice_approval(transcript: &str) -> Option<ConfirmOutcome> {
     let norm: String = transcript
         .to_ascii_lowercase()
@@ -177,13 +177,12 @@ fn state_slot() -> &'static Mutex<Option<ActiveConfirm>> {
     CONFIRM_STATE.get_or_init(|| Mutex::new(None))
 }
 
-#[cfg(windows)]
+#[allow(dead_code)]
 struct ConfirmGuard {
     voice: Option<VoiceEngine>,
     started_mic_temporarily: bool,
 }
 
-#[cfg(windows)]
 impl Drop for ConfirmGuard {
     fn drop(&mut self) {
         set_confirm_dialog_hwnd(0);
@@ -193,7 +192,10 @@ impl Drop for ConfirmGuard {
                 v.stop_listening();
             }
         }
-        *state_slot().lock() = None;
+        #[cfg(windows)]
+        {
+            *state_slot().lock() = None;
+        }
     }
 }
 
@@ -226,6 +228,7 @@ fn hit_test(lx: f32, ly: f32) -> HitBtn {
     }
 }
 
+#[allow(dead_code)]
 fn rounded_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Path> {
     let r = r.min(w * 0.5).min(h * 0.5).max(0.0);
     let k = r * 0.55228475;
@@ -243,6 +246,7 @@ fn rounded_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Pat
     pb.finish()
 }
 
+#[allow(dead_code)]
 fn truncate_to_width(s: &str, max_px: f32, size: f32, font: Option<&fontdue::Font>) -> String {
     if measure_text(s, size, font) <= max_px {
         return s.to_string();
@@ -263,6 +267,7 @@ fn truncate_to_width(s: &str, max_px: f32, size: f32, font: Option<&fontdue::Fon
 
 /// Renders the dark monotone confirmation card into a premultiplied RGBA `Pixmap`
 /// (shared by both the live layered Win32 popup and headless UI preview tests).
+#[allow(dead_code)]
 pub fn render_confirm_card_pixmap(
     req: &ConfirmRequest,
     scale: f32,
