@@ -540,7 +540,12 @@ mod tests {
     #[test]
     fn halts_batch_when_browser_downloads_popup_or_dropdown_appears_and_blocks_download_quick_click() {
         let mut before = mk_snap(vec![btn("e1", "Download PDF", None), btn("e2", "Download PDF", None)], "Tax Portal - Edge");
-        before.window.process_name = "msedge.exe".into();
+        before.window.process_name = if cfg!(target_os = "macos") {
+            "Microsoft Edge"
+        } else {
+            "msedge.exe"
+        }
+        .into();
 
         // Download icon clicks must NEVER skip post-action observation via quick-click!
         let dl1 = PlannedStep { tool: "click".into(), args: json!({"id": "e1", "name": "Download PDF"}) };
