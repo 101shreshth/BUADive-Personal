@@ -1476,7 +1476,7 @@ pub fn view(s: &CompanionState, _cx: &mut Cx<CompanionState>) -> El {
 fn build_sidebar(s: &CompanionState, k: &Kit, blurred: bool) -> El {
     let brand = row().key("sidebar-brand").w_full().h(72.).px(20.).gap(11.)
         .window_drag().items_center()
-        .child(logo(32.))
+        .child(crate::art::sidebar_mark(34.))
         .child(text("Bua Dive").font(inter_style(18., 620.).lh(24.)).color(text_primary()));
 
     let model = row().key("sidebar-model").w_full().h(56.).px(10.).gap(11.)
