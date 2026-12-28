@@ -3249,7 +3249,7 @@ fn toggle_row(
                 .key(key)
                 .label(title)
                 .hide_label()
-                .track_on_color(text_primary())
+                .track_on_color(Color::srgb(0x777780))
                 .on_toggle(on_toggle)
                 .build(k),
         )
