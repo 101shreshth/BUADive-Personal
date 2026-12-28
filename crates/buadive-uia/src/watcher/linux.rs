@@ -16,13 +16,12 @@ pub(super) fn spawn(
                     last = None;
                     continue;
                 }
-                let current = crate::foreground_window().map(|w| w.hwnd);
-                let focus = worker
-                    .call::<Vec<crate::UiNode>>(serde_json::json!(["nodes", 0, 1, "focus", null]))
-                    .unwrap_or_default()
-                    .first()
-                    .map(|n| n.fingerprint());
-                let next = (current, focus);
+                let Ok((current, focused)) = worker
+                    .call::<(Option<isize>, Option<crate::UiNode>)>(serde_json::json!(["watch"]))
+                else {
+                    continue;
+                };
+                let next = (current, focused.map(|n| n.fingerprint()));
                 if let Some(prev) = last.replace(next.clone()) {
                     if prev != next
                         && tx

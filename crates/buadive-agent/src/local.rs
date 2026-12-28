@@ -1652,8 +1652,19 @@ fn navigation_retirement_does_not_discard_trailing_work() {
 
 #[cfg(target_os = "linux")]
 fn desktop_command(cmd: &str) -> Option<Value> {
+    let mut cmd = cmd;
+    while let Some(tail) = ["skydive", "sky dive", "bua dive", "buadive", "dive", "please", "can you", "could you", "i want you to", "i need you to", "i'd like you to"]
+        .iter().find_map(|p| cmd.strip_prefix(p).filter(|tail| tail.starts_with([' ', ',']))) {
+        cmd = tail.trim_start_matches([' ', ',']);
+    }
     let words: Vec<_> = cmd.split_whitespace().collect();
-    let number = |n: &str| n.parse::<u16>().ok().filter(|n| (1..=999).contains(n));
+    let number = |n: &str| {
+        // The recognizer can spell the spoken workspace number as "too".
+        let n = if n == "too" { "two" } else { n };
+        let names = ["one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve"];
+        n.parse::<u16>().ok().filter(|n| (1..=999).contains(n))
+            .or_else(|| names.iter().position(|name| *name == n).map(|i| (i + 1) as u16))
+    };
     Some(match words.as_slice() {
         ["switch" | "go", "to", "workspace" | "desktop", n] | ["workspace", n] => {
             json!({"action":"workspace","workspace":number(n)?})
@@ -1701,4 +1712,9 @@ fn desktop_commands_wait_for_complete_speech() {
     assert_eq!(launch("open app launcher").unwrap().1["action"], "launcher");
     assert!(desktop_command("workspace 3 and close everything").is_none());
     assert!(desktop_command("workspace 0").is_none());
+    for phrase in ["Okay, I want you to go to workspace two.", "Hey Skydive, switch to workspace two", "Go to workspace too."] {
+        assert_eq!(launch(phrase), Some(("window_control", json!({"action":"workspace","workspace":2}))));
+        assert!(launch_with_catalog_state(phrase, false, None).is_none());
+    }
+    assert!(desktop_command("do not go to workspace two").is_none());
 }

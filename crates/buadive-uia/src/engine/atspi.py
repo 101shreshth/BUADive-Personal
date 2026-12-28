@@ -197,15 +197,21 @@ def matches(n, mode, arg):
     return True
 
 
-def nodes(hwnd, limit, mode, arg):
+def foreground(wins):
+    return next((w["hwnd"] for w in wins if w["is_foreground"]), None)
+
+
+def nodes(hwnd, limit, mode, arg, *, wins=None, read_only=False):
     global serial
-    observe = mode == "observe" and arg
+    observe = read_only or (mode == "observe" and arg)
     if mode == "subtree":
         root, hwnd = cache[arg]
     else:
-        wins = windows()
-        if not hwnd:
-            hwnd = next((w["hwnd"] for w in wins if w["is_foreground"]), 0)
+        # Reuse only the window list fetched within this same worker request.
+        if wins is None:
+            wins = windows()
+        if hwnd is None or (hwnd == 0 and mode != "observe"):
+            hwnd = foreground(wins)
         if hwnd not in roots:
             return []
         root = roots[hwnd]
@@ -226,7 +232,12 @@ def nodes(hwnd, limit, mode, arg):
         try:
             if len(queue) < 2500:
                 queue.extend(children(obj))
-            if obj == root or not obj.get_state_set().contains(S.SHOWING):
+            if obj == root:
+                continue
+            state = obj.get_state_set()
+            if not state.contains(S.SHOWING) or (
+                mode == "focus" and not state.contains(S.FOCUSED)
+            ):
                 continue
             n = describe(obj, "", hwnd)
             if not matches(n, mode, arg) or not (
@@ -323,10 +334,17 @@ def dispatch(op, *args):
     context = GLib.MainContext.default()
     while context.pending():
         context.iteration(False)
-    if op == "desktop":
-        return desktop_action(*args)
     if op == "windows":
         return windows()
+    if op == "snapshot":
+        hwnd, limit, observe = args
+        wins = windows()
+        return wins, nodes(hwnd, limit, "observe", observe, wins=wins)
+    if op == "watch":
+        wins = windows()
+        hwnd = foreground(wins)
+        focused = nodes(hwnd, 1, "focus", None, wins=wins, read_only=True)
+        return hwnd, focused[0] if focused else None
     if op == "manage":
         return manage(*args)
     if op == "nodes":

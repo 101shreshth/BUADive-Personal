@@ -115,7 +115,14 @@ def desktop_action(args):
     if hyprland:
         if op in ("workspace", "previous_workspace", "next_workspace"):
             ws = {"previous_workspace": "e-1", "next_workspace": "e+1"}.get(op, workspace)
-            return hypr(f"focus({{workspace={json.dumps(ws)}}})", "workspace", str(ws))
+            hypr(f"focus({{workspace={json.dumps(ws)}}})", "workspace", str(ws))
+            if op == "workspace":
+                # The command is synchronous. Two empty workspaces can look
+                # identical, so verify the compositor's active ID directly.
+                active = json.loads(run("hyprctl", "-j", "activeworkspace"))["id"]
+                if active != workspace:
+                    raise RuntimeError(f"Expected workspace {workspace}, active workspace is {active}")
+            return
         if op == "move_to_workspace":
             return hypr(
                 f"window.move({{workspace={workspace},follow=false}})",

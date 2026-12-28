@@ -239,7 +239,10 @@ impl ToolExecutor {
         // temporal CV watcher can detect exact transition onset & settle immediately after.
         // Skip CV baseline when watching a semantic parsed-DOM predicate (zero false pixel wakeups!)
         // or if GPU readback is slow (>85ms, e.g. 4K OpenGL Blender).
-        let cv_baseline = if observe_after
+        let native_workspace_check = cfg!(target_os = "linux") && tool == "window_control"
+            && args.get("action").and_then(Value::as_str) == Some("workspace")
+            && std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some_and(|s| !s.is_empty());
+        let cv_baseline = if observe_after && !native_workspace_check
             && !has_dom_watch_args
             && matches!(
                 tool,
@@ -649,9 +652,14 @@ impl ToolExecutor {
                     send_hotkey(&keys)?;
                 }
                 summary = format!("Desktop {}", args["action"].as_str().unwrap_or_default());
-                output = format!("{summary} requested. Verify the new desktop state.");
                 need_dom_refresh = true;
-                settle_ms = 180;
+                if native_workspace_check {
+                    output = format!("Hyprland confirmed workspace {} is active.", args["workspace"]);
+                    settle_ms = 0;
+                } else {
+                    output = format!("{summary} requested. Verify the new desktop state.");
+                    settle_ms = 180;
+                }
             }
 
             "window_control" | "focus_window" => {

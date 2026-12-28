@@ -2,7 +2,7 @@
 //! - Scoped ReadinessCache reuse across consecutive turns
 //! - Incremental SSE JSONL action dispatch with zero duplicate replay & RunMetrics recording
 //! - Safe refusal on unreachable endpoints (zero desktop/tool dispatch)
-#![cfg(windows)]
+#![cfg(any(windows, target_os = "linux"))]
 
 use buadive_agent::{AgentHarness, ToolExecutor};
 use buadive_core::{
@@ -62,6 +62,7 @@ fn sse_chunk(delta: &str) -> String {
     format!("data: {}\n\n", payload)
 }
 
+#[cfg_attr(target_os = "linux", ignore = "Needs isolated display and session bus")]
 #[tokio::test(flavor = "multi_thread")]
 async fn streams_jsonl_actions_once_reuses_readiness_cache_and_records_metrics() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -198,6 +199,7 @@ async fn streams_jsonl_actions_once_reuses_readiness_cache_and_records_metrics()
     server.await.unwrap();
 }
 
+#[cfg_attr(target_os = "linux", ignore = "Needs isolated display and session bus")]
 #[tokio::test(flavor = "multi_thread")]
 async fn unreachable_endpoint_blocks_local_launch_with_clear_network_diagnosis() {
     let hub = SteeringHub::new();
@@ -236,6 +238,7 @@ async fn unreachable_endpoint_blocks_local_launch_with_clear_network_diagnosis()
     );
 }
 
+#[cfg_attr(target_os = "linux", ignore = "Needs isolated display and session bus")]
 #[tokio::test(flavor = "multi_thread")]
 async fn warm_mini_actions_execute_locally_with_zero_model_calls_and_fast_latency() {
     let _guard = desktop_guard().await;
@@ -319,6 +322,7 @@ async fn warm_mini_actions_execute_locally_with_zero_model_calls_and_fast_latenc
     );
 }
 
+#[cfg_attr(target_os = "linux", ignore = "Needs isolated display and session bus")]
 #[tokio::test(flavor = "multi_thread")]
 async fn mid_way_stop_redirect_and_tool_interruption_complete_in_milliseconds() {
     let _guard = desktop_guard().await;
@@ -567,6 +571,7 @@ async fn mid_way_stop_redirect_and_tool_interruption_complete_in_milliseconds() 
     srv3.abort();
 }
 
+#[cfg_attr(target_os = "linux", ignore = "Needs isolated display and session bus")]
 #[tokio::test(flavor = "multi_thread")]
 async fn offline_first_turn_retries_and_recovers_without_desktop_actions() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -692,6 +697,7 @@ async fn steps_run_after(follow_up: &str) -> (usize, String) {
     (ran, second)
 }
 
+#[cfg_attr(target_os = "linux", ignore = "Needs isolated display and session bus")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_change_stops_queued_steps_but_an_added_clause_does_not() {
     let (ran, request) = steps_run_after("use blue for the boxes").await;
@@ -705,6 +711,7 @@ async fn a_change_stops_queued_steps_but_an_added_clause_does_not() {
     assert!(request.contains("use blue for the boxes"));
 }
 
+#[cfg_attr(target_os = "linux", ignore = "Needs isolated display and session bus")]
 #[tokio::test(flavor = "multi_thread")]
 async fn streamed_actions_pair_results_and_split_drawing_merges_without_ghost_task() {
     let _guard = desktop_guard().await;

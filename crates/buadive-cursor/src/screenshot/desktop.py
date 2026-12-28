@@ -137,7 +137,7 @@ class Portal:
 def capture(x, y, w, h, ow, oh):
     if direct:
         data = subprocess.check_output(
-            ["grim", "-s", "1", "-g", f"{x},{y} {w}x{h}", "-"], timeout=5
+            ["grim", "-l", "0", "-s", "1", "-g", f"{x},{y} {w}x{h}", "-"], timeout=5
         )
         loader = GdkPixbuf.PixbufLoader.new_with_type("png")
         loader.write(data)

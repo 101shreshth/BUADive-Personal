@@ -37,18 +37,16 @@ impl Backend {
     }
     pub fn snapshot(&self, hwnd: Option<isize>, limit: usize, observe: bool) -> Result<UiSnapshot> {
         let start = std::time::Instant::now();
-        let open_windows: Vec<WindowInfo> = self.0.call(json!(["windows"]))?;
+        let (open_windows, mut nodes): (Vec<WindowInfo>, Vec<UiNode>) =
+            self.0.call(json!(["snapshot", hwnd, limit, observe]))?;
         let window = open_windows
             .iter()
             .find(|w| hwnd.map_or(w.is_foreground, |h| w.hwnd == h))
             .cloned()
             .unwrap_or_default();
-        let nodes: Vec<UiNode> = if window.hwnd == 0 || is_self_window(&window) {
-            vec![]
-        } else {
-            self.0
-                .call(json!(["nodes", window.hwnd, limit, "observe", observe]))?
-        };
+        if window.hwnd == 0 || is_self_window(&window) {
+            nodes.clear();
+        }
         let browser_tabs = if is_browser_process(&window.process_name) {
             tabs(&window, &nodes)
         } else {
@@ -190,5 +188,11 @@ pub(crate) const SCRIPT: &str = concat!(
     include_str!("atspi.py")
 );
 pub fn desktop_action(args: &serde_json::Value) -> Result<Option<String>> {
-    WINDOWS.call(json!(["desktop", args]))
+    // Compositor commands don't need to load PyGObject or wait behind a
+    // window enumeration if a client is slow to answer AT-SPI requests.
+    static DESKTOP: Worker = Worker::new(
+        concat!(include_str!("navigation.py"), "\ndispatch = desktop_action"),
+        4,
+    );
+    DESKTOP.call(json!([args]))
 }

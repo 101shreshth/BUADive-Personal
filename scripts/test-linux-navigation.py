@@ -11,7 +11,13 @@ navigate = runpy.run_path("crates/buadive-uia/src/engine/navigation.py")["deskto
 class Navigation(unittest.TestCase):
     @patch.dict(os.environ, {"HYPRLAND_INSTANCE_SIGNATURE": "test"}, clear=True)
     def test_hyprland(self):
-        with patch.dict(navigate.__globals__, run=lambda *a: calls.append(a) or "ok"):
+        def run(*args):
+            if args == ("hyprctl", "-j", "activeworkspace"):
+                return '{"id":3}'
+            calls.append(args)
+            return "ok"
+
+        with patch.dict(navigate.__globals__, run=run):
             calls = []
             navigate({"action": "workspace", "workspace": 3})
             navigate({"action": "resize", "dx": -40})
@@ -36,6 +42,8 @@ class Navigation(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     navigate(args)
             self.assertEqual(len(calls), 3)
+            with self.assertRaisesRegex(RuntimeError, "active workspace is 3"):
+                navigate({"action": "workspace", "workspace": 4})
 
     @patch.dict(os.environ, {}, clear=True)
     def test_x11_workspaces_are_zero_based(self):
