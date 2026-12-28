@@ -1,3 +1,4 @@
+use crate::cli_version::OutdatedCli;
 use buadive_core::{ProviderKind, ReasoningEffort};
 use serde::{Deserialize, Serialize};
 
@@ -22,6 +23,9 @@ pub struct ProviderStatus {
     pub command: String,
     pub executable_path: Option<String>,
     pub installed: bool,
+    /// Set when the CLI is too old to sign in or run. Its account is then not probed.
+    #[serde(default)]
+    pub outdated: Option<OutdatedCli>,
     /// None for unsupported probes, timeouts and unrecognized CLI errors.
     #[serde(default)]
     pub signed_in: Option<bool>,

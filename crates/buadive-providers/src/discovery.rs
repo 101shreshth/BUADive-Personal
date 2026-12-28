@@ -390,9 +390,13 @@ async fn discover_account(kind: ProviderKind, live_discover: bool, id: Option<uu
     let command = command_for_provider(&kind);
     let exe = resolve_executable(command);
     let installed = kind.is_byok() || exe.is_some();
-    let login = match &exe {
-        Some(path) => login_info(&kind, path, id).await,
+    let outdated = match &exe {
+        Some(path) => crate::cli_version::outdated_cli(&kind, path).await,
         None => None,
+    };
+    let login = match &exe {
+        Some(path) if outdated.is_none() => login_info(&kind, path, id).await,
+        _ => None,
     };
 
     let signed_in = login.as_ref().map(|v|v.0);
@@ -410,7 +414,7 @@ async fn discover_account(kind: ProviderKind, live_discover: bool, id: Option<uu
     let mut models = fallback_models(&kind);
     let mut source = "presets".to_string();
 
-    if live_discover && !kind.is_byok() && signed_in != Some(false) {
+    if live_discover && !kind.is_byok() && outdated.is_none() && signed_in != Some(false) {
         if let Some(ref exe_path) = exe {
             if let Ok(Some(live)) = probe_live_models(&kind, exe_path, id).await {
                 if !live.is_empty() {
@@ -428,6 +432,7 @@ async fn discover_account(kind: ProviderKind, live_discover: bool, id: Option<uu
         command: command.to_string(),
         executable_path: exe.map(|p| p.to_string_lossy().to_string()),
         installed,
+        outdated,
         signed_in,
         account_email: login.and_then(|v|v.1),
         login_command: login_command_for_provider(&kind).to_string(),

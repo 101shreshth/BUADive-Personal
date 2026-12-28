@@ -696,6 +696,9 @@ async fn run_providers_probe(discover: bool) -> Result<()> {
             p.source,
             p.executable_path.as_deref().unwrap_or(&p.login_command)
         );
+        if let Some(old) = &p.outdated {
+            println!("    {}", old.message(p.kind.short_name()));
+        }
         if discover && p.installed {
             let preview: Vec<&str> = p.models.iter().take(6).map(|m| m.id.as_str()).collect();
             println!("    sample models: {}", preview.join(", "));

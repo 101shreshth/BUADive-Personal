@@ -388,6 +388,7 @@ impl CompanionState {
                     short_label: "Antigravity".into(),
                     command: "agy".into(),
                     installed: true,
+                    outdated: None,
                     signed_in: Some(true),
                     account_email: None,
                     executable_path: Some(r"C:\Users\alish\AppData\Local\agy\bin\agy.EXE".into()),
@@ -425,6 +426,7 @@ impl CompanionState {
                     short_label: "Codex".into(),
                     command: "codex".into(),
                     installed: true,
+                    outdated: None,
                     signed_in: Some(true),
                     account_email: None,
                     executable_path: Some(r"C:\Users\alish\AppData\Roaming\npm\codex.cmd".into()),
@@ -448,6 +450,7 @@ impl CompanionState {
                     short_label: "Claude".into(),
                     command: "claude".into(),
                     installed: true,
+                    outdated: None,
                     signed_in: Some(true),
                     account_email: None,
                     executable_path: Some(r"C:\Users\alish\AppData\Roaming\npm\claude.cmd".into()),
@@ -949,6 +952,27 @@ impl CompanionState {
         });
     }
 
+    /// Picks up a CLI the user updated in their own terminal.
+    fn recheck_outdated(&mut self) {
+        let (Some(deps), Some(handle)) = (self.deps.clone(), self.app_handle.clone()) else { return };
+        if self.connecting.is_some() || self.discovering_providers || self.live_status.running { return; }
+        let version = self.discovery_version;
+        for kind in self.providers.iter().filter(|p| p.outdated.is_some()).map(|p| p.kind.clone()) {
+            let handle = handle.clone();
+            deps.runtime.spawn(async move {
+                let fresh = buadive_providers::discover_provider(kind.clone(), false).await;
+                if fresh.outdated.is_some() { return; }
+                handle.update(move |s, _| {
+                    if version != s.discovery_version || s.connecting.is_some() { return; }
+                    let Some(old) = s.providers.iter_mut().find(|p| p.kind == kind) else { return };
+                    *old = fresh;
+                    s.connection_note = None;
+                    if s.cfg_snapshot.provider == kind { s.prewarm_selected_provider(); }
+                });
+            });
+        }
+    }
+
     fn run_deterministic_sandbox(&mut self) {
         let Some(deps) = self.deps.clone() else { return };
         let Some(handle) = self.app_handle.clone() else { return };
@@ -1075,17 +1099,20 @@ fn welcome(s: &CompanionState, page: usize, k: &Kit) -> El {
             for provider in s.providers.iter().filter(|p| matches!(p.kind, ProviderKind::Antigravity | ProviderKind::Codex)) {
                 choices = choices.child(provider_button(s, provider, k, "welcome"));
             }
-            let available = s.providers.iter().any(|p| p.kind == s.cfg_snapshot.provider && p.installed);
+            let selected = s.providers.iter().find(|p| p.kind == s.cfg_snapshot.provider && p.installed);
             center = center.child(logo(84.)).child(heading("You’re in control."))
                 .child(note(&format!("{} toggles the microphone. {} ends the task.", s.cfg_snapshot.hotkeys.toggle_notch,
                     if s.cfg_snapshot.hide_notch { "Esc" } else { "Stop on the notch" })))
                 .child(note("Try saying “Open YouTube” or type a command below the timeline."))
                 .child(el().h(12.))
                 .child(note(&format!("{}  ·  {}", s.cfg_snapshot.model_pill_label(),
-                    if available { "Provider detected" } else { "Choose one provider to get started" })))
+                    match selected {
+                        Some(p) if p.outdated.is_some() => "Update needed",
+                        Some(_) => "Provider detected",
+                        None => "Choose one provider to get started",
+                    })))
                 .child(choices)
-                .child(text(s.connection_note.clone().unwrap_or_else(||
-                    format!("{} Sign in with your own account.", crate::dependencies::INSTALL_NOTE).into()))
+                .child(text(s.connection_note.clone().unwrap_or_else(|| welcome_note(&s.providers)))
                     .w(560.).wrap().font(inter_style(12., 400.).lh(17.)).color(text_muted()))
                 .child(row().gap(12.).items_center()
                     .child(Button::new("Choose model").variant(ButtonVariant::Neutral).control_size(ControlSize::Large)
@@ -1107,6 +1134,21 @@ fn welcome(s: &CompanionState, page: usize, k: &Kit) -> El {
             .child(Button::new("Skip setup").variant(ButtonVariant::GhostMuted)
                 .on_press(|s: &mut CompanionState| s.finish_setup(false)).build(k).key("intro-skip")))
         .child(center).child(dots)
+}
+
+/// Explains the provider buttons on the welcome screen.
+fn welcome_note(providers: &[ProviderStatus]) -> String {
+    let offered = || providers.iter().filter(|p| matches!(p.kind, ProviderKind::Antigravity | ProviderKind::Codex));
+    let updates: Vec<_> = offered()
+        .filter_map(|p| Some(p.outdated.as_ref()?.message(p.kind.short_name())))
+        .collect();
+    if !updates.is_empty() {
+        updates.join("\n")
+    } else if offered().all(|p| p.installed) {
+        "Sign in with your own account.".into()
+    } else {
+        format!("{} Sign in with your own account.", crate::dependencies::INSTALL_NOTE)
+    }
 }
 
 fn build_custom_titlebar(s: &CompanionState) -> El {
@@ -1988,6 +2030,23 @@ fn provider_button(s: &CompanionState, p: &ProviderStatus, k: &Kit, prefix: &str
             .build(k)
             .key(format!("{prefix}-{}", p.id));
     }
+    if let Some(old) = &p.outdated {
+        let label = if prefix == "welcome" {
+            format!("Copy {} update command", kind.short_name())
+        } else {
+            "Copy update command".to_string()
+        };
+        let command = old.update_command.clone();
+        return Button::new(label)
+            .variant(ButtonVariant::Neutral)
+            .on_press(move |s: &mut CompanionState| {
+                s.copy_text(&command, "update command");
+                // The welcome screen has no toast.
+                s.connection_note = s.toast.as_ref().map(|t| format!("{t}. Run it in a terminal: {command}"));
+            })
+            .build(k)
+            .key(format!("{prefix}-update-{}", p.id));
+    }
     let installed = p.installed;
     let is_signed_in = p.signed_in == Some(true);
     let verb = if s.connecting.as_ref() == Some(&kind) {
@@ -2299,13 +2358,15 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
             .child(if s.cfg_snapshot.provider.is_byok() {
                 build_byok_config_section(s, k)
             } else if let Some(p) = s.providers.iter().find(|p| p.kind == s.cfg_snapshot.provider) {
+                let update = p.outdated.as_ref().map(|old| old.message(p.kind.short_name()));
                 row().gap(12.).items_center().child(accounts::controls(s,p,k,"selected"))
-                    .child(field_label(s.connection_note.as_deref().unwrap_or(
+                    .child(field_label(s.connection_note.as_deref().or(update.as_deref()).unwrap_or(
                         if p.signed_in == Some(true) { p.account_email.as_deref().unwrap_or("Signed in and ready on this computer.") }
                         else if p.signed_in == Some(false) { "Sign in to connect your account." }
                         else if p.installed { "Installed. Manage access in the provider window." }
                         else if crate::dependencies::package(&p.kind).is_some() { crate::dependencies::INSTALL_NOTE }
-                        else { "Follow the setup guide, then refresh models." })))
+                        else { "Follow the setup guide, then refresh models." }))
+                        .wrap().grow(1.).shrink().min_w(0.))
             } else {el()}),
     );
 
@@ -2339,6 +2400,8 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                         .child(pill_badge(
                             if p.kind.is_byok() {
                                 "Built in"
+                            } else if p.outdated.is_some() {
+                                "Outdated"
                             } else if p.signed_in == Some(true) {
                                 "Signed in"
                             } else if p.installed {
@@ -3613,6 +3676,7 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
             ready_deps.runtime.spawn(async move {
                 loop {
                     tokio::time::sleep(Duration::from_secs(15)).await;
+                    auth_handle.update(|s, _| s.recheck_outdated());
                     let kind = ProviderKind::Antigravity;
                     let cfg = auth_deps.config.read().clone();
                     if cfg.provider != kind || auth_deps.harness.status().running { continue; }
@@ -3726,6 +3790,26 @@ pub fn render_headless_snap(out_path: &str, tab: ActiveTab, screen: &str) -> any
         "fresh" => {
             state.setup_page = Some(2);
             for p in &mut state.providers {p.installed = false; p.signed_in = None;}
+        }
+        "outdated" | "outdated-model" | "outdated-providers" => {
+            for p in state.providers.iter_mut().filter(|p| p.kind != ProviderKind::Claude) {
+                let (installed, required, update_command) = if p.kind == ProviderKind::Codex {
+                    ("0.1.2504161551", "0.100.0", "npm install -g --prefix /Users/you/.npm-global @openai/codex@latest")
+                } else {
+                    ("1.5.10", "1.5.28", "/Users/you/.gemini/bin/agy update")
+                };
+                p.signed_in = None;
+                p.outdated = Some(buadive_providers::OutdatedCli {
+                    installed: installed.into(), required: required.into(), update_command: update_command.into(),
+                });
+            }
+            if screen == "outdated" {
+                state.setup_page = Some(2);
+            } else {
+                state.tab = ActiveTab::Models;
+                state.settings_page = if screen == "outdated-model" { 0 } else { 3 };
+                state.cfg_snapshot.provider = ProviderKind::Codex;
+            }
         }
         "home" => state.runs.clear(),
         "details" => state.details = true,
