@@ -54,7 +54,9 @@ impl Layout {
                 } else {
                     0.
                 };
-                wave.scale(1. + 0.075 * level).hover_scale(1.022)
+                wave.scale(1. + 0.075 * level)
+                    .scale_motion(rune::Spring::new(0.18, 0.))
+                    .hover_scale(1.022)
             } else {
                 wave
             };

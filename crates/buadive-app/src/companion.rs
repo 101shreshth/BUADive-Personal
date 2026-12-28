@@ -799,7 +799,10 @@ impl CompanionState {
             return;
         }
         if let Some(ref deps) = self.deps {
-            deps.voice.toggle_listening();
+            let listening = deps.voice.toggle_listening();
+            if cfg!(target_os = "linux") && listening && !deps.harness.status().running {
+                deps.hub.send(SteerEvent::prepare_session(""));
+            }
             crate::notch::wake();
             self.voice_ui = deps.voice.ui_state();
         }
@@ -1706,6 +1709,8 @@ fn build_top_composer(s: &CompanionState, k: &Kit, #[cfg(target_os = "linux")] s
         .build(k)
         .key("btn-voice");
 
+    #[cfg(target_os = "linux")]
+    let (run_btn, mic_btn) = (run_btn.press_scale(0.96), mic_btn.press_scale(0.96));
     let mut top_row = row()
         .w_full()
         .gap(8.0)
