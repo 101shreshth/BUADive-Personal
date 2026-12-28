@@ -1072,8 +1072,7 @@ fn welcome_marker() -> std::path::PathBuf {
 }
 
 fn speech_options(s: &CompanionState, k: &Kit, id: &'static str, _compact: bool) -> El {
-    #[cfg(target_os = "linux")]
-    if _compact {
+    if _compact || !cfg!(target_os = "linux") {
         let mut choices = row().key(id).w_full().flex_wrap().center().gap(6.);
         for model in SpeechModel::ALL {
             let skin = if model == s.speech_model { ButtonVariant::Contrast } else { ButtonVariant::Neutral };
@@ -2653,7 +2652,7 @@ fn build_models_pane(s: &CompanionState, k: &Kit, #[cfg(target_os = "linux")] st
                                     .color(text_primary()),
                             )
                             .child(
-                                text("Cohere Transcribe 2 Nano (14 languages, recommended — ~2x faster & half the errors of Moonshine), Moonshine Medium (EN), GigaAM v4 (RU+EN), or Qwen3-ASR (ID+EN). All run locally.")
+                                text("Cohere Transcribe 2 Nano (14 languages, recommended — ~2x faster & half the errors of Moonshine), Moonshine Medium (EN), GigaAM v4 (RU+EN), Qwen3-ASR (ID+EN), or Whisper Small (Urdu, Pakistan). All run locally.")
                                     .font(inter_style(11.5, 400.0).lh(15.0))
                                     .color(text_dim())
                                     .wrap(),
