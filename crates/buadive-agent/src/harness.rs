@@ -2074,12 +2074,12 @@ impl AgentHarness {
 
             // Build compact prompt for this step
             let mut turn_prompt = String::with_capacity(2048);
-            if cfg.pointer_independent_mode {
-                turn_prompt.push_str("Use accessibility controls and keyboard shortcuts. The agent cursor cannot move the physical pointer. Avoid dragging, drawing and hover gestures.\n");
-            }
             if let Some(tag) = observation.for_prompt() {
                 turn_prompt.push_str(&tag);
                 turn_prompt.push('\n');
+            }
+            if cfg.pointer_independent_mode {
+                turn_prompt.push_str("Use accessibility controls and keyboard shortcuts. The agent cursor cannot move the physical pointer. Avoid dragging, drawing and hover gestures.\n");
             }
             if let Some(packet) = handoff_packet.take() {
                 turn_prompt.push_str(&packet);
