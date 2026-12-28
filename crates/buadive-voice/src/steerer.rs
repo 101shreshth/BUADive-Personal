@@ -479,22 +479,33 @@ pub fn classify_speech_signal(raw: &str) -> SteerSignal {
         return SteerSignal::Stop;
     }
 
-    // A correction with a payload must reach the agenda. A Hold ends the
-    // current turn, so using it for "actually, use Chrome" loses the request.
-    if matches!(text, "wait" | "hold on" | "wait a second" | "hold up" | "actually"
-        | "no, wait" | "no wait" | "wait a minute" | "wait a moment" | "wait please")
-        || text.starts_with("hold on ")
-        || text.strip_prefix("wait").is_some_and(|tail| {
-            tail.starts_with([' ', ',']) && (translated.is_some()
-                || matches!(tail.trim_start_matches([' ', ',']), "pause" | "pause it" | "stop" | "not that" | "no"))
-        })
+    #[cfg(not(target_os = "linux"))]
+    if matches!(text, "wait" | "hold on" | "wait a second" | "hold up" | "actually")
+        || ["wait,", "wait ", "hold on", "actually,", "actually ", "no, wait", "no wait"]
+            .iter().any(|p| text.starts_with(p))
     {
         return SteerSignal::Hold;
     }
-    if ["actually ", "actually, ", "wait, ", "wait ", "no, wait ", "no, wait, "]
-        .iter().any(|p| text.starts_with(p))
+
+    #[cfg(target_os = "linux")]
     {
-        return SteerSignal::Speech;
+        // A correction with a payload must reach the agenda. A Hold ends the
+        // current turn, so using it for "actually, use Chrome" loses the request.
+        if matches!(text, "wait" | "hold on" | "wait a second" | "hold up" | "actually"
+            | "no, wait" | "no wait" | "wait a minute" | "wait a moment" | "wait please")
+            || text.starts_with("hold on ")
+            || text.strip_prefix("wait").is_some_and(|tail| {
+                tail.starts_with([' ', ',']) && (translated.is_some()
+                    || matches!(tail.trim_start_matches([' ', ',']), "pause" | "pause it" | "stop" | "not that" | "no"))
+            })
+        {
+            return SteerSignal::Hold;
+        }
+        if ["actually ", "actually, ", "wait, ", "wait ", "no, wait ", "no, wait, "]
+            .iter().any(|p| text.starts_with(p))
+        {
+            return SteerSignal::Speech;
+        }
     }
 
     if ["while that loads", "while it loads", "while that's loading", "while that is loading", "in the meantime"]
@@ -978,6 +989,9 @@ mod tests {
         assert_eq!(classify_speech_signal("Stop"), SteerSignal::Stop);
         assert_eq!(classify_speech_signal("Wait, pause it"), SteerSignal::Hold);
         assert_eq!(classify_speech_signal("Actually"), SteerSignal::Hold);
+        #[cfg(not(target_os = "linux"))]
+        assert_eq!(classify_speech_signal("Actually use Chrome"), SteerSignal::Hold);
+        #[cfg(target_os = "linux")]
         for correction in ["Actually use Chrome", "Actually, make it blue", "Wait, open Firefox"] {
             assert_eq!(classify_speech_signal(correction), SteerSignal::Speech, "{correction}");
         }

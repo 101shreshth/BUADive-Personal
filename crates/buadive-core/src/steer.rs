@@ -64,6 +64,7 @@ pub struct SteerEvent {
     /// (target replacement, cancellation, or reversal). Simple additive extensions retain it.
     #[serde(default)]
     pub intent_generation: u64,
+    #[cfg(target_os = "linux")]
     /// Queue boundary for Stop, independent of plan revisions within a task.
     #[serde(skip)]
     pub queued_epoch: Option<u64>,
@@ -108,6 +109,7 @@ impl SteerEvent {
             utterance: None,
             revision: 1,
             intent_generation: 0,
+            #[cfg(target_os = "linux")]
             queued_epoch: None,
             text_changed: true,
             source: SteerSource::VoicePartial,
@@ -134,6 +136,7 @@ impl SteerEvent {
             utterance: None,
             revision: 1,
             intent_generation: 0,
+            #[cfg(target_os = "linux")]
             queued_epoch: None,
             text_changed: true,
             source: SteerSource::VoiceFinal,
@@ -163,6 +166,7 @@ impl SteerEvent {
             utterance: None,
             revision,
             intent_generation: 0,
+            #[cfg(target_os = "linux")]
             queued_epoch: None,
             text_changed: false,
             source: SteerSource::VoiceFinal,
@@ -189,6 +193,7 @@ impl SteerEvent {
             utterance: None,
             revision: 1,
             intent_generation: 0,
+            #[cfg(target_os = "linux")]
             queued_epoch: None,
             text_changed: true,
             source: SteerSource::TextPartial,
@@ -215,6 +220,7 @@ impl SteerEvent {
             utterance: None,
             revision: 1,
             intent_generation: 0,
+            #[cfg(target_os = "linux")]
             queued_epoch: None,
             text_changed: true,
             source: SteerSource::TextFinal,
@@ -241,6 +247,7 @@ impl SteerEvent {
             utterance: None,
             revision: 0,
             intent_generation: 0,
+            #[cfg(target_os = "linux")]
             queued_epoch: None,
             text_changed: true,
             source: SteerSource::DomChange,
@@ -267,6 +274,7 @@ impl SteerEvent {
             utterance: None,
             revision: 0,
             intent_generation: 0,
+            #[cfg(target_os = "linux")]
             queued_epoch: None,
             text_changed: true,
             source: SteerSource::SystemRecovery,
@@ -417,7 +425,9 @@ pub struct SteeringHub {
     intent_generation: Arc<AtomicU64>,
     cancel_notify: Arc<Notify>,
     paused_flag: Arc<AtomicBool>,
+    #[cfg(target_os = "linux")]
     task_active: Arc<AtomicBool>,
+    #[cfg(target_os = "linux")]
     short_pause: Option<fn(&str) -> bool>,
 }
 
@@ -439,7 +449,9 @@ impl SteeringHub {
             intent_generation: Arc::new(AtomicU64::new(0)),
             cancel_notify: Arc::new(Notify::new()),
             paused_flag: Arc::new(AtomicBool::new(false)),
+            #[cfg(target_os = "linux")]
             task_active: Arc::new(AtomicBool::new(false)),
+            #[cfg(target_os = "linux")]
             short_pause: None,
         }
     }
@@ -448,8 +460,13 @@ impl SteeringHub {
         self.tx.subscribe()
     }
 
-    pub fn send(&self, mut event: SteerEvent) {
-        event.queued_epoch.get_or_insert_with(|| self.cancel_epoch());
+    pub fn send(&self, event: SteerEvent) {
+        #[cfg(target_os = "linux")]
+        let event = {
+            let mut event = event;
+            event.queued_epoch.get_or_insert_with(|| self.cancel_epoch());
+            event
+        };
         let _ = self.tx.send(event);
     }
 
@@ -463,14 +480,17 @@ impl SteeringHub {
         commands.iter().all(|command| self.app_tx.send(*command).is_ok())
     }
 
+    #[cfg(target_os = "linux")]
     pub fn set_task_active(&self, active: bool) {
         self.task_active.store(active, Ordering::Release);
     }
 
+    #[cfg(target_os = "linux")]
     pub fn task_active(&self) -> bool {
         self.task_active.load(Ordering::Acquire) && !self.is_cancelled()
     }
 
+    #[cfg(target_os = "linux")]
     /// Let the voice worker consult the same parser as the desktop controller,
     /// without depending on the agent crate or executing an action.
     pub fn with_short_pause(mut self, eligible: fn(&str) -> bool) -> Self {
@@ -478,6 +498,7 @@ impl SteeringHub {
         self
     }
 
+    #[cfg(target_os = "linux")]
     pub fn accepts_short_pause(&self, text: &str) -> bool {
         self.short_pause.is_some_and(|eligible| eligible(text))
     }
@@ -624,6 +645,7 @@ fn intent_generation_advances_on_cancel_and_utterance_end_preserves_unchanged_fl
     assert_eq!(end.last_voiced_ms, Some(1450));
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn stop_invalidates_queued_commands_even_after_reset() {
     let hub = SteeringHub::new();

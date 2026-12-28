@@ -28,6 +28,7 @@ pub struct VoiceUiState {
     pub backend_label: String,
     pub partial_transcript: String,
     pub last_heard: String,
+    #[cfg(target_os = "linux")]
     /// Only actual VAD frames refresh the indicator, never background RMS.
     pub last_voice_frame: Option<Instant>,
     pub rms_level: f32,
@@ -743,6 +744,7 @@ fn run_continuous_listening(
 
             {
                 let mut st = ui.write();
+                #[cfg(target_os = "linux")]
                 if voiced { st.last_voice_frame = Some(Instant::now()); }
                 st.rms_level = rms;
                 st.waveform.rotate_left(1);
@@ -802,8 +804,15 @@ fn run_continuous_listening(
                 let trimmed = text.trim();
                 if !trimmed.is_empty() && trimmed != last_partial {
                     last_partial = trimmed.to_string();
-                    let steering = crate::audience::can_steer_early(trimmed, hub.task_active());
-                    if steering || crate::audience::addressed(trimmed) {
+                    #[cfg(target_os = "linux")]
+                    let (steering, addressed, verify_first) = (
+                        crate::audience::can_steer_early(trimmed, hub.task_active()),
+                        crate::audience::addressed(trimmed),
+                        speaker_verifier.requires_verification(),
+                    );
+                    #[cfg(not(target_os = "linux"))]
+                    let (steering, addressed, verify_first) = (true, false, false);
+                    if steering || addressed {
                         ui.write().partial_transcript = last_partial.clone();
                     }
 
@@ -812,14 +821,16 @@ fn run_continuous_listening(
                     if confirm_intercept.load(Ordering::Relaxed) {
                         *confirm_transcript.write() = last_partial.clone();
                     } else if is_immediate_stop(&last_partial) {
-                        if speech_epoch == hub.cancel_epoch() {
+                        if !cfg!(target_os = "linux") || speech_epoch == hub.cancel_epoch() {
+                            #[cfg(target_os = "linux")]
                             tracing::info!("Voice cancel keyword detected");
+                            #[cfg(not(target_os = "linux"))]
+                            tracing::info!("Voice cancel keyword detected: {:?}", last_partial);
                             hub.request_cancel();
                         }
                     } else if speech_guard.is_likely_self_echo(&last_partial, false) {
                         // Ignore our own spoken playback echo
-                    } else if !steering
-                        || speaker_verifier.requires_verification() || speech_epoch != hub.cancel_epoch() {
+                    } else if !steering || verify_first || speech_epoch != hub.cancel_epoch() {
                         // Never launch a partial command from ambient conversation.
                     } else {
                         let corrected_out = if contextual_correction {
@@ -840,7 +851,7 @@ fn run_continuous_listening(
                         };
                         loop {
                             let (decision, signal) =
-                                steerer.on_partial_adaptive(&steerer_input, crate::audience::addressed(trimmed));
+                                steerer.on_partial_adaptive(&steerer_input, addressed);
                             match decision {
                                 SteerDecision::Stop { .. } => {
                                     hub.request_cancel();
@@ -862,7 +873,8 @@ fn run_continuous_listening(
                                     if let Some(lv) = last_voiced_ms {
                                         ev = ev.with_last_voiced_ms(lv);
                                     }
-                                    ev.queued_epoch = Some(speech_epoch);
+                                    #[cfg(target_os = "linux")]
+                                    { ev.queued_epoch = Some(speech_epoch); }
                                     hub.send(ev);
                                     break;
                                 }
@@ -874,7 +886,8 @@ fn run_continuous_listening(
                                     if let Some(onset) = utterance_onset_ms {
                                         ev = ev.with_speech_onset_ms(onset);
                                     }
-                                    ev.queued_epoch = Some(speech_epoch);
+                                    #[cfg(target_os = "linux")]
+                                    { ev.queued_epoch = Some(speech_epoch); }
                                     hub.send(ev);
                                     break;
                                 }
@@ -887,8 +900,8 @@ fn run_continuous_listening(
                                     // A stride can cut a valid longer hypothesis down to
                                     // just the name and an unstable word. Re-evaluate the
                                     // actual dispatched text before the planner sees it.
-                                    if crate::audience::addressed(trimmed)
-                                        && !crate::audience::can_steer_early(&full, false)
+                                    #[cfg(target_os = "linux")]
+                                    if addressed && !crate::audience::can_steer_early(&full, false)
                                     {
                                         steerer.reset();
                                         break;
@@ -919,7 +932,8 @@ fn run_continuous_listening(
                                     if let Some(lv) = last_voiced_ms {
                                         ev = ev.with_last_voiced_ms(lv);
                                     }
-                                    ev.queued_epoch = Some(speech_epoch);
+                                    #[cfg(target_os = "linux")]
+                                    { ev.queued_epoch = Some(speech_epoch); }
                                     hub.send(ev);
                                 }
                                 SteerDecision::None | SteerDecision::Finalize { .. } => break,
@@ -934,11 +948,14 @@ fn run_continuous_listening(
             // Thirteen consecutive silent 32 ms frames. Keep the configured
             // pause for dictation, incomplete commands and in-flight changes.
             // Still run the normal speaker, audience, echo and epoch checks.
+            #[cfg(target_os = "linux")]
             let navigation_done = quiet_frames == 13 && silence_limit == 780 / 32
                 && !confirm_intercept.load(Ordering::Relaxed) && !hub.task_active()
                 && !steerer.has_started() && stt.decoded_through_pause()
                 && !crate::audience::side_conversation(&last_partial)
                 && hub.accepts_short_pause(&last_partial);
+            #[cfg(not(target_os = "linux"))]
+            let navigation_done = false;
             let vad_done = ended || quiet_frames >= silence_limit || navigation_done;
             let max_len = speech_frames >= 900;
             if vad_done || max_len {
@@ -958,13 +975,12 @@ fn run_continuous_listening(
                     } else {
                         ui.write().partial_transcript.clear();
                     }
-                } else if is_cancel_command(&chosen_raw) {
+                } else if cfg!(target_os = "linux") && is_cancel_command(&chosen_raw) {
                     if speech_epoch == hub.cancel_epoch() { hub.request_cancel(); }
-                } else if !chosen_raw.is_empty() && !is_filler_noise(&chosen_raw)
-                    && !crate::audience::side_conversation(&chosen_raw)
-                {
-                    let spk = speaker_verifier.verify(&utterance_pcm, false);
-                    let echo = speech_guard.is_likely_self_echo(&chosen_raw, false);
+                } else if !chosen_raw.is_empty() && !is_filler_noise(&chosen_raw) && in_audience(&chosen_raw) {
+                    let is_stop = !cfg!(target_os = "linux") && is_cancel_command(&chosen_raw);
+                    let spk = speaker_verifier.verify(&utterance_pcm, is_stop);
+                    let echo = speech_guard.is_likely_self_echo(&chosen_raw, is_stop);
                     let corr = if contextual_correction {
                         corrector.correct_with(&chosen_raw, fuzzy_names)
                     } else {
@@ -975,7 +991,21 @@ fn run_continuous_listening(
                         }
                     };
                     let chosen = corr.corrected;
-                    if echo || !spk.should_accept_for_capture() {
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        tracing::info!(
+                            "Voice utterance finalized: {:?} (speaker={:?}, echo={})",
+                            chosen,
+                            spk,
+                            echo
+                        );
+                        let mut st = ui.write();
+                        st.last_heard = chosen.clone();
+                        st.partial_transcript.clear();
+                    }
+                    if is_stop {
+                        hub.request_cancel();
+                    } else if echo || !spk.should_accept_for_capture() {
                         tracing::debug!("Ignored utterance (echo={} speaker={:?})", echo, spk);
                     } else if let Some(commands) = buadive_core::app_command::parse(&chosen_raw)
                         .filter(|_| !steerer.has_started())
@@ -986,7 +1016,8 @@ fn run_continuous_listening(
                     } else if speech_epoch != hub.cancel_epoch() {
                         // Stop must also suppress a late confirmation after cancellation.
                     } else if let Some(fin) = steerer.finalize_utterance(&chosen) {
-                        ui.write().last_heard = chosen.clone();
+                        #[cfg(target_os = "linux")]
+                        { ui.write().last_heard = chosen.clone(); }
                         // D4.1 §3: Revision was allocated BEFORE reset. Even if final text
                         // equals the last emitted partial (`!fin.text_changed`), emit one
                         // explicit UtteranceEnd event so pending states wake immediately without
@@ -1011,10 +1042,14 @@ fn run_continuous_listening(
                         if let Some(lv) = last_voiced_ms {
                             ev = ev.with_last_voiced_ms(lv);
                         }
-                        ev.queued_epoch = Some(speech_epoch);
+                        #[cfg(target_os = "linux")]
+                        { ev.queued_epoch = Some(speech_epoch); }
                         hub.send(ev);
                     }
+                } else if !cfg!(target_os = "linux") {
+                    ui.write().partial_transcript.clear();
                 }
+                #[cfg(target_os = "linux")]
                 ui.write().partial_transcript.clear();
 
                 // Reset ONLY this utterance and STAY ALWAYS LISTENING!
@@ -1035,6 +1070,20 @@ fn run_continuous_listening(
     Ok(exit_reason)
 }
 
+#[cfg(target_os = "linux")]
+fn in_audience(text: &str) -> bool {
+    !crate::audience::side_conversation(text)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn in_audience(_: &str) -> bool {
+    true
+}
+
+#[cfg(not(target_os = "linux"))]
+use self::is_cancel_command as is_immediate_stop;
+
+#[cfg(target_os = "linux")]
 fn is_immediate_stop(text: &str) -> bool {
     // A provisional "wait" or "never mind" can introduce a correction.
     // Cancelling the utterance here would discard everything after it.
@@ -1044,6 +1093,7 @@ fn is_immediate_stop(text: &str) -> bool {
         && is_cancel_command(text)
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn wait_for_a_possible_correction_but_stop_immediately() {
     assert!(!is_immediate_stop("Wait,"));
@@ -1059,6 +1109,7 @@ fn is_cancel_command(text: &str) -> bool {
         .trim()
         .to_ascii_lowercase();
     // Translated Hold signals retain their existing steering semantics.
+    #[cfg(target_os = "linux")]
     if matches!(clean.as_str(), "wait" | "hold on" | "hold up") {
         return true;
     }
@@ -1067,21 +1118,32 @@ fn is_cancel_command(text: &str) -> bool {
         .or_else(|| buadive_core::indonesian::command(text).map(Into::into))
         .unwrap_or(clean);
     let mut command = clean.as_str();
-    while let Some(rest) = ["okay ", "ok ", "hey ", "no ", "wait ", "please ", "just ", "skydive ", "sky dive ", "bua dive ", "buadive ", "dive "].iter().find_map(|p| command.strip_prefix(p)) {
+    let prefixes = ["okay ", "ok ", "hey ", "no ", "wait ", "please ", "just "].into_iter();
+    #[cfg(target_os = "linux")]
+    let prefixes = prefixes.chain(["skydive ", "sky dive ", "bua dive ", "buadive ", "dive "]);
+    while let Some(rest) = prefixes.clone().find_map(|p| command.strip_prefix(p)) {
         command = rest.trim_start();
     }
     let command = command.strip_suffix(" please").unwrap_or(command);
-    matches!(command, "stop" | "cancel" | "abort" | "stop now" | "cancel that" | "stop it" | "stop that" | "stop this"
-        | "never mind" | "nevermind" | "forget it" | "lets stop"
+    #[cfg(target_os = "linux")]
+    if matches!(command, "never mind" | "nevermind" | "forget it" | "lets stop"
         | "cancel all" | "stop everything" | "stop doing that" | "stop right now"
         | "dont do that" | "dont do it" | "do not do that" | "dont click" | "dont send it"
-        | "i said stop" | "stop stop" | "stop stop stop" | "stop drawing" | "stop typing" | "stop clicking" | "cancel it" | "cancel this")
+        | "i said stop")
+    {
+        return true;
+    }
+    matches!(command, "stop" | "cancel" | "abort" | "stop now" | "cancel that" | "stop it" | "stop that" | "stop this"
+        | "stop stop" | "stop stop stop" | "stop drawing" | "stop typing" | "stop clicking" | "cancel it" | "cancel this")
 }
 
 #[test]
 fn natural_stop_phrases_cancel_but_other_uses_of_stop_do_not() {
-    for text in ["Stop.", "Okay, stop.", "No, wait, stop it!", "Stop please", "stop drawing", "Hey Skydive, stop!", "Wait!", "Never mind.", "Don't do that", "Stop everything"] {
+    for text in ["Stop.", "Okay, stop.", "No, wait, stop it!", "Stop please", "stop drawing"] {
         assert!(is_cancel_command(text), "{text}");
+    }
+    for text in ["Hey Skydive, stop!", "Wait!", "Never mind.", "Don't do that", "Stop everything"] {
+        assert_eq!(is_cancel_command(text), cfg!(target_os = "linux"), "{text}");
     }
     for text in ["Stop the music", "Don't stop", "Open the bus stop page", "Okay"] {
         assert!(!is_cancel_command(text), "{text}");
