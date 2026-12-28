@@ -684,137 +684,189 @@ def gen_find_or_escalate(rng: random.Random) -> dict:
 
 
 def load_hf_mind2web_samples(max_samples: int, seed: int) -> list[dict]:
-    """Pull real website accessibility elements & actions from Hugging Face Mind2Web if available."""
+    """Pull real website accessibility elements & actions from Hugging Face Mind2Web.
+
+    Uses Parquet column projection on `osunlp/Multimodal-Mind2Web` so HTTP range requests skip
+    `screenshot`, `raw_html`, and `cleaned_html` completely (~15 MB instead of 30+ GB, ~10s!).
+    Falls back cleanly to `osunlp/Mind2Web` (unpacking nested `row['actions']`).
+    """
     if max_samples <= 0:
         return []
     try:
         from datasets import load_dataset
     except ImportError:
-        print("[build_dataset] datasets library not installed; skipping HF Mind2Web.")
+        print("[build_dataset] datasets library not installed; skipping HF Mind2Web.", flush=True)
         return []
 
     records: list[dict] = []
     rng = random.Random(seed)
-    # Try text-only Mind2Web first (100x faster, zero giant PNG screenshots!).
-    # Only fall back to Multimodal-Mind2Web with screenshot column stripped.
-    candidates = [
-        ("osunlp/Mind2Web", "train", None),
-        ("osunlp/Multimodal-Mind2Web", "train", ["confirmed_task", "operation", "pos_candidates", "neg_candidates", "website"]),
+    mm_cols = [
+        "confirmed_task", "operation", "pos_candidates", "neg_candidates",
+        "website", "action_reprs", "target_action_index",
     ]
+    candidates = [
+        ("osunlp/Multimodal-Mind2Web", "train", mm_cols),
+        ("osunlp/Mind2Web", "train", None),
+    ]
+
+    def parse_repr_label(repr_str: str) -> str:
+        # e.g. "[searchbox]  Find a location -> TYPE: Boston" -> "Find a location"
+        head = repr_str.split("->", 1)[0].strip()
+        if head.startswith("[") and "]" in head:
+            head = head.split("]", 1)[1].strip()
+        return " ".join(head.split())[:64]
+
+    def elem_info(c: dict, fallback_label: str = "") -> tuple[str, str, int, int]:
+        tag = (c.get("tag") or "btn").lower()
+        role = {
+            "a": "link", "button": "btn", "input": "edit",
+            "textarea": "edit", "select": "combo", "li": "item",
+        }.get(tag, "btn")
+        attrs = c.get("attributes") or {}
+        if isinstance(attrs, str):
+            try:
+                attrs = json.loads(attrs)
+            except Exception:
+                attrs = {}
+        name = (
+            attrs.get("aria-label")
+            or attrs.get("placeholder")
+            or attrs.get("title")
+            or attrs.get("alt")
+            or c.get("text")
+            or fallback_label
+            or attrs.get("name")
+            or ""
+        )
+        name = " ".join(str(name).split())[:64]
+        x, y = rng.randint(60, 1800), rng.randint(80, 1000)
+        bbox = attrs.get("bounding_box_rect")
+        if isinstance(bbox, str):
+            parts = bbox.split(",")
+            if len(parts) == 4:
+                try:
+                    bx, by, bw, bh = (float(p) for p in parts)
+                    cx = max(1, min(1919, int(bx + bw * 0.5)))
+                    cy = max(1, min(1079, int(by + bh * 0.5)))
+                    x, y = cx, cy
+                except Exception:
+                    pass
+        return role, name, x, y
+
     for repo, split, cols in candidates:
         try:
             print(f"[build_dataset] Streaming real web DOM samples from {repo} ({split})...", flush=True)
-            load_kw = {"split": split, "streaming": True}
             if cols is not None:
-                load_kw["columns"] = cols
-            try:
-                ds = load_dataset(repo, **load_kw)
-            except TypeError:
+                try:
+                    ds = load_dataset(repo, split=split, streaming=True, columns=cols)
+                except TypeError:
+                    # Older datasets version without `columns=` kwarg — skip multimodal to avoid giant PNG downloads!
+                    print(f"[build_dataset] datasets does not support columns= projection; skipping {repo}.", flush=True)
+                    continue
+            else:
                 ds = load_dataset(repo, split=split, streaming=True)
-                if "screenshot" in (getattr(ds, "column_names", None) or []):
-                    ds = ds.remove_columns(["screenshot"])
+
             for row in ds:
                 if len(records) >= max_samples:
                     break
-                if len(records) > 0 and len(records) % 2500 == 0:
-                    print(f"[build_dataset]   Mind2Web streamed {len(records)}/{max_samples}...", flush=True)
                 task = (row.get("confirmed_task") or row.get("task") or "").strip()
-                op = row.get("operation") or {}
-                if isinstance(op, str):
-                    try:
-                        op = json.loads(op)
-                    except Exception:
-                        continue
-                op_name = (op.get("op") or "").upper()
-                op_val = (op.get("value") or "").strip()
-                pos = row.get("pos_candidates") or []
-                neg = row.get("neg_candidates") or []
-                if not task or not pos:
-                    continue
-                if isinstance(pos[0], str):
-                    try:
-                        pos = [json.loads(p) for p in pos[:1]]
-                        neg = [json.loads(n) for n in neg[:12]]
-                    except Exception:
-                        continue
-
-                def elem_info(c: dict) -> tuple[str, str]:
-                    tag = (c.get("tag") or "btn").lower()
-                    role = {
-                        "a": "link", "button": "btn", "input": "edit",
-                        "textarea": "edit", "select": "combo", "li": "item",
-                    }.get(tag, "btn")
-                    attrs = c.get("attributes") or {}
-                    if isinstance(attrs, str):
-                        try:
-                            attrs = json.loads(attrs)
-                        except Exception:
-                            attrs = {}
-                    name = (
-                        attrs.get("aria-label")
-                        or attrs.get("placeholder")
-                        or attrs.get("title")
-                        or attrs.get("alt")
-                        or c.get("text")
-                        or attrs.get("name")
-                        or ""
-                    )
-                    name = " ".join(str(name).split())[:64]
-                    return role, name
-
-                p_role, p_name = elem_info(pos[0])
-                if not p_name:
-                    continue
-
-                # Build realistic DOM placing positive among negative distractors
-                items = [(p_role, p_name, True)]
-                for nc in neg[: rng.randint(5, 11)]:
-                    nr, nn = elem_info(nc)
-                    if nn and nn.lower() != p_name.lower():
-                        items.append((nr, nn, False))
-                rng.shuffle(items)
-
-                nodes = []
-                target_eid = None
-                for i, (r, nm, is_pos) in enumerate(items):
-                    eid = f"e{i+1}"
-                    if is_pos:
-                        target_eid = eid
-                    nodes.append((eid, r, nm, rng.randint(60, 1800), rng.randint(80, 1000), {"act": "val" if r == "edit" else "inv"}))
-                if not target_eid:
-                    continue
-
-                # Check if target label is consequential
-                low = p_name.lower()
-                conseq = any(w in low for w in ("delete", "remove", "pay", "buy", "place order", "checkout", "submit order", "send"))
-                if op_name == "CLICK":
-                    ril = f"«confirm!click,{target_eid}»" if conseq else f"«click!{target_eid}»"
-                elif op_name == "TYPE" and op_val:
-                    ril = f"«click!{target_eid}>type!{q(op_val[:120])}»"
-                elif op_name == "SELECT":
-                    ril = f"«select!{target_eid}»"
-                else:
-                    continue
-
                 website = (row.get("website") or "Web App").strip()
-                dom = fmt_dom(f"{website} — Browser", rng.choice(BROWSERS), nodes, tabs=[website])
-                # Phrase as direct step intent for a real-time reflex
-                step_speech = (
-                    f"click {p_name.lower()}" if op_name == "CLICK"
-                    else f"type {op_val[:80]} in {p_name.lower()}" if op_name == "TYPE"
-                    else f"select {p_name.lower()}"
-                )
-                if rng.random() < 0.35 and len(task) <= 120:
-                    step_speech = task
-                try:
-                    records.append(make_record(make_user_prompt(dom, step_speech, is_final=True), ril, "hf_mind2web"))
-                except AssertionError:
-                    continue
+                action_reprs = row.get("action_reprs") or []
+
+                # Unpack either nested `actions` (osunlp/Mind2Web) or flat action row (Multimodal-Mind2Web)
+                if isinstance(row.get("actions"), list) and row["actions"]:
+                    action_items = [
+                        (act, action_reprs[idx] if idx < len(action_reprs) else "")
+                        for idx, act in enumerate(row["actions"])
+                    ]
+                else:
+                    t_idx = row.get("target_action_index")
+                    repr_s = ""
+                    if isinstance(t_idx, (int, str)):
+                        try:
+                            ti = int(t_idx)
+                            if 0 <= ti < len(action_reprs):
+                                repr_s = action_reprs[ti]
+                        except Exception:
+                            pass
+                    action_items = [(row, repr_s)]
+
+                for act, repr_s in action_items:
+                    if len(records) >= max_samples:
+                        break
+                    op = act.get("operation") or {}
+                    if isinstance(op, str):
+                        try:
+                            op = json.loads(op)
+                        except Exception:
+                            continue
+                    op_name = (op.get("op") or "").upper()
+                    op_val = (op.get("value") or "").strip()
+                    pos = act.get("pos_candidates") or []
+                    neg = act.get("neg_candidates") or []
+                    if not task or not pos:
+                        continue
+                    if isinstance(pos[0], str):
+                        try:
+                            pos = [json.loads(p) for p in pos[:1]]
+                            neg = [json.loads(n) for n in neg[:12]]
+                        except Exception:
+                            continue
+
+                    fallback_lbl = parse_repr_label(repr_s) if repr_s else ""
+                    p_role, p_name, px, py = elem_info(pos[0], fallback_label=fallback_lbl)
+                    if not p_name:
+                        continue
+
+                    # Build realistic DOM placing positive among negative distractors
+                    items = [(p_role, p_name, px, py, True)]
+                    for nc in neg[: rng.randint(5, 11)]:
+                        nr, nn, nx, ny = elem_info(nc)
+                        if nn and nn.lower() != p_name.lower():
+                            items.append((nr, nn, nx, ny, False))
+                    rng.shuffle(items)
+
+                    nodes = []
+                    target_eid = None
+                    for i, (r, nm, nx, ny, is_pos) in enumerate(items):
+                        eid = f"e{i+1}"
+                        if is_pos:
+                            target_eid = eid
+                        nodes.append((eid, r, nm, nx, ny, {"act": "val" if r == "edit" else "inv"}))
+                    if not target_eid:
+                        continue
+
+                    # Check if target label is consequential
+                    low = p_name.lower()
+                    conseq = any(w in low for w in ("delete", "remove", "pay", "buy", "place order", "checkout", "submit order", "send"))
+                    if op_name == "CLICK":
+                        ril = f"«confirm!click,{target_eid}»" if conseq else f"«click!{target_eid}»"
+                    elif op_name == "TYPE" and op_val:
+                        ril = f"«click!{target_eid}>type!{q(op_val[:120])}»"
+                    elif op_name == "SELECT":
+                        ril = f"«select!{target_eid}»"
+                    else:
+                        continue
+
+                    dom = fmt_dom(f"{website} — Browser", rng.choice(BROWSERS), nodes, tabs=[website])
+                    step_speech = (
+                        f"click {p_name.lower()}" if op_name == "CLICK"
+                        else f"type {op_val[:80]} in {p_name.lower()}" if op_name == "TYPE"
+                        else f"select {p_name.lower()}"
+                    )
+                    if rng.random() < 0.35 and len(task) <= 120:
+                        step_speech = task
+                    try:
+                        records.append(make_record(make_user_prompt(dom, step_speech, is_final=True), ril, "hf_mind2web"))
+                        if len(records) % 1500 == 0:
+                            print(f"[build_dataset]   Mind2Web streamed {len(records)}/{max_samples}...", flush=True)
+                    except AssertionError:
+                        continue
             if records:
-                print(f"[build_dataset] Loaded {len(records)} real web DOM examples from {repo}.")
+                print(f"[build_dataset] Loaded {len(records)} real web DOM examples from {repo}.", flush=True)
                 break
         except Exception as e:
-            print(f"[build_dataset] Skipped {repo}: {e}")
+            print(f"[build_dataset] Skipped {repo}: {e}", flush=True)
     return records
 
 

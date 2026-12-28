@@ -51,7 +51,7 @@ def main() -> None:
         sys.executable, str(WORK / "build_dataset.py"),
         "--out-dir", str(data_dir),
         "--n-synth", "85000",
-        "--n-hf", "15000",
+        "--n-hf", "6500",
         "--val-size", "3000",
         "--grpo-size", "6000",
     ], cwd=WORK)
