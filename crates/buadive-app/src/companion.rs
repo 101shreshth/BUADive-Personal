@@ -2465,7 +2465,7 @@ fn model_settings(s: &CompanionState, k: &Kit, stack: bool, overlays: &mut Vec<E
                     }),
             )
             .child(if s.cfg_snapshot.provider.is_byok() {
-                build_byok_config_section(s, k)
+                build_byok_config_section(s, k, stack)
             } else if let Some(p) = s.providers.iter().find(|p| p.kind == s.cfg_snapshot.provider) {
                 row().w_full().gap(12.).items_center().flex_wrap().child(accounts::controls(s,p,k,"selected"))
                     .child(field_label(s.connection_note.as_deref().unwrap_or(
@@ -3261,7 +3261,7 @@ fn short_model(m: &str) -> String {
 
 /// Inline BYOK API Key + Base URL override + live "Test API" card rendered right inside
 /// the OpenAI / Anthropic / Gemini provider area in Settings → Model.
-fn build_byok_config_section(s: &CompanionState, k: &Kit) -> El {
+fn build_byok_config_section(s: &CompanionState, k: &Kit, stack: bool) -> El {
     let (key_label, key_placeholder, url_placeholder, key_edit, kind) =
         match s.cfg_snapshot.provider {
             ProviderKind::OpenAiByok => (
@@ -3363,22 +3363,13 @@ fn build_byok_config_section(s: &CompanionState, k: &Kit) -> El {
             .shrink()
             .min_w(0.0)
     } else {
-        field_label("Keys and URL overrides save automatically on blur or Save.")
+        field_label("Changes save when you leave a field or click Save.")
     };
 
-    col()
-        .w_full()
-        .mt(4.0)
-        .px(12.0)
-        .py(12.0)
-        .gap(10.0)
-        .radius(8.0)
-        .fill(bg_code())
-        .border(1.0, border_subtle())
+    col().w_full().pt(14.).gap(12.)
+        .border_sides([1., 0., 0., 0.], border_subtle())
         .child(
-            row()
-                .w_full()
-                .gap(12.0)
+            (if stack { col() } else { row() }).w_full().gap(12.)
                 .child(
                     col()
                         .grow(1.0)
@@ -3400,7 +3391,7 @@ fn build_byok_config_section(s: &CompanionState, k: &Kit) -> El {
         )
         .child(if kind == ProviderKind::OpenAiByok {
             let mut presets = row().w_full().flex_wrap().gap(6.0).items_center();
-            presets = presets.child(field_label("Presets:"));
+            presets = presets.child(field_label("Presets"));
             for (label, url) in [
                 ("OpenAI", ""),
                 ("Groq (Fast)", "https://api.groq.com/openai/v1"),
@@ -3442,7 +3433,7 @@ fn build_byok_config_section(s: &CompanionState, k: &Kit) -> El {
                 .gap(10.0)
                 .items_center()
                 .child(
-                    Button::new(if s.byok_testing { "Testing…" } else { "Test API" })
+                    Button::new(if s.byok_testing { "Testing…" } else { "Test connection" })
                         .disabled(s.byok_testing)
                         .variant(ButtonVariant::Contrast)
                         .control_size(ControlSize::Small)
@@ -3450,7 +3441,7 @@ fn build_byok_config_section(s: &CompanionState, k: &Kit) -> El {
                         .build(k)
                         .key("btn-test-byok"),
                 )
-                .child(status_el),
+                .child(status_el.shrink().min_w(0.).grow(1.)),
         )
 }
 
