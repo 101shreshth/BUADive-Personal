@@ -1788,8 +1788,8 @@ fn build_top_composer(s: &CompanionState, k: &Kit, #[cfg(target_os = "linux")] s
         .on_edit(|s: &mut CompanionState| &mut s.goal_edit)
         .on_change(|s: &mut CompanionState, _| s.handle_goal_changed())
         .on_submit(|s: &mut CompanionState, _| s.submit_goal())
-        .build(k)
-        .label("Command prompt");
+        .label("Command prompt")
+        .build(k);
 
     let run_btn = Button::new("Run")
         .control_size(ControlSize::Large)
@@ -2587,8 +2587,8 @@ fn build_models_pane(s: &CompanionState, k: &Kit, #[cfg(target_os = "linux")] st
                                         s.commit_config(true);
                                         s.prewarm_selected_provider();
                                     })
-                                    .build(k)
-                                    .label("Model ID"),
+                                    .label("Model ID")
+                                    .build(k),
                             ),
                     )
                     .child(if !effort_labels.is_empty() {
@@ -3423,8 +3423,8 @@ fn build_tests_pane(s: &CompanionState, k: &Kit) -> El {
                     .width(None)
                     .placeholder("Enter a desktop task")
                     .on_edit(|s: &mut CompanionState| &mut s.custom_test_edit)
-                    .build(k)
-                    .label("Custom benchmark prompt"),
+                    .label("Custom benchmark prompt")
+                    .build(k),
             ),
         )
         .child(
@@ -3678,32 +3678,32 @@ fn build_byok_config_section(s: &CompanionState, k: &Kit) -> El {
             .placeholder(key_placeholder)
             .on_edit(|s: &mut CompanionState| &mut s.openai_key_edit)
             .on_blur(|s: &mut CompanionState, _| s.commit_config(true))
-            .build(k)
-            .label(key_label),
+            .label(key_label)
+            .build(k),
         ProviderKind::AnthropicByok => TextInput::new(key_edit)
             .secure()
             .width(None)
             .placeholder(key_placeholder)
             .on_edit(|s: &mut CompanionState| &mut s.anthropic_key_edit)
             .on_blur(|s: &mut CompanionState, _| s.commit_config(true))
-            .build(k)
-            .label(key_label),
+            .label(key_label)
+            .build(k),
         ProviderKind::FreebuffByok => TextInput::new(key_edit)
             .secure()
             .width(None)
             .placeholder(key_placeholder)
             .on_edit(|s: &mut CompanionState| &mut s.freebuff_key_edit)
             .on_blur(|s: &mut CompanionState, _| s.commit_config(true))
-            .build(k)
-            .label(key_label),
+            .label(key_label)
+            .build(k),
         _ => TextInput::new(key_edit)
             .secure()
             .width(None)
             .placeholder(key_placeholder)
             .on_edit(|s: &mut CompanionState| &mut s.gemini_key_edit)
             .on_blur(|s: &mut CompanionState, _| s.commit_config(true))
-            .build(k)
-            .label(key_label),
+            .label(key_label)
+            .build(k),
     };
 
     let url_input = match kind {
@@ -3712,23 +3712,23 @@ fn build_byok_config_section(s: &CompanionState, k: &Kit) -> El {
             .placeholder(url_placeholder)
             .on_edit(|s: &mut CompanionState| &mut s.openai_url_edit)
             .on_blur(|s: &mut CompanionState, _| s.commit_config(true))
-            .build(k)
-            .label("Base URL override"),
+            .label("Base URL override")
+            .build(k),
         ProviderKind::AnthropicByok => TextInput::new(&s.anthropic_url_edit)
             .width(None)
             .placeholder(url_placeholder)
             .on_edit(|s: &mut CompanionState| &mut s.anthropic_url_edit)
             .on_blur(|s: &mut CompanionState, _| s.commit_config(true))
-            .build(k)
-            .label("Base URL override"),
+            .label("Base URL override")
+            .build(k),
         ProviderKind::FreebuffByok => field_label("Uses separate API credits, including Test. See README for SDK setup."),
         _ => TextInput::new(&s.gemini_url_edit)
             .width(None)
             .placeholder(url_placeholder)
             .on_edit(|s: &mut CompanionState| &mut s.gemini_url_edit)
             .on_blur(|s: &mut CompanionState, _| s.commit_config(true))
-            .build(k)
-            .label("Base URL override"),
+            .label("Base URL override")
+            .build(k),
     };
 
     let status_el = if let Some((ok, ref msg)) = s.byok_test_status {

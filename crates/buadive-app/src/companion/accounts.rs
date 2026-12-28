@@ -248,8 +248,8 @@ pub(super) fn panel(s: &CompanionState, k: &Kit) -> El {
                                 .width(None)
                                 .placeholder("Account name")
                                 .on_edit(|s: &mut CompanionState| &mut s.account_name)
-                                .build(k)
-                                .label("Account name"),
+                                .label("Account name")
+                                .build(k),
                         ),
                     )
                     .child(
