@@ -194,7 +194,6 @@ fn d41_unchanged_final_shortened_hypothesis_target_suffix_and_late_token_fence()
 }
 
 #[test]
-#[ignore = "D4.2: thanks currently pauses an ongoing drawing"]
 fn acknowledgement_does_not_interrupt_a_drawing() {
     let drawing = SteerEvent::voice_final("Draw a house.", 3)
         .in_session(1)
@@ -207,6 +206,77 @@ fn acknowledgement_does_not_interrupt_a_drawing() {
         change.is_none(),
         "acknowledgment stole the active task: {change:?}"
     );
+    assert!(agenda::is_standalone_acknowledgment("Thank you."));
+    // Dictated courtesy phrases inside a draft command are preserved!
+    assert!(!agenda::is_standalone_acknowledgment("Draft a reply saying thank you."));
+}
+
+#[test]
+fn d42_profile_repeat_deduplicates_scroll_repeat_runs_twice_and_tab_switch_invalidates_edit() {
+    use crate::task_record::{DraftKind, SendAuthVerdict, TaskRecord};
+
+    // 1. Four repeated "my profile" requests while link is pending stay on ONE task & ONE navigation!
+    let p1 = SteerEvent::voice_final("Open my profile.", 3).in_session(2).in_utterance(1);
+    for (uid, phrase) in [
+        (2, "My profile."),
+        (3, "Click my profile."),
+        (4, "Go to my profile."),
+    ] {
+        let rep = SteerEvent::voice_final(phrase, phrase.split_whitespace().count())
+            .in_session(2)
+            .in_utterance(uid);
+        assert!(
+            agenda::route(&p1, &rep).is_none(),
+            "repeated profile request should refine in place, not stack detour: {phrase}"
+        );
+    }
+    let mut rec = TaskRecord::from_utterance(&p1);
+    assert_eq!(rec.begin_scoped_intent("navigate", "profile"), Some(1));
+    // Still pending -> repeated calls deduplicate to None (single navigation!)
+    assert_eq!(rec.begin_scoped_intent("navigate", "profile"), None);
+    assert_eq!(rec.begin_scoped_intent("navigate", "profile"), None);
+
+    // 2. Repeating "scroll down" AFTER a completed scroll schedules a 2nd independent scroll!
+    let occ1 = rec.begin_scoped_intent("scroll", "recent_list").unwrap();
+    assert_eq!(occ1, 1);
+    rec.complete_scoped_intent("scroll", "recent_list", occ1);
+    let occ2 = rec.begin_scoped_intent("scroll", "recent_list").unwrap();
+    assert_eq!(occ2, 2);
+
+    // 3. Dictating "Thank you." into an open pending reply slot fills the draft verbatim!
+    let reply_open = SteerEvent::voice_final("Comment", 1).in_session(3).in_utterance(1);
+    let mut draft_rec = TaskRecord::from_utterance(&reply_open);
+    let thanks_body = SteerEvent::voice_final("Thank you.", 2).in_session(3).in_utterance(2);
+    assert!(draft_rec.try_fill_pending_draft(&thanks_body));
+    assert_eq!(draft_rec.draft.as_ref().unwrap().text.as_deref(), Some("Thank you."));
+
+    // 4. Changing browser tabs in the SAME window (identical HWND!) invalidates edit/send binding!
+    draft_rec.bind_target_context(
+        777,
+        "Dia.exe",
+        "LinkedIn Feed",
+        "Ali",
+        Some("https://www.linkedin.com/feed/".into()),
+        Some("reply_editor_3".into()),
+    );
+    draft_rec.set_draft(DraftKind::Comment, "Thank you.", Some("reply_editor_3".into()));
+    let still_valid = draft_rec.observe_live_context(
+        777, // SAME browser HWND!
+        Some("Ali"),
+        Some("https://github.com/AliSharjeell"),
+        Some("GitHub"),
+        None,
+    );
+    assert!(!still_valid, "tab/site change within same HWND must invalidate binding");
+    assert!(matches!(
+        draft_rec.authorize_standalone_send(777, Some("Ali")),
+        SendAuthVerdict::TargetInvalidated { .. }
+    ));
+
+    // 5. Destructive delete goals are flagged so they are never silently resurrected after a detour!
+    assert!(agenda::is_destructive_goal("Delete the draft"));
+    assert!(agenda::is_destructive_goal("Remove this message"));
+    assert!(!agenda::is_destructive_goal("Draw a house"));
 }
 
 #[test]
