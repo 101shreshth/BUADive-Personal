@@ -1805,8 +1805,8 @@ fn composer(s: &CompanionState, k: &Kit, stack: bool) -> El {
         panel = panel.px(12.).pb(12.);
         top_row = col().w_full().gap(8.).child(input).child(top_row);
     }
-    let frame = top_row.key("composer-frame").pl(16.).pr(10.).py(10.)
-        .fill(bg_elevated()).radius(16.)
+    let frame = top_row.key("composer-frame").pl(16.).pr(9.).py(9.)
+        .fill(bg_elevated()).radius(28.)
         .border(1., if s.goal_edit.focused { accent().alpha(0.8) } else { border_strong() });
     panel.child(frame)
 }
