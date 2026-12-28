@@ -10,6 +10,8 @@ import tempfile
 
 BEGIN = "-- BEGIN BUA Dive shortcuts"
 END = "-- END BUA Dive shortcuts"
+CONTROL = '"$HOME/.local/bin/buadive" control '
+CONTROL_LINE = f"    local control = '{CONTROL}'"
 ACTIONS = (
     ("toggle_notch", "toggle-mic", "Space", 65, "BUA Dive microphone"),
     ("dive_lens", "lens", "L", 46, "BUA Dive Lens"),
@@ -31,23 +33,44 @@ def occupied(bind, mask, key, code):
     return same_key and (bind["modmask"] == mask or bind.get("ignore_mods"))
 
 
+def binding_line(mods, key, command, label):
+    chord = mods.upper().replace("+", " + ") + " + " + key
+    return (f'    hl.bind("{chord}", hl.dsp.exec_cmd(control .. "{command}"), '
+            f'{{ description = "{label}" }})')
+
+
+def unmanaged(block, binds):
+    lines = set(block.splitlines())
+    managed = {
+        label: (mask, key, code, CONTROL + command)
+        for _, command, key, code, label in ACTIONS
+        for mods, mask in MODIFIERS
+        if CONTROL_LINE in lines and binding_line(mods, key, command, label) in lines
+    }
+    for bind in binds:
+        label = bind.get("description", "")
+        if label in managed:
+            mask, key, code, command = managed[label]
+            if (bind.get("dispatcher") == "exec" and bind.get("arg") == command
+                    and bind["modmask"] == mask and bind["key"].casefold() == key.casefold()
+                    and bind["keycode"] in (0, code)
+                    and not any(bind.get(flag) for flag in ("submap", "ignore_mods", "catch_all", "release"))):
+                # Only one live binding can belong to this action. A duplicate
+                # must still reserve the chord, even if its command is identical.
+                del managed[label]
+                continue
+        elif not block and any(label == action[-1] for action in ACTIONS):
+            raise ValueError(f"{label} already exists outside the managed block")
+        yield bind
+
+
 def plan(lua, settings, binds):
     start, marker, rest = lua.partition(BEGIN)
     block, end, tail = rest.partition(END)
     if bool(marker) != bool(end) or lua.count(BEGIN) > 1 or lua.count(END) != int(bool(end)):
         raise ValueError("Malformed BUA Dive block. Check the Lua file.")
-    # Exclude only the bindings this block installed. Other bindings on the
-    # same chord must still trigger a new choice.
-    existing = []
-    for bind in binds:
-        label = bind.get("description", "")
-        if any(label == action[-1] for action in ACTIONS):
-            if f'description = "{label}"' not in block:
-                raise ValueError(f"{label} already exists outside the managed block")
-            continue
-        existing.append(bind)
-
-    lines = [BEGIN, "do", """    local control = '"$HOME/.local/bin/buadive" control '"""]
+    existing = list(unmanaged(block, binds))
+    lines = [BEGIN, "do", CONTROL_LINE]
     chosen = {}
     for field, command, key, code, label in ACTIONS:
         for mods, mask in MODIFIERS:
@@ -56,9 +79,7 @@ def plan(lua, settings, binds):
         else:
             raise ValueError(f"No free shortcut for {label}. No files changed.")
         chosen[field] = f"{mods}+{key}"
-        chord = mods.upper().replace("+", " + ") + " + " + key
-        lines.append(f'    hl.bind("{chord}", hl.dsp.exec_cmd(control .. "{command}"), '
-                     f'{{ description = "{label}" }})')
+        lines.append(binding_line(mods, key, command, label))
     lines.extend(["end", END])
     if not marker:
         start += "" if not start or start.endswith("\n") else "\n"

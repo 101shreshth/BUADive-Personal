@@ -7,6 +7,11 @@ def binding(key, mask, code=0, **flags):
     return dict(key=key, modmask=mask, keycode=code, **flags)
 
 
+def managed(command, key, label, mask=9):
+    return binding(key, mask, description=label, dispatcher="exec",
+                   arg=f'"$HOME/.local/bin/buadive" control {command}')
+
+
 class Shortcuts(unittest.TestCase):
     def setUp(self):
         self.settings = {"hotkeys": {"other": "Ctrl+F1"}}
@@ -22,11 +27,34 @@ class Shortcuts(unittest.TestCase):
 
     def test_repeat_and_later_conflict(self):
         lua, keys = plan("", self.settings, [])
-        own = [binding(key, 9, description=label) for _, _, key, _, label in ACTIONS]
+        own = [managed(command, key, label) for _, command, key, _, label in ACTIONS]
         self.assertEqual(plan(lua, self.settings, own), (lua, keys))
         changed, keys = plan(lua, self.settings, own + [binding("escape", 9)])
         self.assertEqual(changed.count(BEGIN), 1)
         self.assertEqual(keys["emergency_stop"], "Super+Shift+Escape")
+
+    def test_same_description_does_not_hide_unrelated_binding(self):
+        lua, _ = plan("", self.settings, [])
+        own = managed("lens", "L", "BUA Dive Lens")
+        for conflict in [
+            binding("L", 9, 46, description="BUA Dive Lens", dispatcher="workspace", arg="2"),
+            dict(own, dispatcher="exec", arg="another-program"),
+            dict(own, dispatcher="pass"),
+        ]:
+            for binds in [[conflict], [conflict, own], [own, conflict]]:
+                with self.subTest(binds=binds):
+                    changed, keys = plan(lua, self.settings, binds)
+                    self.assertEqual(keys["dive_lens"], "Super+Shift+L")
+                    live = [conflict, dict(own, modmask=65)]
+                    self.assertEqual(plan(changed, self.settings, live), (changed, keys))
+
+    def test_excludes_only_one_matching_binding_on_the_installed_chord(self):
+        own = managed("lens", "L", "BUA Dive Lens")
+        lua, _ = plan("", self.settings, [])
+        _, keys = plan(lua, self.settings, [own, own.copy()])
+        self.assertEqual(keys["dive_lens"], "Super+Shift+L")
+        _, keys = plan(lua, self.settings, [binding("L", 9), dict(own, modmask=65)])
+        self.assertEqual(keys["dive_lens"], "Ctrl+Alt+Shift+L")
 
     def test_no_free_chord(self):
         with self.assertRaises(ValueError):
