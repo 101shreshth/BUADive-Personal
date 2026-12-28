@@ -251,6 +251,9 @@ pub struct VoiceConfig {
     pub input_device: Option<String>,
     pub transcribe_dll_path: String,
     pub stt_model_path: String,
+    /// Pin the source language for Cohere Transcribe 2. Other backends ignore this.
+    #[serde(default)]
+    pub cohere_vietnamese: bool,
     pub vad_model_path: String,
     /// Number of new words before firing an incremental mid-flight steer
     pub steer_word_stride: usize,
@@ -340,6 +343,7 @@ impl Default for VoiceConfig {
             input_device: None,
             transcribe_dll_path,
             stt_model_path,
+            cohere_vietnamese: false,
             vad_model_path,
             steer_word_stride: 3,
             vad_silence_ms: 780,
@@ -854,6 +858,18 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cohere_vietnamese_is_opt_in_and_persists() {
+        let mut saved = serde_json::to_value(VoiceConfig::default()).unwrap();
+        assert_eq!(saved["cohere_vietnamese"], false);
+        saved.as_object_mut().unwrap().remove("cohere_vietnamese");
+        let mut voice: VoiceConfig = serde_json::from_value(saved).unwrap();
+        assert!(!voice.cohere_vietnamese);
+        voice.cohere_vietnamese = true;
+        let loaded: VoiceConfig = serde_json::from_value(serde_json::to_value(voice).unwrap()).unwrap();
+        assert!(loaded.cohere_vietnamese);
+    }
 
     #[test]
     fn accounts_keep_separate_models_and_api_settings() {
