@@ -1210,23 +1210,28 @@ impl AgentHarness {
                                 )
                                 .with_duration(check_ms),
                             );
-                            needs_session = true;
+                            // Only a live readiness probe overwrote the active provider session;
+                            // a cached hit must keep reusing the existing session!
+                            if !cached {
+                                needs_session = true;
+                            }
                             model_ready = true;
                             self.live_status.write().thinking_text.clear();
-                            if direct.is_some() {
+                            if direct.is_some() && needs_session {
                                 // Overlap SYSTEM_PROMPT thread/session warm-up with local app/URL launch
-                                // so Step 2 hits a pre-warmed standby thread with 0ms setup!
+                                // only when a fresh session is actually needed, using the exact turn prompt!
                                 let warm_p = providers.clone();
                                 let warm_kind = cfg.provider.clone();
                                 let warm_model = cfg.model.clone();
                                 let warm_effort = cfg.reasoning_effort;
+                                let warm_prompt = build_turn_system_prompt(&cfg, &warm_model, warm_effort);
                                 tokio::spawn(async move {
                                     let _ = warm_p
                                         .warm_up_session(
                                             warm_kind,
                                             &warm_model,
                                             warm_effort,
-                                            system_prompt(),
+                                            &warm_prompt,
                                         )
                                         .await;
                                 });
@@ -3614,15 +3619,18 @@ impl AgentHarness {
         if provider_blocked {
             used_provider = false;
         }
-        if used_provider {
-            // Pre-warm the NEXT standby ACP session in the background so the next command has 0ms setup!
+        if used_provider && should_prewarm_standby_session(provider_turns_in_session, PRECOMPACT_TRIGGER_TURN) {
+            // Pre-warm the NEXT standby ACP session only when approaching context rollover,
+            // so consecutive follow-up commands reuse the active session instead of spawning
+            // an unused session after every command (Issue #25).
             let bg_providers = providers.clone();
             let bg_provider = cfg.provider.clone();
             let bg_model = cfg.model.clone();
             let bg_effort = cfg.reasoning_effort;
+            let bg_prompt = build_turn_system_prompt(&cfg, &bg_model, bg_effort);
             tokio::spawn(async move {
                 let _ = bg_providers
-                    .warm_up_session(bg_provider, &bg_model, bg_effort, system_prompt())
+                    .warm_up_session(bg_provider, &bg_model, bg_effort, &bg_prompt)
                     .await;
             });
         }
@@ -4646,6 +4654,20 @@ fn mentions_problem(summary: &str) -> bool {
     })
 }
 
+fn build_turn_system_prompt(cfg: &AppConfig, model: &str, effort: buadive_core::ReasoningEffort) -> String {
+    let base = crate::model_profile::ModelPromptProfile::for_model(&cfg.provider, model, effort)
+        .build_system_prompt(system_prompt());
+    if cfg.shows_answers_on_screen() {
+        base + crate::prompt::ON_SCREEN_ANSWERS
+    } else {
+        base
+    }
+}
+
+fn should_prewarm_standby_session(turns_in_session: usize, precompact_trigger_turn: usize) -> bool {
+    turns_in_session + 1 >= precompact_trigger_turn
+}
+
 fn is_clarification_or_incomplete(summary: &str) -> bool {
     let s = summary.trim();
     let low = s.to_ascii_lowercase();
@@ -5346,5 +5368,18 @@ fn offline_retries_are_bounded_and_never_replay_actions() {
     assert!(!retry_initial_turn(&Offline, 0, 2, 0));
     for reason in [InvalidModel, AuthRequired, QuotaExceeded] {
         assert!(!retry_initial_turn(&reason, 0, 1, 0));
+    }
+}
+
+#[test]
+fn standby_session_prewarm_waits_for_rollover_window() {
+    for turn in 0..6 {
+        assert!(
+            !should_prewarm_standby_session(turn, 7),
+            "turn {turn} should reuse active session without creating a standby session"
+        );
+    }
+    for turn in 6..=10 {
+        assert!(should_prewarm_standby_session(turn, 7));
     }
 }
