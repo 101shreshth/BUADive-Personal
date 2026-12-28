@@ -1,6 +1,6 @@
 # BUA Dive 4 roadmap
 
-**Start the first correct, reversible action while the user is still speaking.** Keep listening for changes, preserve completed work, and require fresh evidence for the result. Start with Windows and the existing speech engine and provider. Linux and OSWorld remain separate workstreams below.
+**Start the first correct, reversible action while the user is still speaking.** Keep listening for changes, preserve completed work, and require fresh evidence for the result. Start with Windows and the existing speech engine and provider. Native Linux support and public OSWorld-50 benchmarking are tracked separately in [DIVE5.md](DIVE5.md).
 
 ## 1. Voice and desktop latency implementation plan
 
@@ -139,22 +139,3 @@ Land each phase separately with its tests. D4.0 precedes measurement. D4.1 and D
 Add per-provider flags for compact syntax, editable draft streaming and downscaled handoffs. Default each off. Compare against D4.5 on identical tasks. Track first-token latency separately from first-action decode. An encoding win cannot eliminate queue time. A client cannot retroactively resize images held by a subscription CLI. Preserve only current goals, constraints, effect receipts and required visual references when building a replacement session. Reject any background handoff whose watermark predates a correction.
 
 **Rollout** — Ship instrumentation first. Run new routing in shadow mode with no duplicate provider calls or inputs. Enable local navigation, panel targeting, adaptive verification and then wider streaming separately. Keep the new freshness and safety guards mandatory. If a stage regresses, disable that optimization, cancel pending work, refresh the current target and fall back to guarded JSON with the minimum evidence needed. Never replay an uncertain mutation.
-
----
-
-## 2. Native Linux Support (`crates/*`)
-
-Extend the single shared Rust workspace (`windows.rs` + `macos.rs` → `+ linux.rs`) to Linux desktops (Ubuntu / X11 & Wayland):
-
-- **`buadive-uia/src/engine/linux.rs`**: Native AT-SPI2 accessibility tree extraction, live control verification (`verify_target`), browser tab discovery, and focus/window event watching (`watcher/linux.rs`).
-- **`buadive-cursor/src/{input,screenshot,clipboard,apps,panel}/linux.rs`**: Low-latency X11/Wayland pointer/keyboard injection, PipeWire/XShm fast scaled BGRA capture, clipboard support, and optional click-through overlay.
-- **`buadive-app`**: Headless CLI + MCP server (`buadive mcp`, `buadive run`, `buadive uia-dump`) first, followed by desktop notch & tray integration.
-
----
-
-## 3. Public OSWorld-50 (`cua-speedrun`) Benchmarking
-
-With native Linux AT-SPI2 + X11 support in the shared Rust workspace, BUA Dive can run directly inside standardized [cua-speedrun](https://cuaspeedrun.com/) **OSWorld-50** Ubuntu containers:
-
-- Implement a lightweight `cua-speedrun` agent adapter invoking `buadive` (off-the-clock CLI/session warmup in `init.py`, strictly on-the-clock wall-time measurement per task).
-- Evaluate our Pareto leaders from [MODELS.md](MODELS.md) (`opencode/deepseek-v4.1-flash-free`, `gpt-6.1-terra low`, `gpt-6-luna low`, `gemini-helium low`) and publish reproducible OSWorld-50 accuracy + median/mean wall-clock results alongside WindowsAgentArena benchmarks.
