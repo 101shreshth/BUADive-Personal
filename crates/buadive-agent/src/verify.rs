@@ -743,3 +743,42 @@ fn wheel_proof_rejects_tooltips_and_opposite_motion() {
     assert!(moved(&after,"down"));
     assert!(!moved(&after,"up"));
 }
+
+pub(crate) fn can_crop_recheck(args: &serde_json::Value, goal: &str) -> bool {
+    let lower = goal.to_ascii_lowercase();
+    args.is_object()
+        && args.get("scope").is_none_or(|s| s == "window")
+        && args.get("resolution").is_none_or(|s| s == "240p" || s == "360p")
+        && ["region","x","y","id","name","save_path","copy_to_clipboard"].iter()
+            .all(|k| args.get(*k).is_none())
+        && !["screenshot","screen shot","capture","full screen","entire window","whole screen",
+            "draw ","annotate","highlight","point out","where is"].iter().any(|s| lower.contains(s))
+}
+
+pub(crate) fn recheck_region(
+    before: &buadive_cursor::cv_watch::LumaFrame,
+    after: &buadive_cursor::cv_watch::LumaFrame,
+) -> Option<(i32,i32,i32,i32)> {
+    if before.hwnd == 0 || before.hwnd != after.hwnd || before.bounds != after.bounds { return None; }
+    let delta = before.diff(after);
+    if select_evidence_level(false, false, false, delta.is_visual_change(), delta.is_widespread())
+        != EvidenceLevel::DirtyCrop { return None; }
+    let r = delta.dirty_bbox_screen(after.bounds, 48, None)?;
+    let area = |w: i32, h: i32| i64::from(w) * i64::from(h);
+    (area(r.2,r.3) < area(after.bounds.2, after.bounds.3) / 2).then_some(r)
+}
+
+#[test]
+fn repeat_vision_crops_only_small_changes_in_the_same_window() {
+    use buadive_cursor::cv_watch::{CV_W,CV_H,LumaFrame};
+    let make = |id,data| LumaFrame::from_luma(id,(-600,50,1600,900),data);
+    let baseline = make(1,vec![0;CV_W*CV_H]);
+    let mut patch = vec![0;CV_W*CV_H];
+    for y in 10..24 { patch[y*CV_W+28..y*CV_W+44].fill(225); }
+    let area = recheck_region(&baseline,&make(1,patch.clone())).unwrap();
+    assert!(area.0 < 0 && area.2 < 1600);
+    assert!(recheck_region(&baseline,&make(2,patch)).is_none());
+    assert!(recheck_region(&baseline,&make(1,vec![255;CV_W*CV_H])).is_none());
+    assert!(!can_crop_recheck(&serde_json::json!({"resolution":"480p"}), "inspect"));
+    assert!(!can_crop_recheck(&serde_json::json!({}), "Take a screenshot"));
+}

@@ -503,6 +503,8 @@ impl AgentHarness {
         );
         let mut active_lens_prompt: Option<String> = None;
         let mut pending_images: Vec<ChatImage> = Vec::new();
+        let mut previous_view: Option<(String, buadive_cursor::cv_watch::LumaFrame)> = None;
+        let mut queued_view = None;
         if last_snap.is_some() {
             full_uia_count += 1;
         }
@@ -770,6 +772,8 @@ impl AgentHarness {
                     }
                 }
                 pending_images.clear();
+                queued_view = None;
+                previous_view = None;
                 verification_frame = false;
                 parse_failures = 0;
                 reminded_renderer = false;
@@ -2133,6 +2137,7 @@ impl AgentHarness {
                 image_dedup = crate::verify::ImageDeduplicator::new();
             }
             let mut next_images = image_dedup.clone();
+            let requested_view = queued_view.take();
             let context = last_snap.as_ref().map_or(0, |snap| {
                 let url = snap.nodes.iter().find(|n| n.role == "doc").and_then(|n| n.value.as_deref());
                 fnv1a_64(format!("{}|{}|{:?}|{}|{}",snap.window.hwnd,snap.window.title,url,
@@ -2548,6 +2553,7 @@ impl AgentHarness {
             let resp = match turn_res {
                 Some(Ok(mut r)) => {
                     image_dedup = next_images;
+                    previous_view = requested_view;
                     r.elapsed_ms = provider_started.elapsed().as_millis() as u64;
                     if turn_is_verify {
                         verify_total_ms += r.elapsed_ms;
@@ -3645,6 +3651,34 @@ impl AgentHarness {
                             repeat_count = 0;
                         }
 
+                        // Only compress repeat observation requests in a persistent session.
+                        // Never substitute a user capture, saved file, marked region or canvas review.
+                        let mut dirty_crop = false;
+                        let mut view = None;
+                        if planned.tool == "screenshot" && persistent && !needs_session
+                            && !in_static_canvas && pending_images.is_empty()
+                            && crate::verify::can_crop_recheck(&planned.args, &input.text)
+                        {
+                            if let Some(snap) = last_snap.as_ref().filter(|s|
+                                !cfg.is_app_excluded(&s.window.process_name, &s.window.title)
+                                && buadive_cursor::foreground_window_rect().is_some_and(|w| w.0 == s.window.hwnd))
+                            {
+                                let url = snap.nodes.iter().find(|n| n.role == "doc").and_then(|n| n.value.as_deref());
+                                let key = format!("{account_scope_key}|{}|{:?}|{}", snap.window.title, url, input.text);
+                                if let Ok(frame) = buadive_cursor::cv_watch::capture_cv_frame(Some(snap.window.hwnd)) {
+                                    if let Some((x,y,w,height)) = previous_view.as_ref()
+                                        .filter(|(k,_)| k == &key)
+                                        .and_then(|(_,old)| crate::verify::recheck_region(old, &frame))
+                                    {
+                                        planned.args["region"] = serde_json::json!([x,y,w,height]);
+                                        planned.args["scope"] = serde_json::json!("change crop");
+                                        dirty_crop = true;
+                                    } else {
+                                        view = Some((key,frame));
+                                    }
+                                }
+                            }
+                        }
                         self.set_status_text(format!("Step {} · {}", step, planned.tool));
                         {
                             let mut st = self.live_status.write();
@@ -3838,6 +3872,7 @@ impl AgentHarness {
                                     }
                                 }
                                 if let Some(ref img) = exec.attached_image {
+                                    queued_view = view;
                                     let img_hash = fnv1a_64(img.base64_data.as_bytes());
                                     let (w, h, enc_ms, enc_bytes, src_kind) = match &exec.image_meta {
                                         Some(meta) => (
@@ -3845,7 +3880,9 @@ impl AgentHarness {
                                             meta.height,
                                             meta.encode_ms,
                                             meta.encoded_bytes,
-                                            if meta.is_snippet {
+                                            if dirty_crop {
+                                                ImageSourceKind::DirtyCrop
+                                            } else if meta.is_snippet {
                                                 ImageSourceKind::Snippet
                                             } else {
                                                 ImageSourceKind::ExplicitScreenshot
