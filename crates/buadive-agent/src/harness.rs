@@ -1322,11 +1322,17 @@ impl AgentHarness {
                     }
                     self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::ToolCall,
                         format!("Local · {tool}"), "").with_tool(tool, args.clone()));
-                    // For local `scroll`, capture a quick foreground UIA snapshot if we don't have one
-                    // so `resolve_scroll_target_point` automatically hits open popups/dropdowns (e.g.
-                    // YouTube Accounts menu) instead of the locked background window center!
+                    // For local `scroll`, attempt a strictly bounded (110ms) foreground UIA snapshot
+                    // if we don't have one yet so `resolve_scroll_target_point` hits open popups/dropdowns
+                    // (e.g. YouTube Accounts menu) without ever stalling instant scroll latency!
                     if tool == "scroll" && last_snap.is_none() && pinned_hwnd.is_none() {
-                        last_snap = self.executor.uia.snapshot_foreground(90).await.ok();
+                        last_snap = tokio::time::timeout(
+                            std::time::Duration::from_millis(110),
+                            self.executor.uia.snapshot_foreground(60),
+                        )
+                        .await
+                        .ok()
+                        .and_then(|r| r.ok());
                     }
                     // Standalone local mini-actions (scroll, pause/play, hotkey, direct click with no
                     // trailing clause) don't need a 400-700ms post-action CV+UIA capture — finish in ~15-35ms!
