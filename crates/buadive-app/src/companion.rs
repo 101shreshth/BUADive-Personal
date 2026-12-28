@@ -1857,15 +1857,27 @@ fn build_timeline_pane(s: &CompanionState, k: &Kit, stack: bool) -> El {
                 TraceEventKind::RunCancelled => ("Stopped", ev.content.as_str()),
                 _ => continue,
             };
-            let mut item = row().w_full().gap(18.).px(6.).py(16.)
-                .border_sides([1.,0.,0.,0.],border_subtle())
-                .child(text(label).w(65.).font(inter_style(13.,550.).lh(21.)).color(text_dim()))
-                .child(text(body.to_owned()).grow(1.).shrink().min_w(0.).wrap()
-                    .font(inter_style(14.,450.).lh(21.)).color(text_primary()));
+            let tone = match ev.kind {
+                TraceEventKind::RunCompleted => success_color(),
+                TraceEventKind::RunCancelled | TraceEventKind::Error => warning_color(),
+                TraceEventKind::WordSteer | TraceEventKind::RunStarted => accent(),
+                _ => text_muted(),
+            };
+            let mut title = row().w_full().items_center().gap(10.)
+                .child(text(label).font(inter_style(13., 530.).lh(18.)).color(tone));
             if let Some(ms) = ev.duration_ms {
-                item = item.child(text(format!("{ms} ms")).font(inter_style(11.,450.).lh(21.)).color(text_dim()));
+                title = title.child(text(format!("{ms} ms")).font(inter_style(12., 420.)).color(text_dim()));
             }
-            feed = feed.child(item);
+            let marker = col().w(14.).items_center().gap(5.).pt(3.)
+                .child(el().size(12., 12.).radius(6.).fill(tone.alpha(0.13)).center()
+                    .child(el().size(6., 6.).radius(3.).fill(tone)))
+                .child(el().w(1.).grow(1.).fill(border_strong()));
+            feed = feed.child(row().key(format!("event-{}", ev.id)).w_full()
+                .gap(14.).items_stretch().child(marker)
+                .child(col().grow(1.).shrink().min_w(0.).gap(5.).pb(23.)
+                    .child(title)
+                    .child(text(body.to_owned()).w_full().wrap()
+                        .font(inter_style(15., 420.).lh(22.)).color(text_primary()))));
             continue;
         }
         let (accent, tag) = match ev.kind {
@@ -1976,7 +1988,7 @@ fn build_timeline_pane(s: &CompanionState, k: &Kit, stack: bool) -> El {
         .w_full()
         .child(header)
         .child(
-            feed.grow(1.0)
+            feed.key(format!("feed-{}-{}", run.run_id, s.details)).grow(1.0)
                 .shrink()
                 .min_h(0.0)
                 .scroll(ScrollSpec::default()),
