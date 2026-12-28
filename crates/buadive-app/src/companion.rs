@@ -878,6 +878,12 @@ impl CompanionState {
         self.toast = Some(format!("Shortcut updated · {}", chord));
     }
 
+    fn select_effort(&mut self, effort: ReasoningEffort) {
+        self.cfg_snapshot.reasoning_effort = effort;
+        self.commit_config(true);
+        self.prewarm_selected_provider();
+    }
+
     fn prewarm_selected_provider(&self) {
         let Some(ref deps) = self.deps else { return };
         let providers = deps
@@ -2453,19 +2459,22 @@ fn model_settings(s: &CompanionState, k: &Kit, stack: bool, overlays: &mut Vec<E
                         col()
                             .gap(4.0)
                             .child(field_label("Reasoning effort"))
-                            .child(
+                            .child(if stack {
+                                let mut buttons = row().key("seg-effort").w_full().gap(5.).flex_wrap();
+                                for (idx, &effort) in choices.iter().enumerate() {
+                                    buttons = buttons.child(Button::new(effort.label())
+                                        .variant(if idx == effort_idx { ButtonVariant::Contrast } else { ButtonVariant::Neutral })
+                                        .on_press(move |s: &mut CompanionState| s.select_effort(effort))
+                                        .build(k).key(format!("effort-{idx}")));
+                                }
+                                buttons
+                            } else {
                                 SegmentedControl::new(&effort_labels, Some(effort_idx))
-                                    .key("seg-effort")
-                                    .fit()
+                                    .key("seg-effort").fit()
                                     .on_pick(move |s: &mut CompanionState, idx: usize, _| {
-                                        if let Some(&eff) = choices.get(idx) {
-                                            s.cfg_snapshot.reasoning_effort = eff;
-                                            s.commit_config(true);
-                                            s.prewarm_selected_provider();
-                                        }
-                                    })
-                                    .build(k),
-                            )
+                                        if let Some(&effort) = choices.get(idx) { s.select_effort(effort); }
+                                    }).build(k)
+                            })
                     } else {
                         el()
                     }),
