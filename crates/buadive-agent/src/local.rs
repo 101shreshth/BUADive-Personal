@@ -959,15 +959,37 @@ pub(crate) fn competing_menu_scopes(goal: &str, snap: &UiSnapshot) -> bool {
     })
 }
 
+pub(crate) fn navigation_reached(goal: &str, snap: &UiSnapshot) -> bool {
+    let Some(url) = snap.nodes.iter().find(|n| n.role == "doc").and_then(|n| n.value.as_deref()) else {
+        return false;
+    };
+    let cmd = command(goal);
+    let path = url.split(['?', '#']).next().unwrap_or("").trim_end_matches('/');
+    if matches!(cmd.as_str(), "open youtube" | "go to youtube") {
+        return matches!(path, "https://www.youtube.com" | "https://youtube.com");
+    }
+    if matches!(cmd.as_str(), "go to my profile" | "click my profile" | "open my profile") {
+        // Confirm profile layout as well as the single-component URL. Never infer
+        // the current user's identity from a repository owner for dispatch.
+        return path.strip_prefix("https://github.com/").is_some_and(|s| !s.is_empty() && !s.contains('/'))
+            && snap.nodes.iter().any(|n| n.name.eq_ignore_ascii_case("Edit profile")
+                || n.name.eq_ignore_ascii_case("Drag to reorder"));
+    }
+    latest_video_goal(&cmd) && path.starts_with("https://studio.youtube.com/video/")
+        && path.contains("/analytics")
+}
+
+fn latest_video_goal(cmd: &str) -> bool {
+    let Some(target) = cmd.strip_prefix("click ").or_else(|| cmd.strip_prefix("open "))
+        .or_else(|| cmd.strip_prefix("go to ")) else { return false };
+    matches!(target, "insights for this latest performing video" | "insights for this latest video"
+        | "insights for the latest video" | "insights for my latest video" | "latest video insights"
+        | "insights for this latest performance video" | "insights for the latest performing video")
+}
+
 pub(crate) fn latest_video_insights(goal: &str, snap: &UiSnapshot) -> Option<LocalLaunch> {
     let cmd = command(goal);
-    let target = cmd.strip_prefix("click ").or_else(|| cmd.strip_prefix("open "))
-        .or_else(|| cmd.strip_prefix("go to "))?;
-    if !matches!(target, "insights for this latest performing video" | "insights for this latest video"
-        | "insights for the latest video" | "insights for my latest video" | "latest video insights"
-        | "insights for this latest performance video" | "insights for the latest performing video") {
-        return None;
-    }
+    if !latest_video_goal(&cmd) { return None; }
     let header = snap.nodes.iter().position(|n| n.name.eq_ignore_ascii_case("Latest video performance"))?;
     let mut links = snap.nodes.iter().enumerate().filter(|(_, n)| {
         n.role == "link" && n.name.eq_ignore_ascii_case("Go to video insights") && n.is_enabled
@@ -1564,4 +1586,14 @@ fn locate_real_spoken_metrics_without_clicking_them() {
         rect:Rect{left:0,top:0,right:100,bottom:25}, ..Default::default()});
     let hit = point_out("Uh, can you point where I can see the number of stars on this repo?", &snap).unwrap();
     assert_eq!((hit.tool,hit.args["id"].as_str()),("annotate_screen",Some("e63")));
+}
+
+#[test]
+fn navigation_retirement_does_not_discard_trailing_work() {
+    let snap = UiSnapshot { nodes:vec![buadive_uia::UiNode {
+        role:"doc".into(), value:Some("https://www.youtube.com/".into()), ..Default::default()
+    }],..Default::default() };
+    assert!(navigation_reached("Uh, can you open YouTube?", &snap));
+    assert!(!navigation_reached("Open YouTube and play a video", &snap));
+    assert!(!navigation_reached("Open YouTube Studio", &snap));
 }

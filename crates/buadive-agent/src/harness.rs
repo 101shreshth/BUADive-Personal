@@ -503,7 +503,7 @@ impl AgentHarness {
         );
         let mut active_lens_prompt: Option<String> = None;
         let mut pending_images: Vec<ChatImage> = Vec::new();
-        let mut previous_view: Option<(String, buadive_cursor::cv_watch::LumaFrame)> = None;
+
         let mut queued_view = None;
         if last_snap.is_some() {
             full_uia_count += 1;
@@ -740,7 +740,9 @@ impl AgentHarness {
                     Change::Interrupt(next) => {
                         // D4.2: Never stash a destructive/delete instruction onto the paused stack
                         // so an unrelated navigation can never silently resurrect a delete later!
-                        if agenda::is_destructive_goal(&input.text) {
+                        if last_snap.as_ref().is_some_and(|s| crate::local::navigation_reached(&input.text, s)) {
+                            log("Retired completed navigation", &input.text);
+                        } else if agenda::is_destructive_goal(&input.text) {
                             log("Dropped destructive goal before detour (never auto-resumed)", &input.text);
                         } else {
                             log("Paused task", &input.text);
@@ -773,7 +775,6 @@ impl AgentHarness {
                 }
                 pending_images.clear();
                 queued_view = None;
-                previous_view = None;
                 verification_frame = false;
                 parse_failures = 0;
                 reminded_renderer = false;
@@ -1435,6 +1436,7 @@ impl AgentHarness {
                     let tool = launch.tool;
                     let args = launch.args;
                     let has_trailing = has_more || launch.has_trailing_clause;
+                    let verify_navigation = tool == "click" && args["name"] == "Go to video insights";
                     // Resolve the wheel surface before committing a dispatch. On an interrupted
                     // menu task a 110ms miss used to discard the popup and scroll the page.
                     if tool == "scroll" && last_snap.is_none() {
@@ -1520,7 +1522,7 @@ impl AgentHarness {
                             &args,
                             last_snap.as_ref(),
                             &cfg,
-                            has_trailing || tool == "scroll",
+                            has_trailing || tool == "scroll" || verify_navigation || tool == "toggle",
                             Some(self.hub.clone()),
                         );
                         tokio::pin!(local_exec_fut);
@@ -1605,6 +1607,21 @@ impl AgentHarness {
                                 break;
                             }
                             let verified_scroll = tool == "scroll" && action.observed_effect;
+                            if verify_navigation && !last_snap.as_ref()
+                                .is_some_and(|s| crate::local::navigation_reached(&input.text, s)) {
+                                // The invocation can return before the browser updates its document.
+                                // Re-read once without replaying the stale button.
+                                full_uia_count += 1;
+                                last_snap = tokio::select! {
+                                    _ = self.hub.cancelled() => continue 'planning,
+                                    snap = self.executor.uia.snapshot_foreground(90) => snap.ok(),
+                                };
+                                exec_gate.note_dom_refreshed();
+                                if !last_snap.as_ref().is_some_and(|s| crate::local::navigation_reached(&input.text,s)) {
+                                    recovery_note = "Video link invoked. Verify the new document before any further click.".into();
+                                    continue 'planning;
+                                }
+                            }
                             // Motion has already happened. Wait for the rest of this utterance
                             // locally rather than asking the planner to perform it again.
                             if verified_scroll && !input.is_final && !local_steered_in_flight {
@@ -2137,7 +2154,7 @@ impl AgentHarness {
                 image_dedup = crate::verify::ImageDeduplicator::new();
             }
             let mut next_images = image_dedup.clone();
-            let requested_view = queued_view.take();
+            let previous_view: Option<(String, buadive_cursor::cv_watch::LumaFrame)> = queued_view.take();
             let context = last_snap.as_ref().map_or(0, |snap| {
                 let url = snap.nodes.iter().find(|n| n.role == "doc").and_then(|n| n.value.as_deref());
                 fnv1a_64(format!("{}|{}|{:?}|{}|{}",snap.window.hwnd,snap.window.title,url,
@@ -2397,6 +2414,8 @@ impl AgentHarness {
                                     local_cv_checks += 1;
                                 }
                                 if is_mutating_desktop_tool(&exec.tool) {
+                                    verification_state = if exec.observed_effect { VerificationState::Verified }
+                                        else { VerificationState::Executed };
                                     model_executed_actions += 1;
                                 }
                                 if exec.observed_effect && !first_effect_recorded {
@@ -2553,7 +2572,6 @@ impl AgentHarness {
             let resp = match turn_res {
                 Some(Ok(mut r)) => {
                     image_dedup = next_images;
-                    previous_view = requested_view;
                     r.elapsed_ms = provider_started.elapsed().as_millis() as u64;
                     if turn_is_verify {
                         verify_total_ms += r.elapsed_ms;
@@ -3791,6 +3809,8 @@ impl AgentHarness {
                                     local_cv_checks += 1;
                                 }
                                 if is_mutating_desktop_tool(&exec.tool) {
+                                    verification_state = if exec.observed_effect { VerificationState::Verified }
+                                        else { VerificationState::Executed };
                                     model_executed_actions += 1;
                                 }
                                 if exec.observed_effect && !first_effect_recorded {
@@ -4156,7 +4176,7 @@ impl AgentHarness {
         // no mutating desktop action occurred, e.g. read-only answers / list_apps).
         if final_success
             && verification_state == VerificationState::Executed
-            && (first_effect_recorded || model_executed_actions == 0)
+            && model_executed_actions == 0 && local_actions_count == 0
         {
             verification_state = VerificationState::Verified;
         }
@@ -4178,9 +4198,9 @@ impl AgentHarness {
         );
         let gstats = exec_gate.stats();
         self.traces.update_metrics(&run_id, |m| {
-            m.execution_ms = Some(exec_total_ms);
+            m.execution_ms = Some(m.execution_ms.unwrap_or(0).saturating_add(exec_total_ms));
             if verify_total_ms > 0 {
-                m.verification_ms = Some(verify_total_ms);
+                m.verification_ms = Some(m.verification_ms.unwrap_or(0).saturating_add(verify_total_ms));
             }
             m.model_calls += model_calls_count;
             m.local_actions += local_actions_count;
@@ -5734,6 +5754,9 @@ fn is_mutating_desktop_tool(tool: &str) -> bool {
         tool,
         "done"
             | "inspect"
+            | "screenshot"
+            | "snippet"
+            | "watch_dom"
             | "wait"
             | "list_windows"
             | "list_files"
