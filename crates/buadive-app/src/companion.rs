@@ -1475,33 +1475,41 @@ fn build_sidebar(s: &CompanionState, k: &Kit, blurred: bool) -> El {
     let nav_item = |label: &'static str, ic: &'static Icon, tab: ActiveTab, key: &'static str| {
         let active = s.tab == tab;
         row()
-            .key(key)
-            .w_full()
-            .h(34.0)
-            .px(12.0)
-            .gap(10.0)
-            .items_center()
-            .radius(7.0)
-            .fill(if active { bg_elevated() } else { Color::TRANSPARENT })
-            .border(1.0, if active { border_strong() } else { Color::TRANSPARENT })
-            .hover(bg_hover())
+            .key(key).role("button").label(label)
+            .w_full().h(37.).px(12.).gap(10.).items_center().radius(9.)
+            .fill(if active { text_primary().alpha(0.08) } else { Color::TRANSPARENT })
+            .hover(text_primary().alpha(0.11))
             .on_press(move |s: &mut CompanionState| {
                 { s.menu_open = false; }
                 s.tab = tab;
             })
-            .child(icon(ic, 14.0).color(if active { text_primary() } else { text_muted() }))
+            .child(icon(ic, 17.0).color(if active { text_primary() } else { text_muted() }))
             .child(
                 text(label)
-                    .font(inter_style(13.0, if active { 600.0 } else { 400.0 }).lh(16.0))
+                    .font(inter_style(14., if active { 560. } else { 450. }).lh(19.))
                     .color(if active { text_primary() } else { text_muted() }),
             )
     };
 
-    // Clean focused navigation (Tests tab hidden)
+    let new_session = row().key("new-session-btn").role("button").label("New session")
+        .w_full().h(38.).px(12.).gap(10.).radius(10.).items_center()
+        .fill(accent().alpha(0.13)).hover(accent().alpha(0.22))
+        .on_press(|s: &mut CompanionState| {
+            s.menu_open = false;
+            s.tab = ActiveTab::Timeline;
+            if let Some(d) = &s.deps {
+                d.new_session_signal.store(true, Ordering::SeqCst);
+            }
+            s.toast = Some("Your next command starts a new session. Saved memory stays available.".into());
+        })
+        .child(icon(&ICON_NEW, 17.).color(accent()))
+        .child(text("New session").font(inter_style(14., 560.)).color(accent()));
+
     let nav = col()
         .w_full()
-        .px(10.0)
-        .gap(3.0)
+        .px(12.)
+        .gap(3.)
+        .child(new_session.mb(6.))
         .child(nav_item("Timeline", &ICON_TIMELINE, ActiveTab::Timeline, "nav-timeline"))
         .child(nav_item("Settings", &ICON_MODELS, ActiveTab::Models, "nav-models"));
 
@@ -1652,26 +1660,6 @@ fn build_sidebar(s: &CompanionState, k: &Kit, blurred: bool) -> El {
                                         .color(text_dim()),
                                 ),
                         )
-                        .child(
-                            el()
-                                .key("new-session-btn")
-                                .px(6.0)
-                                .py(2.0)
-                                .radius(4.0)
-                                .hover(bg_hover())
-                                .on_press(|s: &mut CompanionState| {
-                                    if let Some(ref d) = s.deps {
-                                        { s.menu_open = false; s.tab = ActiveTab::Timeline; }
-                                        d.new_session_signal.store(true, Ordering::SeqCst);
-                                        s.toast = Some("Next command starts a fresh session (memory .md persists)".into());
-                                    }
-                                })
-                                .child(
-                                    text("+ New")
-                                        .font(inter_style(10.0, 500.0).lh(12.0))
-                                        .color(text_muted()),
-                                ),
-                        ),
                 ),
         )
         .child(
