@@ -1142,7 +1142,7 @@ impl AgentHarness {
                 let active_scroll = task_record.active_scroll_target(
                     live_hwnd,
                     live_doc_url,
-                    started.elapsed().as_millis() as u64,
+                    panel_clock_ms(),
                     30_000,
                 );
                 let ctrl_decision = controller::decide_with_context(
@@ -1516,7 +1516,7 @@ impl AgentHarness {
                             &args,
                             last_snap.as_ref(),
                             &cfg,
-                            has_trailing,
+                            has_trailing || tool == "scroll",
                             Some(self.hub.clone()),
                         );
                         tokio::pin!(local_exec_fut);
@@ -1560,7 +1560,8 @@ impl AgentHarness {
                         break;
                     };
                     match local_res {
-                        Ok(action) => {
+                        Ok(mut action) => {
+                            track_scroll(&mut task_record, &mut action, last_snap.as_ref(), &args, exec_gate.dom_generation());
                             exec_total_ms += action.duration_ms;
                             observation_wait_ms += action.observation_ms;
                             full_uia_count += action.uia_full_snapshots;
@@ -1589,50 +1590,6 @@ impl AgentHarness {
                             total_actions_count += 1;
                             if recent_actions.len() > 10 { recent_actions.remove(0); }
                             last_action_report = action.output;
-                            if tool == "scroll" {
-                                if let (Some(prev), Some(curr), Some(prect), Some(pt)) = (
-                                    last_snap.as_ref(),
-                                    action.new_snapshot.as_ref(),
-                                    action.scroll_panel_rect,
-                                    action.scroll_point,
-                                ) {
-                                    let dir = args.get("direction").and_then(|v| v.as_str()).unwrap_or("down");
-                                    let prev_verified = task_record.verified_scroll.as_ref();
-                                    let outcome = crate::verify::verify_panel_scroll(
-                                        prev,
-                                        curr,
-                                        prect,
-                                        dir,
-                                        prev_verified.is_some(),
-                                        prev_verified.map_or(0, |v| v.consecutive_unchanged),
-                                    );
-                                    let doc_url = curr
-                                        .nodes
-                                        .iter()
-                                        .find(|n| n.role == "doc")
-                                        .and_then(|n| n.value.clone());
-                                    if let crate::verify::PanelScrollOutcome::Moved { after_rows, .. } = outcome {
-                                        task_record.record_verified_scroll(
-                                            crate::task_record::VerifiedScrollTarget {
-                                                hwnd: curr.window.hwnd,
-                                                document_url: doc_url,
-                                                left: prect.left,
-                                                top: prect.top,
-                                                right: prect.right,
-                                                bottom: prect.bottom,
-                                                point_x: pt.0,
-                                                point_y: pt.1,
-                                                last_direction: dir.to_string(),
-                                                visible_rows: after_rows,
-                                                opener_name: None,
-                                                generation: exec_gate.dom_generation(),
-                                                verified_at_ms: started.elapsed().as_millis() as u64,
-                                                consecutive_unchanged: 0,
-                                            },
-                                        );
-                                    }
-                                }
-                            }
                             if let Some(ref s) = action.new_snapshot {
                                 self.record_snapshot_visit(s);
                                 exec_gate.note_dom_refreshed();
@@ -1643,7 +1600,8 @@ impl AgentHarness {
                                 final_summary = "Cancelled by user.".into();
                                 break;
                             }
-                            let mut redirected = has_trailing || local_steered_in_flight;
+                            let mut redirected = has_trailing || local_steered_in_flight
+                                || (tool == "scroll" && !action.observed_effect);
                             while let Ok(ev) = steer_rx.try_recv() {
                                 if ev.is_user_intent() {
                                     if let Some(change) = agenda::route(&input, &ev) {
@@ -2381,7 +2339,9 @@ impl AgentHarness {
                                     Some(self.hub.clone()),
                                 )
                                 .await;
-                            if let Ok(exec) = streamed {
+                            if let Ok(mut exec) = streamed {
+                                track_scroll(&mut task_record, &mut exec, last_snap.as_ref(), &s_act.step.args,
+                                    exec_gate.dom_generation());
                                 self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::ToolResult,
                                     format!("Stream · {}", exec.summary), &exec.output).with_duration(exec.duration_ms));
                                 total_actions_count += 1;
@@ -3746,7 +3706,9 @@ impl AgentHarness {
                             break;
                         };
                         match exec_res {
-                            Ok(exec) => {
+                            Ok(mut exec) => {
+                                track_scroll(&mut task_record, &mut exec, last_snap.as_ref(), &planned.args,
+                                    exec_gate.dom_generation());
                                 exec_total_ms += exec.duration_ms;
                                 observation_wait_ms += exec.observation_ms;
                                 full_uia_count += exec.uia_full_snapshots;
@@ -3907,7 +3869,7 @@ impl AgentHarness {
                                 );
                                 let changed = exec.new_snapshot.as_ref().zip(last_snap.as_ref())
                                     .is_some_and(|(new, old)| new.diff_from(old).is_some());
-                                progress.observe(&planned, changed);
+                                progress.observe(&planned, if exec.tool == "scroll" { exec.observed_effect } else { changed });
                                 if changed {
                                     escalation.record_progress();
                                 }
@@ -5112,7 +5074,7 @@ impl Progress {
         action.args.hash(&mut h);
         let key = h.finish();
         let passive = matches!(action.tool.as_str(), "wait" | "watch_dom" | "inspect" | "screenshot" | "snippet");
-        if changed || (!passive && !self.recent.contains(&key)) {
+        if changed || (!passive && action.tool != "scroll" && !self.recent.contains(&key)) {
             self.idle = 0;
         }
         if self.recent.len() == 64 { self.recent.pop_front(); }
@@ -5877,4 +5839,56 @@ fn offline_retries_are_bounded_and_never_replay_actions() {
 #[test]
 fn spoken_object_completes_a_paused_drawing() {
     assert_eq!(merge_voice_clauses("Draw me a...", "Two-story house."), "Draw me a Two-story house.");
+}
+
+fn panel_clock_ms() -> u64 {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+// All three dispatch paths require motion inside the requested region.
+fn track_scroll(
+    record: &mut TaskRecord,
+    action: &mut crate::executor::ExecutedAction,
+    before: Option<&UiSnapshot>,
+    args: &serde_json::Value,
+    generation: u64,
+) {
+    use crate::verify::PanelScrollOutcome;
+    if action.tool != "scroll" { return; }
+    action.observed_effect = false;
+    let (Some(old), Some(new), Some(rect), Some((x,y))) =
+        (before, action.new_snapshot.as_ref(), action.scroll_panel_rect, action.scroll_point)
+    else {
+        record.invalidate_scroll_target();
+        action.output.push_str(" [scroll unverified: missing panel evidence]");
+        return;
+    };
+    let direction = args["direction"].as_str().unwrap_or("down");
+    let url = new.nodes.iter().find(|n| n.role == "doc").and_then(|n| n.value.clone());
+    let prior = record.active_scroll_target(new.window.hwnd, url.as_deref(), panel_clock_ms(), 30_000)
+        .filter(|t| t.rect() == rect && t.last_direction == direction);
+    let outcome = crate::verify::verify_panel_scroll(old, new, rect, direction,
+        prior.is_some(), prior.map_or(0, |t| t.consecutive_unchanged));
+    match outcome {
+        PanelScrollOutcome::Moved { after_rows, .. } if !action.aborted_by_user => {
+            action.observed_effect = true;
+            action.output.push_str(" [verified row movement]");
+            record.record_verified_scroll(crate::task_record::VerifiedScrollTarget {
+                hwnd:new.window.hwnd, document_url:url, left:rect.left, top:rect.top,
+                right:rect.right, bottom:rect.bottom, point_x:x, point_y:y,
+                last_direction:direction.to_string(), visible_rows:after_rows, opener_name:None,
+                generation, verified_at_ms:panel_clock_ms(), consecutive_unchanged:0,
+            });
+        }
+        PanelScrollOutcome::AtBoundary { .. } => {
+            action.output.push_str(" [unchanged at probable boundary, do not repeat]");
+        }
+        _ => {
+            if prior.is_some() {
+                if let Some(t) = record.verified_scroll.as_mut() { t.consecutive_unchanged += 1; }
+            } else { record.invalidate_scroll_target(); }
+            action.output.push_str(" [movement unconfirmed. Check the panel before repeating.]");
+        }
+    }
 }
