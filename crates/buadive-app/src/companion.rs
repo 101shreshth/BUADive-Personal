@@ -152,6 +152,23 @@ pub struct AppDeps {
     pub start_in_background: bool,
 }
 
+// The capture thread may still be draining audio after a mute request.
+fn capture_state(mut state: VoiceUiState, enabled: bool) -> VoiceUiState {
+    state.listening &= enabled;
+    if !state.listening {
+        state.partial_transcript.clear();
+        state.rms_level = 0.;
+        state.waveform.fill(0.);
+    }
+    state
+}
+
+impl AppDeps {
+    fn companion_voice(&self) -> VoiceUiState {
+        capture_state(self.voice.ui_state(), self.voice.is_listening())
+    }
+}
+
 pub struct CompanionState {
     deps: Option<Arc<AppDeps>>,
     app_handle: Option<AppHandle<CompanionState>>,
@@ -292,7 +309,7 @@ impl CompanionState {
             selected_run_id: None,
             toast: None,
             live_status: deps.harness.status(),
-            voice_ui: deps.voice.ui_state(),
+            voice_ui: deps.companion_voice(),
             input_devices: list_input_devices(),
             runs: deps.harness.traces.runs(),
             providers: Vec::new(),
@@ -589,7 +606,7 @@ impl CompanionState {
         let Some(ref deps) = self.deps else { return };
         let prior = self.runs.last().map(|r| r.run_id.clone());
         self.live_status = deps.harness.status();
-        self.voice_ui = deps.voice.ui_state();
+        self.voice_ui = deps.companion_voice();
         self.runs = deps.harness.traces.runs();
         #[cfg(not(target_os = "linux"))]
         {
@@ -1030,7 +1047,7 @@ impl CompanionState {
                 deps.hub.send(SteerEvent::prepare_session(""));
             }
             crate::notch::wake();
-            self.voice_ui = deps.voice.ui_state();
+            self.voice_ui = deps.companion_voice();
         }
     }
 
@@ -1039,7 +1056,7 @@ impl CompanionState {
         if let Some(ref deps) = self.deps {
             deps.voice.set_input_device(device.clone());
             crate::notch::wake();
-            self.voice_ui = deps.voice.ui_state();
+            self.voice_ui = deps.companion_voice();
         }
         self.commit_config(true);
         self.toast = Some(format!(
@@ -1059,6 +1076,7 @@ impl CompanionState {
             deps.harness.lens.clear();
             deps.hub.request_cancel();
             deps.voice.stop_listening();
+            self.voice_ui = deps.companion_voice();
             crate::notch::wake();
             self.toast = Some("Stopped execution and muted microphone".into());
         }
@@ -3226,6 +3244,9 @@ fn voice_settings(s: &CompanionState, k: &Kit, stack: bool, overlays: &mut Vec<E
                     } else if let Some(ref deps) = s.deps {
                         deps.voice.stop_listening();
                     }
+                    if let Some(ref deps) = s.deps {
+                        s.voice_ui = deps.companion_voice();
+                    }
                     s.commit_config(true);
                 },
                 k,
@@ -4325,8 +4346,8 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
 
                     if open_req { pulse_handle.open(); }
                     if (running || listening) && !was_active { crate::notch::wake(); }
-                    let pulse_voice = pulse_deps.voice.ui_state();
-                    let next = (pulse_voice.ready, pulse_voice.last_error.clone());
+                    let pulse_voice = pulse_deps.companion_voice();
+                    let next = (pulse_voice.ready, pulse_voice.listening, pulse_voice.last_error.clone());
                     let voice_changed = voice_state.as_ref() != Some(&next);
                     voice_state = Some(next);
                     // Voice can change this setting. Without this, the next save here would undo it.
@@ -4349,7 +4370,10 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
                         let pulse_deps_status = pulse_deps.harness.status();
                         pulse_handle.update(move |s, _| {
                             s.live_status = pulse_deps_status;
-                            s.voice_ui = pulse_voice;
+                            // A queued frame must not relight the mic after Stop.
+                            if let Some(deps) = &s.deps {
+                                s.voice_ui = capture_state(pulse_voice, deps.voice.is_listening());
+                            }
                             if !running && was_running { s.sync_from_live(); }
                         });
                     }
