@@ -157,7 +157,8 @@ class DiveVisionCollator:
     def __call__(self, batch: list[dict[str, Any]]) -> dict[str, torch.Tensor]:
         items = [self._encode_single(r) for r in batch]
         max_l = max(x["input_ids"].shape[0] for x in items)
-        max_l = ((max_l + 7) // 8) * 8
+        # Coarse 128-token buckets eliminate dynamic-shape kernel recompiles on T4/L4/A100!
+        max_l = ((max_l + 127) // 128) * 128
 
         bs = len(items)
         input_ids = torch.full((bs, max_l), self.pad_id, dtype=torch.long)
@@ -318,6 +319,14 @@ def main() -> None:
     gpu_name = torch.cuda.get_device_name(0)
     cc_major, cc_minor = torch.cuda.get_device_capability(0)
     use_bf16 = torch.cuda.is_bf16_supported() and cc_major >= 8
+    if not use_bf16:
+        # Avoid slow per-shape Triton ptxas stalls on Turing sm_75 (T4)
+        os.environ["TORCH_COMPILE_DISABLE"] = "1"
+        try:
+            import torch._dynamo
+            torch._dynamo.config.disable = True
+        except Exception:
+            pass
     load_dtype = torch.bfloat16 if use_bf16 else torch.float32
     autocast_dtype = torch.bfloat16 if use_bf16 else torch.float16
     print(
@@ -392,13 +401,13 @@ def main() -> None:
         gradient_checkpointing=not use_bf16,
         prediction_loss_only=True,
         remove_unused_columns=False,
-        logging_steps=20,
+        logging_steps=10,
         eval_strategy="steps",
         eval_steps=200,
         save_strategy="steps",
         save_steps=400,
         save_total_limit=2,
-        dataloader_num_workers=2,
+        dataloader_num_workers=0,
         report_to="none",
         optim="adamw_torch_fused" if use_bf16 else "adafactor",
     )
