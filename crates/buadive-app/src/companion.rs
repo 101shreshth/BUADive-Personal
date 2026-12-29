@@ -2744,11 +2744,8 @@ fn ultra_fast_card(
     onejev_status: &buadive_providers::OneJevStatus,
 ) -> El {
     let active = s.cfg_snapshot.ultra_fast_mode;
-    let missing_mb = crate::install::ultra_fast_missing_mb();
-    let reflex_ready = reflex_status.model_path.is_some();
-    let onejev_ready = onejev_status.is_installed();
-    let runtime_ready = reflex_status.server_exe.is_some();
-    let all_ready = missing_mb == 0 && runtime_ready;
+    let runtime_ready = reflex_status.server_exe.is_some() && onejev_status.server_exe.is_some();
+    let all_ready = reflex_status.is_ready() && onejev_status.has_vision();
 
     let description = if s.cfg_snapshot.provider == ProviderKind::Codex {
         "Reduces reasoning and skips cursor glide. Codex Fast can use more credits."
@@ -2774,8 +2771,8 @@ fn ultra_fast_card(
                 .child(el().w_frac(f32::from(progress) / 100.).h_full().radius(2.).fill(accent()))));
     } else if active && !all_ready {
         let mut missing = Vec::new();
-        if !reflex_ready { missing.push("Dive Reflex"); }
-        if !onejev_ready { missing.push("OneJev"); }
+        if reflex_status.model_path.is_none() { missing.push("Dive Reflex"); }
+        if !onejev_status.is_installed() { missing.push("OneJev"); }
         let mut info = col().gap(4.).min_w(0.);
         if let Some(error) = &s.ultra_fast_error {
             info = info.child(field_label(error).color(warning_color()).w_full());
@@ -2790,7 +2787,8 @@ fn ultra_fast_card(
         } else {
             row().items_center().child(info.grow(1.).shrink())
         };
-        if missing_mb > 0 {
+        if !missing.is_empty() {
+            let missing_mb = crate::install::ultra_fast_missing_mb();
             let label = if s.ultra_fast_error.is_some() { "Retry" } else { "Download" };
             setup = setup.child(Button::new(&format!("{label} · {missing_mb} MB"))
                 .variant(ButtonVariant::Neutral)
