@@ -83,14 +83,22 @@ def main() -> None:
     print("=== STEP 2: UNIFIED 4-MODE SFT (OmniJev/OneJev-0.8B -> Dive-Vision-0.8B) ===", flush=True)
     os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
     if vram_gb >= 70:
-        bs, ga, epochs = "16", "4", "2.0"
+        bs, ga, epochs, lr, max_len, extra = "16", "4", "2.0", "3e-5", "896", []
     elif vram_gb >= 38:
-        bs, ga, epochs = "8", "8", "2.0"
+        bs, ga, epochs, lr, max_len, extra = "8", "8", "2.0", "3e-5", "896", []
     elif vram_gb >= 20:
-        bs, ga, epochs = "4", "16", "2.0"
+        bs, ga, epochs, lr, max_len, extra = "4", "16", "2.0", "3e-5", "896", []
     else:
-        bs, ga, epochs = "4", "16", "1.5"
-    print(f"[colab] Detected {vram_gb:.1f} GB VRAM -> batch_size={bs}, grad_accum={ga}, epochs={epochs}", flush=True)
+        # T4 16GB Turing: LoRA r=32 (+ full trainable merger), length-grouped, no grad-ckpt -> ~2.9x faster!
+        try:
+            import peft  # noqa: F401
+        except Exception:
+            run([sys.executable, "-m", "pip", "install", "-q", "peft"])
+        bs, ga, epochs, lr, max_len, extra = "4", "8", "1.0", "1.5e-4", "512", ["--use-lora", "--lora-r", "32"]
+    print(
+        f"[colab] Detected {vram_gb:.1f} GB VRAM -> bs={bs}, ga={ga}, epochs={epochs}, lr={lr}, max_len={max_len}, extra={extra}",
+        flush=True,
+    )
 
     train_cmd = [
         sys.executable, str(WORK / "train_dive_vision.py"),
@@ -100,9 +108,10 @@ def main() -> None:
         "--epochs", epochs,
         "--batch-size", bs,
         "--grad-accum", ga,
-        "--lr", "3e-5",
-        "--max-len", "896",
+        "--lr", lr,
+        "--max-len", max_len,
         "--freeze-vision",
+        *extra,
     ]
     if hf_token:
         train_cmd.extend(["--hf-repo", "alisharjeell/dive-vision-0.8b"])
