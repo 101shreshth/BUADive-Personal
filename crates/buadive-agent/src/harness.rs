@@ -783,7 +783,6 @@ impl AgentHarness {
                     flag.store(cfg.dom_event_steering, std::sync::atomic::Ordering::SeqCst);
                 }
                 let mut restore = None;
-                #[cfg(target_os = "linux")]
                 if let Change::Interrupt(next) | Change::Replace(next) = &change {
                     if next.is_final {
                         pending.retain(|old| !agenda::retires_game(&old.input.text, &next.text));
@@ -824,9 +823,14 @@ impl AgentHarness {
                         }
                         let mut next_restore = None;
                         while let Some(old) = pending.pop() {
-                            #[cfg(target_os = "linux")]
                             if agenda::retires_game(&old.input.text, &input.text) {
                                 log("Retired stopped game", &old.input.text);
+                                continue;
+                            }
+                            if old.paused_at.elapsed() > Duration::from_secs(60)
+                                || agenda::is_ephemeral_paused_goal(&old.input.text)
+                            {
+                                log("Retired stale paused task", &old.input.text);
                                 continue;
                             }
                             if last_snap
@@ -860,6 +864,8 @@ impl AgentHarness {
                             log("Retired completed navigation", &input.text);
                         } else if agenda::is_destructive_goal(&input.text) {
                             log("Dropped destructive goal before detour (never auto-resumed)", &input.text);
+                        } else if agenda::is_ephemeral_paused_goal(&input.text) {
+                            log("Dropped ephemeral task before detour", &input.text);
                         } else {
                             log("Paused task", &input.text);
                             pending.push(Paused {
@@ -869,6 +875,7 @@ impl AgentHarness {
                                 last_result: std::mem::take(&mut last_action_report),
                                 window: last_snap.as_ref().map(|s| s.window.clone()),
                                 verify: needs_visual_verify, passes: verify_passes, round,
+                                paused_at: Instant::now(),
                             });
                             // Keep at most 2 paused tasks so stale 4-minute-old goals never resurface
                             if pending.len() > 2 {
@@ -881,7 +888,25 @@ impl AgentHarness {
                     }
                     Change::Replace(next) => {
                         log("Replaced task", &input.text);
-                        if crate::local::is_scroll_command(&input.text) && crate::local::is_scroll_command(&next.text) {
+                        let is_consecutive_scroll = crate::local::is_scroll_command(&input.text)
+                            && crate::local::is_scroll_command(&next.text);
+                        if !is_consecutive_scroll {
+                            if agenda::clears_pending_on_replace(&next.text) {
+                                for old in pending.drain(..) {
+                                    log("Retired abandoned paused task", &old.input.text);
+                                }
+                            } else {
+                                pending.retain(|old| {
+                                    let keep = old.paused_at.elapsed() <= Duration::from_secs(45)
+                                        && !agenda::is_ephemeral_paused_goal(&old.input.text);
+                                    if !keep {
+                                        log("Retired stale paused task", &old.input.text);
+                                    }
+                                    keep
+                                });
+                            }
+                        }
+                        if is_consecutive_scroll {
                             task_record.ingest_utterance(&next);
                         } else {
                             task_record.reset_for_unrelated_task(&next);
@@ -2729,8 +2754,35 @@ impl AgentHarness {
                 turn_prompt = format!("Review only. Goal: {}\nExecuted: {}\n{}\nReturn one JSON object. Do not repeat the drawing.",
                     input.text, last_action_report, auto_shot_note.lines().next().unwrap_or(""));
             }
-            // Honor the user's chosen reasoning effort directly (no silent Low -> Medium slowdown!).
-            let turn_effort = cfg.reasoning_effort;
+            // Adaptive Effort Escalation in Ultra-Fast mode:
+            // Keep instant zero-think Off on clean initial turns (1-2), then automatically step
+            // up to Low on retries, errors, stuck repeats, or deep multi-step turns (3+) so
+            // lightweight models (e.g. gpt-6-luna) stay accurate without session restarts!
+            let adaptive_effort_bump = cfg.ultra_fast_mode
+                && cfg.reasoning_effort == buadive_core::ReasoningEffort::None
+                && (!recovery_note.is_empty()
+                    || repeat_count > 0
+                    || parse_failures > 0
+                    || round >= 3);
+            let turn_effort = if adaptive_effort_bump {
+                self.traces.push_event(
+                    &run_id,
+                    TraceEvent::new(
+                        step,
+                        TraceEventKind::LocalDecision,
+                        "Adaptive effort → Low",
+                        format!(
+                            "Ultra-Fast stepped up Off → Low for step {} (recovery={}, repeats={}) to preserve accuracy.",
+                            round,
+                            !recovery_note.is_empty(),
+                            repeat_count
+                        ),
+                    ),
+                );
+                buadive_core::ReasoningEffort::Low
+            } else {
+                cfg.reasoning_effort
+            };
             let native_form = pending_images.is_empty() && last_snap.as_ref().is_some_and(|snap| {
                     let goal = input.text.to_ascii_lowercase();
                     !snap.nodes.iter().any(|n| n.role == "doc")
@@ -3078,6 +3130,12 @@ impl AgentHarness {
                         let game_direction = false;
                         if s_act.is_consequential
                             || streamed_in_turn >= MAX_STREAMED_CHAIN
+                            || crate::plan_guard::blocks_click_for_highlight_goal(
+                                &input.text,
+                                &s_act.step,
+                                last_snap.as_ref(),
+                            )
+                            .is_some()
                             || !game_direction && !crate::plan_guard::is_safe_early_stream_action(
                                 &s_act.step,
                                 last_snap.as_ref(),
@@ -4195,7 +4253,13 @@ impl AgentHarness {
                             };
                             match verdict {
                                 GateVerdict::Allow => {
-                                    if idx == 0 && planned.tool == "click" {
+                                    // Only use speculative first_press when the page/tab has NOT
+                                    // changed via an earlier streamed navigation or DOM update!
+                                    if idx == 0
+                                        && streamed_in_turn == 0
+                                        && !dom_changed_mid_turn
+                                        && planned.tool == "click"
+                                    {
                                         if let Some(ref pf) = first_press_prefetch {
                                             let id_hit = planned.args.get("id").and_then(|v| v.as_str()) == Some(pf.element_id.as_str());
                                             let name_hit = planned.args.get("name").and_then(|v| v.as_str())
@@ -4506,6 +4570,38 @@ impl AgentHarness {
                                         }
                                     }
                                 }
+                            }
+                        }
+
+                        // Block accidental click on highlight-only / "not click" goals (e.g. clicking
+                        // "Unstar" when the user asked "highlight how many stars it has").
+                        if let Some(block_reason) = crate::plan_guard::blocks_click_for_highlight_goal(
+                            &input.text,
+                            &planned,
+                            last_snap.as_ref(),
+                        ) {
+                            self.traces.push_event(
+                                &run_id,
+                                TraceEvent::new(
+                                    step,
+                                    TraceEventKind::LocalDecision,
+                                    "Blocked click on highlight goal",
+                                    &block_reason,
+                                ),
+                            );
+                            recovery_note = block_reason;
+                            break;
+                        }
+                        // Catch empty `click {}` hallucinations cleanly before executor dispatch.
+                        if planned.tool == "click" {
+                            let has_any_target = planned.args.get("id").and_then(|v| v.as_str()).is_some_and(|s| !s.trim().is_empty())
+                                || planned.args.get("name").and_then(|v| v.as_str()).is_some_and(|s| !s.trim().is_empty())
+                                || planned.args.get("one_of").and_then(|v| v.as_str()).is_some_and(|s| !s.trim().is_empty())
+                                || planned.args.get("number").is_some()
+                                || (planned.args.get("x").is_some() && planned.args.get("y").is_some());
+                            if !has_any_target {
+                                recovery_note = "Empty click {} is invalid. Pass an exact UIA id (e.g. \"e53\"), button name, or (x,y) coordinates from the latest screen.".into();
+                                break;
                             }
                         }
 

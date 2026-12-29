@@ -12,6 +12,71 @@ pub(crate) struct Paused {
     pub verify: bool,
     pub passes: usize,
     pub round: usize,
+    pub paused_at: std::time::Instant,
+}
+
+/// True when a paused goal is only a short conversational fragment or complaint
+/// (e.g. `"Bro, it's literally there."`, `"No bro started."`, `"game."`, `"the first repo."`)
+/// that should never be resurrected after another task finishes.
+pub(crate) fn is_ephemeral_paused_goal(goal: &str) -> bool {
+    let low = clean(goal);
+    let words: Vec<&str> = low.split_whitespace().collect();
+    if words.is_empty() {
+        return true;
+    }
+    if words.len() <= 2
+        && !words.iter().any(|w| {
+            matches!(
+                *w,
+                "open" | "launch" | "draw" | "search" | "find" | "play" | "close" | "copy" | "paste"
+            )
+        })
+    {
+        return true;
+    }
+    [
+        "bro ",
+        "bro,",
+        "no bro",
+        "literally there",
+        "i told you",
+        "don't click",
+        "not click",
+        "hello",
+        "hi",
+        "hey",
+    ]
+    .iter()
+    .any(|p| low == p.trim() || low.starts_with(p) || low.contains(p))
+}
+
+/// True when a replacement command explicitly pivots away from the prior workflow
+/// so any older paused tasks on the stack should also be retired instead of resurrecting later.
+pub(crate) fn clears_pending_on_replace(raw_text: &str) -> bool {
+    let low = clean(raw_text);
+    [
+        "you know what",
+        "leave that",
+        "scrap that",
+        "scrap it",
+        "forget it",
+        "forget that",
+        "never mind",
+        "nevermind",
+        "scratch that",
+        "okay now ",
+        "okay, now ",
+        "ok now ",
+        "ok, now ",
+        "okay cool",
+        "okay, cool",
+        "ok cool",
+        "ok, cool",
+    ]
+    .iter()
+    .any(|p| low.contains(p))
+        || low.starts_with("now ")
+        || low.ends_with(" instead")
 }
 
 #[derive(Debug)]
@@ -56,7 +121,6 @@ pub(crate) fn strip_mid_sentence_reversal(raw_text: &str) -> Option<String> {
 
 // A close command can arrive as a partial interruption before the recognizer
 // names the game. Check again at resume time with the completed utterance.
-#[cfg(target_os = "linux")]
 pub(crate) fn retires_game(old: &str, request: &str) -> bool {
     let normalize = |text: &str| text.to_lowercase().split(|c: char| !c.is_alphanumeric())
         .filter(|s| !s.is_empty()).map(|s| if s == "tetros" { "tetris" } else { s })
@@ -381,9 +445,186 @@ pub(crate) fn revises_plan(planned_for: &SteerEvent, ev: &SteerEvent) -> bool {
     [
         "make it ", "make that ", "change it ", "change the ", "use ", "click use ", "like use ",
         "i meant ", "i mean ", "but ", "and don't ", "and do not ",
+        "i told you ", "don't click", "do not click", "not click", "don't say ", "do not say ",
+        "no, ", "no bro ",
     ]
     .iter()
     .any(|start| text.starts_with(start))
+        || text.contains("not click")
+        || text.contains("don't click")
+        || text.contains("do not click")
+}
+
+/// Extracts an explicit abandonment / pivot transition like
+/// `"You know what? Leave that. I'll click on the Tetris Online button."` or
+/// `"Okay, you know what? Just search Tetris"` or `"Okay, you know what's crap."` (ASR for "scrap").
+fn extract_abandonment_pivot(raw_text: &str, normalized: &str) -> Option<Option<String>> {
+    for marker in [
+        "you know what, leave that",
+        "you know what? leave that",
+        "you know what leave that",
+        "leave that",
+        "forget it",
+        "scrap that",
+        "scrap it",
+        "you know what's crap",
+        "you know whats crap",
+        "you know what, scrap",
+        "you know what? scrap",
+        "you know what scrap",
+        "you know what?",
+        "you know what,",
+        "you know what ",
+    ] {
+        let matched = normalized == marker.trim()
+            || normalized.starts_with(marker)
+            || normalized.contains(&format!(" {marker}"));
+        if !matched {
+            continue;
+        }
+        let pos = normalized.find(marker).unwrap_or(0);
+        let tail = normalized[pos + marker.len()..]
+            .trim_start_matches([' ', ',', '.', '?', '!'])
+            .trim();
+        let tail = tail.strip_prefix("and ").unwrap_or(tail).trim();
+        if tail.is_empty()
+            || matches!(
+                tail,
+                "it" | "that" | "this" | "bro" | "man" | "crap" | "scrap" | "it all"
+            )
+        {
+            return Some(None);
+        }
+        let preserved = raw_text
+            .to_ascii_lowercase()
+            .rfind(tail)
+            .map(|idx| raw_text[idx..].trim().to_owned())
+            .unwrap_or_else(|| tail.to_owned());
+        return Some(Some(preserved));
+    }
+    None
+}
+
+/// True when `incoming` is a dependent continuation clause, pronoun follow-up, VAD split
+/// fragment, or feedback/coaching line for `active` that MUST stay attached to the active
+/// workflow instead of pausing the prerequisite task and jumping ahead!
+fn is_dependent_continuation(active_text: &str, raw_incoming: &str, normalized_incoming: &str) -> bool {
+    let words: Vec<&str> = normalized_incoming.split_whitespace().collect();
+    if words.is_empty() {
+        return true;
+    }
+    // 1. Single-word VAD split spillover (e.g. "game." after "Just search Tetris and play")
+    // unless it is a standalone action command.
+    if words.len() == 1 {
+        let w = words[0];
+        let is_standalone = matches!(
+            w,
+            "stop" | "cancel" | "abort" | "pause" | "resume" | "scroll" | "back" | "close" | "quit" | "exit"
+        );
+        if !is_standalone {
+            return true;
+        }
+    }
+    // 2. Conversational confirmation prefix ("Yeah, highlight how many stars it has.", "Yeah, play it.")
+    if ["yeah ", "yeah, ", "yep ", "yep, ", "yes, "]
+        .iter()
+        .any(|p| raw_incoming.starts_with(p))
+    {
+        let body = normalized_incoming
+            .trim_start_matches("yeah ")
+            .trim_start_matches("yeah, ")
+            .trim_start_matches("yep ")
+            .trim_start_matches("yep, ")
+            .trim_start_matches("yes, ")
+            .trim();
+        if !["open ", "launch ", "switch to ", "go to "]
+            .iter()
+            .any(|v| body.starts_with(v))
+        {
+            return true;
+        }
+    }
+    // 3. Feedback, frustration, or mode correction targeting the active run
+    if [
+        "i told you ",
+        "it's literally ",
+        "its literally ",
+        "literally there",
+        "right there",
+        "don't click",
+        "do not click",
+        "not click",
+        "don't say ",
+        "do not say ",
+        "fast, ",
+        "faster",
+        "hurry",
+        "start it back",
+        "star it back",
+        "put it back",
+        "undo that",
+        "i want to win",
+    ]
+    .iter()
+    .any(|p| normalized_incoming.starts_with(p) || normalized_incoming.contains(p))
+    {
+        return true;
+    }
+    // 4. Anaphoric / sequential workflow clauses whose target comes from the active task
+    // (e.g. "just copy the link and paste it in docs" right after "Search MrBeast and go to his most popular video",
+    //  or "the first repo", or "highlight how many stars it has", or "play it").
+    if [
+        "just copy ",
+        "copy the link",
+        "copy link",
+        "copy that",
+        "copy it",
+        "just paste ",
+        "paste it",
+        "paste that",
+        "play it",
+        "star it",
+        "click it",
+        "open it",
+        "highlight ",
+        "the first ",
+        "the second ",
+        "the third ",
+        "the top ",
+        "the last ",
+        "that one",
+        "this one",
+        "that repo",
+        "that video",
+        "his most popular",
+        "her most popular",
+        "their most popular",
+        "most popular",
+    ]
+    .iter()
+    .any(|p| normalized_incoming.starts_with(p) || normalized_incoming == p.trim())
+    {
+        return true;
+    }
+    // Also catch "just copy ... and paste it ..." or "copy ... link ... paste it ..."
+    if (normalized_incoming.contains("the link")
+        || normalized_incoming.contains("that link")
+        || normalized_incoming.contains("the url")
+        || normalized_incoming.contains("paste it"))
+        && (normalized_incoming.contains("copy") || normalized_incoming.contains("paste"))
+    {
+        return true;
+    }
+    // Short "bro ..." coaching remark while an active goal is running (unless launching a new app)
+    if (raw_incoming.starts_with("bro ") || raw_incoming.starts_with("bro, ") || raw_incoming.starts_with("no bro"))
+        && !["open ", "launch ", "go to ", "switch to "]
+            .iter()
+            .any(|v| normalized_incoming.starts_with(v))
+    {
+        let _ = active_text;
+        return true;
+    }
+    false
 }
 
 pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
@@ -395,7 +636,6 @@ pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
     {
         return None;
     }
-    #[cfg(target_os = "linux")]
     if ev.is_final && retires_game(&active.text, &ev.text) {
         return Some(Change::Replace(ev.clone()));
     }
@@ -407,24 +647,29 @@ pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
         for lead in [
             "please ",
             "okay ",
+            "okay, ",
             "ok ",
+            "ok, ",
             "alright ",
+            "alright, ",
+            "cool ",
+            "cool, ",
+            "cool. ",
             "uh ",
             "um ",
             "so ",
             "well ",
             "no ",
-            #[cfg(target_os = "linux")]
             "no, ",
             "bro ",
+            "bro, ",
             "actually ",
             "actually, ",
             "wait, ",
-            #[cfg(target_os = "linux")]
             "wait ",
         ] {
             if let Some(rest) = text.strip_prefix(lead) {
-                text = rest.trim_start_matches([' ', ',']);
+                text = rest.trim_start_matches([' ', ',', '.']);
             }
         }
         if text == before {
@@ -544,6 +789,19 @@ pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
             return Some(Change::Replace(next));
         }
     }
+    // Explicit abandonment / pivot transitions like "You know what? Leave that. Click Tetris"
+    // or "Okay, you know what? Just search Tetris" replace the active task cleanly!
+    if let Some(pivot) = extract_abandonment_pivot(&ev.text, text) {
+        return match pivot {
+            None => Some(Change::Discard),
+            Some(tail) => {
+                let mut next = ev.clone();
+                next.text = tail;
+                next.word_count = next.text.split_whitespace().count();
+                Some(Change::Replace(next))
+            }
+        };
+    }
     // Mid-sentence self-reversal during streaming speech, e.g.
     // "Open Notepad and actually scratch that, open Calculator and compute 25 * 4"
     // CRITICAL: If we ALREADY replaced onto the post-reversal clause during an earlier
@@ -577,7 +835,6 @@ pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
     }
     // A self-contained correction replaces the earlier request. A new
     // attribute or constraint belongs to that request, never a detour.
-    #[cfg(target_os = "linux")]
     if ["actually ", "actually, ", "no ", "no, ", "i said ", "i meant ", "i mean ", "wait, ", "wait "]
         .iter().any(|prefix| raw.starts_with(prefix))
     {
@@ -588,7 +845,11 @@ pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
         {
             return Some(Change::Replace(ev.clone()));
         }
-        if !text.ends_with(" instead") && !raw.starts_with("no, not ") {
+        if !text.ends_with(" instead")
+            && !raw.starts_with("no, not ")
+            && !raw.starts_with("no not ")
+            && !text.starts_with("not the ")
+        {
             return None;
         }
     }
@@ -637,7 +898,7 @@ pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
     }
     if let Some(rest) = text
         .strip_prefix("also ")
-        .or_else(|| if cfg!(target_os = "linux") { text.strip_prefix("also, ") } else { None })
+        .or_else(|| text.strip_prefix("also, "))
         .or_else(|| text.strip_prefix("and "))
     {
         if ["open ", "launch ", "switch to ", "look up ", "search for "]
@@ -648,6 +909,9 @@ pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
         }
     }
     if active.session.is_some() && active.session == ev.session && unfinished_request(&active.text) {
+        return None;
+    }
+    if is_dependent_continuation(&active.text, &raw, text) {
         return None;
     }
     #[cfg(target_os = "linux")]
@@ -883,6 +1147,52 @@ mod tests {
             panic!("expected Replace after good-enough transition")
         };
         assert_eq!(ev2.text, "can you open my LinkedIn");
+    }
+
+    #[test]
+    fn workflow_continuations_and_abandonment_pivots_prevent_zombie_tasks() {
+        // 1. MrBeast -> "just copy the link and Paste it in docs." MUST stay attached (None),
+        // NEVER pause the MrBeast search and jump ahead to copying youtube.com!
+        let mrbeast = voice(1, "Search, uh, Mr. Beast. and then go to his most popular video");
+        assert!(route(&mrbeast, &voice(2, "just copy the link and Paste it in docs.")).is_none());
+        assert!(route(&mrbeast, &SteerEvent::voice_partial("Just copy the", "Just copy the", 3).in_session(8).in_utterance(2)).is_none());
+
+        // 2. Repo selection, highlight follow-ups, and 1-word VAD fragments MUST NOT stack detours!
+        let repos = voice(1, "Uh, go to my repos");
+        assert!(route(&repos, &voice(2, "the first repo.")).is_none());
+        let first_repo = voice(2, "the first repo.");
+        assert!(route(&first_repo, &voice(3, "Yeah, highlight how many stars it has.")).is_none());
+        let tetris = voice(1, "Okay, you know what? Just search Tetris and play.");
+        assert!(route(&tetris, &voice(2, "game.")).is_none());
+        assert!(route(&tetris, &voice(3, "Yeah, play it.")).is_none());
+
+        // 3. Feedback & corrections stay on the active run and mark plan revised!
+        let bad_click = voice(1, "No bro started.");
+        let tell = voice(2, "I told you to highlight and not click.");
+        assert!(route(&bad_click, &tell).is_none());
+        assert!(revises_plan(&bad_click, &tell));
+        assert!(route(&repos, &voice(2, "Bro, it's literally there.")).is_none());
+
+        // 4. Explicit pivots replace and clear stale paused workflows!
+        let docs = voice(1, "just copy the link and Paste it in docs.");
+        assert!(matches!(
+            route(&docs, &voice(2, "Okay, cool. Now I want you to go to my GitHub profile.")),
+            Some(Change::Replace(_))
+        ));
+        assert!(clears_pending_on_replace("Okay, cool. Now I want you to go to my GitHub profile."));
+        assert!(matches!(
+            route(&docs, &voice(2, "Okay, you know what's crap.")),
+            Some(Change::Discard)
+        ));
+        let game = voice(1, "Bro, Fox, I want to win.");
+        let Some(Change::Replace(ev)) = route(
+            &game,
+            &voice(2, "You know what? Leave that. I'll click on the Tetris Online button."),
+        ) else {
+            panic!("expected Replace on 'You know what? Leave that...'")
+        };
+        assert!(ev.text.to_ascii_lowercase().contains("tetris online"));
+        assert!(clears_pending_on_replace("You know what? Leave that. I'll click on the Tetris Online button."));
     }
 
     #[test]
