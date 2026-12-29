@@ -3681,6 +3681,18 @@ fn short_model(m: &str) -> String {
     m.replace("gemini-4-", "").replace("gemini-", "")
 }
 
+/// 1-click base URLs for the OpenAI-compatible BYOK provider. An empty URL means api.openai.com.
+const OPENAI_BYOK_PRESETS: &[(&str, &str)] = &[
+    ("OpenAI", ""),
+    ("Groq (Fast)", "https://api.groq.com/openai/v1"),
+    ("Cerebras (Fast)", "https://api.cerebras.ai/v1"),
+    ("Fireworks", "https://api.fireworks.ai/inference/v1"),
+    ("OpenRouter", "https://openrouter.ai/api/v1"),
+    ("AI/ML API", "https://api.aimlapi.com/v1"),
+    ("Ollama (Local)", "http://127.0.0.1:11434/v1"),
+    ("LM Studio (Local)", "http://127.0.0.1:1234/v1"),
+];
+
 /// Inline BYOK API Key + Custom endpoint + live "Test API" card rendered right inside
 /// the OpenAI / Anthropic / Gemini provider area in Settings → Model.
 fn build_byok_config_section(s: &CompanionState, k: &Kit, stack: bool) -> El {
@@ -3814,15 +3826,7 @@ fn build_byok_config_section(s: &CompanionState, k: &Kit, stack: bool) -> El {
         .child(if kind == ProviderKind::OpenAiByok {
             let mut presets = row().w_full().flex_wrap().gap(6.0).items_center();
             presets = presets.child(field_label("Presets"));
-            for (label, url) in [
-                ("OpenAI", ""),
-                ("Groq (Fast)", "https://api.groq.com/openai/v1"),
-                ("Cerebras (Fast)", "https://api.cerebras.ai/v1"),
-                ("Fireworks", "https://api.fireworks.ai/inference/v1"),
-                ("OpenRouter", "https://openrouter.ai/api/v1"),
-                ("Ollama (Local)", "http://127.0.0.1:11434/v1"),
-                ("LM Studio (Local)", "http://127.0.0.1:1234/v1"),
-            ] {
+            for &(label, url) in OPENAI_BYOK_PRESETS {
                 let active = s.openai_url_edit.text.trim().eq_ignore_ascii_case(url);
                 let target_url = url.to_string();
                 presets = presets.child(
@@ -4350,6 +4354,33 @@ mod tests {
             state
         })
         .headless_runtime((1140.0, 720.0), rune::Env::new(true, 1.0))
+    }
+
+    #[test]
+    fn aimlapi_preset_sets_only_the_openai_byok_endpoint() {
+        let url = OPENAI_BYOK_PRESETS.iter().find(|(label, _)| *label == "AI/ML API").unwrap().1;
+        let parsed = reqwest::Url::parse(url).unwrap();
+        assert_eq!(parsed.scheme(), "https");
+        assert_eq!(parsed.host_str(), Some("api.aimlapi.com"));
+        assert_eq!(parsed.path(), "/v1");
+
+        let mut state = CompanionState::preview_demo();
+        state.tab = ActiveTab::Models;
+        state.settings_page = 0;
+        state.cfg_snapshot.provider = ProviderKind::OpenAiByok;
+        state.model_edit = TextEdit::new("openai/gpt-4.1-mini");
+        state.openai_key_edit = TextEdit::new("test-key");
+        let mut rt = preview_runtime(state, (1140., 720.), 1.);
+        rt.frame(0.);
+        assert_eq!(rt.state.cfg_snapshot.byok.openai_base_url, "");
+
+        rt.click("byok-preset-AI/ML API");
+        rt.frame(0.1);
+        let cfg = &rt.state.cfg_snapshot;
+        assert_eq!(cfg.byok.openai_base_url, "https://api.aimlapi.com/v1");
+        assert_eq!(cfg.byok.openai_api_key, "test-key");
+        assert_eq!(cfg.model, "openai/gpt-4.1-mini");
+        assert_eq!(cfg.provider, ProviderKind::OpenAiByok);
     }
 
     #[test]
