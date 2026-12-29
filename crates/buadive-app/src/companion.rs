@@ -706,15 +706,16 @@ impl CompanionState {
         let engine = deps.harness.providers.for_account(id);
         self.connecting = Some(kind.clone());
         let onboarding = self.setup_page.is_some();
+        let last = self.providers.clone();
         deps.runtime.spawn(async move {
             engine.disconnect(&kind).await;
             let result = crate::dependencies::setup(&kind, installed, id, logout).await;
             engine.disconnect(&kind).await;
-            let list = probe_all_providers(false).await;
+            let list = probe_all_providers(false, &last).await;
             handle.update(move |s, _| {
                 s.connecting = None;
                 s.logging_out = false;
-                s.providers = list;
+                s.set_providers(list);
                 if result.is_ok() && installed { s.reset_session(); }
                 if onboarding && result.is_ok() && s.setup_page.is_some() {
                     if s.providers.iter().any(|p| p.kind == kind && p.installed) {
@@ -1005,8 +1006,14 @@ impl CompanionState {
         self.prewarm_selected_provider();
     }
 
+    fn selected_outdated(&self) -> bool {
+        self.providers.iter().any(|p| p.kind == self.cfg_snapshot.provider && p.outdated.is_some())
+    }
+
+    /// Does nothing while the selected CLI is known to be too old to start.
     fn prewarm_selected_provider(&self) {
         let Some(ref deps) = self.deps else { return };
+        if self.selected_outdated() { return; }
         let providers = deps
             .harness
             .providers
@@ -1180,11 +1187,12 @@ impl CompanionState {
         if live {
             self.toast = Some("Looking for installed providers…".into());
         }
+        let last = self.providers.clone();
         deps.runtime.spawn(async move {
-            let list = probe_all_providers(live).await;
+            let list = probe_all_providers(live, &last).await;
             handle.update(move |s, _| {
                 if version != s.discovery_version { return; }
-                s.providers = list;
+                s.set_providers(list);
                 s.connection_note = None;
                 s.discovering_providers = false;
                 if live {
@@ -1194,22 +1202,38 @@ impl CompanionState {
         });
     }
 
-    /// Picks up a CLI the user updated in their own terminal.
+    /// Every full refresh ends here, so prewarming resumes once the selected CLI is confirmed
+    /// supported. Returns whether it did.
+    fn set_providers(&mut self, list: Vec<ProviderStatus>) -> bool {
+        let held = self.selected_outdated();
+        self.providers = list;
+        let resumed = held && !self.selected_outdated();
+        if resumed { self.prewarm_selected_provider(); }
+        resumed
+    }
+
+    fn apply_recheck(&mut self, fresh: ProviderStatus) -> bool {
+        let mut list = self.providers.clone();
+        let Some(old) = list.iter_mut().find(|p| p.kind == fresh.kind) else { return false };
+        if old.installed == fresh.installed && old.outdated == fresh.outdated { return false; }
+        *old = fresh;
+        self.connection_note = None;
+        self.set_providers(list)
+    }
+
+    /// Picks up a CLI the user updated in their own terminal. Also covers one that went missing
+    /// while outdated, since an updater can remove the old copy before adding the new one.
     fn recheck_outdated(&mut self) {
         let (Some(deps), Some(handle)) = (self.deps.clone(), self.app_handle.clone()) else { return };
         if self.connecting.is_some() || self.discovering_providers || self.live_status.running { return; }
         let version = self.discovery_version;
-        for kind in self.providers.iter().filter(|p| p.outdated.is_some()).map(|p| p.kind.clone()) {
+        for (kind, known) in self.providers.iter().filter_map(|p| Some((p.kind.clone(), p.outdated.clone()?))) {
             let handle = handle.clone();
             deps.runtime.spawn(async move {
-                let fresh = buadive_providers::discover_provider(kind.clone(), false).await;
-                if fresh.outdated.is_some() { return; }
+                let fresh = buadive_providers::discover_provider(kind, false, Some(known)).await;
                 handle.update(move |s, _| {
                     if version != s.discovery_version || s.connecting.is_some() { return; }
-                    let Some(old) = s.providers.iter_mut().find(|p| p.kind == kind) else { return };
-                    *old = fresh;
-                    s.connection_note = None;
-                    if s.cfg_snapshot.provider == kind { s.prewarm_selected_provider(); }
+                    s.apply_recheck(fresh);
                 });
             });
         }
@@ -1381,7 +1405,7 @@ fn welcome(s: &CompanionState, page: usize, k: &Kit, window: (f32, f32)) -> El {
                 .child(el().h(12.))
                 .child(note(&format!("{}  ·  {}", s.cfg_snapshot.model_pill_label(),
                     match selected {
-                        Some(p) if p.outdated.is_some() => "Update needed",
+                        Some(p) if p.needs_update().is_some() => "Update needed",
                         Some(_) => "Provider detected",
                         None => "Choose one provider to get started",
                     })))
@@ -1419,7 +1443,7 @@ fn welcome(s: &CompanionState, page: usize, k: &Kit, window: (f32, f32)) -> El {
 fn welcome_note(providers: &[ProviderStatus]) -> String {
     let offered = || providers.iter().filter(|p| matches!(p.kind, ProviderKind::Antigravity | ProviderKind::Codex));
     let updates: Vec<_> = offered()
-        .filter_map(|p| Some(p.outdated.as_ref()?.message(p.kind.short_name())))
+        .filter_map(|p| Some(p.needs_update()?.message(p.kind.short_name())))
         .collect();
     if !updates.is_empty() {
         updates.join("\n")
@@ -2235,7 +2259,7 @@ fn provider_button(s: &CompanionState, p: &ProviderStatus, k: &Kit, prefix: &str
             .build(k)
             .key(format!("{prefix}-{}", p.id));
     }
-    if let Some(old) = &p.outdated {
+    if let Some(old) = p.needs_update() {
         let label = if prefix == "welcome" {
             format!("Copy {} update command", kind.short_name())
         } else {
@@ -2770,7 +2794,7 @@ fn model_settings(s: &CompanionState, k: &Kit, stack: bool, overlays: &mut Vec<E
             .child(if s.cfg_snapshot.provider.is_byok() {
                 build_byok_config_section(s, k, stack)
             } else if let Some(p) = active_provider {
-                let update = p.outdated.as_ref().map(|old| old.message(p.kind.short_name()));
+                let update = p.needs_update().map(|old| old.message(p.kind.short_name()));
                 let note = s.connection_note.as_deref().or(update.as_deref()).unwrap_or_else(|| {
                     if p.signed_in == Some(true) { p.account_email.as_deref().unwrap_or("Signed in on this computer") }
                     else if p.signed_in == Some(false) { "Sign in to connect your account." }
@@ -2867,7 +2891,7 @@ fn provider_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
     for p in &s.providers {
         let (status, color) = if p.kind.is_byok() {
             ("Built in", text_muted())
-        } else if p.outdated.is_some() {
+        } else if p.needs_update().is_some() {
             ("Outdated", warning_color())
         } else if p.signed_in == Some(true) {
             ("Signed in", success_color())
@@ -4033,16 +4057,22 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
             ready_deps.runtime.spawn(async move {
                 loop {
                     tokio::time::sleep(Duration::from_secs(15)).await;
-                    auth_handle.update(|s, _| s.recheck_outdated());
+                    let (tx, outdated) = tokio::sync::oneshot::channel();
+                    auth_handle.update(move |s, _| {
+                        s.recheck_outdated();
+                        let _ = tx.send(s.selected_outdated());
+                    });
+                    // Only the recheck above may probe a CLI that is known to be outdated.
+                    if outdated.await.unwrap_or(true) { continue; }
                     let kind = ProviderKind::Antigravity;
                     let cfg = auth_deps.config.read().clone();
                     if cfg.provider != kind || auth_deps.harness.status().running { continue; }
                     let id = cfg.account_id(&kind);
-                    let fresh = buadive_providers::discovery::discover_provider(kind.clone(), false).await;
+                    let fresh = buadive_providers::discovery::discover_provider(kind.clone(), false, None).await;
                     if fresh.signed_in.is_none() { continue; }
                     auth_handle.update(move |s, _| {
                         if s.connecting.is_some() || s.live_status.running || s.cfg_snapshot.provider != kind
-                            || s.cfg_snapshot.account_id(&kind) != id { return; }
+                            || s.cfg_snapshot.account_id(&kind) != id || s.selected_outdated() { return; }
                         let Some(old) = s.providers.iter_mut().find(|p| p.kind == kind) else { return };
                         if old.signed_in == fresh.signed_in && old.account_email == fresh.account_email {return;}
                         *old = fresh;
@@ -4060,16 +4090,17 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
             let probe_handle = ready_handle.clone();
             let probe_deps = Arc::clone(&ready_deps);
             probe_deps.runtime.spawn(async move {
-                let quick = probe_all_providers(false).await;
+                let quick = probe_all_providers(false, &[]).await;
+                let last = quick.clone();
                 probe_handle.update(move |s, _| {
                     if s.discovery_version != 0 { return; }
-                    s.providers = quick;
+                    s.set_providers(quick);
                     s.discovering_providers = false;
                 });
-                let live = probe_all_providers(true).await;
+                let live = probe_all_providers(true, &last).await;
                 probe_handle.update(move |s, _| {
                     if s.discovery_version != 0 { return; }
-                    s.providers = live;
+                    s.set_providers(live);
                 });
             });
 
@@ -4357,6 +4388,45 @@ mod tests {
             state
         })
         .headless_runtime((1140.0, 720.0), rune::Env::new(true, 1.0))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn update_warning_and_prewarming_wait_for_a_supported_version() {
+        use std::os::unix::fs::PermissionsExt;
+        const ROOT: &str = "BUADIVE_RECHECK_TEST";
+        let Some(root) = std::env::var_os(ROOT).map(std::path::PathBuf::from) else {
+            // Use a new process so no other tests inherit the fixture PATH.
+            let root = std::env::temp_dir().join(format!("buadive-recheck-{}", buadive_core::Uuid::new_v4()));
+            std::fs::create_dir(&root).unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "companion::tests::update_warning_and_prewarming_wait_for_a_supported_version"])
+                .env("PATH", format!("{}:/usr/bin:/bin", root.display())).env("HOME", &root).env(ROOT, &root)
+                .status().unwrap();
+            std::fs::remove_dir_all(root).unwrap();
+            assert!(status.success());
+            return;
+        };
+        let (cli, version, calls) = (root.join("codex"), root.join("version"), root.join("calls"));
+        std::fs::write(&cli, format!("#!/bin/sh\necho \"$*\" >> '{}'\ncat '{}'\n", calls.display(), version.display())).unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut state = CompanionState::preview_demo();
+        state.cfg_snapshot.provider = ProviderKind::Codex;
+        // Returns whether prewarming resumed, whether it is blocked, and what the CLI was asked.
+        let mut step = |output: &str| {
+            std::fs::write(&version, output).unwrap();
+            let _ = std::fs::remove_file(&calls);
+            let codex = state.providers.iter().find(|p| p.kind == ProviderKind::Codex).unwrap();
+            let fresh = rt.block_on(buadive_providers::discover_provider(ProviderKind::Codex, false, codex.outdated.clone()));
+            let resumed = state.apply_recheck(fresh);
+            (resumed, state.selected_outdated(), std::fs::read_to_string(&calls).unwrap())
+        };
+        assert_eq!(step("codex-cli 0.99.0"), (false, true, "--version\n".into()));
+        assert_eq!(step("updating"), (false, true, "--version\n".into()));
+        assert_eq!(step("codex-cli 0.180.0"), (true, false, "--version\nlogin status\n".into()));
+        assert_eq!(step("codex-cli 0.180.0"), (false, false, "--version\nlogin status\n".into()));
     }
 
     #[test]

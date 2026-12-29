@@ -24,6 +24,16 @@ impl OutdatedCli {
     }
 }
 
+/// What `--version` said about a CLI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CliVersion {
+    /// New enough, or a provider with no minimum.
+    Supported,
+    Outdated(OutdatedCli),
+    /// Timed out, failed to run or printed no version, for example halfway through an update.
+    Unknown,
+}
+
 fn minimum(kind: &ProviderKind) -> Option<Version> {
     match kind {
         // First release with `agy login`, `agy login --status` and `agy logout`.
@@ -44,24 +54,28 @@ fn parse_version(output: &str) -> Option<(String, Version)> {
     })
 }
 
-/// `None` when the CLI is new enough, has no minimum, or did not report a version.
-///
 /// Call this before any other command: Codex releases from before the Rust rewrite have no
 /// subcommands and would treat `login status` as a prompt.
-pub async fn outdated_cli(kind: &ProviderKind, path: &Path) -> Option<OutdatedCli> {
-    let required = minimum(kind)?;
+pub async fn check_version(kind: &ProviderKind, path: &Path) -> CliVersion {
+    let Some(required) = minimum(kind) else { return CliVersion::Supported };
+    let Some((installed, version)) = read_version(kind, path).await else { return CliVersion::Unknown };
+    if version >= required { return CliVersion::Supported; }
+    CliVersion::Outdated(OutdatedCli {
+        installed,
+        required: format!("{}.{}.{}", required.0, required.1, required.2),
+        update_command: update_command(kind, path),
+    })
+}
+
+async fn read_version(kind: &ProviderKind, path: &Path) -> Option<(String, Version)> {
     let mut cmd = spawn_cli_command(path, &["--version"]);
     cmd.current_dir(std::env::temp_dir()).env_clear().envs(account_env(kind, None).ok()?)
         .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     let out = tokio::time::timeout(Duration::from_secs(6), cmd.output()).await.ok()?.ok()?;
-    let (installed, version) = parse_version(&String::from_utf8_lossy(&out.stdout))?;
-    (version < required).then(|| OutdatedCli {
-        installed,
-        required: format!("{}.{}.{}", required.0, required.1, required.2),
-        update_command: update_command(kind, path),
-    })
+    if !out.status.success() { return None; }
+    parse_version(&String::from_utf8_lossy(&out.stdout))
 }
 
 /// The command that updates this copy, based on where it was installed from.
@@ -177,14 +191,16 @@ mod tests {
         std::os::unix::fs::symlink(&cli, &link).unwrap();
 
         release("0.1.2504161551");
-        let old = outdated_cli(&ProviderKind::Codex, &link).await.unwrap();
+        let CliVersion::Outdated(old) = check_version(&ProviderKind::Codex, &link).await else { panic!("not outdated") };
         assert_eq!((old.installed.as_str(), old.required.as_str()), ("0.1.2504161551", "0.100.0"));
         assert_eq!(old.update_command, format!("npm install -g --prefix {} @openai/codex@latest", root.display()));
 
         release("codex-cli 0.180.0");
-        assert_eq!(outdated_cli(&ProviderKind::Codex, &link).await, None);
+        assert_eq!(check_version(&ProviderKind::Codex, &link).await, CliVersion::Supported);
         release("unknown");
-        assert_eq!(outdated_cli(&ProviderKind::Codex, &link).await, None);
+        assert_eq!(check_version(&ProviderKind::Codex, &link).await, CliVersion::Unknown);
+        release("codex-cli 0.180.0; exit 1");
+        assert_eq!(check_version(&ProviderKind::Codex, &link).await, CliVersion::Unknown);
         std::fs::remove_dir_all(root).unwrap();
     }
 }

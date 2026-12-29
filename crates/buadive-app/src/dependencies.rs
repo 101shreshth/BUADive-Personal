@@ -6,7 +6,7 @@ use buadive_core::ProviderKind;
 use buadive_cursor::AppCatalog;
 use buadive_providers::{
     discovery::{account_env, command_for_provider, login_command_for_provider, signed_in},
-    outdated_cli, resolve_executable,
+    CliVersion, check_version, resolve_executable,
 };
 
 #[cfg(windows)]
@@ -166,7 +166,7 @@ pub async fn setup(kind: &ProviderKind, installed: bool, id: Option<buadive_core
     let path = resolve_executable(command)
         .context("Provider missing. Refresh models and install it again.")?;
     // Check first: an old CLI may treat `login` as a prompt.
-    if let Some(old) = outdated_cli(kind, &path).await {
+    if let CliVersion::Outdated(old) = check_version(kind, &path).await {
         anyhow::bail!(old.message(kind.short_name()));
     }
     if !logout && signed_in(kind, &path, id).await == Some(true) {
