@@ -290,6 +290,22 @@ fn switch_target_action(
     if !is_final && site_url.is_none() && desktop_app.is_none() && catalog_app.is_none() {
         return None;
     }
+    // Never fire a blind literal `switch_tab("profile on github")` for compound sub-page targets
+    // when it doesn't map directly to a known site/app — let Cloud LLM resolve the exact tab/URL!
+    if site_url.is_none()
+        && desktop_app.is_none()
+        && catalog_app.is_none()
+        && (target.contains(" on ")
+            || target.contains(" in ")
+            || target.contains(" of ")
+            || target.contains("profile")
+            || target.contains("repo")
+            || target.contains("issues")
+            || target.contains("channel")
+            || target.contains("video"))
+    {
+        return None;
+    }
 
     let mut payload = serde_json::Map::new();
     payload.insert("target".into(), json!(target));
@@ -345,6 +361,7 @@ pub fn launch_with_catalog_state(
             return Some(("open_app", json!({"app": app})));
         }
     }
+    let is_go_to = cmd.starts_with("go to ");
     let name = cmd
         .strip_prefix("open ")
         .or_else(|| cmd.strip_prefix("go to "))
@@ -372,6 +389,9 @@ pub fn launch_with_catalog_state(
     .unwrap_or((name, false));
     match name {
         "youtube" | "you tube" => Some(("open_url", json!({"url":"https://www.youtube.com/"}))),
+        "google docs" | "docs" | "google doc" | "a google doc" if is_go_to => {
+            Some(("switch_tab", json!({"target": "google docs", "fallback_url": "https://docs.new"})))
+        }
         "google docs" | "docs" | "google doc" | "a google doc" | "new doc" | "new google doc"
         | "a new doc" | "a new google doc" | "blank doc" | "blank google doc" => {
             Some(("open_url", json!({"url":"https://docs.new"})))
@@ -506,23 +526,29 @@ fn instant_scroll(original: &str) -> Option<(&'static str, Value)> {
         "go to bottom" | "go to the bottom" | "scroll to bottom" | "scroll to the bottom" => {
             return Some(("hotkey", json!({"keys": "end"})));
         }
+        "a little up" | "a bit up" | "slightly up" | "little bit up" => {
+            return Some(("scroll", json!({"direction": "up", "amount": 2})));
+        }
+        "a little down" | "a bit down" | "slightly down" | "little bit down" => {
+            return Some(("scroll", json!({"direction": "down", "amount": 2})));
+        }
         _ => {}
     }
     let rest = normalized.strip_prefix("scroll ")?.trim();
     for noun in [" this list", " the list", " this menu", " this dropdown", " this panel", " the panel"] {
         if let Some(dir @ ("up" | "down")) = rest.strip_suffix(noun) {
-            return Some(("scroll", json!({"direction":dir, "amount":7, "require_panel":true})));
+            return Some(("scroll", json!({"direction":dir, "amount":3, "require_panel":true})));
         }
     }
     let (dir, amount) = match rest {
-        "down" | "down more" | "more down" | "further down" | "more" => ("down", 7),
-        "down a bit" | "down a little" | "down slightly" | "slightly down" | "a bit down" | "a little down" => ("down", 4),
-        "down a lot" | "way down" | "all the way down" | "to bottom" | "to the bottom" => ("down", 12),
-        "up" | "back up" | "up more" | "more up" | "further up" => ("up", 7),
-        "up a bit" | "up a little" | "up slightly" | "slightly up" | "a bit up" | "a little up" | "back up a bit" | "back up a little" => ("up", 4),
-        "up a lot" | "way up" | "all the way up" | "back up a lot" | "to top" | "to the top" => ("up", 12),
-        "left" | "more left" | "left more" => ("left", 6),
-        "right" | "more right" | "right more" => ("right", 6),
+        "down" | "down more" | "more down" | "further down" | "more" => ("down", 3),
+        "down a bit" | "down a little" | "down slightly" | "slightly down" | "a bit down" | "a little down" => ("down", 2),
+        "down a lot" | "way down" | "all the way down" | "to bottom" | "to the bottom" => ("down", 6),
+        "up" | "back up" | "up more" | "more up" | "further up" => ("up", 3),
+        "up a bit" | "up a little" | "up slightly" | "slightly up" | "a bit up" | "a little up" | "back up a bit" | "back up a little" => ("up", 2),
+        "up a lot" | "way up" | "all the way up" | "back up a lot" | "to top" | "to the top" => ("up", 6),
+        "left" | "more left" | "left more" => ("left", 3),
+        "right" | "more right" | "right more" => ("right", 3),
         _ => return None,
     };
     Some(("scroll", json!({"direction": dir, "amount": amount})))
@@ -951,13 +977,13 @@ pub(crate) fn contextual_scroll_followup(
     let cmd = command(goal);
     let (dir, amount) = match cmd.as_str() {
         "more down" | "down more" | "further down" | "keep going down" | "keep scrolling down" => {
-            ("down", 6)
+            ("down", 3)
         }
-        "a bit more down" | "a little more down" | "slightly more down" => ("down", 4),
-        "more up" | "up more" | "further up" | "keep going up" | "keep scrolling up" => ("up", 6),
-        "a bit more up" | "a little more up" | "slightly more up" => ("up", 4),
+        "a bit more down" | "a little more down" | "slightly more down" => ("down", 2),
+        "more up" | "up more" | "further up" | "keep going up" | "keep scrolling up" => ("up", 3),
+        "a bit more up" | "a little more up" | "slightly more up" => ("up", 2),
         "more" | "scroll more" | "keep scrolling" | "a bit more" => {
-            (target.last_direction.as_str(), 5)
+            (target.last_direction.as_str(), 3)
         }
         _ => return None,
     };
@@ -1380,10 +1406,23 @@ mod tests {
         let sc_up = early_launch(&final_ev("Please scroll back up."), None).unwrap();
         assert_eq!(sc_up.tool, "scroll");
         assert_eq!(sc_up.args["direction"], "up");
-        assert_eq!(sc_up.args["amount"], 7);
+        assert_eq!(sc_up.args["amount"], 3);
+
+        let sc_little = early_launch(&final_ev("A little up."), None).unwrap();
+        assert_eq!(sc_little.tool, "scroll");
+        assert_eq!(sc_little.args["direction"], "up");
+        assert_eq!(sc_little.args["amount"], 2);
 
         let sc_lot = early_launch(&final_ev("Scroll back up a lot"), None).unwrap();
-        assert_eq!(sc_lot.args["amount"], 12);
+        assert_eq!(sc_lot.args["amount"], 6);
+
+        // "go to a Google Doc" prefers switching to an existing Google Docs tab (fallback docs.new)
+        // instead of creating a duplicate blank doc, while "go back to my profile on GitHub" defers to Cloud LLM!
+        let go_doc = early_launch(&final_ev("Can you go to a Google Doc?"), None).unwrap();
+        assert_eq!(go_doc.tool, "switch_tab");
+        assert_eq!(go_doc.args["target"], "google docs");
+        assert_eq!(go_doc.args["fallback_url"], "https://docs.new");
+        assert!(early_launch(&final_ev("Okay, so can you go back to my profile on GitHub?"), None).is_none());
 
         let yt = early_launch(&final_ev("Can you open sky dive's launch video on youtube?"), None).unwrap();
         assert_eq!(yt.tool, "open_url");

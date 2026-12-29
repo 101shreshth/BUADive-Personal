@@ -20,7 +20,7 @@ TOOLS (use exact schema):
 - open_app {app,args?} | list_apps {query?} | open_path {path} | list_files {path,query?,sort?} | read_file {path}
 - list_windows {} | window_control {action:"focus|minimize|maximize|restore|close",title}
 - click {id?,name?,x?,y?,double?,right?,number?} | type_text {text,id?,clear?,press_enter?} | toggle {id?,name?} | select {id?,name?} | expand {id?,expand?}
-- hotkey {keys,x?,y?} | scroll {direction:"down|up|left|right",amount,id?,name?,x?,y?}
+- hotkey {keys,x?,y?} | scroll {direction:"down|up|left|right",amount (notches: 2=little,3=normal,6=lot),id?,name?,x?,y?}
 - drag {from_x?,from_y?,to_x?,to_y?,dx?,dy?,button?,modifiers?,hold_ms?,duration_ms?,easing?,relative?} | hold_key {key,duration_ms} | relative_move {dx,dy,duration_ms?,easing?}
 - drag_drop {from_id?,from_ids?,from_name?,from_names?,from_points?,to_window?,to_id?,to_name?,to_x?,to_y?} (real OS drag-and-drop for 1 or multiple files without copy/paste! Handles multi-selection internally — NEVER manually click or hold_key files beforehand; omit to_window for same-window drags!) | clipboard_copy_files {paths,paste?,as_image?}
 - draw_strokes {strokes?,shapes?,smooth?} | clipboard_read {max_chars?} | clipboard_write {text,paste?,x?,y?}
@@ -90,7 +90,7 @@ TOOLS:
 12. select {"id":"e8","name":"optional"} — select a tab/list item via UIA.
 13. expand {"id":"e9","expand":true} — expand/collapse a dropdown or tree item.
 14. hotkey {"keys":"ctrl+l|ctrl+a|enter|escape|alt+f4|win+r|tab|shift+a","x":0,"y":0} — press a keyboard shortcut (auto-hovers viewport in Blender/canvas apps; optional x,y overrides hover point).
-15. scroll {"direction":"down|up|left|right","amount":6,"id":"optional","name":"optional","x":0,"y":0} — hardware scroll active window, element, or open popup/dropdown (auto-targets open menus/dropdowns like YouTube Accounts or year pickers; pass id or x,y to target a specific scroller).
+15. scroll {"direction":"down|up|left|right","amount":3,"id":"optional","name":"optional","x":0,"y":0} — hardware scroll active window, element, or open popup/dropdown (amount is wheel notches: 2=a little, 3=normal ~half page, 6=a lot; auto-targets open menus/dropdowns like YouTube Accounts or year pickers; pass id or x,y to target a specific scroller).
 16. drag {"from_x":0,"from_y":0,"to_x":0,"to_y":0,"dx":0,"dy":0,"button":"left|middle|right","modifiers":"optional shift|ctrl|alt","hold_ms":36,"duration_ms":240,"easing":"linear|ease_in_out","relative":false} — smooth bounded hold-and-drag (releases automatically on Stop/focus-loss)! In Blender/3D apps, omit from_x/from_y to auto-start in the 3D viewport center: ORBIT/ROTATE angle with {"button":"middle","dx":260,"dy":80} (positive dy tilts camera UP/overhead, negative dy tilts DOWN/under), PAN with {"button":"middle","modifiers":"shift","dx":180,"dy":0}, ZOOM with {"button":"middle","modifiers":"ctrl","dx":0,"dy":-120} or scroll!
 16b. hold_key {"key":"shift|w|space","duration_ms":350} — bounded keyboard hold (20..5000ms) with guaranteed emergency release on Stop or focus loss.
 16c. relative_move {"dx":120,"dy":-40,"duration_ms":180,"easing":"ease_in_out"} — smooth bounded relative pointer movement.

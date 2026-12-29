@@ -875,14 +875,15 @@ pub fn mouse_scroll(window: isize, (x, y): (i32, i32), direction: &str, ticks: i
     let mut saved = POINT::default();
     let have_saved = !in_batch && unsafe { GetCursorPos(&mut saved).is_ok() };
 
-    let delta = (sign * ticks.clamp(1, 100) * 120) as u32;
+    let notch_count = ticks.clamp(1, 12);
+    let single_delta = (sign * 120) as u32;
     let wheel_input = INPUT {
         r#type: INPUT_MOUSE,
         Anonymous: INPUT_0 {
             mi: MOUSEINPUT {
                 dx: 0,
                 dy: 0,
-                mouseData: delta,
+                mouseData: single_delta,
                 dwFlags: wheel_flag,
                 time: 0,
                 dwExtraInfo: 0,
@@ -890,12 +891,17 @@ pub fn mouse_scroll(window: isize, (x, y): (i32, i32), direction: &str, ticks: i
         },
     };
     // Move to `(x, y)` and give Chromium/Edge/YouTube's compositor a brief 12ms hit-test
-    // settle before dispatching the wheel event so scrollable popups/dropdowns (e.g. YouTube
-    // Accounts menu, tax-site year pickers) receive the wheel instead of the background page,
+    // settle before dispatching gentle per-notch wheel ticks (8ms apart) so scrollable
+    // popups/pages scroll smoothly without Chromium amplifying one huge WHEEL_DELTA jump,
     // then restore the user's physical cursor immediately!
     send_inputs(&[mouse_abs_input(x, y, Default::default())])?;
     std::thread::sleep(Duration::from_millis(12));
-    send_inputs(&[wheel_input])?;
+    for i in 0..notch_count {
+        send_inputs(&[wheel_input])?;
+        if i + 1 < notch_count {
+            std::thread::sleep(Duration::from_millis(8));
+        }
+    }
     if have_saved {
         std::thread::sleep(Duration::from_millis(10));
         let _ = send_inputs(&[mouse_abs_input(saved.x, saved.y, Default::default())]);
