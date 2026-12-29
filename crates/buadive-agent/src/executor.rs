@@ -338,7 +338,8 @@ impl ToolExecutor {
         // or if GPU readback is slow (>85ms, e.g. 4K OpenGL Blender).
         let native_workspace_check = cfg!(target_os = "linux") && tool == "window_control"
             && args.get("action").and_then(Value::as_str) == Some("workspace")
-            && std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some_and(|s| !s.is_empty());
+            && (std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some_and(|s| !s.is_empty())
+                || std::env::var_os("NIRI_SOCKET").is_some_and(|s| !s.is_empty()));
         let cv_baseline = if observe_after && !native_workspace_check && !frame_follows_keys
             && !has_dom_watch_args
             && matches!(
@@ -758,7 +759,12 @@ impl ToolExecutor {
                 summary = format!("Desktop {}", args["action"].as_str().unwrap_or_default());
                 need_dom_refresh = true;
                 if native_workspace_check {
-                    output = format!("Hyprland confirmed workspace {} is active.", args["workspace"]);
+                    let compositor = if std::env::var_os("NIRI_SOCKET").is_some_and(|s| !s.is_empty()) {
+                        "Niri"
+                    } else {
+                        "Hyprland"
+                    };
+                    output = format!("{compositor} confirmed workspace {} is active.", args["workspace"]);
                     settle_ms = 0;
                 } else {
                     output = format!("{summary} requested. Verify the new desktop state.");
