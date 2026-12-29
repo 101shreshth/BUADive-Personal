@@ -4564,6 +4564,34 @@ mod tests {
     }
 
     #[test]
+    fn startup_notice_tracks_selection_without_moving_the_prompt() {
+        let mut state = CompanionState::preview_demo();
+        state.runs.clear();
+        state.cfg_snapshot.provider = ProviderKind::Codex;
+        state.preview_startup = Some(ProviderKind::Codex);
+        let mut rt = preview_runtime(state, (1140., 720.), 1.);
+        rt.frame(0.);
+        let [x, y, w, h] = rt.find_by_role("status", "Starting Codex CLI").unwrap().rect;
+        assert_eq!(x + w, 1140. - 18.);
+        assert_eq!(y + h, 720. - 18.);
+        let prompt = rt.find("composer-frame").unwrap().rect;
+        assert!(y > prompt[1] + prompt[3]);
+
+        rt.update(|s, _| s.cfg_snapshot.provider = ProviderKind::Antigravity);
+        rt.frame(0.1);
+        assert!(rt.find("cli-startup").is_none());
+        assert_eq!(rt.find("composer-frame").unwrap().rect, prompt);
+
+        rt.click("nav-models");
+        rt.update(|s, _| s.preview_startup = Some(ProviderKind::Antigravity));
+        rt.frame(0.2);
+        assert!(rt.find_by_role("status", "Starting Antigravity CLI").is_ok());
+        rt.update(|s, _| s.preview_startup = None);
+        rt.frame(0.3);
+        assert!(rt.find("cli-startup").is_none());
+    }
+
+    #[test]
     fn mute_wins_over_a_late_capture_frame() {
         let mut state = CompanionState::preview_demo();
         state.runs.clear();
