@@ -1938,7 +1938,15 @@ fn composer(s: &CompanionState, k: &Kit, stack: bool) -> El {
         top_row = top_row.child(stop_btn);
     }
 
-    let message = if s.live_status.running { Some(&s.live_status.status_text) }
+    // The harness may retain its cold-start label after the first token.
+    // Only the selected provider's live startup guard owns that notification.
+    let message = if s.live_status.running {
+        let status = &s.live_status.status_text;
+        let startup = ProviderKind::all_byos().iter()
+            .filter_map(buadive_providers::ProviderEngine::cli_startup_label)
+            .any(|label| label == status.as_str());
+        (!startup).then_some(status)
+    }
         else if !s.voice_ui.partial_transcript.is_empty() { Some(&s.voice_ui.partial_transcript) }
         else { s.toast.as_ref() };
     let mut panel = col().w_full().px(28.).pb(26.).pt(14.).gap(10.).fill(bg_void());
@@ -2005,7 +2013,8 @@ fn composer(s: &CompanionState, k: &Kit, stack: bool) -> El {
                 ),
         );
     }
-    if s.live_status.running && !s.live_status.thinking_text.is_empty() {
+    if s.live_status.running && !s.live_status.thinking_text.is_empty()
+        && !s.live_status.thinking_text.starts_with("First-time CLI startup · ") {
         panel = panel.child(text(format!("Thinking  ·  {}", s.live_status.thinking_text))
             .font(inter_style(13., 500.)).color(text_primary()).truncate());
     }
