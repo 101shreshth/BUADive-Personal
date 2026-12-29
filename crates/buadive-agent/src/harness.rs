@@ -538,7 +538,10 @@ impl AgentHarness {
         let mut verify_total_ms = 0u64;
         let mut model_calls_count = 0usize;
         let mut model_executed_actions = 0usize;
+        let mut non_nav_actions_executed = 0usize;
+        let mut annotation_succeeded = false;
         let mut unexecuted_done_rejects = 0usize;
+        let mut premature_done_rejects = 0usize;
         let mut missing_visual_checks = 0usize;
         let mut saw_visual_on_last_turn: bool;
         let mut local_actions_count = 0usize;
@@ -996,6 +999,9 @@ impl AgentHarness {
                     log("New active task", &input.text);
                     round = 0;
                     task_actions_taken = 0;
+                    non_nav_actions_executed = 0;
+                    annotation_succeeded = false;
+                    premature_done_rejects = 0;
                     needs_visual_verify = false;
                     verify_passes = 0;
                     committed_prefix.clear();
@@ -3253,6 +3259,7 @@ impl AgentHarness {
             let mut last_streamed_sig: Option<String> = None;
             const MAX_STREAMED_CHAIN: usize = 4;
             let mut streamed_in_turn = 0usize;
+            let mut stream_order_held = false;
             #[cfg(target_os = "linux")]
             let mut early = EarlySteps::default();
             let mut stream_guard = crate::plan_guard::WindowPinnedStreamGuard::new(
@@ -3297,6 +3304,12 @@ impl AgentHarness {
                         if !early.accepts(s_act.seq) || dom_changed_mid_turn || plan_revised {
                             continue;
                         }
+                        // Never execute a later step (`seq > held`) out of order during streaming
+                        // once an earlier non-speculative step in the same batch has been held
+                        // (e.g. holding `click("Account menu")` #1 must NOT let `scroll` #7 run first!).
+                        if s_act.seq != 9001 && stream_order_held {
+                            continue;
+                        }
                         #[cfg(target_os = "linux")]
                         let game_direction = directions.load(std::sync::atomic::Ordering::Acquire)
                             && s_act.is_game_direction() && early.sent.iter().all(|s| s.tool == "hotkey")
@@ -3317,6 +3330,9 @@ impl AgentHarness {
                             )
                             || stream_guard.should_hold_stream_step(&s_act.step)
                         {
+                            if s_act.seq != 9001 {
+                                stream_order_held = true;
+                            }
                             continue;
                         }
                         // Deduplicate identical consecutive streamed actions (e.g. duplicate switch_tab
@@ -3477,6 +3493,12 @@ impl AgentHarness {
                                     verification_state = if exec.observed_effect { VerificationState::Verified }
                                         else { VerificationState::Executed };
                                     model_executed_actions += 1;
+                                }
+                                if is_non_nav_interaction_tool(&exec.tool) {
+                                    non_nav_actions_executed += 1;
+                                }
+                                if matches!(exec.tool.as_str(), "annotate_screen" | "highlight") {
+                                    annotation_succeeded = true;
                                 }
                                 if exec.observed_effect && !first_effect_recorded {
                                     first_effect_recorded = true;
@@ -4102,6 +4124,43 @@ impl AgentHarness {
                         );
                         continue;
                     }
+                    if non_nav_actions_executed == 0
+                        && (model_executed_actions > 0 || local_actions_count > 0)
+                        && premature_done_rejects == 0
+                        && !self.hub.is_cancelled()
+                        && should_reject_nav_only_done(&input.text, &summary)
+                    {
+                        premature_done_rejects += 1;
+                        recovery_note = "[PREMATURE DONE REJECTED]: You only navigated/opened the page so far — the remaining user actions (typing, clicking, scrolling, highlighting, drawing, or dragging) have NOT executed yet! Execute them on the live screen now before calling done.".into();
+                        self.traces.push_event(
+                            &run_id,
+                            TraceEvent::new(
+                                step,
+                                TraceEventKind::LocalDecision,
+                                "Rejected nav-only premature done",
+                                &recovery_note,
+                            ),
+                        );
+                        continue;
+                    }
+                    if !annotation_succeeded
+                        && premature_done_rejects < 2
+                        && !self.hub.is_cancelled()
+                        && should_reject_missing_highlight_done(&input.text, &summary)
+                    {
+                        premature_done_rejects += 1;
+                        recovery_note = "[HIGHLIGHT NOT DRAWN YET]: The user explicitly asked to highlight/annotate on screen, and no `annotate_screen` call has succeeded yet! Call `annotate_screen` with an actual UIA `id`/`name` or converted screen coordinates `(x,y,width,height)` inside `WIN` bounds now before calling done.".into();
+                        self.traces.push_event(
+                            &run_id,
+                            TraceEvent::new(
+                                step,
+                                TraceEventKind::LocalDecision,
+                                "Rejected done before successful annotate_screen",
+                                &recovery_note,
+                            ),
+                        );
+                        continue;
+                    }
                     // Anti-false-"not on screen" check: before letting the model claim a requested
                     // document/file/control is missing when it only saw truncated UIA text, grab ONE
                     // fast ~35ms 360p Set-of-Mark screenshot + deep 160-node UIA scan to verify visually!
@@ -4302,10 +4361,31 @@ impl AgentHarness {
                     let rewrite_allowed = early.sent.is_empty();
                     #[cfg(not(target_os = "linux"))]
                     let rewrite_allowed = true;
-                    let batch_steps = if rewrite_allowed && pre_batch_snap.as_ref().and_then(excalidraw_canvas_hint).is_some()
+                    let mut batch_steps = if rewrite_allowed && pre_batch_snap.as_ref().and_then(excalidraw_canvas_hint).is_some()
                         && !steps.iter().any(|s| matches!(s.tool.as_str(),"switch_tab"|"open_url"|"focus_window"|"open_app")) {
                         crate::shapes::native(steps, &input.text)
                     } else {steps};
+                    let mut deferred_premature_done: Option<String> = None;
+                    if premature_done_rejects < 2 {
+                        if let Some(reason) = should_strip_premature_batch_done(
+                            &batch_steps,
+                            &input.text,
+                            non_nav_actions_executed > 0,
+                        ) {
+                            batch_steps.pop();
+                            premature_done_rejects += 1;
+                            self.traces.push_event(
+                                &run_id,
+                                TraceEvent::new(
+                                    step,
+                                    TraceEventKind::LocalDecision,
+                                    "Deferred premature inline done",
+                                    &reason,
+                                ),
+                            );
+                            deferred_premature_done = Some(reason);
+                        }
+                    }
                     let batch_len = batch_steps.len();
                     // Don't transform outlines independently of subsequent bucket fills.
                     if batch_steps.iter().skip_while(|s| s.tool != "draw_strokes").skip(1)
@@ -5131,6 +5211,12 @@ impl AgentHarness {
                                         else { VerificationState::Executed };
                                     model_executed_actions += 1;
                                 }
+                                if is_non_nav_interaction_tool(&exec.tool) {
+                                    non_nav_actions_executed += 1;
+                                }
+                                if matches!(exec.tool.as_str(), "annotate_screen" | "highlight") {
+                                    annotation_succeeded = true;
+                                }
                                 if exec.observed_effect && !first_effect_recorded {
                                     first_effect_recorded = true;
                                     let e_ms = started.elapsed().as_millis() as u64;
@@ -5457,6 +5543,13 @@ impl AgentHarness {
 
                     if let Some(ref flag) = self.dom_watch_flag {
                         flag.store(cfg.dom_event_steering, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    if let Some(reason) = deferred_premature_done {
+                        if recovery_note.is_empty() && !aborted {
+                            recovery_note = format!(
+                                "[CONTINUE]: {reason} Inspect the updated screen/output above and execute the remaining steps of the user's goal before calling done!"
+                            );
+                        }
                     }
                     if !batch_reports.is_empty() {
                         last_action_report = batch_reports.join("\n");
@@ -7612,6 +7705,137 @@ fn is_mutating_desktop_tool(tool: &str) -> bool {
     )
 }
 
+fn is_non_nav_interaction_tool(tool: &str) -> bool {
+    matches!(
+        tool,
+        "click"
+            | "type_text"
+            | "clipboard_write"
+            | "clipboard_copy_files"
+            | "scroll"
+            | "drag"
+            | "drag_drop"
+            | "draw_strokes"
+            | "hotkey"
+            | "annotate_screen"
+            | "toggle"
+            | "select"
+            | "expand"
+            | "snippet"
+    )
+}
+
+fn goal_requires_post_nav_action(goal: &str) -> bool {
+    let low = goal.trim().to_ascii_lowercase();
+    const POST_NAV_NEEDLES: &[&str] = &[
+        "write ",
+        "type ",
+        "bullet",
+        "summary",
+        "paragraph",
+        "essay",
+        "draft",
+        "paste",
+        "dictate",
+        "click ",
+        "press ",
+        "select ",
+        "toggle ",
+        "scroll ",
+        "switch account",
+        "sort by",
+        "filter ",
+        "highlight",
+        "annotate",
+        "point out",
+        "circle ",
+        "draw ",
+        "sketch",
+        "diagram",
+        "drag",
+        "copy ",
+        "download",
+        "export ",
+        "how many",
+        "play ",
+        "pause",
+        "send ",
+        "delete ",
+        "rename ",
+    ];
+    POST_NAV_NEEDLES.iter().any(|p| low.contains(p))
+}
+
+fn should_reject_missing_highlight_done(goal: &str, summary: &str) -> bool {
+    if is_clarification_or_incomplete(summary) {
+        return false;
+    }
+    let sum_low = summary.to_ascii_lowercase();
+    const BLOCKER_WORDS: &[&str] = &[
+        "could not", "couldn't", "cannot", "can't", "unable", "blocked", "not found",
+        "not visible", "clarify", "permission", "sign in", "log in", "missing",
+    ];
+    if BLOCKER_WORDS.iter().any(|p| sum_low.contains(p)) {
+        return false;
+    }
+    let low = goal.trim().to_ascii_lowercase();
+    ["highlight", "annotate", "point out", "circle the"]
+        .iter()
+        .any(|p| low.contains(p))
+}
+
+fn should_reject_nav_only_done(goal: &str, summary: &str) -> bool {
+    if is_clarification_or_incomplete(summary) {
+        return false;
+    }
+    let sum_low = summary.to_ascii_lowercase();
+    const BLOCKER_WORDS: &[&str] = &[
+        "could not", "couldn't", "cannot", "can't", "unable", "blocked", "not found",
+        "not visible", "clarify", "permission", "sign in", "log in", "missing",
+    ];
+    if BLOCKER_WORDS.iter().any(|p| sum_low.contains(p)) {
+        return false;
+    }
+    goal_requires_post_nav_action(goal)
+}
+
+/// Strips a premature inline `{"tool":"done"}` at the end of a `steps` batch when:
+/// 1. The batch ran an observation tool (`screenshot`/`inspect`/`list_files`/`read_file`/etc.)
+///    whose output the model hasn't even seen yet, OR
+/// 2. The batch ONLY navigated (`open_url`/`switch_tab`/`open_app`/...) while NO content/UI
+///    interaction has run yet and the user's goal explicitly requires post-navigation work!
+fn should_strip_premature_batch_done(
+    batch_steps: &[PlannedStep],
+    goal: &str,
+    prior_non_nav_actions: bool,
+) -> Option<String> {
+    if batch_steps.len() < 2 || batch_steps.last()?.tool != "done" {
+        return None;
+    }
+    let preceding = &batch_steps[..batch_steps.len() - 1];
+    let has_observation = preceding.iter().any(|s| {
+        matches!(s.tool.as_str(), "screenshot" | "inspect")
+    });
+    if has_observation {
+        return Some(
+            "Your batch included an observation tool (screenshot/inspect) before inline done — you must read its output first.".into(),
+        );
+    }
+    let has_nav = preceding.iter().any(|s| {
+        matches!(
+            s.tool.as_str(),
+            "open_url" | "switch_tab" | "open_app" | "open_path" | "window_control" | "focus_window"
+        )
+    });
+    let has_interaction = preceding.iter().any(|s| is_non_nav_interaction_tool(&s.tool));
+    if has_nav && !has_interaction && !prior_non_nav_actions && goal_requires_post_nav_action(goal) {
+        return Some(
+            "Your batch only navigated/opened the page and prematurely appended done before executing the remaining user actions.".into(),
+        );
+    }
+    None
+}
+
 /// Detects when a low-reasoning model claims `done` with 0 executed desktop actions
 /// despite an explicit imperative desktop-action goal (e.g. "scroll down, click Issues",
 /// "draw a house", "type hello and paste screenshot", "calculate 7*8 by clicking buttons").
@@ -7639,12 +7863,9 @@ fn should_reject_unexecuted_done(goal: &str, summary: &str) -> bool {
         return false;
     }
     let low = goal.to_ascii_lowercase();
-    let opt_out = [
+    let reply_only_opt_out = [
         "no desktop action",
         "no actions needed",
-        "without clicking",
-        "do not click",
-        "don't click",
         "reply only",
         "just reply",
         "just answer",
@@ -7653,7 +7874,19 @@ fn should_reject_unexecuted_done(goal: &str, summary: &str) -> bool {
         "what's on",
         "what is open",
     ];
-    if opt_out.iter().any(|p| low.contains(p)) {
+    if reply_only_opt_out.iter().any(|p| low.contains(p)) {
+        return false;
+    }
+    // Only let "without clicking" / "don't click" opt out when NO other visual/UI action
+    // (highlight, annotate, scroll, write, drag, etc.) was requested!
+    let click_opt_out = ["without clicking", "do not click", "don't click"];
+    let wants_non_click_action = [
+        "highlight", "annotate", "point out", "circle", "scroll", "write", "type", "paste",
+        "copy", "draw", "drag", "snippet", "screenshot",
+    ]
+    .iter()
+    .any(|v| low.contains(v));
+    if !wants_non_click_action && click_opt_out.iter().any(|p| low.contains(p)) {
         return false;
     }
     const ACTION_VERBS: &[&str] = &[
@@ -7738,6 +7971,63 @@ fn retry_initial_turn(diag: &FailureDiagnosis, attempts: u8, round: usize, dispa
 }
 
 #[test]
+fn strips_premature_inline_done_after_navigation_or_observation() {
+    let mk = |tool: &str, args: serde_json::Value| PlannedStep {
+        tool: tool.into(),
+        args,
+    };
+    // Demo 4 failure: open_url("docs.new") + done when user asked to write 3 bullets!
+    assert!(should_strip_premature_batch_done(
+        &[
+            mk("open_url", serde_json::json!({"url": "https://docs.new"})),
+            mk("done", serde_json::json!({"summary": "Opened doc and wrote bullets."})),
+        ],
+        "Open a new Google Doc (docs.new) and write a 3-bullet summary of BUA Dive.",
+        false
+    ).is_some());
+
+    // Demo 2 failure: switch_tab("YouTube") + done when user asked to click avatar & scroll!
+    assert!(should_strip_premature_batch_done(
+        &[
+            mk("switch_tab", serde_json::json!({"target": "YouTube"})),
+            mk("done", serde_json::json!({"summary": "Scrolled accounts list."})),
+        ],
+        "Open YouTube, click my profile avatar, open Switch account, and scroll through the accounts list.",
+        false
+    ).is_some());
+
+    // Demo 1 waste: observation tool (screenshot/inspect) followed by inline done!
+    assert!(should_strip_premature_batch_done(
+        &[
+            mk("screenshot", serde_json::json!({"resolution": "360p"})),
+            mk("done", serde_json::json!({"summary": "Done"})),
+        ],
+        "Highlight how many stars it has.",
+        true
+    ).is_some());
+
+    // Legit 1-shot navigation (no post-nav interaction asked): MUST NOT strip!
+    assert!(should_strip_premature_batch_done(
+        &[
+            mk("open_url", serde_json::json!({"url": "https://www.youtube.com/results?search_query=MrBeast"})),
+            mk("done", serde_json::json!({"summary": "Searched MrBeast on YouTube."})),
+        ],
+        "Open YouTube and search MrBeast",
+        false
+    ).is_none());
+
+    // Legit complete batch with actual typing + done: MUST NOT strip!
+    assert!(should_strip_premature_batch_done(
+        &[
+            mk("clipboard_write", serde_json::json!({"text": "- Fast", "paste": true})),
+            mk("done", serde_json::json!({"summary": "Wrote 3 bullets."})),
+        ],
+        "Open docs.new and write a 3-bullet summary.",
+        false
+    ).is_none());
+}
+
+#[test]
 fn rejects_zero_action_hallucinated_done_for_action_goals() {
     assert!(should_reject_unexecuted_done(
         "Open https://github.com/AliSharjeell/BUADive, scroll down 600px, click the Issues tab, then click Code",
@@ -7746,6 +8036,10 @@ fn rejects_zero_action_hallucinated_done_for_action_goals() {
     assert!(should_reject_unexecuted_done(
         "Calculate 7 times 8 by clicking buttons in Calculator",
         "The result is 56."
+    ));
+    assert!(should_reject_unexecuted_done(
+        "Open https://github.com/AliSharjeell/BUADive and highlight its star count on screen without clicking the Star button.",
+        "annotated"
     ));
     assert!(!should_reject_unexecuted_done(
         "Reply with a short greeting only, no desktop actions needed",

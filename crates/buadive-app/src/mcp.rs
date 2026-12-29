@@ -310,6 +310,7 @@ pub struct ParsedHttpRequest {
 }
 
 /// Parses a single HTTP/1.1 request buffer into `(method, path, body_bytes)`.
+#[allow(dead_code)]
 pub fn parse_http_request(raw: &[u8]) -> Option<(String, String, Vec<u8>)> {
     let req = parse_http_request_full(raw)?;
     Some((req.method, req.path, req.body))
