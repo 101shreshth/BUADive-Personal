@@ -387,6 +387,14 @@ pub enum SpeechModel {
 
 impl SpeechModel {
     pub const ALL: [Self; 5] = [Self::Cohere2Nano, Self::Moonshine, Self::GigaAm, Self::Qwen3Asr, Self::WhisperUrdu];
+    /// Active speech models shown prominently in Voice settings (Cohere 2 Nano is the primary default).
+    pub const PRIMARY: [Self; 4] = [Self::Cohere2Nano, Self::GigaAm, Self::Qwen3Asr, Self::WhisperUrdu];
+    /// Retired speech models kept accessible via the Legacy models dropdown for existing users.
+    pub const LEGACY: [Self; 1] = [Self::Moonshine];
+
+    pub fn is_legacy(self) -> bool {
+        matches!(self, Self::Moonshine)
+    }
 
     pub fn from_path(path: &str) -> Self {
         let name = path.rsplit(['\\', '/']).next().unwrap_or(path).to_ascii_lowercase();
@@ -411,7 +419,27 @@ impl SpeechModel {
             Self::Moonshine => "Moonshine Medium",
             Self::GigaAm => "GigaAM v4",
             Self::Qwen3Asr => "Qwen3-ASR",
-            Self::WhisperUrdu => "Whisper Small (Urdu, Pakistan)",
+            Self::WhisperUrdu => "Whisper Small",
+        }
+    }
+
+    pub fn language_summary(self) -> &'static str {
+        match self {
+            Self::Cohere2Nano => "14 languages",
+            Self::Moonshine => "English",
+            Self::GigaAm => "Russian + English",
+            Self::Qwen3Asr => "Indonesian + English",
+            Self::WhisperUrdu => "Urdu",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Cohere2Nano => "Cohere Transcribe 2 Nano (14 languages)",
+            Self::Moonshine => "Moonshine Medium (English)",
+            Self::GigaAm => "GigaAM v4 (Russian + English)",
+            Self::Qwen3Asr => "Qwen3-ASR (Indonesian + English)",
+            Self::WhisperUrdu => "Whisper Small (Urdu)",
         }
     }
 

@@ -216,6 +216,7 @@ pub struct CompanionState {
     provider_picker: SelectState,
     model_picker: SelectState,
     microphone_picker: SelectState,
+    legacy_speech_picker: SelectState,
     update_status: String,
     checking: bool,
     connecting: Option<ProviderKind>,
@@ -289,6 +290,7 @@ impl CompanionState {
             provider_picker: SelectState::new(),
             model_picker: SelectState::new(),
             microphone_picker: SelectState::new(),
+            legacy_speech_picker: SelectState::new(),
             update_status: "Automatic updates enabled".into(),
             checking: false,
             connecting: None,
@@ -423,7 +425,7 @@ impl CompanionState {
             network_summary: Some("Online · 24 ms".into()),
             preview_startup: None,
             active_lens_label: None,
-            speech_model: SpeechModel::Moonshine,
+            speech_model: SpeechModel::Cohere2Nano,
             speech_installed: true,
             live_word_steer: true,
             text_session: buadive_voice::next_session(),
@@ -433,6 +435,7 @@ impl CompanionState {
             provider_picker: SelectState::new(),
             model_picker: SelectState::new(),
             microphone_picker: SelectState::new(),
+            legacy_speech_picker: SelectState::new(),
             update_status: "Automatic updates enabled".into(),
             checking: false,
             connecting: None,
@@ -459,7 +462,7 @@ impl CompanionState {
                 running: false,
                 step: 2,
                 goal: "open youtube and go to mrbeast".into(),
-                status_text: "Ready · Moonshine Medium Streaming · Alt+Shift+Space".into(),
+                status_text: "Ready · Cohere Transcribe 2 Nano · Alt+Shift+Space".into(),
                 last_run_id: None,
                 thinking_text: "Open MrBeast channel videos directly via fast-path URL.".into(),
                 tool_text: "Opening youtube.com/@MrBeast (485ms)".into(),
@@ -1286,12 +1289,16 @@ fn welcome_marker() -> std::path::PathBuf {
 }
 
 fn speech_label(model: SpeechModel) -> &'static str {
+    model.display_name()
+}
+
+fn speech_help(model: SpeechModel) -> &'static str {
     match model {
-        SpeechModel::Cohere2Nano => "14 languages",
-        SpeechModel::Moonshine => "English",
-        SpeechModel::GigaAm => "Russian + English",
-        SpeechModel::Qwen3Asr => "Indonesian + English",
-        SpeechModel::WhisperUrdu => "Urdu (Pakistan)",
+        SpeechModel::Cohere2Nano => "Recommended main model · 14 languages, runs locally",
+        SpeechModel::GigaAm => "Russian + English, runs locally",
+        SpeechModel::Qwen3Asr => "Indonesian + English, runs locally",
+        SpeechModel::WhisperUrdu => "Urdu (Pakistan), runs locally",
+        SpeechModel::Moonshine => "Legacy English model (retired — Cohere 2 Nano recommended)",
     }
 }
 
@@ -1300,9 +1307,9 @@ fn speech_options(s: &CompanionState, k: &Kit, id: &'static str, compact: bool) 
     if compact || s.setup_page.is_some() {
         choices = choices.justify_center();
     }
-    for model in SpeechModel::ALL {
+    for model in SpeechModel::PRIMARY {
         let skin = if model == s.speech_model { ButtonVariant::Contrast } else { ButtonVariant::Neutral };
-        choices = choices.child(Button::new(speech_label(model)).help(model.label())
+        choices = choices.child(Button::new(speech_label(model)).help(speech_help(model))
             .control_size(ControlSize::Regular).variant(skin)
             .on_press(move |s: &mut CompanionState| s.choose_speech_model(model))
             .build(k).key(format!("speech-{}", model.languages())));
@@ -1531,7 +1538,7 @@ fn speech_model_banner(s: &CompanionState, k: &Kit) -> Option<El> {
                             s.setup_error
                                 .clone()
                                 .unwrap_or_else(|| format!("{} speech recognition on this computer ({} MB).",
-                                    speech_label(s.speech_model), crate::install::download_mb(s.speech_model, true))),
+                                    s.speech_model.language_summary(), crate::install::download_mb(s.speech_model, true))),
                         )
                         .font(inter_style(11.5, 400.0).lh(15.0))
                         .color(text_muted())
@@ -3201,9 +3208,31 @@ fn voice_settings(s: &CompanionState, k: &Kit, stack: bool, overlays: &mut Vec<E
                     )
             }))
     );
+    let legacy_speech = Select::options(
+        "legacy-speech-picker",
+        SpeechModel::LEGACY
+            .iter()
+            .map(|m| SelectOption::new(m.file_name(), format!("{} · Retired", m.display_name()))),
+    )
+    .label("Legacy models")
+    .placeholder("Legacy models (Moonshine Medium · Retired)")
+    .current(s.speech_model.is_legacy().then(|| s.speech_model.file_name()))
+    .appearance(SelectAppearance::Field)
+    .fill()
+    .match_trigger_width()
+    .control_size(ControlSize::Regular)
+    .open_state(&s.legacy_speech_picker, |s: &mut CompanionState| {
+        &mut s.legacy_speech_picker
+    })
+    .on_choose(|s: &mut CompanionState, file, _| {
+        let picked = SpeechModel::from_path(file);
+        s.choose_speech_model(picked);
+    })
+    .build(k, overlays);
     let voice_card = section_card("Speech recognition", col().w_full().gap(12.)
-            .child(field_label("Choose a language model. Speech is transcribed on this computer."))
+            .child(field_label("Cohere Transcribe 2 Nano is the main model. Speech is transcribed locally on this computer."))
             .child(speech_options(s, k, "seg-speech-model", stack))
+            .child(legacy_speech)
             .children((s.speech_model == SpeechModel::Cohere2Nano).then(|| {
                 toggle_row(
                     "Vietnamese speech (Tiếng Việt)",
@@ -4679,7 +4708,12 @@ mod tests {
 
     #[test]
     fn provider_model_and_microphone_menus_open_above_settings() {
-        for (label, page) in [("Provider", 0), ("Model", 0), ("Input device", 1)] {
+        for (label, page) in [
+            ("Provider", 0),
+            ("Model", 0),
+            ("Input device", 1),
+            ("Legacy models", 1),
+        ] {
             let mut state = CompanionState::preview_demo();
             state.tab = ActiveTab::Models;
             state.settings_page = page;
@@ -4690,6 +4724,37 @@ mod tests {
             assert!(rt.elements().iter().any(|e| e.role == "listbox"), "{label}");
             assert!(rt.elements().iter().any(|e| e.role == "option"), "{label}");
         }
+    }
+
+    #[test]
+    fn voice_tab_shows_model_names_with_languages_and_retires_moonshine_to_legacy_dropdown() {
+        let mut state = CompanionState::preview_demo();
+        state.tab = ActiveTab::Models;
+        state.settings_page = 1;
+        let mut rt = preview_runtime(state, (1140., 720.), 1.);
+        rt.frame(0.);
+        assert_eq!(rt.state.speech_model, SpeechModel::Cohere2Nano);
+        // Primary buttons show exact model names + bracketed languages; Moonshine is retired from primary chips.
+        for model in SpeechModel::PRIMARY {
+            assert!(
+                rt.find(&format!("speech-{}", model.languages())).is_some(),
+                "missing primary chip for {}",
+                model.display_name()
+            );
+        }
+        assert!(
+            rt.find(&format!("speech-{}", SpeechModel::Moonshine.languages())).is_none(),
+            "Moonshine must be retired out of primary chips into Legacy models dropdown"
+        );
+        // Selecting Moonshine via the Legacy models dropdown still works cleanly.
+        rt.click_by_role("combobox", "Legacy models");
+        rt.frame(0.25);
+        rt.click_by_role("option", "Moonshine Medium (English) · Retired");
+        rt.frame(0.1);
+        assert_eq!(rt.state.speech_model, SpeechModel::Moonshine);
+        // Clicking Cohere switches right back to main.
+        rt.click(&format!("speech-{}", SpeechModel::Cohere2Nano.languages()));
+        assert_eq!(rt.state.speech_model, SpeechModel::Cohere2Nano);
     }
 
     #[test]
