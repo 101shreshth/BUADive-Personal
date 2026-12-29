@@ -65,10 +65,10 @@ def main() -> None:
     else:
         ds_args = (
             [
-                "--n-dom-synth", "6500", "--n-mind2web", "4000",
-                "--n-waveui", "6000", "--n-showui-desktop", "3000", "--n-showui-web", "2000",
-                "--n-stream", "2600", "--n-gh-highlight", "800",
-                "--n-onejev-voice", "2600", "--n-onejev-visual", "2200",
+                "--n-dom-synth", "5000", "--n-mind2web", "3000",
+                "--n-waveui", "4800", "--n-showui-desktop", "2400", "--n-showui-web", "1600",
+                "--n-stream", "2200", "--n-gh-highlight", "800",
+                "--n-onejev-voice", "2200", "--n-onejev-visual", "1800",
             ]
             if is_t4_class
             else [
