@@ -1622,7 +1622,7 @@ pub fn view(s: &CompanionState, cx: &mut Cx<CompanionState>) -> El {
         ActiveTab::Timeline => {
             let input = composer(s, &k, layout.stack);
             if s.runs.is_empty() || (s.fresh_session && !s.live_status.running) {
-                layout.home(s, !cx.is_reduced_motion() && cx.window_focused(), input)
+                layout.home(s, &k, !cx.is_reduced_motion() && cx.window_focused(), input)
             } else {
                 col().w_full().grow(1.).shrink().min_h(0.)
                     .child(build_timeline_pane(s, &k, layout.stack).children(notice.take()))
@@ -4720,13 +4720,14 @@ mod tests {
     }
 
     #[test]
-    fn ultra_fast_mode_toggles_from_sidebar_home_and_settings_hero() {
+    fn ultra_fast_mode_toggles_from_compact_home_sidebar_and_settings() {
         let mut state = CompanionState::preview_demo();
         state.runs.clear();
         let mut rt = preview_runtime(state, (1140., 720.), 1.);
         rt.frame(0.);
         assert!(!rt.state.cfg_snapshot.ultra_fast_mode);
-        rt.click("home-ultra-fast");
+        assert!(rt.find("home-ultra-fast").is_none());
+        rt.click("sidebar-ultra-fast");
         assert!(rt.state.cfg_snapshot.ultra_fast_mode);
         assert!(rt.state.cfg_snapshot.realtime_mode);
         assert!(rt.state.cfg_snapshot.local_reflex_enabled);
@@ -4737,6 +4738,14 @@ mod tests {
 
         rt.click("nav-models");
         rt.frame(0.);
+        let mut compact = CompanionState::preview_demo();
+        compact.runs.clear();
+        let mut small = preview_runtime(compact, (390., 700.), 1.);
+        small.frame(0.);
+        assert!(small.find("sidebar-ultra-fast").is_none());
+        small.click("home-ultra-fast");
+        assert!(small.state.cfg_snapshot.ultra_fast_mode);
+
         assert!(rt.find("ultra-fast-hero").is_some());
         rt.click("sw-ultra-fast");
         assert!(rt.state.cfg_snapshot.ultra_fast_mode);

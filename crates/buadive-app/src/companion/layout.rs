@@ -24,7 +24,7 @@ impl Layout {
         }
     }
 
-    pub fn home(self, s: &CompanionState, motion: bool, composer: El) -> El {
+    pub fn home(self, s: &CompanionState, k: &Kit, motion: bool, composer: El) -> El {
         let mut pane = col()
             .key("home")
             .grow(1.)
@@ -86,61 +86,8 @@ impl Layout {
             }
         }
         let mut pane = pane.child(composer.max_w(736.));
-        if self.height > 290. {
-            let active = s.cfg_snapshot.ultra_fast_mode;
-            let pill = row()
-                .key("home-ultra-fast")
-                .role("button")
-                .label(if active {
-                    "Ultra-Fast mode active"
-                } else {
-                    "Enable Ultra-Fast mode"
-                })
-                .px(14.)
-                .py(7.)
-                .gap(7.)
-                .radius(999.)
-                .items_center()
-                .fill(if active {
-                    ultra_accent().alpha(0.14)
-                } else {
-                    bg_elevated()
-                })
-                .border(
-                    1.,
-                    if active {
-                        ultra_accent().alpha(0.50)
-                    } else {
-                        border_strong()
-                    },
-                )
-                .hover(if active {
-                    ultra_accent().alpha(0.22)
-                } else {
-                    bg_hover()
-                })
-                .press_scale(0.97)
-                .on_press(|s: &mut CompanionState| s.toggle_ultra_fast())
-                .child(icon(&ICON_BOLT, 14.).color(if active {
-                    ultra_accent()
-                } else {
-                    text_muted()
-                }))
-                .child(
-                    text(if active {
-                        "Ultra-Fast mode  ·  Active"
-                    } else {
-                        "Enable Ultra-Fast mode"
-                    })
-                    .font(inter_style(12.5, if active { 600. } else { 500. }).lh(16.))
-                    .color(if active {
-                        ultra_accent()
-                    } else {
-                        text_muted()
-                    }),
-                )
-                .children(active.then(|| el().size(6., 6.).radius(3.).fill(ultra_accent())));
-            pane = pane.child(pill);
+        if self.compact && self.height > 290. {
+            pane = pane.child(ultra_shortcut(s, k, "home-ultra-fast").w(164.));
         }
         pane
     }
