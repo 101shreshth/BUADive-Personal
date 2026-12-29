@@ -4568,6 +4568,34 @@ mod tests {
     }
 
     #[test]
+    fn mute_wins_over_a_late_capture_frame() {
+        let mut state = CompanionState::preview_demo();
+        state.runs.clear();
+        let frame = VoiceUiState {
+            ready: true,
+            listening: true,
+            partial_transcript: "previous phrase".into(),
+            rms_level: 0.8,
+            waveform: [0.8; 16],
+            ..Default::default()
+        };
+        state.voice_ui = capture_state(frame.clone(), true);
+        let mut rt = preview_runtime(state, (1140., 720.), 1.);
+        rt.frame(0.);
+        assert!(rt.find("voice-level").is_some());
+        assert!(rt.find("titlebar-kill-switch").is_some());
+
+        rt.update(move |s, _| s.voice_ui = capture_state(frame, false));
+        rt.frame(0.15);
+        assert!(!rt.state.voice_ui.listening);
+        assert!(rt.state.voice_ui.partial_transcript.is_empty());
+        assert_eq!(rt.state.voice_ui.rms_level, 0.);
+        assert!(rt.find("voice-level").is_none());
+        assert!(rt.find("titlebar-kill-switch").is_none());
+        assert!(!capture_state(VoiceUiState::default(), true).listening);
+    }
+
+    #[test]
     fn sidebar_spans_the_window_and_leaves_the_caption_buttons_clear() {
         let mut rt = preview_runtime(CompanionState::preview_demo(), (1140., 720.), 1.);
         rt.frame(0.);
