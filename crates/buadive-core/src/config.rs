@@ -317,43 +317,43 @@ fn default_voice_paths() -> [String; 3] {
 /// Speech library, speech model and voice detector.
 #[cfg(windows)]
 fn default_voice_paths() -> [String; 3] {
-        let local_app_data = std::env::var("LOCALAPPDATA")
-            .unwrap_or_else(|_| r"C:\Users\alish\AppData\Local".to_string());
-        let pack = PathBuf::from(&local_app_data).join(r"BUADive-Computer\voice-0.6");
-        let cohere_pack = pack.join("cohere-transcribe-2.0-nano-Q4_K_M.gguf");
-        let moonshine_pack = pack.join("moonshine-streaming-medium-Q8_0.gguf");
-        let legacy_model = pack.join("nemotron-3.5-asr-streaming-0.6b-Q5_K_M.gguf");
-        let vad = pack.join("silero_vad.onnx");
-        let dll = pack.join("transcribe.dll");
-        let pack_runtime = dll.is_file() && vad.is_file() && pack.join("onnxruntime.dll").is_file();
-        let installed =
-            pack_runtime && (cohere_pack.is_file() || moonshine_pack.is_file() || legacy_model.is_file());
-        let candidates = [
-            r"C:\AppsNew\LocalJarvis\.venv\Lib\site-packages\transcribe_cpp_native\_native\transcribe.dll".to_string(),
-            r"C:\AppsNew\LocalJarvis\.runtime\verify\Lib\site-packages\transcribe_cpp_native\_native\transcribe.dll".to_string(),
-            format!(r"{local_app_data}\Handy\transcribe.dll"),
-        ];
-        let transcribe_dll_path = candidates
-            .iter()
-            .find(|p| std::path::Path::new(p).is_file())
-            .cloned()
-            .unwrap_or_else(|| candidates[2].clone());
-        let stt_model_path = if let Some(cohere) = find_cohere_2_nano() {
-            cohere
-        } else if let Some(ms) = find_moonshine_medium() {
-            ms
-        } else if let Some(q8) = find_handy_q8_nemotron() {
-            q8
-        } else if installed && legacy_model.is_file() {
-            legacy_model.to_string_lossy().into_owned()
-        } else {
-            cohere_pack.to_string_lossy().into_owned()
-        };
-        [
-            if pack_runtime { dll.to_string_lossy().into_owned() } else { transcribe_dll_path },
-            stt_model_path,
-            if pack_runtime { vad.to_string_lossy().into_owned() } else { r"C:\AppsNew\LocalJarvis\models\silero_vad.onnx".to_string() },
-        ]
+    let base = crate::paths::local_data_root().unwrap_or_default();
+    let pack = base.join("BUADive-Computer").join("voice-0.6");
+    let cohere_pack = pack.join("cohere-transcribe-2.0-nano-Q4_K_M.gguf");
+    let moonshine_pack = pack.join("moonshine-streaming-medium-Q8_0.gguf");
+    let legacy_model = pack.join("nemotron-3.5-asr-streaming-0.6b-Q5_K_M.gguf");
+    let vad = pack.join("silero_vad.onnx");
+    let dll = pack.join("transcribe.dll");
+    let pack_runtime = dll.is_file() && vad.is_file() && pack.join("onnxruntime.dll").is_file();
+    let installed =
+        pack_runtime && (cohere_pack.is_file() || moonshine_pack.is_file() || legacy_model.is_file());
+
+    // Default cleanly to the per-user voice-0.6 pack directory (never hardcoded maintainer paths!).
+    // Probe Handy's installed DLL only if it actually exists on this machine.
+    let handy_dll = base.join("Handy").join("transcribe.dll");
+    let transcribe_dll_path = if pack_runtime || dll.is_file() {
+        dll.to_string_lossy().into_owned()
+    } else if handy_dll.is_file() {
+        handy_dll.to_string_lossy().into_owned()
+    } else {
+        dll.to_string_lossy().into_owned()
+    };
+    let stt_model_path = if let Some(cohere) = find_cohere_2_nano() {
+        cohere
+    } else if let Some(ms) = find_moonshine_medium() {
+        ms
+    } else if let Some(q8) = find_handy_q8_nemotron() {
+        q8
+    } else if installed && legacy_model.is_file() {
+        legacy_model.to_string_lossy().into_owned()
+    } else {
+        cohere_pack.to_string_lossy().into_owned()
+    };
+    [
+        transcribe_dll_path,
+        stt_model_path,
+        vad.to_string_lossy().into_owned(),
+    ]
 }
 
 impl Default for VoiceConfig {
@@ -945,10 +945,30 @@ impl AppConfig {
                     cfg.model = "default".to_string();
                 }
                 cfg.replace_retired_gemini_models();
+                cfg.repair_legacy_voice_paths();
                 return cfg;
             }
         }
         Self::default()
+    }
+
+    /// Repairs stale nonexistent legacy maintainer paths persisted by earlier Windows builds (#64).
+    pub fn repair_legacy_voice_paths(&mut self) {
+        let [def_dll, def_model, def_vad] = default_voice_paths();
+        let is_legacy_maintainer = |p: &str| {
+            let low = p.to_ascii_lowercase();
+            (low.contains(r"\localjarvis\") || low.contains("/localjarvis/") || low.contains(r"\users\alish\"))
+                && !std::path::Path::new(p).is_file()
+        };
+        if is_legacy_maintainer(&self.voice.transcribe_dll_path) {
+            self.voice.transcribe_dll_path = def_dll;
+        }
+        if is_legacy_maintainer(&self.voice.stt_model_path) {
+            self.voice.stt_model_path = def_model;
+        }
+        if is_legacy_maintainer(&self.voice.vad_model_path) {
+            self.voice.vad_model_path = def_vad;
+        }
     }
 
     /// Migrates legacy combined Antigravity IDs like `"gemini-helium-low"` into clean base model
@@ -1154,6 +1174,21 @@ mod tests {
         old.as_object_mut().unwrap().remove("cli_isolation");
         let cfg: AppConfig = serde_json::from_value(old).unwrap();
         assert!(!cfg.cli_isolation);
+    }
+
+    #[test]
+    fn default_voice_paths_never_hardcode_maintainer_paths_and_migration_heals_them() {
+        let voice = VoiceConfig::default();
+        for p in [&voice.transcribe_dll_path, &voice.stt_model_path, &voice.vad_model_path] {
+            let low = p.to_ascii_lowercase();
+            assert!(!low.contains("localjarvis"), "hardcoded LocalJarvis path leaked: {p}");
+        }
+        let mut cfg = AppConfig::default();
+        cfg.voice.vad_model_path = r"C:\AppsNew\LocalJarvis\models\silero_vad.onnx".into();
+        cfg.voice.transcribe_dll_path = r"C:\AppsNew\LocalJarvis\.venv\transcribe.dll".into();
+        cfg.repair_legacy_voice_paths();
+        assert!(!cfg.voice.vad_model_path.to_ascii_lowercase().contains("localjarvis"));
+        assert!(!cfg.voice.transcribe_dll_path.to_ascii_lowercase().contains("localjarvis"));
     }
 
     #[test]
