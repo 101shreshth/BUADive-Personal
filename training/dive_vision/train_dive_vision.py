@@ -388,6 +388,7 @@ def main() -> None:
         target_mods = [
             "down_proj", "gate_proj", "in_proj_a", "in_proj_b", "in_proj_qkv",
             "in_proj_z", "k_proj", "o_proj", "out_proj", "q_proj", "up_proj", "v_proj",
+            "linear_fc1", "linear_fc2",
         ]
         lora_cfg = LoraConfig(
             r=args.lora_r,
@@ -397,12 +398,6 @@ def main() -> None:
             bias="none",
         )
         model = get_peft_model(model, lora_cfg)
-        # Unfreeze multimodal merger directly & cast all trainable params to FP32 for clean GradScaler unscaling!
-        for name, param in model.named_parameters():
-            if "merger" in name:
-                param.requires_grad = True
-            if param.requires_grad and not use_bf16 and param.dtype != torch.float32:
-                param.data = param.data.float()
         model.print_trainable_parameters()
     else:
         if not use_bf16:
