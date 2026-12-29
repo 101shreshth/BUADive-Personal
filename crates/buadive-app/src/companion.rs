@@ -1641,6 +1641,28 @@ pub fn view(s: &CompanionState, cx: &mut Cx<CompanionState>) -> El {
     }
 }
 
+fn ultra_fast_switch(s: &CompanionState, k: &Kit, key: &'static str) -> El {
+    Switch::new(s.cfg_snapshot.ultra_fast_mode)
+        .key(key)
+        .label("Ultra-fast mode")
+        .hide_label()
+        .track_on_color(Color::srgb(0x96969E))
+        .on_toggle(CompanionState::toggle_ultra_fast)
+        .build(k)
+}
+
+fn ultra_shortcut(s: &CompanionState, k: &Kit, key: &'static str) -> El {
+    let ink = if s.cfg_snapshot.ultra_fast_mode { text_primary() } else { text_muted() };
+    // Keep the entire row inside the switch's keyboard and pointer target.
+    ultra_fast_switch(s, k, key)
+        .h(40.).px(10.).justify_end().items_center()
+        .radius(9.).hover(bg_hover())
+        .child(row().pin(Some(10.), Some(0.), None, Some(0.)).items_center().gap(10.)
+            .a11y_hidden()
+            .child(icon(&ICON_BOLT, 17.).color(ink))
+            .child(text("Ultra-fast").font(inter_style(13., 500.)).color(ink)))
+}
+
 fn build_sidebar(s: &CompanionState, k: &Kit, blurred: bool) -> El {
     let brand = row().key("sidebar-brand").w_full().h(72.).px(20.).gap(11.)
         .window_drag().items_center()
@@ -1756,78 +1778,7 @@ fn build_sidebar(s: &CompanionState, k: &Kit, blurred: bool) -> El {
             .child(text(shortcut).font(inter_style(11.5, 500.).lh(14.)).truncate()
                 .color(if s.recording_hotkey { accent() } else { text_muted() })));
 
-    let ultra_active = s.cfg_snapshot.ultra_fast_mode;
-    let ultra_button = row()
-        .key("sidebar-ultra-fast")
-        .w_full()
-        .h(40.)
-        .px(10.)
-        .gap(9.)
-        .radius(10.)
-        .items_center()
-        .fill(if ultra_active {
-            ultra_accent().alpha(0.12)
-        } else {
-            text_primary().alpha(0.03)
-        })
-        .border(
-            1.,
-            if ultra_active {
-                ultra_accent().alpha(0.45)
-            } else {
-                border_subtle()
-            },
-        )
-        .hover(if ultra_active {
-            ultra_accent().alpha(0.18)
-        } else {
-            bg_hover()
-        })
-        .press_scale(0.98)
-        .role("button")
-        .label("Toggle Ultra-Fast mode")
-        .help("One-click Skydive speed preset: adaptive zero-think, 0 ms glide, early nav, and guarded local models.")
-        .on_press(|s: &mut CompanionState| s.toggle_ultra_fast())
-        .child(icon(&ICON_BOLT, 16.).color(if ultra_active {
-            ultra_accent()
-        } else {
-            text_muted()
-        }))
-        .child(
-            text("Ultra-Fast")
-                .font(inter_style(13., if ultra_active { 600. } else { 520. }))
-                .color(if ultra_active {
-                    text_primary()
-                } else {
-                    text_muted()
-                }),
-        )
-        .child(el().grow(1.))
-        .child(
-            row()
-                .px(7.)
-                .py(3.)
-                .radius(999.)
-                .gap(5.)
-                .items_center()
-                .fill(if ultra_active {
-                    ultra_accent().alpha(0.20)
-                } else {
-                    text_primary().alpha(0.06)
-                })
-                .children(ultra_active.then(|| {
-                    el().size(5., 5.).radius(3.).fill(ultra_accent())
-                }))
-                .child(
-                    text(if ultra_active { "ON" } else { "OFF" })
-                        .font(inter_style(10.5, 650.).lh(13.))
-                        .color(if ultra_active {
-                            ultra_accent()
-                        } else {
-                            text_dim()
-                        }),
-                ),
-        );
+    let ultra_button = ultra_shortcut(s, k, "sidebar-ultra-fast").w_full();
 
     let mut footer = col().w_full().px(12.).pt(8.).pb(12.).gap(5.)
         .border_sides([1., 0., 0., 0.], text_primary().alpha(0.07));
