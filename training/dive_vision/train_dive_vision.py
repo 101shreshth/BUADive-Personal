@@ -16,7 +16,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
+import random
 import time
 from collections import defaultdict
 from pathlib import Path
@@ -24,14 +26,11 @@ from typing import Any
 
 import torch
 from PIL import Image
-from torch.utils.data import Dataset as TorchDataset
 from transformers import (
     AutoModelForImageTextToText,
     AutoProcessor,
-    Trainer,
-    TrainingArguments,
+    get_cosine_schedule_with_warmup,
 )
-from transformers.trainer_pt_utils import LengthGroupedSampler
 
 from vision_schema import parse_ril, score_visual_grounding
 
@@ -75,22 +74,33 @@ def assistant_prefix_and_completion(row: dict[str, Any]) -> tuple[str, str]:
     return "<think>\n\n</think>\n«", target[1:] + "<|im_end|>"
 
 
-class DiveVisionDataset(TorchDataset):
-    def __init__(self, rows: list[dict[str, Any]], data_dir: Path):
-        self.rows = rows
-        self.data_dir = data_dir
-        # Pre-computed approximate token lengths for Trainer's LengthGroupedSampler!
-        self.lengths = [
-            (len(r.get("system", "")) + len(r.get("user", "")) + len(r.get("target", ""))) // 4
-            + 136 * len(r.get("images") or [])
-            for r in rows
-        ]
+def estimate_row_length(r: dict[str, Any]) -> int:
+    return (
+        len(r.get("system", "")) + len(r.get("user", "")) + len(r.get("target", ""))
+    ) // 4 + 136 * len(r.get("images") or [])
 
-    def __len__(self) -> int:
-        return len(self.rows)
 
-    def __getitem__(self, idx: int) -> dict[str, Any]:
-        return self.rows[idx]
+def build_length_grouped_microbatches(
+    rows: list[dict[str, Any]],
+    batch_size: int,
+    seed: int,
+) -> list[list[dict[str, Any]]]:
+    """Packs uniform-length microbatches while keeping optimizer steps mode-balanced."""
+    rng = random.Random(seed)
+    idxs = list(range(len(rows)))
+    rng.shuffle(idxs)
+    lengths = [estimate_row_length(r) for r in rows]
+    mega = max(batch_size * 32, 128)
+    microbatches: list[list[dict[str, Any]]] = []
+    for start in range(0, len(idxs), mega):
+        chunk = idxs[start : start + mega]
+        chunk.sort(key=lambda i: lengths[i])
+        for j in range(0, len(chunk), batch_size):
+            mb = [rows[k] for k in chunk[j : j + batch_size]]
+            if len(mb) == batch_size:
+                microbatches.append(mb)
+    rng.shuffle(microbatches)
+    return microbatches
 
 
 class DiveVisionCollator:
@@ -199,46 +209,42 @@ class DiveVisionCollator:
         return collated
 
 
-class MaskedVlmTrainer(Trainer):
-    """Exact cross-entropy strictly on assistant completion tokens (`label != -100`).
-
-    Avoids projecting 95%+ prompt/vision tokens through Qwen3.5's 248,320-vocab lm_head,
-    cutting peak logits VRAM by ~30x on A100 while preserving mathematically identical gradients.
-    """
-
-    def _get_train_sampler(self, train_dataset=None):
-        ds = train_dataset if train_dataset is not None else self.train_dataset
-        if ds is not None and hasattr(ds, "lengths"):
-            return LengthGroupedSampler(
-                self.args.train_batch_size,
-                dataset=ds,
-                lengths=ds.lengths,
-            )
-        return super()._get_train_sampler(train_dataset)
-
-    def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
-        labels = inputs.pop("labels")
-        raw = model.get_base_model() if hasattr(model, "get_base_model") else model
-        base_model = raw.model if hasattr(raw, "model") else raw
-        outputs = base_model(**inputs, use_cache=False)
+def compute_masked_loss(model, batch: dict[str, torch.Tensor], autocast_dtype: torch.dtype) -> torch.Tensor:
+    """Exact cross-entropy strictly on assistant completion tokens (`label != -100`)."""
+    raw = model.get_base_model() if hasattr(model, "get_base_model") else model
+    base_model = raw.model if hasattr(raw, "model") else raw
+    labels = batch["labels"]
+    model_inputs = {k: v for k, v in batch.items() if k != "labels"}
+    with torch.amp.autocast("cuda", dtype=autocast_dtype):
+        outputs = base_model(**model_inputs, use_cache=False)
         hidden = outputs.last_hidden_state[:, :-1, :]
         shift_labels = labels[:, 1:]
         valid = shift_labels != -100
         if valid.any():
-            sel_hidden = hidden[valid]
-            sel_labels = shift_labels[valid]
-            logits = raw.lm_head(sel_hidden)
-            if num_items_in_batch is not None:
-                loss = torch.nn.functional.cross_entropy(
-                    logits.float(), sel_labels, reduction="sum"
-                ) / num_items_in_batch
-            else:
-                loss = torch.nn.functional.cross_entropy(
-                    logits.float(), sel_labels, reduction="mean"
-                )
-        else:
-            loss = hidden.sum() * 0.0
-        return (loss, outputs) if return_outputs else loss
+            logits = raw.lm_head(hidden[valid])
+            return torch.nn.functional.cross_entropy(logits.float(), shift_labels[valid])
+        return hidden.sum() * 0.0
+
+
+@torch.no_grad()
+def eval_val_loss(
+    model,
+    collator: DiveVisionCollator,
+    val_rows: list[dict[str, Any]],
+    batch_size: int,
+    autocast_dtype: torch.dtype,
+    max_rows: int = 160,
+) -> float:
+    model.eval()
+    subset = val_rows[:max_rows]
+    losses = []
+    for i in range(0, len(subset), batch_size):
+        mb = subset[i : i + batch_size]
+        batch = {k: v.to("cuda") for k, v in collator(mb).items()}
+        loss = compute_masked_loss(model, batch, autocast_dtype)
+        losses.append(float(loss.item()))
+    model.train()
+    return sum(losses) / max(1, len(losses))
 
 
 @torch.no_grad()
@@ -420,36 +426,10 @@ def main() -> None:
     val_rows = load_jsonl(args.data_dir / "val.jsonl")
     print(f"[train_vision] Loaded train={len(train_rows)}, val={len(val_rows)}", flush=True)
 
-    train_ds = DiveVisionDataset(train_rows, args.data_dir)
-    val_ds = DiveVisionDataset(val_rows[:400], args.data_dir)
     collator = DiveVisionCollator(processor, args.data_dir, max_len=args.max_len)
-
     sft_out = args.out_dir / "sft"
-    targs = TrainingArguments(
-        output_dir=str(sft_out),
-        num_train_epochs=args.epochs,
-        per_device_train_batch_size=args.batch_size,
-        per_device_eval_batch_size=max(1, args.batch_size // 2),
-        gradient_accumulation_steps=args.grad_accum,
-        learning_rate=args.lr,
-        lr_scheduler_type="cosine",
-        warmup_steps=40,
-        weight_decay=0.01,
-        bf16=use_bf16,
-        fp16=not use_bf16,
-        gradient_checkpointing=(not use_bf16 and not use_lora),
-        prediction_loss_only=True,
-        remove_unused_columns=False,
-        logging_steps=10,
-        eval_strategy="steps",
-        eval_steps=200,
-        save_strategy="steps",
-        save_steps=400,
-        save_total_limit=2,
-        dataloader_num_workers=0,
-        report_to="none",
-        optim="adamw_torch_fused" if use_bf16 else ("adamw_torch" if use_lora else "adafactor"),
-    )
+    sft_out.mkdir(parents=True, exist_ok=True)
+    model.to("cuda")
 
     # Smoke-test 1 mixed batch (text + 1-image + 2-image) before launching full training!
     sample_batch = []
@@ -464,30 +444,85 @@ def main() -> None:
             {k: tuple(v.shape) for k, v in probe_inputs.items()},
             flush=True,
         )
-        model.to("cuda")
-        raw_m = model.get_base_model() if hasattr(model, "get_base_model") else model
         probe_cuda = {k: v.to("cuda") for k, v in probe_inputs.items()}
-        with torch.amp.autocast("cuda", dtype=autocast_dtype):
-            probe_labels = probe_cuda.pop("labels")
-            out = raw_m.model(**probe_cuda, use_cache=False)
-            h = out.last_hidden_state[:, :-1, :]
-            sl = probe_labels[:, 1:]
-            v = sl != -100
-            logits = raw_m.lm_head(h[v])
-            ploss = torch.nn.functional.cross_entropy(logits.float(), sl[v])
+        ploss = compute_masked_loss(model, probe_cuda, autocast_dtype)
         ploss.backward()
         model.zero_grad(set_to_none=True)
         torch.cuda.empty_cache()
         print(f"[train_vision] Mixed-batch preflight OK! initial_loss={ploss.item():.4f}", flush=True)
 
-    trainer = MaskedVlmTrainer(
-        model=model,
-        args=targs,
-        train_dataset=train_ds,
-        eval_dataset=val_ds,
-        data_collator=collator,
+    # Pure-PyTorch AMP training loop (eliminates transformers 5.x Trainer sampler/futex stalls!)
+    full_epochs = int(math.floor(args.epochs))
+    frac_epoch = max(0.0, args.epochs - full_epochs)
+    all_mbs: list[list[dict[str, Any]]] = []
+    for ep in range(full_epochs):
+        all_mbs.extend(build_length_grouped_microbatches(train_rows, args.batch_size, seed=42 + ep))
+    if frac_epoch > 1e-3:
+        extra_mbs = build_length_grouped_microbatches(train_rows, args.batch_size, seed=42 + full_epochs)
+        all_mbs.extend(extra_mbs[: max(1, int(len(extra_mbs) * frac_epoch))])
+
+    total_steps = max(1, len(all_mbs) // args.grad_accum)
+    all_mbs = all_mbs[: total_steps * args.grad_accum]
+    trainable_params = [p for p in model.parameters() if p.requires_grad]
+    optimizer = torch.optim.AdamW(trainable_params, lr=args.lr, weight_decay=0.01)
+    scheduler = get_cosine_schedule_with_warmup(
+        optimizer,
+        num_warmup_steps=min(40, max(5, total_steps // 15)),
+        num_training_steps=total_steps,
     )
-    trainer.train()
+    scaler = torch.amp.GradScaler("cuda", enabled=not use_bf16)
+
+    print(
+        f"[train_vision] Starting pure-PyTorch loop: {total_steps} steps "
+        f"({len(all_mbs)} microbatches x bs={args.batch_size}, ga={args.grad_accum}, lr={args.lr})",
+        flush=True,
+    )
+    model.train()
+    optimizer.zero_grad(set_to_none=True)
+    loop_t0 = time.time()
+    step_loss_acc = 0.0
+    log_loss_sum = 0.0
+    log_steps = 0
+
+    for mb_idx, mb_rows in enumerate(all_mbs):
+        batch = {k: v.to("cuda", non_blocking=True) for k, v in collator(mb_rows).items()}
+        loss = compute_masked_loss(model, batch, autocast_dtype) / args.grad_accum
+        scaler.scale(loss).backward()
+        step_loss_acc += float(loss.item())
+
+        if (mb_idx + 1) % args.grad_accum == 0:
+            step = (mb_idx + 1) // args.grad_accum
+            scaler.unscale_(optimizer)
+            torch.nn.utils.clip_grad_norm_(trainable_params, 1.0)
+            scaler.step(optimizer)
+            scaler.update()
+            optimizer.zero_grad(set_to_none=True)
+            scheduler.step()
+
+            log_loss_sum += step_loss_acc
+            log_steps += 1
+            step_loss_acc = 0.0
+
+            if step <= 3 or step % 5 == 0 or step == total_steps:
+                elapsed = time.time() - loop_t0
+                sec_per_step = elapsed / step
+                eta_min = (total_steps - step) * sec_per_step / 60.0
+                avg_loss = log_loss_sum / max(1, log_steps)
+                lr_now = scheduler.get_last_lr()[0]
+                peak_gb = torch.cuda.max_memory_allocated() / 1e9
+                print(
+                    f"[step {step:4d}/{total_steps}] loss={avg_loss:.4f} | lr={lr_now:.2e} | "
+                    f"{sec_per_step:.2f}s/step | ETA={eta_min:.1f}m | peak={peak_gb:.1f}GB",
+                    flush=True,
+                )
+                log_loss_sum = 0.0
+                log_steps = 0
+
+            if step % 300 == 0 and step < total_steps:
+                vloss = eval_val_loss(model, collator, val_rows, max(1, args.batch_size // 2), autocast_dtype)
+                print(f"[eval step {step}] val_loss={vloss:.4f}", flush=True)
+                ckpt_step = sft_out / f"checkpoint-{step}"
+                model.save_pretrained(str(ckpt_step))
 
     final_dir = sft_out / "final"
     # Merge LoRA cleanly into a standard Qwen3_5ForConditionalGeneration checkpoint (0% inference overhead!)
