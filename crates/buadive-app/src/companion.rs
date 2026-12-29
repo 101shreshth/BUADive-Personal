@@ -195,8 +195,7 @@ pub struct CompanionState {
     byok_test_status: Option<(bool, String)>,
     network_checking: bool,
     network_summary: Option<String>,
-    #[cfg(not(target_os = "linux"))]
-    cli_startup: Option<String>,
+    preview_startup: Option<ProviderKind>,
     active_lens_label: Option<String>,
     /// Speech model picked in Settings. It becomes active once its file is installed.
     speech_model: SpeechModel,
@@ -273,8 +272,7 @@ impl CompanionState {
             byok_test_status: None,
             network_checking: false,
             network_summary: None,
-            #[cfg(not(target_os = "linux"))]
-            cli_startup: deps.harness.providers.startup_status_for(&cfg.provider),
+            preview_startup: None,
             active_lens_label: None,
             speech_model: SpeechModel::from_path(&cfg.voice.stt_model_path),
             speech_installed: SpeechModel::from_path(&cfg.voice.stt_model_path).installed_path().is_some(),
@@ -418,8 +416,7 @@ impl CompanionState {
             byok_test_status: None,
             network_checking: false,
             network_summary: Some("Online · 24 ms".into()),
-            #[cfg(not(target_os = "linux"))]
-            cli_startup: None,
+            preview_startup: None,
             active_lens_label: None,
             speech_model: SpeechModel::Moonshine,
             speech_installed: true,
@@ -591,15 +588,17 @@ impl CompanionState {
         }
     }
 
-    // Provider changes and CLI startup can both happen between trace updates.
-    #[cfg(target_os = "linux")]
+    // Startup guards can enter and leave without a trace event. Never reuse a
+    // previous provider's label while the user switches models.
     fn cli_startup(&self) -> Option<String> {
-        self.deps.as_ref()?.harness.providers.startup_status_for(&self.cfg_snapshot.provider)
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    fn cli_startup(&self) -> Option<&str> {
-        self.cli_startup.as_deref()
+        let provider = &self.cfg_snapshot.provider;
+        if let Some(deps) = &self.deps {
+            deps.harness.providers.startup_status_for(provider)
+        } else {
+            self.preview_startup.as_ref().filter(|kind| *kind == provider)
+                .and_then(buadive_providers::ProviderEngine::cli_startup_label)
+                .map(str::to_owned)
+        }
     }
 
     fn sync_from_live(&mut self) {
@@ -608,13 +607,6 @@ impl CompanionState {
         self.live_status = deps.harness.status();
         self.voice_ui = deps.companion_voice();
         self.runs = deps.harness.traces.runs();
-        #[cfg(not(target_os = "linux"))]
-        {
-            self.cli_startup = deps
-                .harness
-                .providers
-                .startup_status_for(&self.cfg_snapshot.provider);
-        }
         self.active_lens_label = deps.harness.lens.current().map(|sel| {
             let win = if sel.window_title.is_empty() {
                 "selected region".to_string()
@@ -1433,7 +1425,7 @@ fn build_custom_titlebar(s: &CompanionState) -> El {
             .fill(bg_elevated())
             .border(1.0, border_strong())
             .child(
-                text(format!("Starting {cli_boot}")).truncate()
+                text(cli_boot).truncate()
                     .font(inter_style(10.5, 550.0).lh(13.0))
                     .color(text_primary()),
             )
@@ -4222,9 +4214,8 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
     #[cfg(target_os = "macos")]
     let app = app.transparent(true);
     let handle = app.handle();
-    #[cfg(target_os = "linux")]
     {
-        // Refresh the banner as startup guards enter and leave, even while idle.
+        // Refresh the companion as startup guards enter and leave, even while idle.
         let startup_handle = handle.clone();
         deps.harness.providers.set_startup_notify(move || {
             crate::notch::wake();
