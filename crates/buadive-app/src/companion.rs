@@ -840,21 +840,13 @@ impl CompanionState {
                 self.tab = ActiveTab::Models;
                 self.settings_page = 0;
                 self.menu_open = false;
-                self.toast = Some(format!(
-                    "Ultra-Fast mode on — download the local pack ({missing_mb} MB) to complete setup"
-                ));
-            } else {
-                self.toast = Some("Ultra-Fast mode active · Skydive speed engaged".into());
-                if let Some(ref deps) = self.deps {
-                    let reflex = deps.harness.local_reflex.clone();
-                    deps.runtime.spawn(async move {
-                        let _ = reflex.warm_up().await;
-                    });
-                }
+            } else if let Some(ref deps) = self.deps {
+                let reflex = deps.harness.local_reflex.clone();
+                deps.runtime.spawn(async move {
+                    let _ = reflex.warm_up().await;
+                });
             }
             self.prewarm_selected_provider();
-        } else {
-            self.toast = Some("Ultra-Fast mode off".into());
         }
     }
 
