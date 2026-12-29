@@ -775,9 +775,11 @@ pub fn mouse_multi_drag_drop_tracked(
             std::thread::sleep(Duration::from_millis(35));
         }
     }
-    std::thread::sleep(Duration::from_millis(40));
-    let &(drag_x, drag_y) = points.last().unwrap();
-    mouse_drag_drop_tracked(src_hwnd, drag_x, drag_y, dst_hwnd, tx, ty, cursor)
+    std::thread::sleep(Duration::from_millis(55));
+    // Start the drag from the FIRST selected item (not the last Ctrl+Clicked item!),
+    // because clicking `points[1..]` in between resets Windows Explorer's 500ms double-click
+    // detector on `points[0]` so LEFTDOWN starts a clean multi-file OLE drag instead of opening!
+    mouse_drag_drop_tracked(src_hwnd, first_x, first_y, dst_hwnd, tx, ty, cursor)
 }
 
 pub fn draw_paced(
