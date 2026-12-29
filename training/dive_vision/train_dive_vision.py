@@ -323,7 +323,6 @@ def main() -> None:
         # Avoid slow per-shape Triton ptxas stalls on Turing sm_75 (T4)
         os.environ["TORCH_COMPILE_DISABLE"] = "1"
         try:
-            import torch._dynamo
             torch._dynamo.config.disable = True
         except Exception:
             pass
