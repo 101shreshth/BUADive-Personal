@@ -117,8 +117,6 @@ fn text_dim() -> Color { Color::srgb(0x94949D) }
 fn accent() -> Color { Color::srgb(0xE4E4E7) }
 fn success_color() -> Color { Color::srgb(0x81D7BC) }
 fn warning_color() -> Color { Color::srgb(0xF3AB9E) }
-fn ultra_accent() -> Color { Color::srgb(0x38BDF8) }
-fn ultra_amber() -> Color { Color::srgb(0xFBBF24) }
 
 fn run_color(success: Option<bool>) -> Color {
     match success {
@@ -2745,7 +2743,7 @@ fn model_settings(s: &CompanionState, k: &Kit, stack: bool, overlays: &mut Vec<E
 fn ultra_fast_card(
     s: &CompanionState,
     k: &Kit,
-    _stack: bool,
+    stack: bool,
     reflex_status: &buadive_providers::LocalReflexStatus,
     onejev_status: &buadive_providers::OneJevStatus,
 ) -> El {
@@ -2771,100 +2769,41 @@ fn ultra_fast_card(
             .child(ultra_fast_switch(s, k, "sw-ultra-fast")));
 
     if let Some(p) = s.ultra_fast_installing {
-        card = card.child(
-            row()
-                .w_full()
-                .px(13.)
-                .py(10.)
-                .radius(10.)
-                .fill(bg_code().alpha(0.75))
-                .border(1., ultra_accent().alpha(0.35))
-                .items_center()
-                .justify_between()
-                .gap(12.)
-                .child(
-                    text(format!("Downloading Ultra-Fast local pack · {p}%"))
-                        .font(inter_style(12.5, 540.).lh(16.))
-                        .color(text_primary()),
-                )
-                .child(
-                    row()
-                        .w(150.)
-                        .h(6.)
-                        .radius(3.)
-                        .fill(bg_hover())
-                        .child(el().w(1.5 * p as f32).h(6.).radius(3.).fill(ultra_accent())),
-                ),
-        );
-    } else if active && (!all_ready) {
-        let mut missing_names = Vec::new();
-        if !reflex_ready {
-            missing_names.push(format!(
-                "Dive Reflex 0.6B ({} MB)",
-                crate::install::reflex_download_mb()
-            ));
+        let progress = p.min(100);
+        card = card.child(col().w_full().gap(8.)
+            .child(row().w_full().items_center().justify_between()
+                .child(field_label("Downloading local models"))
+                .child(field_label(&format!("{progress}%"))))
+            .child(row().w_full().h(4.).radius(2.).fill(bg_hover())
+                .child(el().w_frac(f32::from(progress) / 100.).h_full().radius(2.).fill(accent()))));
+    } else if active && !all_ready {
+        let mut missing = Vec::new();
+        if !reflex_ready { missing.push("Dive Reflex"); }
+        if !onejev_ready { missing.push("OneJev"); }
+        let mut info = col().gap(4.).min_w(0.);
+        if let Some(error) = &s.ultra_fast_error {
+            info = info.child(field_label(error).color(warning_color()).w_full());
+        } else if !missing.is_empty() {
+            info = info.child(field_label(&format!("Download {} for local processing.", missing.join(" and "))).w_full());
         }
-        if !onejev_ready {
-            missing_names.push(format!(
-                "OneJev 0.8B ({} MB)",
-                crate::install::onejev_download_mb()
-            ));
+        if !runtime_ready {
+            info = info.child(field_label("Install llama.cpp to run local models (winget install ggml.llamacpp).").w_full());
         }
-        let detail = s.ultra_fast_error.clone().unwrap_or_else(|| {
-            if !missing_names.is_empty() && !runtime_ready {
-                format!(
-                    "Missing: {}. Also install llama.cpp (winget install ggml.llamacpp) to run local models.",
-                    missing_names.join(" + ")
-                )
-            } else if !missing_names.is_empty() {
-                format!(
-                    "Not downloaded yet: {}.",
-                    missing_names.join(" + ")
-                )
-            } else {
-                "Local models are downloaded, but llama-server was not found (install ggml.llamacpp)."
-                    .into()
-            }
-        });
-        let mut prompt_bar = row()
-            .w_full()
-            .px(13.)
-            .py(11.)
-            .radius(10.)
-            .fill(bg_code().alpha(0.8))
-            .border(1., ultra_amber().alpha(0.4))
-            .items_center()
-            .justify_between()
-            .gap(12.)
-            .child(
-                col()
-                    .grow(1.)
-                    .shrink()
-                    .min_w(0.)
-                    .gap(2.)
-                    .child(
-                        text("Complete Ultra-Fast local pack")
-                            .font(inter_style(12.5, 580.).lh(16.))
-                            .color(text_primary()),
-                    )
-                    .child(
-                        text(detail)
-                            .font(inter_style(11.5, 420.).lh(16.))
-                            .color(text_muted())
-                            .wrap(),
-                    ),
-            );
+        let mut setup = if stack {
+            col().child(info.w_full())
+        } else {
+            row().items_center().child(info.grow(1.).shrink())
+        };
         if missing_mb > 0 {
-            prompt_bar = prompt_bar.child(
-                Button::new(&format!("Download ({missing_mb} MB)"))
-                    .variant(ButtonVariant::Contrast)
-                    .control_size(ControlSize::Regular)
-                    .on_press(|s: &mut CompanionState| s.install_ultra_fast_packs())
-                    .build(k)
-                    .key("btn-install-ultra-fast"),
-            );
+            let label = if s.ultra_fast_error.is_some() { "Retry" } else { "Download" };
+            setup = setup.child(Button::new(&format!("{label} · {missing_mb} MB"))
+                .variant(ButtonVariant::Neutral)
+                .disabled(s.reflex_installing.is_some() || s.onejev_installing.is_some())
+                .on_press(|s: &mut CompanionState| s.install_ultra_fast_packs())
+                .build(k).key("btn-install-ultra-fast"));
         }
-        card = card.child(prompt_bar);
+        card = card.child(setup.key("ultra-fast-setup").w_full().pt(13.).gap(12.)
+            .border_sides([1., 0., 0., 0.], border_subtle()));
     }
     card
 }
