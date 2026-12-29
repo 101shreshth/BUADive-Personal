@@ -111,14 +111,31 @@ impl StreamingActionParser {
             }
             return Vec::new();
         }
-        if self.buffer.len() + chunk.len() > MAX_STREAM_RECORD_BYTES * 4 {
+        if self.buffer.len() - self.scan_pos + chunk.len() > MAX_STREAM_RECORD_BYTES * 4 {
             self.failed = true;
             return vec![StreamParseEvent::Rejected {
                 reason: "stream buffer exceeded safety size limit".into(),
             }];
         }
         self.buffer.push_str(chunk);
-        self.drain_available(false)
+        let out = self.drain_available(false);
+        self.compact_consumed();
+        out
+    }
+
+    /// Drop the consumed prefix so the size cap bounds in-flight bytes,
+    /// not the cumulative stream. Thought extraction reads from the buffer
+    /// start, so only compact once it has been emitted (or in JsonLines
+    /// mode, where no envelope thought is pending).
+    fn compact_consumed(&mut self) {
+        if self.scan_pos == 0 {
+            return;
+        }
+        if !self.thought_emitted && self.mode != StreamMode::JsonLines {
+            return;
+        }
+        self.buffer.drain(..self.scan_pos);
+        self.scan_pos = 0;
     }
 
     /// Flushes any final buffered line/object when the provider stream finishes cleanly.
@@ -1055,5 +1072,31 @@ mod tests {
         assert!(p.has_failed());
         // Already-validated seq 1 is still accounted for via last_seq() so caller discards ONLY unexecuted steps!
         assert_eq!(p.last_seq(), 1);
+    }
+
+    #[test]
+    fn long_stream_of_small_records_is_not_rejected_by_cumulative_size() {
+        // Regression: the 256 KiB cap used to bound total stream bytes
+        // because the consumed prefix was never drained, so many small
+        // valid records were rejected mid-stream.
+        let mut p = StreamingActionParser::new();
+        let filler = "x".repeat(1024);
+        let mut actions = 0usize;
+        for seq in 1..=400u64 {
+            let line = format!(
+                "{{\"seq\":{seq},\"op\":\"type_text\",\"text\":\"{filler}\"}}\n"
+            );
+            for event in p.push_chunk(&line) {
+                assert!(
+                    !matches!(event, StreamParseEvent::Rejected { .. }),
+                    "rejected at seq {seq}"
+                );
+                if matches!(event, StreamParseEvent::Action(_)) {
+                    actions += 1;
+                }
+            }
+        }
+        assert_eq!(actions, 400);
+        assert!(!p.has_failed());
     }
 }
