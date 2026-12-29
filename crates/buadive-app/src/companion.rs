@@ -1174,7 +1174,8 @@ impl CompanionState {
             *deps.config.write() = self.cfg_snapshot.clone();
             crate::notch::wake();
         }
-        if save_to_disk {
+        // Headless previews exercise real switches without a live profile.
+        if save_to_disk && self.deps.is_some() {
             match self.cfg_snapshot.save() {
                 Ok(_) => self.toast = Some("Saved settings".into()),
                 Err(e) => self.toast = Some(format!("Save error: {}", e)),
