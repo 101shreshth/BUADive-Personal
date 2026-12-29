@@ -158,7 +158,8 @@ pub(crate) enum Change {
 pub(crate) fn strip_mid_sentence_reversal(raw_text: &str) -> Option<String> {
     let raw = clean(raw_text);
     let english = buadive_core::russian::interpret(&raw)
-        .or_else(|| buadive_core::arabic::interpret(&raw));
+        .or_else(|| buadive_core::arabic::interpret(&raw))
+        .or_else(|| buadive_core::romanian::interpret(&raw));
     let text = english.as_deref().unwrap_or(&raw);
     for marker in [
         " scratch that",
@@ -222,7 +223,10 @@ fn clean(s: &str) -> String {
 /// A VAD boundary after a determiner isn't a new task, even if the
 /// recognizer emitted a final transcript for the first half.
 pub(crate) fn unfinished_request(s: &str) -> bool {
-    if buadive_core::russian::is_unfinished(s) || buadive_core::arabic::is_unfinished(s) {
+    if buadive_core::russian::is_unfinished(s)
+        || buadive_core::arabic::is_unfinished(s)
+        || buadive_core::romanian::is_unfinished(s)
+    {
         return true;
     }
     let text = clean(s);
@@ -291,6 +295,18 @@ pub(crate) fn is_standalone_acknowledgment(raw_text: &str) -> bool {
             | "отлично"
             | "круто"
             | "молодец"
+            | "mulțumesc"
+            | "multumesc"
+            | "mulțumesc mult"
+            | "multumesc mult"
+            | "mulțumesc frumos"
+            | "mersi"
+            | "mersi mult"
+            | "bravo"
+            | "super"
+            | "foarte bine"
+            | "excelent"
+            | "perfect, mulțumesc"
     )
 }
 
@@ -814,7 +830,7 @@ pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
                 continue;
             }
             let rest = tail.trim_start_matches([' ', ',', '.']);
-            let rest = rest.strip_prefix("and ").or_else(|| rest.strip_prefix("и ")).unwrap_or(rest).trim();
+            let rest = rest.strip_prefix("and ").or_else(|| rest.strip_prefix("и ")).or_else(|| rest.strip_prefix("și ")).unwrap_or(rest).trim();
             let rest_clean = rest
                 .trim_start_matches("scratches ")
                 .trim_start_matches("scratch ")
@@ -1136,6 +1152,35 @@ mod tests {
         let Some(Change::Replace(ev)) = route(&first, &voice(2, "Забудь это, открой Paint")) else { panic!() };
         assert_eq!(ev.text, "открой Paint");
         assert!(route(&voice(1, "Нарисуй"), &voice(2, "дом у озера")).is_none());
+    }
+
+    #[test]
+    fn romanian_follow_ups_reach_the_right_task() {
+        let first = voice(1, "Desenează o casă");
+        for text in ["Și adaugă un coș", "Fă-o roșie", "Da", "Continuă", "Desenează o casă."] {
+            assert!(route(&first, &voice(2, text)).is_none(), "{text}");
+        }
+        for text in ["Deschide calculatorul", "Nu închide fereastra"] {
+            assert!(matches!(route(&first, &voice(2, text)), Some(Change::Interrupt(_))), "{text}");
+        }
+        for text in ["Oprește", "Oprește-te!", "Oprește tot", "Anulare"] {
+            assert!(matches!(route(&first, &voice(2, text)), Some(Change::Stop)), "{text}");
+        }
+        for text in ["Anulează", "Las-o baltă", "Nu mai trebuie"] {
+            assert!(matches!(route(&first, &voice(2, text)), Some(Change::Discard)), "{text}");
+        }
+        assert!(matches!(route(&first, &voice(2, "Anulează sarcina anterioară")), Some(Change::DropPrevious)));
+        for text in ["Mulțumesc!", "Mersi mult.", "Super"] {
+            assert!(is_standalone_acknowledgment(text) && route(&first, &voice(2, text)).is_none(), "{text}");
+        }
+        assert!(!is_standalone_acknowledgment("Scrie un răspuns cu mulțumesc"));
+        for text in ["Anulează comanda de pe eMAG", "Nu te opri", "Oprește muzica"] {
+            assert!(!matches!(route(&first, &voice(2, text)),
+                Some(Change::Stop | Change::Discard | Change::DropPrevious | Change::DropOriginal)), "{text}");
+        }
+        let Some(Change::Replace(ev)) = route(&first, &voice(2, "Lasă asta, deschide Paint")) else { panic!() };
+        assert_eq!(ev.text, "deschide Paint");
+        assert!(route(&voice(1, "Desenează o"), &voice(2, "casă lângă lac")).is_none());
     }
 
     #[test]

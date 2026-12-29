@@ -1399,6 +1399,7 @@ fn is_cancel_command(text: &str) -> bool {
     let clean = buadive_core::russian::command(&clean)
         .or_else(|| buadive_core::arabic::command(&clean))
         .or_else(|| buadive_core::indonesian::command(text).map(Into::into))
+        .or_else(|| buadive_core::romanian::command(text))
         .unwrap_or(clean);
     let mut command = clean.as_str();
     let prefixes = ["okay ", "ok ", "hey ", "no ", "wait ", "please ", "just "].into_iter();
@@ -1439,6 +1440,16 @@ fn indonesian_stop_words_cancel_but_requests_that_contain_them_do_not() {
         assert!(is_cancel_command(text), "{text}");
     }
     for text in ["Jangan berhenti", "Jangan tutup jendela", "Batalkan", "Batalkan pesanan ini", "Berhenti berlangganan", "Tunggu"] {
+        assert!(!is_cancel_command(text), "{text}");
+    }
+}
+
+#[test]
+fn romanian_stop_words_cancel_but_requests_that_contain_them_do_not() {
+    for text in ["Oprește.", "Oprește-te!", "Opreste", "Gata, oprește-te, te rog.", "Ajunge!", "Anulare"] {
+        assert!(is_cancel_command(text), "{text}");
+    }
+    for text in ["Nu te opri", "Oprește muzica", "Anulează", "Anulează comanda", "Așteaptă", "Nu închide fereastra"] {
         assert!(!is_cancel_command(text), "{text}");
     }
 }

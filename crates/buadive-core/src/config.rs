@@ -273,6 +273,9 @@ pub struct VoiceConfig {
     /// Pin the source language for Cohere Transcribe 2. Other backends ignore this.
     #[serde(default)]
     pub cohere_vietnamese: bool,
+    /// Write what Parakeet Ultra hears with Romanian letters. It picks an alphabet by itself, even Cyrillic.
+    #[serde(default)]
+    pub romanian_speech: bool,
     pub vad_model_path: String,
     /// Number of new words before firing an incremental mid-flight steer
     pub steer_word_stride: usize,
@@ -364,6 +367,7 @@ impl Default for VoiceConfig {
             transcribe_dll_path,
             stt_model_path,
             cohere_vietnamese: false,
+            romanian_speech: false,
             vad_model_path,
             steer_word_stride: 3,
             vad_silence_ms: 780,
@@ -387,12 +391,26 @@ pub enum SpeechModel {
     GigaAm,
     Qwen3Asr,
     WhisperUrdu,
+    ParakeetUltra,
 }
 
 impl SpeechModel {
-    pub const ALL: [Self; 5] = [Self::Cohere2Nano, Self::Moonshine, Self::GigaAm, Self::Qwen3Asr, Self::WhisperUrdu];
+    pub const ALL: [Self; 6] = [
+        Self::Cohere2Nano,
+        Self::Moonshine,
+        Self::GigaAm,
+        Self::Qwen3Asr,
+        Self::WhisperUrdu,
+        Self::ParakeetUltra,
+    ];
     /// Active speech models shown prominently in Voice settings (Cohere 2 Nano is the primary default).
-    pub const PRIMARY: [Self; 4] = [Self::Cohere2Nano, Self::GigaAm, Self::Qwen3Asr, Self::WhisperUrdu];
+    pub const PRIMARY: [Self; 5] = [
+        Self::Cohere2Nano,
+        Self::GigaAm,
+        Self::Qwen3Asr,
+        Self::WhisperUrdu,
+        Self::ParakeetUltra,
+    ];
     /// Retired speech models kept accessible via the Legacy models dropdown for existing users.
     pub const LEGACY: [Self; 1] = [Self::Moonshine];
 
@@ -410,6 +428,8 @@ impl SpeechModel {
             Self::GigaAm
         } else if name.contains("qwen3-asr") {
             Self::Qwen3Asr
+        } else if name.contains("parakeet-ultra") {
+            Self::ParakeetUltra
         } else if name.contains("moonshine") {
             Self::Moonshine
         } else {
@@ -424,6 +444,7 @@ impl SpeechModel {
             Self::GigaAm => "GigaAM v4",
             Self::Qwen3Asr => "Qwen3-ASR",
             Self::WhisperUrdu => "Whisper Small",
+            Self::ParakeetUltra => "Parakeet Ultra",
         }
     }
 
@@ -434,6 +455,7 @@ impl SpeechModel {
             Self::GigaAm => "Russian + English",
             Self::Qwen3Asr => "Indonesian + English",
             Self::WhisperUrdu => "Urdu",
+            Self::ParakeetUltra => "Romanian + 24 languages",
         }
     }
 
@@ -444,6 +466,7 @@ impl SpeechModel {
             Self::GigaAm => "GigaAM v4 (Russian + English)",
             Self::Qwen3Asr => "Qwen3-ASR (Indonesian + English)",
             Self::WhisperUrdu => "Whisper Small (Urdu)",
+            Self::ParakeetUltra => "Parakeet Ultra (Romanian + 24 languages)",
         }
     }
 
@@ -454,12 +477,13 @@ impl SpeechModel {
             Self::GigaAm => "GigaAM (RU+EN)",
             Self::Qwen3Asr => "Qwen3 (ID+EN)",
             Self::WhisperUrdu => "Urdu (PK)",
+            Self::ParakeetUltra => "Parakeet (25 lang)",
         }
     }
 
     pub fn quant_label(self) -> &'static str {
         match self {
-            Self::Cohere2Nano | Self::Qwen3Asr => "Q4_K_M",
+            Self::Cohere2Nano | Self::Qwen3Asr | Self::ParakeetUltra => "Q4_K_M",
             Self::WhisperUrdu => "Q5_K_M",
             Self::Moonshine | Self::GigaAm => "Q8_0",
         }
@@ -472,6 +496,7 @@ impl SpeechModel {
             Self::GigaAm => "gigaam-v4-e2e-rnnt-Q8_0.gguf",
             Self::Qwen3Asr => "Qwen3-ASR-0.6B-Q4_K_M.gguf",
             Self::WhisperUrdu => "whisper-small-Q5_K_M.gguf",
+            Self::ParakeetUltra => "parakeet-ultra-Q4_K_M.gguf",
         }
     }
 
@@ -479,7 +504,7 @@ impl SpeechModel {
         match self {
             Self::Cohere2Nano => find_cohere_2_nano(),
             Self::Moonshine => find_moonshine_medium(),
-            Self::GigaAm | Self::Qwen3Asr | Self::WhisperUrdu => {
+            Self::GigaAm | Self::Qwen3Asr | Self::WhisperUrdu | Self::ParakeetUltra => {
                 let base = crate::paths::local_data_root()?.join("BUADive-Computer");
                 ["models", "voice-0.6"]
                     .iter()

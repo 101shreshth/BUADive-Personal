@@ -712,6 +712,11 @@ const CONSEQUENTIAL_LABELS: &[&str] = &[
     // Polish
     "wyślij", "opublikuj", "skomentuj", "kup", "kupuję i płacę", "zamawiam", "złóż zamówienie", "zapłać",
     "usuń", "skasuj",
+    // Romanian, without diacritics
+    "trimite", "trimiteti", "expediaza", "publica", "publicati", "posteaza", "postati", "comenteaza", "distribuie acum",
+    "cumpara", "cumparati", "plateste", "platiti", "comanda", "comanda acum", "trimite comanda", "plaseaza comanda",
+    "plasati comanda", "finalizeaza comanda", "finalizati comanda", "confirma comanda", "confirma plata",
+    "autorizeaza", "transfera", "sterge", "stergeti", "elimina", "eliminati",
 ];
 
 /// The same for labels that go on: "Send message", "Kup teraz".
@@ -719,15 +724,22 @@ const CONSEQUENTIAL_PREFIXES: &[&str] = &[
     "send ", "delete ", "buy ", "pay ",
     // Polish
     "wyślij ", "opublikuj ", "kup ", "zamawiam ", "zapłać ", "usuń ", "skasuj ",
+    // Romanian, without diacritics
+    "trimite ", "trimiteti ", "publica ", "posteaza ", "cumpara ", "cumparati ", "plateste ", "platiti ",
+    "sterge ", "stergeti ", "elimina ", "eliminati ",
 ];
 
 /// Whether a control with this label sends, publishes, buys or deletes something.
 pub fn is_consequential_label(label: &str) -> bool {
-    let low = label.to_lowercase();
+    // Romanian labels appear with and without diacritics. Other languages keep theirs.
+    let low = buadive_core::romanian::fold(label);
     // "Delete…" and "🗑 Delete"
     let low = low.trim_matches(|c: char| !c.is_alphanumeric());
     // These reorder shapes in drawing apps.
-    if low.starts_with("send to back") || low.starts_with("send backward") {
+    if ["send to back", "send backward", "trimite in spate", "trimite mai in spate", "trimite in plan"]
+        .iter()
+        .any(|p| low.starts_with(p))
+    {
         return false;
     }
     CONSEQUENTIAL_LABELS.contains(&low) || CONSEQUENTIAL_PREFIXES.iter().any(|p| low.starts_with(p))
@@ -735,9 +747,10 @@ pub fn is_consequential_label(label: &str) -> bool {
 
 /// Whether Enter in a text box with this label sends a message or comment.
 pub fn is_message_field(label: &str) -> bool {
-    let low = label.to_lowercase();
-    ["message", "comment", "reply", "wiadomoś", "komentarz", "odpowied"].iter().any(|w| low.contains(w))
-        && !["search", "szukaj"].iter().any(|w| low.contains(w))
+    let low = buadive_core::romanian::fold(label);
+    ["message", "comment", "reply", "wiadomoś", "komentarz", "odpowied", "mesaj", "comentari", "raspun"]
+        .iter().any(|w| low.contains(w))
+        && !["search", "szukaj", "cauta"].iter().any(|w| low.contains(w))
 }
 
 /// Identifies actions that transmit, publish, purchase, or permanently delete so the ExecutionGate
@@ -1020,6 +1033,29 @@ mod tests {
         }
         for label in ["", "Cancel", "Sender", "Send to back", "Kupony", "Payment methods"] {
             assert!(!is_consequential_label(label), "{label}");
+        }
+    }
+
+    #[test]
+    fn romanian_labels_need_authorization_with_and_without_diacritics() {
+        for label in [
+            "Trimite", "TRIMITE", "Trimiteți", "Trimite mesajul", "Șterge", "Şterge", "Sterge", "Ștergeți definitiv",
+            "🗑 Șterge", "Elimină din coș", "Plătește", "Plateste 120 lei", "Cumpără acum", "Finalizează comanda",
+            "Publică", "Postează", "Comandă",
+        ] {
+            assert!(is_consequential_label(label), "{label}");
+        }
+        for label in [
+            "Anulează", "Trimise", "Mesaje trimise", "Trimite în spate", "Plăți", "Publicații", "Comenzile mele", "Coș",
+            "Răspunde", "Salvează",
+        ] {
+            assert!(!is_consequential_label(label), "{label}");
+        }
+        for label in ["Scrie un mesaj", "Adaugă un comentariu…", "Răspunde-i Anei"] {
+            assert!(is_message_field(label), "{label}");
+        }
+        for label in ["Caută în mesaje", "Căutați mesaje", "Titlu"] {
+            assert!(!is_message_field(label), "{label}");
         }
     }
 

@@ -130,7 +130,7 @@ Open the companion timeline to inspect the utterance, steering updates, UI snaps
 
 1. Download **BUA-Dive-Setup.exe** from [Releases](https://github.com/AliSharjeell/BUADive/releases) when available, or [build from source](#developer-quick-start). Quit any earlier instance first, from the tray icon if its window is closed.
 2. Open the installer. It copies the app to `%LOCALAPPDATA%\Programs\BUA Dive`, adds **BUA Dive** to Start and opens the welcome screen. The installed app runs without a Rust toolchain.
-3. Choose **Install voice** or continue with text. The default voice pack includes **Cohere Transcribe 2 Nano (Q4_K_M, 14 languages)** (with **Moonshine Medium**, **GigaAM v4** **Qwen3-ASR** and **Whisper Small (Urdu, Pakistan)** also selectable in **Settings → Voice**) and **Silero VAD** to detect when you start and stop speaking. The installer verifies SHA-256 hashes for models, transcribe.cpp and ONNX Runtime before installing them in `%LOCALAPPDATA%\BUADive-Computer\voice-0.6`.
+3. Choose **Install voice** or continue with text. The default voice pack includes **Cohere Transcribe 2 Nano (Q4_K_M, 14 languages)** (with **Moonshine Medium**, **GigaAM v4**, **Qwen3-ASR**, **Whisper Small (Urdu, Pakistan)** and **Parakeet Ultra** also selectable in **Settings → Voice**) and **Silero VAD** to detect when you start and stop speaking. The installer verifies SHA-256 hashes for models, transcribe.cpp and ONNX Runtime before installing them in `%LOCALAPPDATA%\BUADive-Computer\voice-0.6`.
 4. Choose one provider and sign in using its own interface. Onboarding offers Codex and Antigravity. **Settings → Providers** also offers Claude Code, OpenCode and setup guides for other tools. The install buttons use Windows Package Manager and accept its package and source agreements. Windows may ask to approve runtime dependencies. If WinGet is missing, install Microsoft App Installer when prompted, then retry. For direct API access, enter your key in **Model** and select a matching model. Keys are saved in the local configuration file.
 
 Speech recognition runs locally. Model-based commands send the transcript, relevant screen context and requested screenshots to the selected provider. Only use the app on content you are comfortable sharing. The installer is unsigned.
@@ -144,6 +144,10 @@ Open **Settings → Voice → Speech model** and pick **GigaAM (RU+EN)**. BUA Di
 ### Speak Indonesian
 
 Pick **Qwen3 (ID+EN)** in the same place. BUA Dive downloads [Qwen3-ASR 0.6B](https://huggingface.co/handy-computer/Qwen3-ASR-0.6B-gguf) (562 MiB, Apache-2.0) and checks its SHA-256 hash. It needs more CPU than the other models, so live text appears later on a slow PC. “Berhenti”, “Stop dulu”, “Hentikan” and “Batal” cancel the task without a model turn, and “Batalkan” drops the current task. Other Indonesian commands go to your provider in your original words.
+
+### Speak Romanian
+
+Pick **Romanian + 24 European** under **Speech recognition** in the voice settings. BUA Dive downloads [Parakeet Ultra](https://huggingface.co/handy-computer/parakeet-ultra-gguf) by Moondream (463 MiB, CC-BY-4.0) and checks its SHA-256 hash. It detects the language itself, so you can switch between Romanian and English. Stop, scrolling, tab control and opening common apps also work in Romanian without a model turn, with or without diacritics: “Oprește”, “Derulează în jos”, “Închide tabul”, “Deschide calculatorul”. “Anulează” drops the current task. Buttons such as “Trimite”, “Șterge” and “Plătește” ask for confirmation, and you can answer “Da” or “Nu”. The model sometimes writes short Romanian words in another alphabet (“Стоп” for “Stop”). If you speak only Romanian and English, turn on **Romanian speech (Română)** below the model list to get Romanian letters. The provider receives your original words.
 
 ### Speak Arabic
 

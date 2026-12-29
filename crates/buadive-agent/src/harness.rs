@@ -2332,7 +2332,7 @@ impl AgentHarness {
                         #[cfg(target_os = "linux")]
                         if let Some(c) = &self.executor.cursor { c.hide(); }
                         let is_paint_draw = snap.window.process_name.eq_ignore_ascii_case("mspaint.exe")
-                            && drawing_request(&input.text);
+                            && (drawing_request(&input.text) || drawing_follow_up(&input.text));
                         let is_chess = is_chess_snap(snap);
                         #[cfg(target_os = "linux")]
                         let cookie_game = crate::executor::cookie_window(snap) && crate::executor::repeat_game_requested(&input.text);
@@ -2881,7 +2881,7 @@ impl AgentHarness {
 
             let paint_plan = matches!(cfg.provider, buadive_core::ProviderKind::Codex)
                 && last_snap.as_ref().is_some_and(|s| s.window.process_name.eq_ignore_ascii_case("mspaint.exe"))
-                && drawing_request(&input.text);
+                && (drawing_request(&input.text) || drawing_follow_up(&input.text));
             let reviewing_paint = paint_plan && verify_passes > 0 && !pending_images.is_empty();
             if reviewing_paint {
                 turn_prompt = format!("Review only. Goal: {}\nExecuted: {}\n{}\nReturn one JSON object. Do not repeat the drawing.",
@@ -6927,7 +6927,19 @@ fn is_placeholder_done(summary: &str) -> bool {
 
 fn drawing_request(goal: &str) -> bool {
     goal.split(|c: char| !c.is_alphanumeric()).any(|word|
-        matches!(word.to_ascii_lowercase().as_str(), "draw" | "sketch" | "illustrate" | "drawing"))
+        matches!(word.to_ascii_lowercase().as_str(), "draw" | "sketch" | "illustrate" | "drawing")
+            || has_prefix(word, &["deseneaz", "desenez", "desena", "schiteaz", "schitez", "picteaz", "pictez"]))
+}
+
+/// "Mai încearcă" (try again) or "vreau o casă 3D", which mean the picture while Paint is in front.
+fn drawing_follow_up(goal: &str) -> bool {
+    goal.split(|c: char| !c.is_alphanumeric()).any(|word|
+        has_prefix(word, &["incearc", "vreau", "adaug", "colore", "refa", "corect"]))
+}
+
+fn has_prefix(word: &str, prefixes: &[&str]) -> bool {
+    let word = buadive_core::romanian::fold(&word.to_lowercase());
+    prefixes.iter().any(|p| word.starts_with(p))
 }
 
 fn missing_draw_tool(summary: &str) -> bool {
@@ -7003,6 +7015,15 @@ mod tests {
     fn a_missing_canvas_report_is_not_success() {
         assert!(super::drawing_request("Open paint? And draw a Lamborghini"));
         assert!(!super::drawing_request("Open the drawer"));
+        for goal in ["deschide Paint și desenează-mi o casă.", "Desenează o casă 3D în Paint.", "Nu ai desenat o casă 3D, ci una 2D.", "Poți să-mi desenezi un copac?"] {
+            assert!(super::drawing_request(goal), "{goal}");
+        }
+        for goal in ["Închide Paint.", "Salvează desenul", "caută pe YouTube o muzică plăcută."] {
+            assert!(!super::drawing_request(goal) && !super::drawing_follow_up(goal), "{goal}");
+        }
+        for goal in ["Mai încearcă odată.", "Nu, vreau o casă 3D.", "Colorează acoperișul cu roșu"] {
+            assert!(super::drawing_follow_up(goal), "{goal}");
+        }
         assert!(super::is_clarification_or_incomplete(
             "Paint is open, but I can’t draw on its canvas with the tools available in this session."));
     }

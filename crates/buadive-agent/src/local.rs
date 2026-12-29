@@ -18,6 +18,7 @@ pub struct LocalLaunch {
 fn command(goal: &str) -> String {
     if let Some(english) = buadive_core::russian::command(goal)
         .or_else(|| buadive_core::arabic::command(goal))
+        .or_else(|| buadive_core::romanian::command(goal))
     {
         return english;
     }
@@ -822,7 +823,7 @@ pub fn early_launch(input: &buadive_core::SteerEvent, apps: Option<&AppCatalog>)
     // 1. Trailing conjunction (works even on a paused partial like "Open Calculator and")
     for suffix in [
         " and", " then", " а потом", " и потом", " и", " потом", " затем", " وبعدين",
-        " وبعد ذلك", " ثم", " و", ",", "،",
+        " وبعد ذلك", " ثم", " و", " și apoi", " si apoi", " și", " si", " apoi", ",", "،",
     ] {
         if let Some(head) = low.strip_suffix(suffix) {
             let head_raw = &raw[..head.len()];
@@ -840,7 +841,7 @@ pub fn early_launch(input: &buadive_core::SteerEvent, apps: Option<&AppCatalog>)
     // 2. Multi-clause sentence: "open google docs and type what's up" / "go back to whatsapp and message saim"
     for sep in [
         " and ", " then ", " а потом ", " и потом ", " и ", " потом ", " затем ", " وبعدين ",
-        " وبعد ذلك ", " ثم ", " و ", ", ", "، ",
+        " وبعد ذلك ", " ثم ", " و ", " și apoi ", " si apoi ", " și ", " si ", " apoi ", ", ", "، ",
     ] {
         if let Some(pos) = low.find(sep) {
             let head_raw = &raw[..pos];
@@ -1572,6 +1573,31 @@ mod tests {
         }
         for text in ["Нарисуй дом и дерево", "Открой видео про котов", "Не открывай калькулятор"] {
             assert!(early_launch(&event(text), None).is_none(), "{text}");
+        }
+    }
+
+    #[test]
+    fn romanian_commands_use_the_same_local_actions() {
+        let event = |text: &str| buadive_core::SteerEvent::voice_final(text, text.split_whitespace().count());
+        for (text, tool, trailing) in [
+            ("Deschide calculatorul.", "open_app", false),
+            ("Deschide descărcările.", "open_path", false),
+            ("Derulează în jos.", "scroll", false),
+            ("Închide tabul", "hotkey", false),
+            ("Întoarce-te la YouTube", "switch_tab", false),
+            ("Deschide YouTube și caută o lecție de chitară.", "open_url", true),
+            ("Deschide Notepad, apoi scrie salut", "open_app", true),
+        ] {
+            let launch = early_launch(&event(text), None).unwrap_or_else(|| panic!("{text}"));
+            assert_eq!((launch.tool, launch.has_trailing_clause), (tool, trailing), "{text}");
+        }
+        for text in ["Desenează o casă și un copac", "Deschide videoclipul cu pisici", "Nu deschide calculatorul"] {
+            assert!(early_launch(&event(text), None).is_none(), "{text}");
+        }
+        // Heard while "Salut, deschide folderul descărcări" is still being said.
+        for text in ["Salut, deschide fur.", "Salut, deschide folderul."] {
+            let half = buadive_core::SteerEvent::voice_partial(text, text, 3);
+            assert!(early_launch(&half, None).is_none(), "{text}");
         }
     }
 
