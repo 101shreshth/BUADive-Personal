@@ -65,6 +65,32 @@ pub struct ExecutedAction {
     pub aborted_by_user: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ShotTransform {
+    pub orig_left: i32,
+    pub orig_top: i32,
+    pub orig_width: i32,
+    pub orig_height: i32,
+    pub img_width: i32,
+    pub img_height: i32,
+}
+
+impl ShotTransform {
+    pub fn to_screen_point(self, ix: f64, iy: f64) -> (i32, i32) {
+        let iw = self.img_width.max(1) as f64;
+        let ih = self.img_height.max(1) as f64;
+        let x = self.orig_left + ((ix * self.orig_width as f64) / iw).round() as i32;
+        let y = self.orig_top + ((iy * self.orig_height as f64) / ih).round() as i32;
+        (x, y)
+    }
+
+    pub fn to_screen_rect(self, ix1: f64, iy1: f64, ix2: f64, iy2: f64) -> (i32, i32, i32, i32) {
+        let (x1, y1) = self.to_screen_point(ix1.min(ix2), iy1.min(iy2));
+        let (x2, y2) = self.to_screen_point(ix1.max(ix2), iy1.max(iy2));
+        (x1, y1, (x2 - x1).abs().max(16), (y2 - y1).abs().max(16))
+    }
+}
+
 #[derive(Clone)]
 pub struct ToolExecutor {
     pub uia: UiaEngine,
@@ -73,6 +99,7 @@ pub struct ToolExecutor {
     pub memory: MemoryStore,
     pub uia_signal: Option<UiaChangeSignal>,
     pub numbers: Arc<crate::numbers::NumberOverlayStore>,
+    pub(crate) last_shot: Arc<parking_lot::Mutex<Option<ShotTransform>>>,
 }
 
 /// Linux only moves the overlay for an action with an actual screen target.
@@ -211,6 +238,7 @@ impl ToolExecutor {
             memory: MemoryStore::new_default(),
             uia_signal: None,
             numbers: Arc::new(crate::numbers::NumberOverlayStore::new()),
+            last_shot: Arc::new(parking_lot::Mutex::new(None)),
         }
     }
 
@@ -893,7 +921,16 @@ impl ToolExecutor {
                     args.get("y").and_then(|v| v.as_i64()),
                 ) {
                     (Some(x), Some(y)) => Some((x.try_into()?, y.try_into()?)),
-                    _ => None,
+                    _ => match (
+                        args.get("ix").and_then(|v| v.as_f64()),
+                        args.get("iy").and_then(|v| v.as_f64()),
+                    ) {
+                        (Some(ix), Some(iy)) => {
+                            let shot = *self.last_shot.lock();
+                            shot.map(|tr| tr.to_screen_point(ix, iy))
+                        }
+                        _ => None,
+                    },
                 };
 
                 let mut matched_node: Option<&UiNode> = last_snap.and_then(|s| s.find_node(id, name));
@@ -1954,8 +1991,16 @@ impl ToolExecutor {
                 if let Some(p) = res.saved_path {
                     extra.push(format!("Saved PNG to {p}."));
                 }
+                *self.last_shot.lock() = Some(ShotTransform {
+                    orig_left: shot.orig_left,
+                    orig_top: shot.orig_top,
+                    orig_width: shot.orig_width as i32,
+                    orig_height: shot.orig_height as i32,
+                    img_width: shot.img_width as i32,
+                    img_height: shot.img_height as i32,
+                });
                 output = format!(
-                    "Snippet captured ({}, {}x{}, {} bytes). Screen origin=({},{}), region={}x{}. To click a visual pixel (ix,iy) in this snippet: x = {} + ix*{}/{}, y = {} + iy*{}/{}. {}",
+                    "Snippet captured ({}, {}x{}, {} bytes). Screen origin=({},{}), region={}x{}. EASIEST & EXACT (no math needed): pass image pixels directly as click {{\"ix\":X,\"iy\":Y}} or annotate_screen {{\"img_rect\":[x1,y1,x2,y2],\"label\":\"...\"}} — BUA Dive converts automatically! (Or manual screen coords: x = {} + ix*{}/{}, y = {} + iy*{}/{}.) {}",
                     shot.resolution,
                     shot.img_width,
                     shot.img_height,
@@ -1999,7 +2044,114 @@ impl ToolExecutor {
                     .and_then(|v| v.as_u64())
                     .unwrap_or(9000);
                 let append = args.get("append").and_then(|v| v.as_bool()).unwrap_or(false);
-                let items = parse_annotation_args(args, last_snap)?;
+                let shot_tr = *self.last_shot.lock();
+                // If `name` was requested and isn't in the capped 82-node `last_snap` (e.g. GitHub
+                // right-sidebar "Releases"), do one fast <35ms deep live UIA lookup first!
+                let mut enriched_snap: Option<UiSnapshot> = None;
+                let direct_name = args
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(nm) = direct_name {
+                    let missing = last_snap.is_none_or(|s| s.find_node(None, Some(nm)).is_none());
+                    if missing && window != 0 {
+                        if let Ok(found) = self
+                            .uia
+                            .query_controls(
+                                window,
+                                vec![
+                                    "link".into(),
+                                    "btn".into(),
+                                    "text".into(),
+                                    "group".into(),
+                                    "item".into(),
+                                    "tab".into(),
+                                ],
+                                Some(nm.to_string()),
+                                12,
+                            )
+                            .await
+                        {
+                            if !found.is_empty() {
+                                let mut s = last_snap.cloned().unwrap_or_default();
+                                for n in found {
+                                    if !n.rect.is_empty() {
+                                        s.nodes.push(n);
+                                    }
+                                }
+                                enriched_snap = Some(s);
+                            }
+                        }
+                    }
+                }
+                let snap_for_parse = enriched_snap.as_ref().or(last_snap);
+                let mut items = parse_annotation_args(args, snap_for_parse, shot_tr)?;
+
+                // Precision UIA snap: when a visual highlight box carries a short UI label (like
+                // "Releases" or "Releases (6)") that was past the 82-node snapshot cap, query live
+                // UIA and snap the box to the exact real element rect if found nearby (<600px) so
+                // LLM mental-math or 480p-grid offsets drop to 0 pixels!
+                let used_explicit_uia = args.get("id").is_some() || direct_name.is_some();
+                if !used_explicit_uia && window != 0 && items.len() == 1 {
+                    if let AnnotationItem::Box {
+                        ref mut x,
+                        ref mut y,
+                        ref mut width,
+                        ref mut height,
+                        ref label,
+                        ..
+                    } = items[0]
+                    {
+                        if let Some(kw) = label.as_deref().and_then(extract_annotation_uia_keyword) {
+                            if let Ok(found) = self
+                                .uia
+                                .query_controls(
+                                    window,
+                                    vec![
+                                        "link".into(),
+                                        "btn".into(),
+                                        "text".into(),
+                                        "group".into(),
+                                        "item".into(),
+                                        "tab".into(),
+                                    ],
+                                    Some(kw.clone()),
+                                    12,
+                                )
+                                .await
+                            {
+                                let box_cx = *x + *width / 2;
+                                let box_cy = *y + *height / 2;
+                                let kw_low = kw.to_ascii_lowercase();
+                                // Prefer a matching control whose center is closest to the visual box
+                                // (within 600px so we never jump to an unrelated link in a far header!).
+                                if let Some(best) = found
+                                    .into_iter()
+                                    .filter(|n| {
+                                        !n.rect.is_empty()
+                                            && n.rect.width() >= 12
+                                            && n.rect.height() >= 10
+                                            && n.name.to_ascii_lowercase().contains(&kw_low)
+                                    })
+                                    .filter_map(|n| {
+                                        let (nx, ny) = n.center();
+                                        let dist = ((nx - box_cx) as f64).hypot((ny - box_cy) as f64);
+                                        (dist <= 600.0).then_some((dist, n))
+                                    })
+                                    .min_by(|a, b| a.0.total_cmp(&b.0))
+                                    .map(|(_, n)| n)
+                                {
+                                    let pad = 8;
+                                    *x = best.rect.left - pad;
+                                    *y = best.rect.top - pad;
+                                    *width = (best.rect.width() + pad * 2).max(28);
+                                    *height = (best.rect.height() + pad * 2).max(24);
+                                }
+                            }
+                        }
+                    }
+                }
                 let anchor = items.first().and_then(|item| match item {
                     AnnotationItem::Box { x, y, width, height, .. } => Some((x + width, y + height)),
                     AnnotationItem::Label { x, y, .. } => Some((*x, y + 32)),
@@ -2323,8 +2475,16 @@ impl ToolExecutor {
                     scope_str,
                     (shot.size_bytes + 512) / 1024
                 );
+                *self.last_shot.lock() = Some(ShotTransform {
+                    orig_left: shot.orig_left,
+                    orig_top: shot.orig_top,
+                    orig_width: shot.orig_width as i32,
+                    orig_height: shot.orig_height as i32,
+                    img_width: shot.img_width as i32,
+                    img_height: shot.img_height as i32,
+                });
                 output = format!(
-                    "Screenshot captured ({}, {}x{}, {} bytes). Screen origin=({},{}), original size={}x{}. To click a visual pixel (ix,iy) in this image, convert to screen coords: x = {} + ix*{}/{}, y = {} + iy*{}/{}.{}{}",
+                    "Screenshot captured ({}, {}x{}, {} bytes). Screen origin=({},{}), original size={}x{}. EASIEST & EXACT (no math needed): pass image pixels directly as click {{\"ix\":X,\"iy\":Y}} or annotate_screen {{\"img_rect\":[x1,y1,x2,y2],\"label\":\"...\"}} — BUA Dive converts automatically! (Or manual screen coords: x = {} + ix*{}/{}, y = {} + iy*{}/{}.){}{}",
                     shot.resolution,
                     shot.img_width,
                     shot.img_height,
@@ -3636,11 +3796,35 @@ fn parse_region_scope(args: &Value, last_snap: Option<&UiSnapshot>) -> Option<Sc
     None
 }
 
+fn extract_annotation_uia_keyword(label: &str) -> Option<String> {
+    let trimmed = label.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // Strip trailing parenthetical counts like "Releases (6)" -> "Releases"
+    let base = trimmed.split('(').next().unwrap_or(trimmed).trim();
+    let base = base
+        .strip_suffix(" section")
+        .or_else(|| base.strip_suffix(" button"))
+        .or_else(|| base.strip_suffix(" card"))
+        .or_else(|| base.strip_suffix(" area"))
+        .or_else(|| base.strip_suffix(" link"))
+        .unwrap_or(base)
+        .trim();
+    let wc = base.split_whitespace().count();
+    if base.len() >= 3 && wc >= 1 && wc <= 3 {
+        Some(base.to_string())
+    } else {
+        None
+    }
+}
+
 fn parse_single_annotation(
     obj: &Value,
     last_snap: Option<&UiSnapshot>,
     default_color: Option<&str>,
     default_label: Option<&str>,
+    shot_tr: Option<ShotTransform>,
 ) -> Option<Vec<AnnotationItem>> {
     let color = obj
         .get("color")
@@ -3743,7 +3927,56 @@ fn parse_single_annotation(
             color,
         }]),
         _ => {
-            // Also accept `[x1, y1, x2, y2]` under `rect` / `bbox` / `bounds` (common on Gemini models!)
+            // 1. Exact zero-math image-pixel rectangle `img_rect: [ix1, iy1, ix2, iy2]` or `ix, iy`!
+            if let Some(tr) = shot_tr {
+                if let Some(ir) = obj
+                    .get("img_rect")
+                    .or_else(|| obj.get("image_rect"))
+                    .and_then(|v| v.as_array())
+                    .filter(|a| a.len() == 4)
+                {
+                    let (x, y, w, h) = tr.to_screen_rect(
+                        ir[0].as_f64()?,
+                        ir[1].as_f64()?,
+                        ir[2].as_f64()?,
+                        ir[3].as_f64()?,
+                    );
+                    return Some(vec![AnnotationItem::Box {
+                        x,
+                        y,
+                        width: w,
+                        height: h,
+                        color,
+                        label,
+                        fill_alpha: obj.get("fill_alpha").and_then(|v| v.as_u64()).map(|v| v as u8),
+                    }]);
+                }
+                if let (Some(ix), Some(iy)) = (
+                    obj.get("ix").and_then(|v| v.as_f64()),
+                    obj.get("iy").and_then(|v| v.as_f64()),
+                ) {
+                    let (x, y, w, h) = match (
+                        obj.get("iw").or_else(|| obj.get("width")).or_else(|| obj.get("w")).and_then(|v| v.as_f64()),
+                        obj.get("ih").or_else(|| obj.get("height")).or_else(|| obj.get("h")).and_then(|v| v.as_f64()),
+                    ) {
+                        (Some(iw), Some(ih)) => tr.to_screen_rect(ix, iy, ix + iw, iy + ih),
+                        _ => {
+                            let (sx, sy) = tr.to_screen_point(ix, iy);
+                            (sx - 60, sy - 24, 120, 48)
+                        }
+                    };
+                    return Some(vec![AnnotationItem::Box {
+                        x,
+                        y,
+                        width: w,
+                        height: h,
+                        color,
+                        label,
+                        fill_alpha: obj.get("fill_alpha").and_then(|v| v.as_u64()).map(|v| v as u8),
+                    }]);
+                }
+            }
+            // 2. Screen-space `[x1, y1, x2, y2]` under `rect` / `bbox` / `bounds` (common on Gemini models!)
             if let Some(rect_arr) = obj
                 .get("rect")
                 .or_else(|| obj.get("bbox"))
@@ -3792,7 +4025,11 @@ fn parse_single_annotation(
     }
 }
 
-fn parse_annotation_args(args: &Value, last_snap: Option<&UiSnapshot>) -> Result<Vec<AnnotationItem>> {
+fn parse_annotation_args(
+    args: &Value,
+    last_snap: Option<&UiSnapshot>,
+    shot_tr: Option<ShotTransform>,
+) -> Result<Vec<AnnotationItem>> {
     let mut out = Vec::new();
     let explicit_coords_used = args.get("id").is_none() && args.get("name").is_none();
     let top_color = args.get("color").and_then(|v| v.as_str());
@@ -3802,11 +4039,11 @@ fn parse_annotation_args(args: &Value, last_snap: Option<&UiSnapshot>) -> Result
         .and_then(|v| v.as_str());
     if let Some(items) = args.get("items").and_then(|v| v.as_array()) {
         for item in items {
-            if let Some(parsed) = parse_single_annotation(item, last_snap, top_color, top_label) {
+            if let Some(parsed) = parse_single_annotation(item, last_snap, top_color, top_label, shot_tr) {
                 out.extend(parsed);
             }
         }
-    } else if let Some(parsed) = parse_single_annotation(args, last_snap, None, None) {
+    } else if let Some(parsed) = parse_single_annotation(args, last_snap, None, None, shot_tr) {
         out.extend(parsed);
     }
     if out.is_empty() {
@@ -4641,6 +4878,7 @@ mod tests {
         let ann = parse_annotation_args(
             &serde_json::json!({"id": "e18", "color": "green", "label": "setup.exe is here", "arrow": true}),
             Some(&snap),
+            None,
         )
         .unwrap();
         assert_eq!(ann.len(), 2); // Box + pointer Arrow!
@@ -4875,11 +5113,19 @@ fn annotate_screen_parses_rect_arrays_inherits_top_color_and_blocks_wrong_monito
     };
 
     // Gemini-style `rect: [x1, y1, x2, y2]` with top-level color inheritance
+    let tr = ShotTransform {
+        orig_left: -381,
+        orig_top: -2171,
+        orig_width: 3862,
+        orig_height: 2110,
+        img_width: 854,
+        img_height: 467,
+    };
     let args = serde_json::json!({
         "color": "#ffaa00",
         "items": [{"label": "Releases (6)", "rect": [2210, -960, 2620, -760]}]
     });
-    let parsed = parse_annotation_args(&args, Some(&upper_win)).unwrap();
+    let parsed = parse_annotation_args(&args, Some(&upper_win), Some(tr)).unwrap();
     assert_eq!(parsed.len(), 1);
     match &parsed[0] {
         AnnotationItem::Box { x, y, width, height, color, label, .. } => {
@@ -4890,11 +5136,26 @@ fn annotate_screen_parses_rect_arrays_inherits_top_color_and_blocks_wrong_monito
         other => panic!("expected Box, got {other:?}"),
     }
 
+    // Zero-math `img_rect` converts exact 480p image pixels -> exact upper-monitor screen coords!
+    let img_args = serde_json::json!({
+        "img_rect": [570, 270, 665, 318],
+        "label": "Releases"
+    });
+    let img_parsed = parse_annotation_args(&img_args, Some(&upper_win), Some(tr)).unwrap();
+    match &img_parsed[0] {
+        AnnotationItem::Box { x, y, width, height, .. } => {
+            assert_eq!((*x, *y, *width, *height), (2197, -951, 429, 217));
+        }
+        other => panic!("expected Box, got {other:?}"),
+    }
+    assert_eq!(extract_annotation_uia_keyword("Releases (6)").as_deref(), Some("Releases"));
+    assert_eq!(extract_annotation_uia_keyword("Releases section").as_deref(), Some("Releases"));
+
     // Wrong-monitor unconverted positive coords on upper monitor MUST be rejected
     let oob = serde_json::json!({
         "items": [{"label": "1 star", "x": 608, "y": 55, "width": 61, "height": 17}]
     });
-    assert!(parse_annotation_args(&oob, Some(&upper_win)).is_err());
+    assert!(parse_annotation_args(&oob, Some(&upper_win), Some(tr)).is_err());
 }
 
 #[cfg(target_os = "linux")]

@@ -4909,7 +4909,8 @@ impl AgentHarness {
                                 || planned.args.get("name").and_then(|v| v.as_str()).is_some_and(|s| !s.trim().is_empty())
                                 || planned.args.get("one_of").and_then(|v| v.as_str()).is_some_and(|s| !s.trim().is_empty())
                                 || planned.args.get("number").is_some()
-                                || (planned.args.get("x").is_some() && planned.args.get("y").is_some());
+                                || (planned.args.get("x").is_some() && planned.args.get("y").is_some())
+                                || (planned.args.get("ix").is_some() && planned.args.get("iy").is_some());
                             if !has_any_target {
                                 recovery_note = "Empty click {} is invalid. Pass an exact UIA id (e.g. \"e53\"), button name, or (x,y) coordinates from the latest screen.".into();
                                 break;
