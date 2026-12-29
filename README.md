@@ -133,6 +133,8 @@ Open the companion timeline to inspect the utterance, steering updates, UI snaps
 
 Speech recognition runs locally. Model-based commands send the transcript, relevant screen context and requested screenshots to the selected provider. Only use the app on content you are comfortable sharing. The installer is unsigned.
 
+If words lose their first letters, the audio driver may be removing them as noise. On Windows, turn on **Unfiltered microphone** in the voice settings to take the sound before the driver's effects when the driver allows it. That also skips its echo removal, so use headphones or turn it off if BUA Dive hears your speakers.
+
 ### Speak Russian
 
 Open **Settings → Voice → Speech model** and pick **GigaAM (RU+EN)**. BUA Dive downloads [GigaAM v4](https://huggingface.co/handy-computer/gigaam-v4-e2e-rnnt-gguf) (243 MiB, MIT) and checks its SHA-256 hash. Stop, scrolling, tab control and opening common apps also work in Russian without a model turn: “Стоп”, “Прокрути вниз”, “Закрой вкладку”, “Открой калькулятор”. The provider receives your original words.

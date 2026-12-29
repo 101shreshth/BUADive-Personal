@@ -396,6 +396,7 @@ fn run_with_config(
                 &confirm_transcript,
                 &cmd_rx,
                 &mut selected_device,
+                cfg.raw_microphone,
                 cfg.contextual_correction,
                 corrector,
                 &speaker_verifier,
@@ -605,8 +606,43 @@ fn build_resampled_input_stream(
     Ok(stream)
 }
 
+/// Keeps the microphone on until it is dropped.
+enum OpenMic {
+    Shared { _stream: cpal::Stream },
+    #[cfg(windows)]
+    Raw { _mic: crate::raw_mic::RawMic },
+}
+
+/// Starts the microphone without the driver's effects.
+#[cfg(windows)]
+fn start_raw_mic(dev_name: &str) -> Result<(OpenMic, mpsc::Receiver<Vec<f32>>)> {
+    let (pcm_tx, pcm_rx) = mpsc::sync_channel::<Vec<f32>>(1024);
+    let mic = crate::raw_mic::RawMic::open(dev_name, move |rate, channels| {
+        let mut resampler = Resampler16k::new(rate, channels);
+        move |data: &[f32]| {
+            let mono16 = resampler.push_interleaved(data);
+            if !mono16.is_empty() {
+                let _ = pcm_tx.try_send(mono16);
+            }
+        }
+    })?;
+    tracing::info!(
+        "Always-listening mic started without driver effects: {} ({}Hz, {}ch)",
+        dev_name, mic.sample_rate, mic.channels
+    );
+    Ok((OpenMic::Raw { _mic: mic }, pcm_rx))
+}
+
 /// Starts the microphone as it is, with whatever it hears.
-fn start_plain_mic(device: &cpal::Device, dev_name: &str) -> Result<(cpal::Stream, mpsc::Receiver<Vec<f32>>)> {
+#[cfg_attr(not(windows), allow(unused_variables))]
+fn start_plain_mic(device: &cpal::Device, dev_name: &str, raw: bool) -> Result<(OpenMic, mpsc::Receiver<Vec<f32>>)> {
+    #[cfg(windows)]
+    if raw {
+        match start_raw_mic(dev_name) {
+            Ok(mic) => return Ok(mic),
+            Err(e) => tracing::warn!("Using the microphone with the driver's effects: {e:#}"),
+        }
+    }
     let (stream_cfg, sample_fmt) = open_default_input_config(device)?;
     let src_rate = stream_cfg.sample_rate.0;
     let channels = stream_cfg.channels as usize;
@@ -623,7 +659,7 @@ fn start_plain_mic(device: &cpal::Device, dev_name: &str) -> Result<(cpal::Strea
     let (pcm_tx, pcm_rx) = mpsc::sync_channel::<Vec<f32>>(1024);
     let stream = build_resampled_input_stream(device, &stream_cfg, sample_fmt, pcm_tx)?;
     stream.play()?;
-    Ok((stream, pcm_rx))
+    Ok((OpenMic::Shared { _stream: stream }, pcm_rx))
 }
 
 /// Runs ONE continuous always-listening mic session across unlimited utterances until muted, device-switched, or shutdown.
@@ -639,6 +675,7 @@ fn run_continuous_listening(
     confirm_transcript: &Arc<RwLock<String>>,
     cmd_rx: &mpsc::Receiver<VoiceCmd>,
     selected_device: &mut Option<String>,
+    raw_microphone: bool,
     contextual_correction: bool,
     corrector: &ContextSpeechCorrector,
     speaker_verifier: &SpeakerVerifier,
@@ -654,9 +691,9 @@ fn run_continuous_listening(
         quiet_mic.as_mut().map(|mic| mic.listen()).transpose()?
     };
     #[cfg(target_os = "macos")]
-    let plain = if quiet.is_none() { Some(start_plain_mic(&device, &dev_name)?) } else { None };
+    let plain = if quiet.is_none() { Some(start_plain_mic(&device, &dev_name, raw_microphone)?) } else { None };
     #[cfg(not(target_os = "macos"))]
-    let plain = Some(start_plain_mic(&device, &dev_name)?);
+    let plain = Some(start_plain_mic(&device, &dev_name, raw_microphone)?);
     let pcm_rx = plain.as_ref().map(|(_, rx)| rx);
     #[cfg(target_os = "macos")]
     let pcm_rx = quiet.as_ref().map(|mic| mic.audio()).or(pcm_rx);
