@@ -208,7 +208,7 @@ class MaskedVlmTrainer(Trainer):
 
     def _get_train_sampler(self, train_dataset=None):
         ds = train_dataset if train_dataset is not None else self.train_dataset
-        if ds is not None and hasattr(ds, "lengths") and self.args.group_by_length:
+        if ds is not None and hasattr(ds, "lengths"):
             return LengthGroupedSampler(
                 self.args.train_batch_size,
                 dataset=ds,
@@ -443,7 +443,6 @@ def main() -> None:
         bf16=use_bf16,
         fp16=not use_bf16,
         gradient_checkpointing=(not use_bf16 and not use_lora),
-        group_by_length=True,
         prediction_loss_only=True,
         remove_unused_columns=False,
         logging_steps=10,
