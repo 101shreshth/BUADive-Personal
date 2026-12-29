@@ -3882,6 +3882,19 @@ fn build_byok_config_section(s: &CompanionState, k: &Kit, stack: bool) -> El {
                 );
             }
             presets
+        } else if kind == ProviderKind::GeminiByok {
+            toggle_row(
+                "Free Gemini key",
+                "Sends fewer requests by waiting for the end of your sentence, and asks another free model when one is at its limit. With Flash-Lite selected, Helium draws and plans complex tasks.",
+                s.cfg_snapshot.api().gemini_free_key,
+                "sw-gemini-free-key",
+                |s: &mut CompanionState| {
+                    let api = s.cfg_snapshot.api_mut();
+                    api.gemini_free_key = !api.gemini_free_key;
+                    s.commit_config(true);
+                },
+                k,
+            )
         } else {
             row()
         })
