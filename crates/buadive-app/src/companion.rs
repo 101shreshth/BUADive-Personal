@@ -118,8 +118,6 @@ fn accent() -> Color { Color::srgb(0xE4E4E7) }
 fn success_color() -> Color { Color::srgb(0x81D7BC) }
 fn warning_color() -> Color { Color::srgb(0xF3AB9E) }
 fn ultra_accent() -> Color { Color::srgb(0x38BDF8) }
-fn ultra_glow_top() -> Color { Color::srgb(0x0B1E2E) }
-fn ultra_glow_bot() -> Color { Color::srgb(0x070B11) }
 fn ultra_amber() -> Color { Color::srgb(0xFBBF24) }
 
 fn run_color(success: Option<bool>) -> Color {
@@ -2462,7 +2460,7 @@ fn model_settings(s: &CompanionState, k: &Kit, stack: bool, overlays: &mut Vec<E
 
     let reflex_status = buadive_providers::discover_local_reflex();
     let onejev_status = buadive_providers::discover_onejev();
-    let ultra_hero = ultra_fast_hero_card(s, k, stack, &reflex_status, &onejev_status);
+    let speed = ultra_fast_card(s, k, stack, &reflex_status, &onejev_status);
 
     let (execution, local_models) = {
         let mut options = col().w_full().gap(12.0);
@@ -2738,51 +2736,16 @@ fn model_settings(s: &CompanionState, k: &Kit, stack: bool, overlays: &mut Vec<E
             } else {el()}),
     );
     col().gap(16.)
-        .child(ultra_hero)
+        .child(speed)
         .child(active_card)
         .child(section_card("Execution", execution))
         .child(section_card("Local models", local_models))
 }
 
-fn ultra_chip(label: &str, engaged: bool, dot_color: Option<Color>) -> El {
-    let mut chip = row()
-        .px(9.)
-        .py(4.)
-        .radius(999.)
-        .gap(5.)
-        .items_center()
-        .fill(if engaged {
-            ultra_accent().alpha(0.11)
-        } else {
-            text_primary().alpha(0.045)
-        })
-        .border(
-            1.,
-            if engaged {
-                ultra_accent().alpha(0.32)
-            } else {
-                border_subtle()
-            },
-        );
-    if let Some(dot) = dot_color {
-        chip = chip.child(el().size(5., 5.).radius(3.).fill(dot));
-    }
-    chip.child(
-        text(label.to_owned())
-            .font(inter_style(11.5, if engaged { 540. } else { 460. }).lh(14.))
-            .color(if engaged {
-                text_primary()
-            } else {
-                text_muted()
-            }),
-    )
-}
-
-/// Signature featured spotlight card for Ultra-Fast mode at the top of Settings -> Model.
-fn ultra_fast_hero_card(
+fn ultra_fast_card(
     s: &CompanionState,
     k: &Kit,
-    stack: bool,
+    _stack: bool,
     reflex_status: &buadive_providers::LocalReflexStatus,
     onejev_status: &buadive_providers::OneJevStatus,
 ) -> El {
@@ -2793,167 +2756,19 @@ fn ultra_fast_hero_card(
     let runtime_ready = reflex_status.server_exe.is_some();
     let all_ready = missing_mb == 0 && runtime_ready;
 
-    let emblem = row()
-        .size(40., 40.)
-        .radius(12.)
-        .center()
-        .fill(if active {
-            ultra_accent().alpha(0.18)
-        } else {
-            text_primary().alpha(0.06)
-        })
-        .border(
-            1.,
-            if active {
-                ultra_accent().alpha(0.50)
-            } else {
-                border_strong()
-            },
-        )
-        .child(icon(&ICON_BOLT, 19.).color(if active {
-            ultra_accent()
-        } else {
-            text_primary()
-        }));
-
-    let (badge_label, badge_color) = if active && all_ready {
-        ("ACTIVE", ultra_accent())
-    } else if active {
-        ("SETUP NEEDED", ultra_amber())
+    let description = if s.cfg_snapshot.provider == ProviderKind::Codex {
+        "Reduces reasoning and skips cursor glide. Codex Fast can use more credits."
     } else {
-        ("SKYDIVE PRESET", text_muted())
+        "Reduces reasoning, skips cursor glide and starts navigation early."
     };
-    let status_pill = row()
-        .px(8.)
-        .py(3.)
-        .radius(999.)
-        .gap(5.)
-        .items_center()
-        .fill(badge_color.alpha(0.14))
-        .border(1., badge_color.alpha(0.36))
-        .children(active.then(|| el().size(5.5, 5.5).radius(3.).fill(badge_color)))
-        .child(
-            text(badge_label)
-                .font(inter_style(10.5, 680.).lh(13.))
-                .color(badge_color),
-        );
-
-    let subtitle = if active && all_ready {
-        "Maximum responsiveness engaged across adaptive zero-think, instant 0 ms glide, early navigation, and guarded local models."
-    } else if active {
-        "Ultra-Fast engine is active — download the missing local models below for sub-second CPU reflex & offline vision verification."
-    } else {
-        "Flip one switch to unlock Skydive speed: adaptive Off → Low reasoning, 0 ms glide, extension skip, early nav, and local models."
-    };
-
-    let heading = col()
-        .grow(1.)
-        .shrink()
-        .min_w(0.)
-        .gap(5.)
-        .child(
-            row()
-                .w_full()
-                .gap(9.)
-                .items_center()
-                .flex_wrap()
-                .child(
-                    text("Ultra-Fast mode")
-                        .font(inter_style(17., 640.).lh(22.))
-                        .color(text_primary()),
-                )
-                .child(status_pill),
-        )
-        .child(
-            text(subtitle)
-                .w_full()
-                .wrap()
-                .font(inter_style(12.5, 430.).lh(18.))
-                .color(if active {
-                    text_muted()
-                } else {
-                    text_dim()
-                }),
-        );
-
-    let toggle = Switch::new(active)
-        .key("sw-ultra-fast")
-        .label("Ultra-Fast mode")
-        .hide_label()
-        .track_on_color(ultra_accent())
-        .on_toggle(|s: &mut CompanionState| s.toggle_ultra_fast())
-        .build(k);
-
-    let header_row = if stack {
-        col()
-            .w_full()
-            .gap(12.)
-            .child(row().w_full().items_center().justify_between().child(emblem).child(toggle))
-            .child(heading.w_full())
-    } else {
-        row()
-            .w_full()
-            .items_center()
-            .gap(14.)
-            .child(emblem)
+    let heading = col().grow(1.).shrink().min_w(0.).gap(5.)
+        .child(text("Ultra-fast mode").font(inter_style(16., 570.).lh(22.)).color(text_primary()))
+        .child(text(description).w_full().wrap().font(inter_style(13., 430.).lh(18.)).color(text_muted()));
+    let mut card = col().key("ultra-fast-settings").w_full().gap(14.)
+        .px(19.).py(18.).radius(14.).fill(bg_surface()).border(1., border_subtle())
+        .child(row().w_full().gap(18.).items_center()
             .child(heading)
-            .child(toggle)
-    };
-
-    let mut chips = row()
-        .w_full()
-        .flex_wrap()
-        .gap(7.)
-        .child(ultra_chip("Adaptive Off → Low", active, None))
-        .child(ultra_chip("0 ms Glide", active && s.cfg_snapshot.realtime_mode, None))
-        .child(ultra_chip("Early Nav", active && s.cfg_snapshot.speculative_thought_nav, None));
-    if s.cfg_snapshot.provider.supports_cli_isolation() {
-        chips = chips.child(ultra_chip(
-            "Skip Extensions",
-            active && s.cfg_snapshot.cli_isolation,
-            None,
-        ));
-    }
-    if s.cfg_snapshot.provider == ProviderKind::Codex {
-        chips = chips.child(ultra_chip(
-            "Codex Fast",
-            active && s.cfg_snapshot.codex_fast,
-            None,
-        ));
-    }
-    chips = chips
-        .child(ultra_chip(
-            "Dive Reflex 0.6B",
-            active && reflex_ready,
-            Some(if reflex_ready { success_color() } else { ultra_amber() }),
-        ))
-        .child(ultra_chip(
-            "OneJev 0.8B Vision",
-            active && onejev_ready,
-            Some(if onejev_ready { success_color() } else { ultra_amber() }),
-        ));
-
-    let mut card = col()
-        .key("ultra-fast-hero")
-        .w_full()
-        .gap(14.)
-        .px(20.)
-        .py(18.)
-        .radius(16.)
-        .gradient(
-            if active { ultra_glow_top() } else { bg_elevated() },
-            if active { ultra_glow_bot() } else { bg_surface() },
-        )
-        .border(
-            if active { 1.25 } else { 1.0 },
-            if active {
-                ultra_accent().alpha(0.55)
-            } else {
-                border_strong()
-            },
-        )
-        .child(header_row)
-        .child(chips);
+            .child(ultra_fast_switch(s, k, "sw-ultra-fast")));
 
     if let Some(p) = s.ultra_fast_installing {
         card = card.child(
@@ -3050,22 +2865,7 @@ fn ultra_fast_hero_card(
             );
         }
         card = card.child(prompt_bar);
-    } else if active && all_ready {
-        card = card.child(
-            row()
-                .w_full()
-                .items_center()
-                .gap(7.)
-                .pt(2.)
-                .child(el().size(6., 6.).radius(3.).fill(success_color()))
-                .child(
-                    text("All Ultra-Fast local packs installed and ready on this computer.")
-                        .font(inter_style(12., 460.).lh(16.))
-                        .color(text_muted()),
-                ),
-        );
     }
-
     card
 }
 
@@ -4746,7 +4546,7 @@ mod tests {
         small.click("home-ultra-fast");
         assert!(small.state.cfg_snapshot.ultra_fast_mode);
 
-        assert!(rt.find("ultra-fast-hero").is_some());
+        assert!(rt.find("ultra-fast-settings").is_some());
         rt.click("sw-ultra-fast");
         assert!(rt.state.cfg_snapshot.ultra_fast_mode);
     }
