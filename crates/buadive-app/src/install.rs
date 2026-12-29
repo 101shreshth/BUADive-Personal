@@ -1,9 +1,26 @@
-//! Per-user, pinned voice pack. Download to staging and verify before publishing.
-use anyhow::{Context, Result, ensure};
+//! Per-user, pinned model & runtime installer (Hugging Face parallel byte-range + SHA-256 verify).
+//!
+//! Inspired by `webcamtotext/lipreader/assets.py`:
+//! - Probes HTTP `Range: bytes=0-0` to resolve the final CDN URL and confirm `206 Partial Content`.
+//! - Downloads large files (`>= 8 MiB`) across 6 parallel byte-range slices with per-slice 3x retry
+//!   and linear backoff, writing lock-free at exact offsets into a pre-allocated `.part` file.
+//! - Falls back cleanly to single-stream download with 3x retry when Range isn't supported.
+//! - Verifies full SHA-256 digest before atomic replace and skips already-verified files on disk.
+use anyhow::{Context, Result, anyhow, ensure};
 use buadive_core::{SpeechModel, VoiceConfig, paths::{ONNX_LIB, TRANSCRIBE_LIB}};
 use sha2::{Digest, Sha256};
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 use tokio::io::AsyncWriteExt;
+
+const RANGE_WORKERS: usize = 6;
+const RANGE_THRESHOLD: u64 = 8 * 1024 * 1024;
+const SLICE_MAX_ATTEMPTS: usize = 3;
+const USER_AGENT: &str = concat!("BUADive/", env!("CARGO_PKG_VERSION"));
 
 type PinnedFile = (&'static str, &'static str, u64, &'static str);
 #[cfg(windows)]
@@ -127,66 +144,357 @@ pub fn ultra_fast_missing_mb() -> u64 {
     vision_download_mb()
 }
 
+fn build_download_client(https_only: bool) -> Result<reqwest::Client> {
+    Ok(reqwest::Client::builder()
+        .https_only(https_only)
+        .user_agent(USER_AGENT)
+        .connect_timeout(std::time::Duration::from_secs(20))
+        .read_timeout(std::time::Duration::from_secs(90))
+        .build()?)
+}
+
+fn verify_file_sha256_sync(path: &Path, expected_size: u64, expected_hash: &str) -> Result<bool> {
+    let meta = match std::fs::metadata(path) {
+        Ok(m) if m.is_file() => m,
+        _ => return Ok(false),
+    };
+    if meta.len() != expected_size {
+        return Ok(false);
+    }
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(format!("{:x}", hasher.finalize()).eq_ignore_ascii_case(expected_hash))
+}
+
+async fn verify_file_sha256(path: PathBuf, expected_size: u64, expected_hash: &'static str) -> Result<bool> {
+    tokio::task::spawn_blocking(move || verify_file_sha256_sync(&path, expected_size, expected_hash))
+        .await?
+}
+
+fn write_all_at(file: &std::fs::File, mut offset: u64, mut data: &[u8]) -> std::io::Result<()> {
+    #[cfg(windows)]
+    use std::os::windows::fs::FileExt;
+    #[cfg(unix)]
+    use std::os::unix::fs::FileExt;
+
+    while !data.is_empty() {
+        #[cfg(windows)]
+        let n = file.seek_write(data, offset)?;
+        #[cfg(unix)]
+        let n = file.write_at(data, offset)?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "short positioned write",
+            ));
+        }
+        offset += n as u64;
+        data = &data[n..];
+    }
+    Ok(())
+}
+
+/// Probes whether `url` supports HTTP byte ranges (`206 Partial Content`) and returns
+/// `(resolved_final_url, remote_total_size)` so parallel range slices hit the CDN directly.
+async fn probe_range(client: &reqwest::Client, url: &str) -> Option<(String, u64)> {
+    let resp = client
+        .get(url)
+        .header(reqwest::header::RANGE, "bytes=0-0")
+        .send()
+        .await
+        .ok()?;
+    if resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+        return None;
+    }
+    let content_range = resp
+        .headers()
+        .get(reqwest::header::CONTENT_RANGE)?
+        .to_str()
+        .ok()?;
+    let total = content_range.rsplit('/').next()?.trim().parse::<u64>().ok()?;
+    let final_url = resp.url().to_string();
+    Some((final_url, total))
+}
+
+/// Downloads a large file across `workers` parallel HTTP byte-range slices with per-slice retry,
+/// mirroring `webcamtotext/lipreader/assets.py`.
+async fn download_ranged_to_stage(
+    client: &reqwest::Client,
+    resolved_url: &str,
+    stage: &Path,
+    size: u64,
+    workers: usize,
+    done_before: u64,
+    grand_total: u64,
+    progress: &mut (dyn FnMut(u8) + Send),
+) -> Result<()> {
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .read(true)
+        .truncate(true)
+        .open(stage)
+        .with_context(|| format!("create staging file {}", stage.display()))?;
+    file.set_len(size)
+        .with_context(|| format!("pre-allocate {size} bytes for {}", stage.display()))?;
+    let file = Arc::new(file);
+
+    let worker_count = workers.max(1) as u64;
+    let part_size = size.div_ceil(worker_count);
+    let mut ranges = Vec::new();
+    let mut start = 0u64;
+    while start < size {
+        let end = (start + part_size - 1).min(size - 1);
+        ranges.push((start, end));
+        start = end + 1;
+    }
+
+    let downloaded = Arc::new(AtomicU64::new(0));
+    let last_pct = Arc::new(AtomicU64::new(u64::MAX));
+    let (pct_tx, mut pct_rx) = tokio::sync::mpsc::unbounded_channel::<u8>();
+    let mut handles = Vec::with_capacity(ranges.len());
+
+    for (slice_start, slice_end) in ranges {
+        let client = client.clone();
+        let url = resolved_url.to_string();
+        let file = Arc::clone(&file);
+        let downloaded = Arc::clone(&downloaded);
+        let last_pct = Arc::clone(&last_pct);
+        let pct_tx = pct_tx.clone();
+
+        handles.push(tokio::spawn(async move {
+            let mut last_err: Option<anyhow::Error> = None;
+            for attempt in 0..SLICE_MAX_ATTEMPTS {
+                let mut cursor = slice_start;
+                let res: Result<()> = async {
+                    let mut resp = client
+                        .get(&url)
+                        .header(reqwest::header::RANGE, format!("bytes={cursor}-{slice_end}"))
+                        .send()
+                        .await?
+                        .error_for_status()?;
+                    ensure!(
+                        resp.status() == reqwest::StatusCode::PARTIAL_CONTENT
+                            || (slice_start == 0 && resp.status() == reqwest::StatusCode::OK),
+                        "unexpected HTTP {} for range {slice_start}-{slice_end}",
+                        resp.status()
+                    );
+                    while let Some(chunk) = resp.chunk().await? {
+                        let remaining = (slice_end + 1).saturating_sub(cursor) as usize;
+                        if remaining == 0 {
+                            break;
+                        }
+                        let take = chunk.len().min(remaining);
+                        let bytes = chunk.slice(..take);
+                        let write_off = cursor;
+                        let f = Arc::clone(&file);
+                        tokio::task::spawn_blocking(move || write_all_at(&f, write_off, &bytes))
+                            .await??;
+                        cursor += take as u64;
+                        let total_dl = downloaded.fetch_add(take as u64, Ordering::Relaxed) + take as u64;
+                        let pct = ((done_before + total_dl) * 100 / grand_total.max(1)).min(99);
+                        if last_pct.swap(pct, Ordering::Relaxed) != pct {
+                            let _ = pct_tx.send(pct as u8);
+                        }
+                    }
+                    ensure!(
+                        cursor > slice_end,
+                        "incomplete range {slice_start}-{slice_end} (stopped at {cursor})"
+                    );
+                    Ok(())
+                }
+                .await;
+
+                match res {
+                    Ok(()) => return Ok(()),
+                    Err(e) => {
+                        let written_this_try = cursor - slice_start;
+                        if written_this_try > 0 {
+                            downloaded.fetch_sub(written_this_try, Ordering::Relaxed);
+                        }
+                        last_err = Some(e);
+                        tokio::time::sleep(std::time::Duration::from_millis(
+                            400 * (attempt as u64 + 1),
+                        ))
+                        .await;
+                    }
+                }
+            }
+            Err(last_err.unwrap_or_else(|| anyhow!("range slice {slice_start}-{slice_end} failed")))
+        }));
+    }
+    drop(pct_tx);
+
+    while let Some(p) = pct_rx.recv().await {
+        progress(p);
+    }
+    for h in handles {
+        h.await??;
+    }
+    file.sync_data()?;
+    Ok(())
+}
+
+/// Downloads a single pinned file to `stage` (6-way parallel byte-range for `>= range_threshold`,
+/// resilient single-stream with 3x retry otherwise) and verifies exact byte count + SHA-256!
+async fn download_one_verified(
+    client: &reqwest::Client,
+    name: &str,
+    url: &str,
+    size: u64,
+    hash: &'static str,
+    stage: &Path,
+    done_before: u64,
+    grand_total: u64,
+    range_threshold: u64,
+    progress: &mut (dyn FnMut(u8) + Send),
+) -> Result<()> {
+    let probed = if size >= range_threshold {
+        probe_range(client, url).await.filter(|(_, remote_sz)| *remote_sz == size)
+    } else {
+        None
+    };
+
+    let result: Result<()> = if let Some((resolved_url, _)) = probed {
+        download_ranged_to_stage(
+            client,
+            &resolved_url,
+            stage,
+            size,
+            RANGE_WORKERS,
+            done_before,
+            grand_total,
+            progress,
+        )
+        .await
+    } else {
+        let mut last_err = None;
+        let mut ok = false;
+        for attempt in 0..SLICE_MAX_ATTEMPTS {
+            let attempt_res: Result<()> = async {
+                let mut response = client.get(url).send().await?.error_for_status()?;
+                let mut file = tokio::fs::File::create(stage).await?;
+                let mut count = 0u64;
+                let mut last_pct = u8::MAX;
+                while let Some(bytes) = response.chunk().await? {
+                    count += bytes.len() as u64;
+                    ensure!(count <= size, "Unexpected size for {name}");
+                    file.write_all(&bytes).await?;
+                    let current = (((done_before + count) * 100) / grand_total.max(1)).min(99) as u8;
+                    if current != last_pct {
+                        progress(current);
+                        last_pct = current;
+                    }
+                }
+                file.flush().await?;
+                ensure!(count == size, "Incomplete download for {name} ({count}/{size} bytes)");
+                Ok(())
+            }
+            .await;
+            match attempt_res {
+                Ok(()) => {
+                    ok = true;
+                    break;
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    tokio::time::sleep(std::time::Duration::from_millis(
+                        400 * (attempt as u64 + 1),
+                    ))
+                    .await;
+                }
+            }
+        }
+        if ok {
+            Ok(())
+        } else {
+            Err(last_err.unwrap_or_else(|| anyhow!("failed to download {name}")))
+        }
+    };
+
+    if let Err(e) = result {
+        let _ = tokio::fs::remove_file(stage).await;
+        return Err(e);
+    }
+
+    let valid = verify_file_sha256(stage.to_path_buf(), size, hash).await?;
+    if !valid {
+        let _ = tokio::fs::remove_file(stage).await;
+        anyhow::bail!("Could not verify SHA-256 for {name}. Retry the download.");
+    }
+    Ok(())
+}
+
+async fn atomic_replace(stage: &Path, dest: &Path) -> Result<()> {
+    #[cfg(windows)]
+    if dest.exists() {
+        let _ = tokio::fs::remove_file(dest).await;
+    }
+    tokio::fs::rename(stage, dest).await?;
+    Ok(())
+}
+
 async fn download_pinned_set(
     dir: &Path,
     files: &[PinnedFile],
-    mut progress: impl FnMut(u8),
+    progress: impl FnMut(u8) + Send,
+) -> Result<()> {
+    download_pinned_set_with_client(&build_download_client(true)?, dir, files, RANGE_THRESHOLD, progress).await
+}
+
+async fn download_pinned_set_with_client(
+    client: &reqwest::Client,
+    dir: &Path,
+    files: &[PinnedFile],
+    range_threshold: u64,
+    mut progress: impl FnMut(u8) + Send,
 ) -> Result<()> {
     tokio::fs::create_dir_all(dir).await?;
-    let client = reqwest::Client::builder()
-        .https_only(true)
-        .connect_timeout(std::time::Duration::from_secs(20))
-        .read_timeout(std::time::Duration::from_secs(90))
-        .build()?;
 
     let total: u64 = files.iter().map(|f| f.2).sum::<u64>().max(1);
     let mut received = 0u64;
-    let mut percent = 0u8;
 
     for &(name, url, size, hash) in files {
         let dest = dir.join(name);
-        if dest.is_file()
-            && std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0) == size
-        {
+        if verify_file_sha256(dest.clone(), size, hash).await.unwrap_or(false) {
             received += size;
-            let current = ((received * 100) / total).min(100) as u8;
-            if current != percent {
-                progress(current);
-                percent = current;
-            }
+            let pct = ((received * 100) / total).min(100) as u8;
+            progress(pct);
             continue;
         }
         let stage = dir.join(format!("{name}.part"));
-        let mut response = client.get(url).send().await?.error_for_status()?;
-        let mut file = tokio::fs::File::create(&stage).await?;
-        let mut digest = Sha256::new();
-        let mut count = 0u64;
-        while let Some(bytes) = response.chunk().await? {
-            count += bytes.len() as u64;
-            ensure!(count <= size, "Unexpected size for {name}");
-            digest.update(&bytes);
-            file.write_all(&bytes).await?;
-            let current = (((received + count) * 100) / total).min(100) as u8;
-            if current != percent {
-                progress(current);
-                percent = current;
-            }
-        }
-        file.flush().await?;
-        drop(file);
-        ensure!(
-            count == size && format!("{:x}", digest.finalize()) == hash,
-            "Could not verify SHA-256 for {name}. Retry the download."
-        );
-        tokio::fs::rename(stage, dest).await?;
+        download_one_verified(
+            client,
+            name,
+            url,
+            size,
+            hash,
+            &stage,
+            received,
+            total,
+            range_threshold,
+            &mut progress,
+        )
+        .await?;
+        atomic_replace(&stage, &dest).await?;
         received += size;
+        let pct = ((received * 100) / total).min(100) as u8;
+        progress(pct);
     }
     progress(100);
     Ok(())
 }
 
 /// One-click SHA-256-verified installer for `Dive-Reflex-0.6B` (`Q4_K_M` + `dive_ril.gbnf`).
-pub async fn download_reflex(progress: impl FnMut(u8)) -> Result<PathBuf> {
+pub async fn download_reflex(progress: impl FnMut(u8) + Send) -> Result<PathBuf> {
     let dir = buadive_providers::reflex_pack_dir()
         .context("Missing local application folder for reflex-pack")?;
     download_pinned_set(&dir, &REFLEX_FILES, progress).await?;
@@ -194,8 +502,8 @@ pub async fn download_reflex(progress: impl FnMut(u8)) -> Result<PathBuf> {
 }
 
 /// One-click SHA-256-verified installer for `OmniJev/OneJev-0.8B` (GGUF Q4_K_M + vision mmproj)
-/// into `%LOCALAPPDATA%\BUADive-Computer\onejev-pack\`. Skips files already on disk with matching size.
-pub async fn download_onejev(progress: impl FnMut(u8)) -> Result<PathBuf> {
+/// into `%LOCALAPPDATA%\BUADive-Computer\onejev-pack\`. Skips files already on disk with matching hash.
+pub async fn download_onejev(progress: impl FnMut(u8) + Send) -> Result<PathBuf> {
     let dir = buadive_providers::onejev_pack_dir()
         .context("Missing local application folder for onejev-pack")?;
     download_pinned_set(&dir, &ONEJEV_FILES, progress).await?;
@@ -204,7 +512,7 @@ pub async fn download_onejev(progress: impl FnMut(u8)) -> Result<PathBuf> {
 
 /// One-click SHA-256-verified installer for unified `Dive-Vision-0.8B` (GGUF Q4_K_M + mmproj + GBNF)
 /// into `%LOCALAPPDATA%\BUADive-Computer\vision-pack\`.
-pub async fn download_dive_vision(progress: impl FnMut(u8)) -> Result<PathBuf> {
+pub async fn download_dive_vision(progress: impl FnMut(u8) + Send) -> Result<PathBuf> {
     let dir = buadive_providers::vision_pack_dir()
         .context("Missing local application folder for vision-pack")?;
     download_pinned_set(&dir, &DIVE_VISION_FILES, progress).await?;
@@ -212,7 +520,7 @@ pub async fn download_dive_vision(progress: impl FnMut(u8)) -> Result<PathBuf> {
 }
 
 /// Downloads the unified `Dive-Vision-0.8B` Ultra-Fast local pack (620 MiB) with SHA-256 verification.
-pub async fn download_ultra_fast_packs(progress: impl FnMut(u8)) -> Result<()> {
+pub async fn download_ultra_fast_packs(progress: impl FnMut(u8) + Send) -> Result<()> {
     if ultra_fast_missing_mb() == 0 {
         return Ok(());
     }
@@ -248,43 +556,16 @@ pub fn configure(cfg: &mut VoiceConfig, dir: &Path, model: SpeechModel) {
     cfg.vad_model_path = dir.join("silero_vad.onnx").to_string_lossy().into_owned();
 }
 
-/// Fast one-click download of just the pinned speech model
+/// Fast one-click download of just the pinned speech model (6-way parallel ranged + SHA-256)
 /// when transcribe.cpp and Silero VAD are already available on this machine.
-pub async fn download_model(model: SpeechModel, mut progress: impl FnMut(u8)) -> Result<PathBuf> {
+pub async fn download_model(
+    model: SpeechModel,
+    progress: impl FnMut(u8) + Send,
+) -> Result<PathBuf> {
     let dir = models_folder()?;
-    tokio::fs::create_dir_all(&dir).await?;
-    let (name, url, size, hash) = model_file(model);
-    let stage = dir.join(format!("{name}.part"));
-    let dest = dir.join(name);
-
-    let client = reqwest::Client::builder()
-        .https_only(true)
-        .connect_timeout(std::time::Duration::from_secs(15))
-        .read_timeout(std::time::Duration::from_secs(45))
-        .build()?;
-    let mut response = client.get(url).send().await?.error_for_status()?;
-    let mut file = tokio::fs::File::create(&stage).await?;
-    let mut digest = Sha256::new();
-    let mut count = 0u64;
-    let mut percent = 0u8;
-    while let Some(bytes) = response.chunk().await? {
-        count += bytes.len() as u64;
-        ensure!(count <= size, "Unexpected size for {name}");
-        digest.update(&bytes);
-        file.write_all(&bytes).await?;
-        let current = ((count * 100) / size) as u8;
-        if current != percent {
-            progress(current);
-            percent = current;
-        }
-    }
-    file.flush().await?;
-    drop(file);
-    ensure!(
-        count == size && format!("{:x}", digest.finalize()) == hash,
-        "Could not verify {name}. Retry the download."
-    );
-    tokio::fs::rename(stage, &dest).await?;
+    let pinned = model_file(model);
+    let dest = dir.join(pinned.0);
+    download_pinned_set(&dir, &[pinned], progress).await?;
     Ok(dest)
 }
 
@@ -314,10 +595,12 @@ fn unpack(archive: &Path, root: &Path) -> Result<()> {
     Ok(())
 }
 
-pub async fn download(dir: &Path, model: SpeechModel, mut progress: impl FnMut(u8)) -> Result<()> {
-    let client = reqwest::Client::builder().https_only(true)
-        .connect_timeout(std::time::Duration::from_secs(15))
-        .read_timeout(std::time::Duration::from_secs(45)).build()?;
+pub async fn download(
+    dir: &Path,
+    model: SpeechModel,
+    mut progress: impl FnMut(u8) + Send,
+) -> Result<()> {
+    let client = build_download_client(true)?;
     tokio::fs::create_dir_all(dir).await?;
     #[cfg(target_os = "linux")]
     ensure!(
@@ -325,40 +608,47 @@ pub async fn download(dir: &Path, model: SpeechModel, mut progress: impl FnMut(u
         "This CPU needs a locally built speech runtime"
     );
     let files: Vec<PinnedFile> = RUNTIME.into_iter().chain([model_file(model)]).collect();
-    let total = files.iter().map(|f| f.2).sum::<u64>();
-    let mut received = 0;
-    let mut percent = 0;
+    let total = files.iter().map(|f| f.2).sum::<u64>().max(1);
+    let mut received = 0u64;
     for (name, url, size, hash) in files {
         let stage = dir.join(format!("{name}.part"));
         let dest = dir.join(name);
-        let mut response = client.get(url).send().await?.error_for_status()?;
-        let mut file = tokio::fs::File::create(&stage).await?;
-        let mut digest = Sha256::new();
-        let mut count = 0;
-        while let Some(bytes) = response.chunk().await? {
-            count += bytes.len() as u64;
-            ensure!(count <= size, "Unexpected size for {name}");
-            digest.update(&bytes);
-            file.write_all(&bytes).await?;
-            let current = ((received + count) * 100 / total) as u8;
-            if current != percent { progress(current); percent = current; }
+        if !name.ends_with(".whl")
+            && verify_file_sha256(dest.clone(), size, hash).await.unwrap_or(false)
+        {
+            received += size;
+            let pct = ((received * 100) / total).min(100) as u8;
+            progress(pct);
+            continue;
         }
-        file.flush().await?;
-        drop(file);
-        ensure!(count == size && format!("{:x}", digest.finalize()) == hash,
-            "Could not verify {name}. Retry the download.");
+        download_one_verified(
+            &client,
+            name,
+            url,
+            size,
+            hash,
+            &stage,
+            received,
+            total,
+            RANGE_THRESHOLD,
+            &mut progress,
+        )
+        .await?;
         if name.ends_with(".whl") {
             let (source, root) = (stage.clone(), dir.to_owned());
             tokio::task::spawn_blocking(move || unpack(&source, &root)).await??;
             tokio::fs::remove_file(stage).await?;
         } else {
-            tokio::fs::rename(stage, dest).await?;
+            atomic_replace(&stage, &dest).await?;
         }
         received += size;
+        let pct = ((received * 100) / total).min(100) as u8;
+        progress(pct);
     }
     for name in REQUIRED {
         ensure!(dir.join(name).is_file(), "Missing {name} in voice pack");
     }
+    progress(100);
     Ok(())
 }
 
@@ -413,6 +703,110 @@ fn every_speech_model_has_a_pinned_download() {
         assert!(url.starts_with("https://huggingface.co/") && url.ends_with(name) && !url.contains("/main/"));
         assert!(size > 0 && hash.len() == 64);
     }
+}
+
+#[tokio::test]
+async fn parallel_ranged_downloader_assembles_verifies_retries_and_skips_existing() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    // Synthetic 96 KiB payload with deterministic bytes + exact SHA-256
+    let payload: Vec<u8> = (0..98_304usize).map(|i| ((i * 31 + 17) % 251) as u8).collect();
+    let expected_hash: &'static str = Box::leak(format!("{:x}", Sha256::digest(&payload)).into_boxed_str());
+    let payload_arc = Arc::new(payload.clone());
+    let fail_once = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let req_count = Arc::new(AtomicU64::new(0));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let p_srv = Arc::clone(&payload_arc);
+    let fail_srv = Arc::clone(&fail_once);
+    let cnt_srv = Arc::clone(&req_count);
+
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((sock, _)) = listener.accept().await else { break };
+            let data = Arc::clone(&p_srv);
+            let fail = Arc::clone(&fail_srv);
+            let cnt = Arc::clone(&cnt_srv);
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(sock);
+                let mut range_hdr = None;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 || line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("range") {
+                            range_hdr = Some(v.trim().to_string());
+                        }
+                    }
+                }
+                let n = cnt.fetch_add(1, Ordering::SeqCst);
+                let mut sock = reader.into_inner();
+                // Inject one transient 503 on the 3rd request to verify per-slice retry!
+                if n == 2 && fail.swap(false, Ordering::SeqCst) {
+                    let _ = sock.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                    return;
+                }
+                if let Some(r) = range_hdr.and_then(|s| s.strip_prefix("bytes=").map(str::to_string)) {
+                    let (a, b) = r.split_once('-').unwrap();
+                    let start: usize = a.parse().unwrap();
+                    let end: usize = b.parse::<usize>().unwrap().min(data.len() - 1);
+                    let slice = &data[start..=end];
+                    let hdr = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        data.len(),
+                        slice.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(slice).await;
+                } else {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        data.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(&data).await;
+                }
+            });
+        }
+    });
+
+    let dir = std::env::temp_dir().join(format!("buadive-ranged-dl-{}", buadive_core::Uuid::new_v4()));
+    let url: &'static str = Box::leak(format!("http://{addr}/model.gguf").into_boxed_str());
+    let client = build_download_client(false).unwrap();
+    let seen_100 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen_cb = Arc::clone(&seen_100);
+    let files = [("model.gguf", url, payload.len() as u64, expected_hash)];
+
+    // Threshold = 16 KiB forces 6-way parallel ranged download on our 96 KiB payload + retry!
+    download_pinned_set_with_client(&client, &dir, &files, 16 * 1024, move |p| {
+        if p == 100 {
+            seen_cb.store(true, Ordering::Relaxed);
+        }
+    })
+    .await
+    .unwrap();
+    assert!(seen_100.load(Ordering::Relaxed));
+    assert_eq!(std::fs::read(dir.join("model.gguf")).unwrap(), payload);
+    assert!(!dir.join("model.gguf.part").exists());
+    let count_after_first = req_count.load(Ordering::SeqCst);
+    assert!(count_after_first >= 8, "expected probe + 6 slices + 1 retry, got {count_after_first}");
+
+    // Second run MUST verify existing SHA-256 and issue 0 HTTP requests!
+    download_pinned_set_with_client(&client, &dir, &files, 16 * 1024, |_| {}).await.unwrap();
+    assert_eq!(req_count.load(Ordering::SeqCst), count_after_first);
+
+    // Bad hash MUST fail cleanly and remove .part without corrupting destination
+    let bad = [("bad.gguf", url, payload.len() as u64, "0000000000000000000000000000000000000000000000000000000000000000")];
+    assert!(download_pinned_set_with_client(&client, &dir, &bad, 16 * 1024, |_| {}).await.is_err());
+    assert!(!dir.join("bad.gguf").exists());
+    assert!(!dir.join("bad.gguf.part").exists());
+
+    srv.abort();
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
