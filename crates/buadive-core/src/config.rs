@@ -265,6 +265,9 @@ pub struct VoiceConfig {
     /// Preferred microphone device name (`None` = system default input device)
     #[serde(default)]
     pub input_device: Option<String>,
+    /// Windows: take the microphone's sound before the driver's noise removal, when the driver allows it
+    #[serde(default)]
+    pub raw_microphone: bool,
     pub transcribe_dll_path: String,
     pub stt_model_path: String,
     /// Pin the source language for Cohere Transcribe 2. Other backends ignore this.
@@ -357,6 +360,7 @@ impl Default for VoiceConfig {
             enabled: true,
             always_listening: false,
             input_device: None,
+            raw_microphone: false,
             transcribe_dll_path,
             stt_model_path,
             cohere_vietnamese: false,

@@ -3531,6 +3531,20 @@ fn control_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
             ),
     );
     let other = section_card("Voice and memory", col().w_full().gap(10.)
+            .children(cfg!(windows).then(|| toggle_row(
+                "Unfiltered microphone",
+                "Skips the noise removal of the audio driver, which can cut the first sounds of words.",
+                s.cfg_snapshot.voice.raw_microphone,
+                "sw-raw-mic",
+                |s: &mut CompanionState| {
+                    s.cfg_snapshot.voice.raw_microphone = !s.cfg_snapshot.voice.raw_microphone;
+                    s.commit_config(true);
+                    if let Some(ref deps) = s.deps {
+                        deps.voice.reload(s.cfg_snapshot.voice.clone());
+                    }
+                },
+                k,
+            )))
             .child(toggle_row(
                 "Context speech correction",
                 "Normalize app & channel names from screen context without changing dictated text.",
