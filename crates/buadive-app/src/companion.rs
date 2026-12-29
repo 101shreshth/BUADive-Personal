@@ -4308,6 +4308,24 @@ mod tests {
     }
 
     #[test]
+    fn provider_startup_leaves_the_input_and_speed_controls_clear() {
+        for size in [(390., 300.), (600., 390.), (390., 400.), (390., 510.), (800., 500.)] {
+            let mut state = CompanionState::preview_demo();
+            state.runs.clear();
+            state.preview_startup = Some(state.cfg_snapshot.provider.clone());
+            let mut rt = preview_runtime(state, size, 1.);
+            rt.frame(0.);
+            let elements = rt.elements();
+            let notice = elements.iter().find(|el| el.key.as_deref() == Some("cli-startup")).unwrap();
+            for el in &elements {
+                if matches!(el.key.as_deref(), Some("composer-frame" | "home-ultra-fast")) {
+                    assert!(el.rect[1] + el.rect[3] <= notice.rect[1], "{size:?} {:?}", el.key);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn mute_wins_over_a_late_capture_frame() {
         let mut state = CompanionState::preview_demo();
         state.runs.clear();
