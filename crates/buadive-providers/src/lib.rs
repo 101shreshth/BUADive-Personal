@@ -23,10 +23,14 @@ pub use local_reflex::{
     discover_local_reflex, reflex_pack_dir, LocalReflexClient, LocalReflexReply, LocalReflexStatus,
 };
 pub use onejev::{
-    discover_onejev, onejev_pack_dir, shared_onejev, OneJevClient, OneJevStatus, VisualCheckResult,
+    discover_dive_vision, discover_onejev, onejev_pack_dir, shared_onejev, vision_pack_dir,
+    OneJevClient, OneJevStatus, VisualCheckResult,
 };
 pub use readiness::{ReadinessCache, ReadinessKey};
-pub use ril::{parse_reflex_ril, EscalateKind, ReflexDecision, RilStreamParser};
+pub use ril::{
+    parse_reflex_ril, scale_normalized_vision_decision, EscalateKind, ReflexDecision,
+    RilStreamParser,
+};
 pub use stream_parser::{
     is_allowed_tool, is_consequential_label, is_consequential_step, is_message_field,
     is_navigation_tool, is_reversible_early_stream_tool,

@@ -58,6 +58,15 @@ pub fn reflex_pack_dir() -> Option<PathBuf> {
 }
 
 pub fn discover_local_reflex() -> LocalReflexStatus {
+    // Prefer the unified 4-mode `Dive-Vision-0.8B` model when installed (single warm server!).
+    let unified = crate::onejev::discover_dive_vision();
+    if unified.model_path.is_some() {
+        return LocalReflexStatus {
+            model_path: unified.model_path,
+            server_exe: unified.server_exe,
+            model_size_mb: unified.total_size_mb,
+        };
+    }
     let mut model_path = None;
     let mut model_size_mb = 0;
 
@@ -235,6 +244,11 @@ impl LocalReflexClient {
         hist: &[String],
         compact_dom: &str,
     ) -> Result<LocalReflexReply> {
+        if crate::onejev::discover_dive_vision().is_ready() {
+            return crate::onejev::shared_onejev()
+                .infer_dom_ril(speech, is_final, hist, compact_dom)
+                .await;
+        }
         let port = self.ensure_running().await?;
         let started = Instant::now();
         let prompt = Self::build_prompt(speech, is_final, hist, compact_dom);
@@ -281,6 +295,9 @@ impl LocalReflexClient {
     /// Pre-warms the local `llama-server` and pins the system prompt KV cache in the background
     /// so the first real turn doesn't pay a 1.5s model-load cold start.
     pub async fn warm_up(&self) -> Result<()> {
+        if crate::onejev::discover_dive_vision().is_ready() {
+            return crate::onejev::shared_onejev().warm_up().await;
+        }
         let port = self.ensure_running().await?;
         let sys_prefix = format!("<|im_start|>system\n{REFLEX_SYSTEM_PROMPT}<|im_end|>\n");
         let _ = self

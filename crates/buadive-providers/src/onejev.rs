@@ -20,6 +20,8 @@ use tokio::sync::Mutex;
 
 pub const ONEJEV_MODEL_FILE: &str = "OneJev-0.8B.Q4_K_M.gguf";
 pub const ONEJEV_MMPROJ_FILE: &str = "OneJev-0.8B.mmproj-Q8_0.gguf";
+pub const DIVE_VISION_MODEL_FILE: &str = "dive-vision-0.8b-Q4_K_M.gguf";
+pub const DIVE_VISION_MMPROJ_FILE: &str = "dive-vision-0.8b.mmproj-Q8_0.gguf";
 
 const SYSTEM_PROMPT: &str = "Apply the question to the state. Choose exactly one of the listed options. \
 Respond with only its uppercase letter, with no explanation or reasoning.";
@@ -35,6 +37,8 @@ pub struct OneJevStatus {
     pub mmproj_path: Option<PathBuf>,
     pub server_exe: Option<PathBuf>,
     pub total_size_mb: u64,
+    /// True when the unified 4-mode `Dive-Vision-0.8B` model is installed and backing this slot.
+    pub is_unified_vision: bool,
 }
 
 impl OneJevStatus {
@@ -51,9 +55,14 @@ impl OneJevStatus {
     }
 
     pub fn summary(&self) -> String {
+        let label = if self.is_unified_vision {
+            "Dive-Vision 0.8B"
+        } else {
+            "OneJev 0.8B"
+        };
         match (&self.model_path, &self.mmproj_path, &self.server_exe) {
             (Some(_), Some(_), Some(_)) => {
-                format!("Ready · {} MB (Vision + Text, offline CPU)", self.total_size_mb)
+                format!("Ready · {label} · {} MB (Vision + Reflex + Voice, offline)", self.total_size_mb)
             }
             (Some(_), None, Some(_)) => {
                 format!("Ready (text-only · {} MB; mmproj missing)", self.total_size_mb)
@@ -65,6 +74,15 @@ impl OneJevStatus {
     }
 }
 
+/// Returns `%LOCALAPPDATA%\BUADive-Computer\vision-pack` (unified 4-mode `Dive-Vision-0.8B`).
+pub fn vision_pack_dir() -> Option<PathBuf> {
+    Some(
+        buadive_core::paths::local_data_root()?
+            .join("BUADive-Computer")
+            .join("vision-pack"),
+    )
+}
+
 /// Returns `%LOCALAPPDATA%\BUADive-Computer\onejev-pack` (or platform equivalent).
 pub fn onejev_pack_dir() -> Option<PathBuf> {
     Some(
@@ -74,7 +92,66 @@ pub fn onejev_pack_dir() -> Option<PathBuf> {
     )
 }
 
+/// Discovers the unified 4-mode `Dive-Vision-0.8B` local pack (`vision-pack/` or env overrides).
+pub fn discover_dive_vision() -> OneJevStatus {
+    let dir = vision_pack_dir();
+    let model_path = std::env::var("BUADIVE_VISION_MODEL")
+        .ok()
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+        .or_else(|| {
+            let d = dir.as_ref()?;
+            [
+                DIVE_VISION_MODEL_FILE,
+                "dive-vision-0.8b-Q5_K_M.gguf",
+                "dive-vision-0.8b-Q8_0.gguf",
+            ]
+            .iter()
+            .map(|n| d.join(n))
+            .find(|p| p.is_file())
+        });
+    let mmproj_path = std::env::var("BUADIVE_VISION_MMPROJ")
+        .ok()
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+        .or_else(|| {
+            let d = dir.as_ref()?;
+            [DIVE_VISION_MMPROJ_FILE, "dive-vision-0.8b.mmproj-f16.gguf"]
+                .iter()
+                .map(|n| d.join(n))
+                .find(|p| p.is_file())
+        });
+    let mut bytes = 0u64;
+    if let Some(ref p) = model_path {
+        bytes += std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+    }
+    if let Some(ref p) = mmproj_path {
+        bytes += std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+    }
+    let server_exe = dir
+        .map(|d| d.join(if cfg!(windows) { "llama-server.exe" } else { "llama-server" }))
+        .filter(|p| p.is_file())
+        .or_else(|| {
+            onejev_pack_dir()
+                .map(|d| d.join(if cfg!(windows) { "llama-server.exe" } else { "llama-server" }))
+                .filter(|p| p.is_file())
+        })
+        .or_else(|| resolve_executable("llama-server"));
+
+    OneJevStatus {
+        model_path,
+        mmproj_path,
+        server_exe,
+        total_size_mb: bytes >> 20,
+        is_unified_vision: true,
+    }
+}
+
 pub fn discover_onejev() -> OneJevStatus {
+    let unified = discover_dive_vision();
+    if unified.model_path.is_some() {
+        return unified;
+    }
     let dir = onejev_pack_dir();
     let model_path = std::env::var("BUADIVE_ONEJEV_MODEL")
         .ok()
@@ -115,6 +192,7 @@ pub fn discover_onejev() -> OneJevStatus {
         mmproj_path,
         server_exe,
         total_size_mb: bytes >> 20,
+        is_unified_vision: false,
     }
 }
 
@@ -398,6 +476,172 @@ impl OneJevClient {
             loading_prob,
             blocker,
             blocker_confidence,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+        })
+    }
+
+    /// Mode A (`Dive-Vision-0.8B`): zero-image UIA DOM -> RIL v2 desktop reflex on the shared server.
+    pub async fn infer_dom_ril(
+        &self,
+        speech: &str,
+        is_final: bool,
+        hist: &[String],
+        compact_dom: &str,
+    ) -> Result<crate::local_reflex::LocalReflexReply> {
+        let (port, _, _) = self.ensure_running().await?;
+        let started = Instant::now();
+        let wc = speech.split_whitespace().count();
+        let mode = if is_final {
+            "final".to_string()
+        } else {
+            format!("partial,w={wc}")
+        };
+        let mut user = format!("SPEECH[{mode}]: \"{speech}\"\n");
+        if !hist.is_empty() {
+            let tail: Vec<&str> = hist.iter().rev().take(3).rev().map(String::as_str).collect();
+            user.push_str(&format!("HIST: [{}]\n", tail.join("; ")));
+        }
+        user.push_str(compact_dom);
+        let prompt = format!(
+            "<|im_start|>system\n{}<|im_end|>\n\
+             <|im_start|>user\n{user}<|im_end|>\n\
+             <|im_start|>assistant\n<think>\n\n</think>\n«",
+            crate::ril::DIVE_VISION_DOM_SYSTEM
+        );
+        let body = json!({
+            "prompt": prompt,
+            "n_predict": 48,
+            "temperature": 0.0,
+            "top_k": 1,
+            "cache_prompt": true,
+            "id_slot": 0,
+            "grammar": crate::ril::REFLEX_RIL_GBNF.trim(),
+            "stop": ["»", "<|im_end|>"]
+        });
+        self.post_ril_completion(port, body, started, None).await
+    }
+
+    /// Mode B (`Dive-Vision-0.8B`): single-frame visual pixel grounding (`click!x,y` / `annotate!x,y`)
+    /// with automatic `0..1000` -> desktop pixel coordinate rescaling inside `target_rect`.
+    pub async fn infer_vision_ril(
+        &self,
+        speech: &str,
+        is_final: bool,
+        img_base64: &str,
+        target_rect: (i32, i32, i32, i32),
+    ) -> Result<crate::local_reflex::LocalReflexReply> {
+        let (port, has_vision, media_marker) = self.ensure_running().await?;
+        if !has_vision {
+            return Err(anyhow!("Dive-Vision-0.8B mmproj not installed"));
+        }
+        let started = Instant::now();
+        let wc = speech.split_whitespace().count();
+        let mode = if is_final {
+            "final".to_string()
+        } else {
+            format!("partial,w={wc}")
+        };
+        let prompt_str = format!(
+            "<|im_start|>system\n{}<|im_end|>\n\
+             <|im_start|>user\n{media_marker}\nSPEECH[{mode}]: \"{speech}\"<|im_end|>\n\
+             <|im_start|>assistant\n<think>\n\n</think>\n«",
+            crate::ril::DIVE_VISION_PIXEL_SYSTEM
+        );
+        let body = json!({
+            "prompt": {
+                "prompt_string": prompt_str,
+                "multimodal_data": [img_base64]
+            },
+            "n_predict": 32,
+            "temperature": 0.0,
+            "top_k": 1,
+            "cache_prompt": true,
+            "id_slot": 0,
+            "grammar": crate::ril::REFLEX_RIL_GBNF.trim(),
+            "stop": ["»", "<|im_end|>"]
+        });
+        self.post_ril_completion(port, body, started, Some(target_rect)).await
+    }
+
+    /// Mode C (`Dive-Vision-0.8B`): 2-frame DXGI live motion/game stream control (`Frame 1 -> Frame 2`).
+    pub async fn infer_stream_ril(
+        &self,
+        goal: &str,
+        prev_img_base64: &str,
+        curr_img_base64: &str,
+        target_rect: (i32, i32, i32, i32),
+    ) -> Result<crate::local_reflex::LocalReflexReply> {
+        let (port, has_vision, media_marker) = self.ensure_running().await?;
+        if !has_vision {
+            return Err(anyhow!("Dive-Vision-0.8B mmproj not installed"));
+        }
+        let started = Instant::now();
+        let prompt_str = format!(
+            "<|im_start|>system\n{}<|im_end|>\n\
+             <|im_start|>user\n{media_marker}\n{media_marker}\nGOAL: \"{goal}\"<|im_end|>\n\
+             <|im_start|>assistant\n<think>\n\n</think>\n«",
+            crate::ril::DIVE_VISION_STREAM_SYSTEM
+        );
+        let body = json!({
+            "prompt": {
+                "prompt_string": prompt_str,
+                "multimodal_data": [prev_img_base64, curr_img_base64]
+            },
+            "n_predict": 32,
+            "temperature": 0.0,
+            "top_k": 1,
+            "cache_prompt": true,
+            "id_slot": 0,
+            "grammar": crate::ril::REFLEX_RIL_GBNF.trim(),
+            "stop": ["»", "<|im_end|>"]
+        });
+        self.post_ril_completion(port, body, started, Some(target_rect)).await
+    }
+
+    /// Pre-warms the shared server so the first voice/reflex/vision turn skips model cold-load.
+    pub async fn warm_up(&self) -> Result<()> {
+        let _ = self.ensure_running().await?;
+        Ok(())
+    }
+
+    async fn post_ril_completion(
+        &self,
+        port: u16,
+        body: Value,
+        started: Instant,
+        scale_rect: Option<(i32, i32, i32, i32)>,
+    ) -> Result<crate::local_reflex::LocalReflexReply> {
+        let resp = self
+            .http
+            .post(format!("http://127.0.0.1:{port}/completion"))
+            .json(&body)
+            .send()
+            .await
+            .context("Dive-Vision /completion failed")?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let err_body = resp.text().await.unwrap_or_default();
+            return Err(anyhow!("Dive-Vision HTTP {status}: {err_body}"));
+        }
+        let val: Value = resp.json().await?;
+        let content = val
+            .get("content")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        let raw_ril = if content.ends_with('»') {
+            format!("«{content}")
+        } else {
+            format!("«{content}»")
+        };
+        let mut decision =
+            crate::ril::parse_reflex_ril(&raw_ril).map_err(|e| anyhow!("invalid Dive-Vision RIL: {e}"))?;
+        if let Some(rect) = scale_rect {
+            crate::ril::scale_normalized_vision_decision(&mut decision, rect);
+        }
+        Ok(crate::local_reflex::LocalReflexReply {
+            decision,
+            raw_ril,
             elapsed_ms: started.elapsed().as_millis() as u64,
         })
     }

@@ -27,16 +27,38 @@ key!combo | scroll!dir,n[,id] | open!\"url\" | app!\"name\" | switch!\"target\" 
 focus!\"win\" | app_ctrl!\"act\" | find!\"visual\" | confirm!act | wait_speech! | \
 noop! | stop! | escalate!vision|plan,\"why\" | done!\"msg\"";
 
+/// Mode A system prompt for unified `Dive-Vision-0.8B` (UIA DOM RIL + `annotate!`).
+pub const DIVE_VISION_DOM_SYSTEM: &str = "RIL desktop reflex. Emit ONLY one «...» command. Never think or explain.\n\
+Verbs: click!id|x,y | dbl!id | rclick!id | toggle!id | select!id | annotate!id|x,y | \
+type!\"txt\" | key!combo | scroll!dir,n[,id] | open!\"url\" | app!\"name\" | switch!\"target\" | \
+focus!\"win\" | app_ctrl!\"act\" | find!\"visual\" | confirm!act | wait_speech! | \
+noop! | stop! | escalate!vision|plan,\"why\" | done!\"msg\"";
+
+/// Mode B system prompt for unified `Dive-Vision-0.8B` (single-frame 0..1000 visual pixel grounding).
+pub const DIVE_VISION_PIXEL_SYSTEM: &str = "RIL visual reflex. Coordinates x,y are integers 0..1000 normalized to the image. \
+Never click when asked to highlight/show/annotate — use annotate!x,y. \
+Emit ONLY one «...» command. Never think or explain.\n\
+Verbs: click!x,y | dbl!x,y | rclick!x,y | annotate!x,y | type!\"txt\" | key!combo | \
+scroll!dir,n | open!\"url\" | app!\"name\" | switch!\"target\" | confirm!act | \
+wait_speech! | noop! | stop! | escalate!plan,\"why\" | done!\"msg\"";
+
+/// Mode C system prompt for unified `Dive-Vision-0.8B` (2-frame live DXGI motion/game stream).
+pub const DIVE_VISION_STREAM_SYSTEM: &str = "RIL live stream reflex. Frame 1 is previous, Frame 2 is current. \
+Coordinates x,y are 0..1000 normalized to Frame 2. Emit ONLY one «...» command.\n\
+Verbs: key!combo | click!x,y | annotate!x,y | scroll!dir,n | wait_speech! | \
+noop! | stop! | escalate!plan,\"why\" | done!\"msg\"";
+
 /// Canonical GBNF grammar for llama.cpp (`grammar` parameter) — guarantees 0.0% syntax error.
 pub const REFLEX_RIL_GBNF: &str = r#"
 root        ::= action (">" action){0,7} "»"
-action      ::= click | dbl | rclick | toggle | select | type-act | key-act | scroll | open-act | app-act | switch-act | focus-act | app-ctrl | find-act | confirm | wait-speech | noop | stop-act | escalate | done-act
+action      ::= click | dbl | rclick | toggle | select | annotate | type-act | key-act | scroll | open-act | app-act | switch-act | focus-act | app-ctrl | find-act | confirm | wait-speech | noop | stop-act | escalate | done-act
 
 click       ::= "click!" target
 dbl         ::= "dbl!" target
 rclick      ::= "rclick!" target
 toggle      ::= "toggle!" eid
 select      ::= "select!" eid
+annotate    ::= "annotate!" target
 type-act    ::= "type!" qstr
 key-act     ::= "key!" keycombo
 scroll      ::= "scroll!" dir "," num ("," eid)?
@@ -456,6 +478,32 @@ fn lower_action_atom(verb: &str, arg: &str) -> Result<PlannedStep, String> {
                 args: json!({"id": arg}),
             })
         }
+        "annotate" => {
+            if let Some((xs, ys)) = arg.split_once(',') {
+                let (Ok(x), Ok(y)) = (xs.trim().parse::<i64>(), ys.trim().parse::<i64>()) else {
+                    return Err(format!("invalid RIL annotate coordinates: {arg}"));
+                };
+                Ok(PlannedStep {
+                    tool: "annotate_screen".into(),
+                    args: json!({
+                        "items": [{
+                            "type": "circle",
+                            "cx": x,
+                            "cy": y,
+                            "rx": 30,
+                            "color": "cyan"
+                        }]
+                    }),
+                })
+            } else if !arg.is_empty() && arg.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                Ok(PlannedStep {
+                    tool: "annotate_screen".into(),
+                    args: json!({"id": arg, "color": "cyan"}),
+                })
+            } else {
+                Err(format!("invalid RIL annotate target: {arg}"))
+            }
+        }
         "scroll" => {
             let parts: Vec<&str> = arg.split(',').map(str::trim).collect();
             let dir = parts.first().copied().unwrap_or("").to_ascii_lowercase();
@@ -585,6 +633,44 @@ fn parse_ril_string(raw: &str) -> Result<String, String> {
     Ok(out)
 }
 
+/// Rescales normalized `0..1000` visual image coordinates returned by `Dive-Vision-0.8B` (Modes B/C)
+/// into exact desktop screen coordinates within `rect = (left, top, right, bottom)`.
+pub fn scale_normalized_vision_decision(decision: &mut ReflexDecision, rect: (i32, i32, i32, i32)) {
+    let (left, top, right, bottom) = rect;
+    let w = (right - left).max(1) as f64;
+    let h = (bottom - top).max(1) as f64;
+    let map_x = |nx: i64| -> i64 { left as i64 + ((nx.clamp(0, 1000) as f64 / 1000.0) * w).round() as i64 };
+    let map_y = |ny: i64| -> i64 { top as i64 + ((ny.clamp(0, 1000) as f64 / 1000.0) * h).round() as i64 };
+
+    let scale_step = |step: &mut PlannedStep| {
+        if step.tool == "click" {
+            if let (Some(nx), Some(ny)) = (step.args.get("x").and_then(|v| v.as_i64()), step.args.get("y").and_then(|v| v.as_i64())) {
+                step.args["x"] = json!(map_x(nx));
+                step.args["y"] = json!(map_y(ny));
+            }
+        } else if step.tool == "annotate_screen" {
+            if let Some(items) = step.args.get_mut("items").and_then(|v| v.as_array_mut()) {
+                for item in items {
+                    if let (Some(nx), Some(ny)) = (item.get("cx").and_then(|v| v.as_i64()), item.get("cy").and_then(|v| v.as_i64())) {
+                        item["cx"] = json!(map_x(nx));
+                        item["cy"] = json!(map_y(ny));
+                    }
+                }
+            }
+        }
+    };
+
+    match decision {
+        ReflexDecision::Actions { steps, .. } => {
+            for sa in steps {
+                scale_step(&mut sa.step);
+            }
+        }
+        ReflexDecision::Confirm(sa) => scale_step(&mut sa.step),
+        _ => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -653,5 +739,37 @@ mod tests {
             ReflexDecision::Actions { steps, done_summary }
             if steps.len() == 4 && done_summary.as_deref() == Some("Done")
         ));
+    }
+
+    #[test]
+    fn parses_annotate_verb_and_scales_normalized_vision_coordinates() {
+        let by_id = parse_reflex_ril("«annotate!e63»").unwrap();
+        assert!(matches!(
+            by_id,
+            ReflexDecision::Actions { ref steps, .. }
+            if steps.len() == 1 && steps[0].step.tool == "annotate_screen" && steps[0].step.args["id"] == "e63"
+        ));
+
+        let mut by_xy = parse_reflex_ril("«annotate!750,250»").unwrap();
+        scale_normalized_vision_decision(&mut by_xy, (100, 50, 1100, 850));
+        match by_xy {
+            ReflexDecision::Actions { steps, .. } => {
+                assert_eq!(steps[0].step.tool, "annotate_screen");
+                assert_eq!(steps[0].step.args["items"][0]["cx"], 850);
+                assert_eq!(steps[0].step.args["items"][0]["cy"], 250);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let mut click_xy = parse_reflex_ril("«click!500,500»").unwrap();
+        scale_normalized_vision_decision(&mut click_xy, (0, 0, 1920, 1080));
+        match click_xy {
+            ReflexDecision::Actions { steps, .. } => {
+                assert_eq!(steps[0].step.tool, "click");
+                assert_eq!(steps[0].step.args["x"], 960);
+                assert_eq!(steps[0].step.args["y"], 540);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
     }
 }
