@@ -904,9 +904,8 @@ impl CompanionState {
                 s.ultra_fast_installing = None;
                 match result {
                     Ok(_) => {
-                        s.cfg_snapshot.set_ultra_fast_mode(true);
-                        s.commit_config(true);
-                        s.toast = Some("Ultra-Fast local models installed and ready".into());
+                        // The user may have disabled the preset during the download.
+                        s.toast = Some("Local models installed".into());
                     }
                     Err(e) => {
                         s.ultra_fast_error = Some(format!("{e:#}"));
@@ -918,7 +917,7 @@ impl CompanionState {
 
     fn install_onejev(&mut self) {
         let (Some(deps), Some(handle)) = (self.deps.clone(), self.app_handle.clone()) else { return };
-        if self.onejev_installing.is_some() { return; }
+        if self.onejev_installing.is_some() || self.ultra_fast_installing.is_some() { return; }
         self.onejev_installing = Some(0);
         self.onejev_error = None;
         deps.runtime.spawn(async move {
