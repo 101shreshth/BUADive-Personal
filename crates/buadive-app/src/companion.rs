@@ -4403,6 +4403,14 @@ pub fn render_headless_snap(out_path: &str, tab: ActiveTab, screen: &str) -> any
             state.voice_ui.listening = false;
             state.voice_ui.partial_transcript.clear();
         }
+        "startup" | "startup-timeline" | "startup-settings" => {
+            state.preview_startup = Some(state.cfg_snapshot.provider.clone());
+            if screen == "startup" {
+                state.runs.clear();
+            } else if screen == "startup-settings" {
+                state.tab = ActiveTab::Models;
+            }
+        }
         "home-ultra" => {
             state.runs.clear();
             state.live_status.running = false;
