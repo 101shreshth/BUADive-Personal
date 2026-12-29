@@ -468,7 +468,7 @@ impl CompanionState {
             },
             voice_ui: VoiceUiState {
                 ready: true,
-                listening: true,
+                listening: false,
                 mic_name: "Microphone (Brio 105)".into(),
                 backend_label: "Cohere Transcribe 2 Nano (0.6.0)".into(),
                 last_heard: "open youtube and go to mrbeast".into(),
