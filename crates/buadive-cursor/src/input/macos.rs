@@ -433,7 +433,7 @@ pub fn mouse_multi_drag_drop_tracked(
         drop(held);
         pause(35);
     }
-    let &(drag_x, drag_y) = points.last().unwrap();
+    let &(drag_x, drag_y) = points.first().unwrap();
     mouse_drag_drop_tracked(src_hwnd, drag_x, drag_y, dst_hwnd, tx, ty, cursor)
 }
 
@@ -490,7 +490,7 @@ pub fn draw_paced(
 
 pub fn mouse_scroll(window: isize, (x, y): (i32, i32), direction: &str, ticks: i32) -> Result<()> {
     // One Windows wheel tick scrolls three lines.
-    let lines = ticks.clamp(1, 100) * 3;
+    let lines = ticks.clamp(1, 12) * 3;
     let (vertical, horizontal) = match direction {
         "up" => (lines, 0),
         "down" => (-lines, 0),

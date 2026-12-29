@@ -164,10 +164,10 @@ pub fn mouse_scroll(window: isize, (x, y): (i32, i32), direction: &str, ticks: i
     focus_if_given(window)?;
     let _restore = RestorePointer::new();
     move_to(x, y)?;
-    if wayland::send(Event::Scroll(axis, sign * ticks.clamp(1, 100)))? {
+    if wayland::send(Event::Scroll(axis, sign * ticks.clamp(1, 12)))? {
         return Ok(());
     }
-    DESKTOP.call(json!(["scroll", axis, sign * ticks.clamp(1, 100)]))
+    DESKTOP.call(json!(["scroll", axis, sign * ticks.clamp(1, 12)]))
 }
 pub fn send_hotkey(combo: &str) -> Result<()> {
     require_access()?;
@@ -528,7 +528,7 @@ pub fn mouse_multi_drag_drop_tracked(
         drop(held);
         pause(35);
     }
-    let &(drag_x, drag_y) = points.last().unwrap();
+    let &(drag_x, drag_y) = points.first().unwrap();
     mouse_drag_drop_tracked(src_hwnd, drag_x, drag_y, dst_hwnd, tx, ty, cursor)
 }
 

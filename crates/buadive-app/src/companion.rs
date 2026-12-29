@@ -102,6 +102,25 @@ static ICON_WIN_CLOSE: Icon = Icon {
     body: r#"<path d="M4.2 4.2L11.8 11.8M11.8 4.2L4.2 11.8" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/>"#,
 };
 
+const FEEDBACK_FORM_URL: &str = "https://forms.gle/5bHhbgA2NSRwJCUM9";
+const APP_SHORT_VERSION: &str = concat!(
+    "v",
+    env!("CARGO_PKG_VERSION_MAJOR"),
+    ".",
+    env!("CARGO_PKG_VERSION_MINOR")
+);
+
+static ICON_FEEDBACK: Icon = Icon {
+    name: "buadive-feedback",
+    view: 16.0,
+    body: r#"<path d="M2.5 3.2h11a1 1 0 0 1 1 1v7.1a1 1 0 0 1-1 1H6.2l-3.2 2.2v-2.2h-.5a1 1 0 0 1-1-1V4.2a1 1 0 0 1 1-1Z" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round" fill="none"/><path d="M5.2 6.8h5.6M5.2 9.4h3.6" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/>"#,
+};
+static ICON_EXTERNAL: Icon = Icon {
+    name: "buadive-external",
+    view: 16.0,
+    body: r#"<path d="M9.5 3h3.5v3.5M13 3l-5.5 5.5M6.5 4.2H4a1.2 1.2 0 0 0-1.2 1.2V12A1.2 1.2 0 0 0 4 13.2h6.6a1.2 1.2 0 0 0 1.2-1.2V9.5" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};
+
 // Companion palette. The overlay owns its own colours and text metrics.
 fn bg_void() -> Color { Color::srgb(0x000000) }
 fn bg_sidebar() -> Color { Color::srgb(0x050506) }
@@ -1727,10 +1746,11 @@ fn ultra_shortcut(s: &CompanionState, k: &Kit, key: &'static str) -> El {
 }
 
 fn build_sidebar(s: &CompanionState, k: &Kit, blurred: bool) -> El {
-    let brand = row().key("sidebar-brand").w_full().h(72.).px(20.).gap(11.)
+    let brand = row().key("sidebar-brand").w_full().h(72.).px(20.).gap(9.)
         .window_drag().items_center()
         .child(crate::art::sidebar_mark(34.))
-        .child(text("BUA Dive").font(inter_style(18., 620.).lh(24.)).color(text_primary()));
+        .child(text("BUA Dive").font(inter_style(18., 620.).lh(24.)).color(text_primary()))
+        .child(pill_badge(APP_SHORT_VERSION, text_muted()));
 
     let model = row().key("sidebar-model").w_full().h(56.).px(11.).gap(8.)
         .items_center().radius(10.).hover(bg_hover()).role("button").label("Change model")
@@ -1843,6 +1863,27 @@ fn build_sidebar(s: &CompanionState, k: &Kit, blurred: bool) -> El {
 
     let ultra_button = ultra_shortcut(s, k, "sidebar-ultra-fast").w_full();
 
+    let feedback_button = row().key("sidebar-feedback").w_full()
+        .h(36.).px(10.).gap(9.).radius(9.).items_center().hover(bg_hover())
+        .role("button").label("Feedback / Complaints")
+        .help("Open the BUA Dive feedback & complaints form in your default browser.")
+        .on_press(|s: &mut CompanionState| {
+            s.menu_open = false;
+            if s.deps.is_some() {
+                if let Err(err) = buadive_cursor::AppCatalog::open_url(FEEDBACK_FORM_URL) {
+                    s.toast = Some(format!("Couldn't open feedback form: {err}"));
+                } else {
+                    s.toast = Some("Opened Feedback / Complaints form in your browser.".into());
+                }
+            } else {
+                s.toast = Some("Opened Feedback / Complaints form in your browser.".into());
+            }
+        })
+        .child(icon(&ICON_FEEDBACK, 15.5).color(text_muted()))
+        .child(text("Feedback / Complaints").truncate().font(inter_style(12.5, 500.).lh(16.)).color(text_muted()))
+        .child(el().grow(1.))
+        .child(icon(&ICON_EXTERNAL, 13.).color(text_dim()));
+
     let mut footer = col().w_full().px(12.).pt(8.).pb(12.).gap(5.)
         .border_sides([1., 0., 0., 0.], text_primary().alpha(0.07));
     if crate::updates::ready() {
@@ -1853,7 +1894,7 @@ fn build_sidebar(s: &CompanionState, k: &Kit, blurred: bool) -> El {
                 s.settings_page = 4;
             }).build(k).key("show-updates"));
     }
-    let footer = footer.child(ultra_button).child(shortcut_button).child(model);
+    let footer = footer.child(ultra_button).child(shortcut_button).child(model).child(feedback_button);
 
     let sidebar = if blurred && cfg!(target_os = "macos") {
         col().fill(bg_sidebar().alpha(0.90)).system_material(rune::SystemMaterial::Sidebar)
@@ -4831,5 +4872,23 @@ mod tests {
         let mut response = CloseResponse::Defer;
         rt.update(|s, tx| response = handle_close_request(s, tx));
         assert_eq!(response, CloseResponse::Close);
+    }
+
+    #[test]
+    fn sidebar_shows_v5_brand_and_feedback_button_below_model_selection() {
+        assert_eq!(APP_SHORT_VERSION, "v5.0");
+        assert_eq!(FEEDBACK_FORM_URL, "https://forms.gle/5bHhbgA2NSRwJCUM9");
+        let mut rt = preview_runtime(CompanionState::preview_demo(), (1140., 720.), 1.);
+        rt.frame(0.);
+        let elements = rt.elements();
+        let rect = |key| elements.iter().find(|e| e.key.as_deref() == Some(key)).unwrap().rect;
+        let model_r = rect("sidebar-model");
+        let fb_r = rect("sidebar-feedback");
+        assert!(
+            fb_r[1] >= model_r[1] + model_r[3],
+            "feedback button ({fb_r:?}) must sit below model selector ({model_r:?})"
+        );
+        rt.click("sidebar-feedback");
+        assert!(rt.state.toast.as_deref().is_some_and(|t| t.contains("Feedback / Complaints")));
     }
 }
