@@ -1034,8 +1034,13 @@ impl ToolExecutor {
                     // that report S_OK without firing React onClick — use hardware mouse_click!
                     #[cfg(target_os = "linux")]
                     check_cancel()?;
+                    let is_explorer_file_item = last_snap.is_some_and(|s| {
+                        s.window.process_name.eq_ignore_ascii_case("explorer.exe")
+                            && matches!(node.role.as_str(), "item" | "edit" | "group")
+                    });
                     let prefer_hw_click = double
                         || right
+                        || (!linux_independent && is_explorer_file_item)
                         || !linux_independent && last_snap.is_some_and(|s| {
                             is_chromium_or_browser(&s.window.process_name)
                                 && !matches!(
@@ -1600,7 +1605,7 @@ impl ToolExecutor {
                 let (dst_hwnd, default_dst_xy) = if let Some(ref q) = to_window_q {
                     let wins = self.uia.list_windows().await?;
                     let is_generic_browser = matches!(q.as_str(), "browser" | "my browser" | "web browser");
-                    let target_win = wins
+                    let other_win = wins
                         .iter()
                         .find(|w| {
                             w.hwnd != window
@@ -1610,21 +1615,34 @@ impl ToolExecutor {
                                     window_matches_query(w, q)
                                 })
                         })
-                        .cloned()
-                        .ok_or_else(|| {
-                            let open_list: Vec<String> = wins
-                                .iter()
-                                .filter(|w| w.hwnd != window && !w.title.is_empty())
-                                .take(6)
-                                .map(|w| format!("\"{}\"", short_label(&w.title, 28)))
-                                .collect();
-                            anyhow!(
-                                "no destination window matching '{}' (open windows: {})",
-                                q,
-                                open_list.join(", ")
-                            )
-                        })?;
-                    (Some(target_win.hwnd), Some(target_win.rect.center()))
+                        .cloned();
+                    if let Some(target_win) = other_win {
+                        (Some(target_win.hwnd), Some(target_win.rect.center()))
+                    } else if wins.iter().any(|w| {
+                        w.hwnd == window
+                            && (if is_generic_browser {
+                                is_chromium_or_browser(&w.process_name)
+                            } else {
+                                window_matches_query(w, q)
+                            })
+                    }) {
+                        // Model passed `to_window` naming the CURRENT active window (same-window
+                        // drag, e.g. dragging files into a folder inside the same File Explorer
+                        // window) — treat cleanly as same-window drag!
+                        (None, None)
+                    } else {
+                        let open_list: Vec<String> = wins
+                            .iter()
+                            .filter(|w| w.hwnd != window && !w.title.is_empty())
+                            .take(6)
+                            .map(|w| format!("\"{}\"", short_label(&w.title, 28)))
+                            .collect();
+                        return Err(anyhow!(
+                            "no destination window matching '{}' (open windows: {})",
+                            q,
+                            open_list.join(", ")
+                        ));
+                    }
                 } else {
                     (None, None)
                 };
@@ -2758,12 +2776,42 @@ impl ToolExecutor {
             }
         }
 
-        // Pass 2: Memory-recalled tab titles (e.g. "youtube" -> "(39) lofi music" from recent-tabs.json)
+        // Pass 2: Memory-recalled tab titles (e.g. "youtube" -> "(39) lofi music" from recent-tabs.json).
+        // Require EXACT normalized key match (never loose substring like "Ali Sharjeel" matching
+        // GitHub tab "AliSharjeell (Ali Sharjeel)") AND skip any tab whose latest recorded host
+        // explicitly belongs to a DIFFERENT site brand!
+        let mut matched_via_memory = false;
+        let requested_brand = buadive_core::memory::detect_known_site_brand(query)
+            .or_else(|| url_hint.and_then(buadive_core::memory::detect_known_site_brand));
         if best.is_none() && !memory_candidates.is_empty() {
+            let mem_keys: Vec<String> = memory_candidates
+                .iter()
+                .map(|m| buadive_core::memory::normalize_tab_match_key(m))
+                .filter(|k| k.len() >= 2)
+                .collect();
             for (win, tab) in &all_tabs {
-                let score = buadive_uia::score_browser_tab_match(&tab.title, &memory_candidates);
-                if score > 0 && best.as_ref().is_none_or(|(bs, _, _)| score > *bs) {
-                    best = Some((score, win.clone(), tab.clone()));
+                let tab_key = buadive_core::memory::normalize_tab_match_key(&tab.title);
+                if tab_key.len() < 2 {
+                    continue;
+                }
+                if let Some(req_brand) = requested_brand {
+                    if let Some(tab_brand) = buadive_core::memory::detect_known_site_brand(&tab.title)
+                        .or_else(|| {
+                            self.memory
+                                .host_for_tab_title(&tab.title)
+                                .as_deref()
+                                .and_then(buadive_core::memory::detect_known_site_brand)
+                        })
+                    {
+                        if tab_brand != req_brand {
+                            continue;
+                        }
+                    }
+                }
+                if mem_keys.iter().any(|mk| mk == &tab_key) {
+                    best = Some((60, win.clone(), tab.clone()));
+                    matched_via_memory = true;
+                    break;
                 }
             }
         }
@@ -2806,8 +2854,12 @@ impl ToolExecutor {
             .map(|w| w.title)
             .filter(|t| t != &win.title || tab.is_selected)
             .unwrap_or_else(|| tab.title.clone());
-        self.memory
-            .record_visit(url_hint, &tab.title, &fresh_win_title, &win.process_name);
+        self.memory.record_visit(
+            if matched_via_memory { None } else { url_hint },
+            &tab.title,
+            &fresh_win_title,
+            &win.process_name,
+        );
         Some((win, tab))
     }
 
@@ -3558,6 +3610,7 @@ fn parse_single_annotation(obj: &Value, last_snap: Option<&UiSnapshot>) -> Optio
         .map(|s| s.to_string());
     let kind = obj
         .get("type")
+        .or_else(|| obj.get("shape"))
         .and_then(|v| v.as_str())
         .unwrap_or("box")
         .to_ascii_lowercase();
@@ -3647,11 +3700,21 @@ fn parse_single_annotation(obj: &Value, last_snap: Option<&UiSnapshot>) -> Optio
         _ => {
             let x = obj.get("x")?.as_i64()? as i32;
             let y = obj.get("y")?.as_i64()? as i32;
-            let w = obj.get("width").or_else(|| obj.get("w"))?.as_i64()? as i32;
-            let h = obj.get("height").or_else(|| obj.get("h"))?.as_i64()? as i32;
+            let (bx, by, w, h) = match (
+                obj.get("width").or_else(|| obj.get("w")).and_then(|v| v.as_i64()),
+                obj.get("height").or_else(|| obj.get("h")).and_then(|v| v.as_i64()),
+            ) {
+                (Some(w), Some(h)) => (x, y, (w as i32).max(12), (h as i32).max(12)),
+                _ => {
+                    // Graceful point-highlight default when model passes `{x, y, label}` without w/h
+                    let dw = 110;
+                    let dh = 42;
+                    (x - dw / 2, y - dh / 2, dw, dh)
+                }
+            };
             Some(vec![AnnotationItem::Box {
-                x,
-                y,
+                x: bx,
+                y: by,
                 width: w,
                 height: h,
                 color,
@@ -3664,6 +3727,7 @@ fn parse_single_annotation(obj: &Value, last_snap: Option<&UiSnapshot>) -> Optio
 
 fn parse_annotation_args(args: &Value, last_snap: Option<&UiSnapshot>) -> Result<Vec<AnnotationItem>> {
     let mut out = Vec::new();
+    let explicit_coords_used = args.get("id").is_none() && args.get("name").is_none();
     if let Some(items) = args.get("items").and_then(|v| v.as_array()) {
         for item in items {
             if let Some(parsed) = parse_single_annotation(item, last_snap) {
@@ -3677,6 +3741,32 @@ fn parse_annotation_args(args: &Value, last_snap: Option<&UiSnapshot>) -> Result
         return Err(anyhow!(
             "annotate_screen requires 'id'/'name' (UIA target), explicit box/circle/arrow/line/label args, or 'items' array"
         ));
+    }
+    // Catch unconverted 480p/360p screenshot pixel coords on multi-monitor setups (e.g. y=55 when
+    // active window is on an upper monitor at y=-2171..-61) so highlights ALWAYS land on the target!
+    if explicit_coords_used {
+        if let Some(win) = last_snap.map(|s| s.window.rect).filter(|r| !r.is_empty()) {
+            let margin = 140;
+            for item in &out {
+                let pt = match item {
+                    AnnotationItem::Box { x, y, width, height, .. } => (*x + *width / 2, *y + *height / 2),
+                    AnnotationItem::Circle { cx, cy, .. } => (*cx, *cy),
+                    AnnotationItem::Label { x, y, .. } => (*x, *y),
+                    AnnotationItem::Arrow { to_x, to_y, .. } => (*to_x, *to_y),
+                    AnnotationItem::Line { points, .. } => points.first().copied().unwrap_or((win.left, win.top)),
+                };
+                if pt.0 < win.left - margin
+                    || pt.0 > win.right + margin
+                    || pt.1 < win.top - margin
+                    || pt.1 > win.bottom + margin
+                {
+                    return Err(anyhow!(
+                        "annotate_screen coord ({},{}) is outside active window [{},{}..{},{}] — convert screenshot (ix,iy) pixels to real screen coords using the screenshot formula (or pass UIA id/name)!",
+                        pt.0, pt.1, win.left, win.top, win.right, win.bottom
+                    ));
+                }
+            }
+        }
     }
     Ok(out)
 }
@@ -4193,13 +4283,34 @@ pub(crate) fn resolve_scroll_target_detailed(
         return Ok((best.center(), "scrollable_panel", best.rect));
     }
 
+    // 2b. Focused floating popup/group/dialog container (e.g. YouTube's "Accounts" switcher
+    //     exposed as `group "Back Accounts ..." *FOCUS*` whose items are mostly `text` nodes
+    //     rather than >=4 `menu`/`link` rows — MUST beat unfocused sidebars like YouTube's Guide!).
+    let top_chrome_cutoff = win.top + 92;
+    let max_popup_w = ((win_w * 35) / 100).clamp(460, 720);
+    if let Some(foc_popup) = snap
+        .nodes
+        .iter()
+        .filter(|n| {
+            n.has_focus
+                && !n.rect.is_empty()
+                && !in_rail(n)
+                && matches!(n.role.as_str(), "group" | "dialog" | "menu" | "list" | "pane")
+                && n.rect.top >= top_chrome_cutoff
+                && n.rect.width() >= 180
+                && n.rect.width() <= max_popup_w + 120
+                && n.rect.height() >= 180
+        })
+        .min_by_key(|n| (n.rect.width() as i64) * (n.rect.height() as i64))
+    {
+        return Ok((foc_popup.center(), "focused_popup", foc_popup.rect));
+    }
+
     // 3. Narrow floating vertical popup column (e.g. YouTube's "Accounts" channel switcher where
     //    Chromium exposes stacked `menu`/`item`/`link`/`btn` rows without advertising `UiLayer::Menu`
     //    or `ScrollPattern`).
     //    D4.3 CRITICAL: Keep `has_focus` STRICTLY above `menu_role` and `count` so a focused popup
     //    ALWAYS beats a denser inset sidebar regardless of left/right monitor layout!
-    let top_chrome_cutoff = win.top + 92;
-    let max_popup_w = ((win_w * 35) / 100).clamp(460, 720);
     let popup_rows: Vec<&buadive_uia::UiNode> = snap
         .nodes
         .iter()
