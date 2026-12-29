@@ -50,6 +50,11 @@ static ICON_NEXT: Icon = Icon {
     view: 16.,
     body: r#"<path d="m6.5 4 4 4-4 4" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
 };
+static ICON_TERMINAL: Icon = Icon {
+    name: "dive-terminal",
+    view: 16.,
+    body: r#"<path d="M2 3.5 6.5 8 2 12.5M8.5 12.5H14" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};
 static ICON_BOLT: Icon = Icon {
     name: "dive-bolt",
     view: 16.,
@@ -590,14 +595,12 @@ impl CompanionState {
 
     // Startup guards can enter and leave without a trace event. Never reuse a
     // previous provider's label while the user switches models.
-    fn cli_startup(&self) -> Option<String> {
+    fn cli_starting(&self) -> bool {
         let provider = &self.cfg_snapshot.provider;
         if let Some(deps) = &self.deps {
-            deps.harness.providers.startup_status_for(provider)
+            deps.harness.providers.startup_status_for(provider).is_some()
         } else {
-            self.preview_startup.as_ref().filter(|kind| *kind == provider)
-                .and_then(buadive_providers::ProviderEngine::cli_startup_label)
-                .map(str::to_owned)
+            self.preview_startup.as_ref() == Some(provider)
         }
     }
 
@@ -1417,18 +1420,6 @@ fn build_custom_titlebar(s: &CompanionState) -> El {
                     .font(inter_style(10.5, 500.0).lh(13.0))
                     .color(text_primary()),
             )
-    } else if let Some(cli_boot) = s.cli_startup().filter(|_| s.tab != ActiveTab::Timeline) {
-        row()
-            .px(8.0)
-            .py(2.0)
-            .radius(5.0)
-            .fill(bg_elevated())
-            .border(1.0, border_strong())
-            .child(
-                text(cli_boot).truncate()
-                    .font(inter_style(10.5, 550.0).lh(13.0))
-                    .color(text_primary()),
-            )
     } else {
         el()
     };
@@ -1575,6 +1566,27 @@ fn speech_model_banner(s: &CompanionState, k: &Kit) -> Option<El> {
     )
 }
 
+fn startup_notice(provider: &ProviderKind, (width, height): (f32, f32)) -> El {
+    let compact = height < 400. || width < 340.;
+    let inset = if compact { 10. } else { 18. };
+    let title = format!("Starting {} CLI", provider.short_name());
+    let mut copy = col().grow(1.).shrink().min_w(0.).gap(2.)
+        .child(text(title.clone()).truncate().font(inter_style(13.5, 560.).lh(18.)).color(text_primary()));
+    if !compact {
+        copy = copy.child(text("The first launch can take a few seconds.")
+            .truncate().font(inter_style(12.5, 430.).lh(17.)).color(text_muted()));
+    }
+    row().key("cli-startup").role("status").label(title)
+        .pin(None, None, Some(inset), Some(inset))
+        .w((width - 2. * inset).clamp(0., if compact { 228. } else { 290. }))
+        .items_center().gap(12.).px(14.).py(if compact { 9. } else { 13. })
+        .fill(bg_elevated()).border(1., border_strong()).radius(13.)
+        .shadow(5., 18., bg_void().alpha(0.4))
+        .child(row().size(30., 30.).radius(8.).center().fill(bg_hover())
+            .child(icon(&ICON_TERMINAL, 16.).color(accent())))
+        .child(copy)
+}
+
 pub fn view(s: &CompanionState, cx: &mut Cx<CompanionState>) -> El {
     let k = companion_kit();
 
@@ -1597,6 +1609,8 @@ pub fn view(s: &CompanionState, cx: &mut Cx<CompanionState>) -> El {
     if let Some(banner) = speech_model_banner(s, &k) {
         content = content.child(banner);
     }
+    // Keep the notification out of layout and above a docked command bar.
+    let mut notice = s.cli_starting().then(|| startup_notice(&s.cfg_snapshot.provider, cx.window_size()));
     content = content.child(match s.tab {
         ActiveTab::Timeline => {
             let input = composer(s, &k, layout.stack);
@@ -1604,12 +1618,13 @@ pub fn view(s: &CompanionState, cx: &mut Cx<CompanionState>) -> El {
                 layout.home(s, !cx.is_reduced_motion() && cx.window_focused(), input)
             } else {
                 col().w_full().grow(1.).shrink().min_h(0.)
-                    .child(build_timeline_pane(s, &k, layout.stack)).child(input)
+                    .child(build_timeline_pane(s, &k, layout.stack).children(notice.take()))
+                    .child(input)
             }
         }
         ActiveTab::Models => build_models_pane(s, &k, layout.stack),
         ActiveTab::Tests => build_tests_pane(s, &k),
-    });
+    }).children(notice);
     if layout.compact {
         root.child(content)
     } else {
@@ -1927,33 +1942,6 @@ fn composer(s: &CompanionState, k: &Kit, stack: bool) -> El {
         else if !s.voice_ui.partial_transcript.is_empty() { Some(&s.voice_ui.partial_transcript) }
         else { s.toast.as_ref() };
     let mut panel = col().w_full().px(28.).pb(26.).pt(14.).gap(10.).fill(bg_void());
-    if let Some(cli_boot) = s.cli_startup() {
-        panel = panel.child(
-            row()
-                .w_full()
-                .px(12.)
-                .py(8.)
-                .gap(8.)
-                .items_center()
-                .fill(bg_elevated())
-                .radius(10.)
-                .border(1., border_strong())
-                .child(
-                    text("Starting")
-                        .font(inter_style(10.5, 650.))
-                        .color(text_primary()),
-                )
-                .child(
-                    text(format!("{cli_boot} may take a few seconds the first time."))
-                        .grow(1.)
-                        .shrink()
-                        .min_w(0.)
-                        .font(inter_style(12., 450.))
-                        .color(text_muted())
-                        .truncate(),
-                ),
-        );
-    }
     if let Some(ref net_msg) = s.live_status.network_prompt {
         let badge = s
             .live_status
