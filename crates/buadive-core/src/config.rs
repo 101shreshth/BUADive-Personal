@@ -555,6 +555,9 @@ pub struct ByokConfig {
     pub freebuff_api_key: String,
     #[serde(default)]
     pub gemini_base_url: String,
+    /// The key has the small limits of Google's free tier, so requests are saved
+    #[serde(default)]
+    pub gemini_free_key: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -771,6 +774,22 @@ impl AppConfig {
         cfg!(unix) && self.answers_on_screen
     }
 
+    /// Sends no request to check the model before a local command, and none for a sentence that is
+    /// still being spoken.
+    pub fn saves_model_requests(&self) -> bool {
+        self.provider == ProviderKind::GeminiByok && self.api().gemini_free_key
+    }
+
+    /// The model that takes over single turns of complex or stuck tasks. Empty when there is none.
+    pub fn strong_model(&self) -> &str {
+        let chosen = self.stuck_escalation_model.trim();
+        if chosen.is_empty() && self.saves_model_requests() && self.model.contains("flash-lite") {
+            "gemini-helium"
+        } else {
+            chosen
+        }
+    }
+
     pub fn is_app_excluded(&self, process_name: &str, window_title: &str) -> bool {
         is_excluded_app(&self.excluded_apps, process_name, window_title)
     }
@@ -785,6 +804,11 @@ impl AppConfig {
 
     pub fn api(&self) -> &ByokConfig {
         self.account(&self.provider).filter(|a| a.kind.is_byok()).map_or(&self.byok, |a| &a.api)
+    }
+
+    pub fn api_mut(&mut self) -> &mut ByokConfig {
+        let account = self.accounts.iter_mut().find(|a| a.kind.is_byok() && a.kind == self.provider && a.selected);
+        account.map_or(&mut self.byok, |a| &mut a.api)
     }
 
     pub fn save_model(&mut self) {
@@ -863,6 +887,7 @@ impl AppConfig {
                 {
                     cfg.model = "default".to_string();
                 }
+                cfg.replace_retired_gemini_models();
                 return cfg;
             }
         }
@@ -899,6 +924,21 @@ impl AppConfig {
                 self.model = base.to_string();
                 self.reasoning_effort = eff;
                 break;
+            }
+        }
+    }
+
+    /// Google retired Gemini 2.5 Flash and Pro and names these replacements.
+    fn replace_retired_gemini_models(&mut self) {
+        let kind = ProviderKind::GeminiByok;
+        let current = (self.provider == kind).then_some(&mut self.model);
+        let default = self.default_models.get_mut(&kind).map(|(model, _)| model);
+        let accounts = self.accounts.iter_mut().filter(|a| a.kind == kind).map(|a| &mut a.model);
+        for model in current.into_iter().chain(default).chain(accounts) {
+            match model.trim() {
+                "gemini-2.5-flash" => *model = "gemini-3.5-flash-lite".to_string(),
+                "gemini-2.5-pro" => *model = "gemini-3.8-flash".to_string(),
+                _ => {}
             }
         }
     }
@@ -1096,6 +1136,46 @@ mod tests {
         cfg.normalize_model_variant();
         assert_eq!(cfg.model, "gemini-4-neon");
         assert_eq!(cfg.reasoning_effort, ReasoningEffort::High);
+    }
+
+    #[test]
+    fn helium_helps_flash_lite_on_a_free_gemini_key() {
+        let mut cfg = AppConfig {
+            provider: ProviderKind::GeminiByok,
+            model: "gemini-3.5-flash-lite".into(),
+            ..Default::default()
+        };
+        assert_eq!(cfg.strong_model(), "");
+        cfg.api_mut().gemini_free_key = true;
+        assert!(cfg.saves_model_requests());
+        assert_eq!(cfg.strong_model(), "gemini-helium");
+        cfg.model = "gemini-4-carbon".into();
+        assert_eq!(cfg.strong_model(), "");
+        cfg.provider = ProviderKind::OpenAiByok;
+        assert!(!cfg.saves_model_requests());
+        cfg.stuck_escalation_model = "deep-model".into();
+        assert_eq!(cfg.strong_model(), "deep-model");
+    }
+
+    #[test]
+    fn retired_gemini_models_are_replaced() {
+        let mut cfg = AppConfig {
+            provider: ProviderKind::GeminiByok,
+            model: "gemini-2.5-flash".into(),
+            ..Default::default()
+        };
+        cfg.save_model();
+        cfg.add_account(ProviderKind::GeminiByok, "Work", "gemini-2.5-pro").unwrap();
+        cfg.replace_retired_gemini_models();
+        assert_eq!(cfg.model, "gemini-3.8-flash");
+        assert_eq!(cfg.accounts[0].model, "gemini-3.8-flash");
+        assert_eq!(cfg.default_models[&ProviderKind::GeminiByok].0, "gemini-3.5-flash-lite");
+
+        for model in ["gemini-3.5-flash-lite", "gemini-4-carbon"] {
+            cfg.model = model.into();
+            cfg.replace_retired_gemini_models();
+            assert_eq!(cfg.model, model);
+        }
     }
 
     #[test]

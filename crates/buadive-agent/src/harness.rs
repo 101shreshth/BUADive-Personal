@@ -181,6 +181,9 @@ pub struct AgentHarness {
     pub confirm_handler: Option<Arc<dyn Fn(&str, &str, &str) -> bool + Send + Sync>>,
 }
 
+/// Turns of one drawing that the stronger model may take. Most drawings need two or three.
+const MAX_DRAWING_TURNS: usize = 6;
+
 impl AgentHarness {
     pub fn new(
         providers: ProviderEngine,
@@ -737,7 +740,7 @@ impl AgentHarness {
         let mut offline_attempts = 0u8;
         let linux_independent = cfg!(target_os = "linux") && cfg.pointer_independent_mode;
         let readiness_ttl = Duration::from_secs(cfg.readiness_ttl_secs.max(15));
-        let mut model_ready = providers.is_ready_cached(
+        let mut model_ready = cfg.saves_model_requests() || providers.is_ready_cached(
             &cfg.provider,
             cfg.api(),
             &cfg.model,
@@ -755,6 +758,9 @@ impl AgentHarness {
         let mut cookie_opened = false;
 
         let mut escalation = crate::model_profile::EscalationTracker::new(2);
+        let mut planned_ahead = false;
+        let mut drawing_turns = 0;
+        let mut strong_plan = String::new();
         let app_notes = buadive_core::AppNotesStore::load();
         'planning: loop {
             if cfg.model.trim().is_empty() {
@@ -2193,6 +2199,28 @@ impl AgentHarness {
                 bot_game = None;
             }
 
+            // Nothing local matched, so the model is next. Let the sentence end first.
+            if cfg.saves_model_requests() && !input.is_final {
+                self.live_status.write().activity = Activity::Watching;
+                match await_pending_speech_or_cancel(steer_rx, &input, &self.hub, Duration::from_secs(4)).await {
+                    PendingSpeechWake::Cancelled => {}
+                    PendingSpeechWake::Event(ev) if agenda::is_stale_revision(&input, &ev) => {}
+                    PendingSpeechWake::Event(ev) => {
+                        transition = agenda::route(&input, &ev);
+                        if transition.is_some() {
+                            self.hub.bump_intent_generation();
+                        } else {
+                            // The newest note already holds the whole sentence.
+                            steer_notes.retain(|note| !note.starts_with("[LIVE USER STEER]"));
+                            self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes);
+                        }
+                    }
+                    PendingSpeechWake::LostStream => input.is_final = true,
+                }
+                round = round.saturating_sub(1);
+                continue 'planning;
+            }
+
             if !continuous_mode && progress.stalled(&input.text) {
                 final_summary = "Stopped after three turns without progress. Check the active window or give a more specific instruction.".into();
                 self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::Error,
@@ -2447,6 +2475,9 @@ impl AgentHarness {
             }
             if !pending.is_empty() {
                 turn_prompt.push_str("[TASK STACK] Work only on the active goal. Earlier tasks are paused. Return done for this goal only and the runtime will resume them.\n");
+            }
+            if needs_session && !strong_plan.is_empty() {
+                turn_prompt.push_str(&format!("[PLAN FROM A STRONGER MODEL]: {strong_plan}\n"));
             }
             if (round == 1 || needs_session) && switched_model.is_none() {
                 // Promote any completed background pre-compaction even if rollover was triggered
@@ -2791,10 +2822,29 @@ impl AgentHarness {
                         && !["open ", "launch ", "switch ", "draw ", "paste ", "file ", "search "]
                             .iter().any(|v|goal.contains(v))
                 });
+            let strong_model = cfg.strong_model();
+            let drawing = drawing_request(&input.text);
+            let draws = drawing && input.is_final && cfg.saves_model_requests() && drawing_turns < MAX_DRAWING_TURNS;
+            let plans_ahead = !drawing && !planned_ahead && input.is_final && cfg.saves_model_requests()
+                && crate::model_profile::complex_task(&input.text);
+            if draws {
+                drawing_turns += 1;
+                escalation.arm();
+            } else if plans_ahead {
+                planned_ahead = true;
+                escalation.arm();
+            }
             let (turn_model_ref, is_escalated_turn) =
-                escalation.select_turn_model(&cfg.model, &cfg.stuck_escalation_model);
+                escalation.select_turn_model(&cfg.model, strong_model);
             let turn_model = turn_model_ref.to_string();
-            if is_escalated_turn {
+            if is_escalated_turn && plans_ahead {
+                turn_prompt.push_str("[PLAN AHEAD]: Do the first steps now. A faster model finishes the task and sees only your `thought`, so list the remaining steps there in order.\n");
+                self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::StatusUpdate,
+                    format!("Complex task → {turn_model}"), format!("{} continues after the plan.", cfg.model)));
+            } else if is_escalated_turn && draws {
+                self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::StatusUpdate,
+                    format!("Drawing → {turn_model}"), "The stronger model draws."));
+            } else if is_escalated_turn {
                 self.traces.push_event(
                     &run_id,
                     TraceEvent::new(
@@ -3456,6 +3506,10 @@ impl AgentHarness {
                 }
             };
             stream_watcher.abort();
+            if let Some(note) = providers.take_handover() {
+                self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::StatusUpdate,
+                    format!("Another model took over from {}", req.model), note));
+            }
             if transition.is_some() { continue; }
 
             if restarted_for_steer && !self.hub.is_cancelled() {
@@ -3588,7 +3642,7 @@ impl AgentHarness {
                         break;
                     }
                     parse_failures += 1;
-                    escalation.record_stuck(&cfg.stuck_escalation_model);
+                    escalation.record_stuck(strong_model);
                     if parse_failures >= 2 {
                         final_summary = format!("{} returned two unreadable plans. Try again or switch models.", cfg.provider.display_name());
                         self.traces.push_event(&run_id, TraceEvent::new(
@@ -4074,6 +4128,9 @@ impl AgentHarness {
                         }
                     }
                     if let Some(th) = thought {
+                        if plans_ahead {
+                            strong_plan = th.clone();
+                        }
                         self.live_status.write().thinking_text = th.clone();
                         self.traces.push_event(
                             &run_id,
@@ -4638,7 +4695,7 @@ impl AgentHarness {
                         if sig == last_tool_sig && !is_passive_watch && !key_frame_batch {
                             repeat_count += 1;
                             if repeat_count >= 2 {
-                                escalation.record_stuck(&cfg.stuck_escalation_model);
+                                escalation.record_stuck(strong_model);
                                 recovery_note = format!(
                                     "Repeated '{}' with no progress. Try a different element, hotkey, coordinate click, or screenshot(resolution=\"480p\").",
                                     planned.tool
@@ -5226,7 +5283,7 @@ impl AgentHarness {
                             Err(err) => {
                                 #[cfg(target_os = "linux")]
                                 progress.input_failed(&planned.tool);
-                                escalation.record_stuck(&cfg.stuck_escalation_model);
+                                escalation.record_stuck(strong_model);
                                 self.live_status.write().action_flash = None;
                                 let emsg = format!("Error in {}: {err:#}", planned.tool);
                                 self.traces.push_event(

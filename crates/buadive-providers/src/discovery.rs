@@ -214,8 +214,13 @@ pub fn fallback_models(kind: &ProviderKind) -> Vec<ModelInfo> {
         ],
         ProviderKind::FreebuffByok => vec![ModelInfo { id: crate::freebuff::MODEL.into(), name: "Gemini 3.1 Flash Lite".into(), description: "Codebuff API credits".into(), supported_efforts: effort_none() }],
         ProviderKind::GeminiByok => vec![
-            ModelInfo { id: "gemini-2.5-flash".into(), name: "Gemini 2.5 Flash".into(), description: "".into(), supported_efforts: effort_none() },
-            ModelInfo { id: "gemini-2.5-pro".into(), name: "Gemini 2.5 Pro".into(), description: "".into(), supported_efforts: effort_none() },
+            // First, because free keys allow far more requests a day to this one.
+            ModelInfo { id: "gemini-3.5-flash-lite".into(), name: "Gemini 3.5 Flash-Lite".into(), description: "".into(), supported_efforts: effort_none() },
+            ModelInfo { id: "gemini-helium".into(), name: "Gemini Helium".into(), description: "".into(), supported_efforts: effort_none() },
+            ModelInfo { id: "gemini-3.8-flash".into(), name: "Gemini 3.8 Flash".into(), description: "".into(), supported_efforts: effort_none() },
+            // Google has no free use for these two.
+            ModelInfo { id: "gemini-4-neon".into(), name: "Gemini Neon (paid)".into(), description: "".into(), supported_efforts: effort_none() },
+            ModelInfo { id: "gemini-4-carbon".into(), name: "Gemini Carbon (paid)".into(), description: "".into(), supported_efforts: effort_none() },
         ],
     }
 }
