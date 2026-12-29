@@ -58,12 +58,12 @@ pub fn should_attempt_local_reflex(
         return Err("long utterance (>9 words) -> Cloud LLM");
     }
 
-    // Conversational questions, complaints, corrections, or explanations -> ALWAYS Cloud LLM!
+    // Conversational questions, complaints, corrections, negations, or explanations -> ALWAYS Cloud LLM!
     const ESCALATE_PREFIXES: &[&str] = &[
         "why ", "how ", "what ", "who ", "where ", "when ", "which ", "did you ", "are you ",
         "do you ", "no,", "no ", "not ", "actually", "i meant", "i said", "bro,", "bro ",
         "wait,", "wait ", "explain ", "tell me ", "summarize ", "analyze ", "write a ",
-        "create a ", "make a ", "draw ", "build ", "fix ", "help ",
+        "create a ", "make a ", "draw ", "build ", "fix ", "help ", "man,", "man ", "my mind",
     ];
     if ESCALATE_PREFIXES.iter().any(|p| low.starts_with(p))
         || low.contains("i meant")
@@ -71,8 +71,67 @@ pub fn should_attempt_local_reflex(
         || low.contains("why did")
         || low.contains("bro?")
         || low.contains(" bro")
+        || low.contains(" not ")
+        || low.contains("don't ")
+        || low.contains("doesn't ")
+        || low.contains("didn't ")
+        || low.contains("never ")
+        || low.contains("instead")
+        || low.contains("somewhere else")
+        || low.contains("over here")
+        || low.contains("over there")
     {
-        return Err("conversational/question/correction -> Cloud LLM");
+        return Err("conversational/negation/correction -> Cloud LLM");
+    }
+
+    // Free-form typing, dictation, or messaging ("write ...", "send ...", "reply ...") belongs
+    // to the Cloud LLM so a 0.8B reflex never types garbled partial speech into a search bar!
+    // (Explicit `"search <query>"` on a visible search box remains eligible.)
+    const DICTATION_VERBS: &[&str] = &[
+        "write ", "type ", "send ", "reply ", "message ", "text ", "say ", "tell ",
+    ];
+    if DICTATION_VERBS.iter().any(|v| low.starts_with(v) || low.contains(&format!(" {v}"))) {
+        return Err("dictation/messaging -> Cloud LLM");
+    }
+
+    // Require an explicit imperative reflex verb so statements/fragments ("My mind could",
+    // "The repo is going great.", "GitHub is going") bypass in 0.01ms instead of burning 750ms!
+    const REFLEX_VERBS: &[&str] = &[
+        "open", "launch", "start", "click", "tap", "press", "hit", "scroll", "close",
+        "switch", "focus", "go", "minimize", "maximize", "refresh", "reload", "back",
+        "forward", "pause", "play", "mute", "unmute", "copy", "paste", "undo", "redo",
+        "save", "highlight", "annotate", "search", "find", "stop", "cancel", "toggle",
+        "select", "check", "uncheck",
+    ];
+    let has_verb = words.iter().any(|w| {
+        let clean: String = w.chars().filter(|c| c.is_alphanumeric()).collect();
+        REFLEX_VERBS.contains(&clean.as_str())
+    });
+    if !has_verb {
+        return Err("no imperative reflex verb -> Cloud LLM");
+    }
+
+    // Incomplete non-final partials ending in a dangling determiner/preposition ("Yeah, click on my first",
+    // "Can you show") bypass in 0.01ms instead of wasting ~720ms on `«wait_speech!»`!
+    if !is_final {
+        let last_clean: String = words
+            .last()
+            .unwrap_or(&"")
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .collect();
+        const DANGLING_PARTIAL_TAILS: &[&str] = &[
+            "a", "an", "the", "my", "your", "our", "his", "her", "to", "on", "in", "at",
+            "of", "for", "with", "from", "into", "this", "that", "first", "second", "third",
+            "show", "click", "open", "tap", "go", "switch", "focus",
+        ];
+        if words.len() < 2 || DANGLING_PARTIAL_TAILS.contains(&last_clean.as_str()) {
+            return Err("incomplete partial tail -> wait/Cloud LLM");
+        }
+        // Must already have at least one target/direction token beyond filler + verb!
+        if content_tokens(&low).is_empty() && !["down", "up", "left", "right", "back", "forward"].iter().any(|d| low.contains(d)) {
+            return Err("partial lacks concrete target -> Cloud LLM");
+        }
     }
 
     // Possessive / semantic concepts that require reasoning or multi-step navigation -> Cloud LLM.
@@ -279,14 +338,12 @@ fn validate_step(sa: &StreamedAction, low_speech: &str, snap: &UiSnapshot) -> Re
                 return Err(format!("{tool} target {id} is disabled"));
             }
             // Reject clicking elements whose label has ZERO lexical overlap with user speech!
-            // Exception: clicking a focused/named search/edit box right before a grounded type_text
-            // is allowed if the speech has a search/type verb and node role is edit/combo.
+            // Exception: clicking a Search box right before a grounded type_text is ONLY allowed
+            // when the user explicitly said `"search ..."` or `"find ..."` (NEVER `"write ..."`!).
             let is_search_edit = matches!(node.role.as_str(), "edit" | "combo")
-                && has_typing_verb(low_speech)
+                && (low_speech.contains("search") || low_speech.contains("find") || low_speech.contains("look up"))
                 && (node.name.to_ascii_lowercase().contains("search")
-                    || node.name.to_ascii_lowercase().contains("message")
-                    || node.name.to_ascii_lowercase().contains("find")
-                    || node.has_focus);
+                    || node.name.to_ascii_lowercase().contains("find"));
             if !is_search_edit && lexical_overlap_score(&query_tokens, &node.name) == 0 {
                 return Err(format!(
                     "{tool} target {id} (\"{}\") has zero lexical match with speech",
@@ -383,12 +440,17 @@ fn validate_step(sa: &StreamedAction, low_speech: &str, snap: &UiSnapshot) -> Re
             if target.is_empty() {
                 return Err("empty switch_tab target".into());
             }
-            let has_tab = snap
+            let matched = snap
                 .browser_tabs
                 .iter()
-                .any(|t| t.title.to_ascii_lowercase().contains(&target));
-            if !has_tab {
+                .find(|t| t.title.to_ascii_lowercase().contains(&target));
+            let Some(tab) = matched else {
                 return Err(format!("switch_tab target '{target}' not in live browser tabs"));
+            };
+            if lexical_overlap_score(&query_tokens, &target) == 0
+                && lexical_overlap_score(&query_tokens, &tab.title) == 0
+            {
+                return Err(format!("switch_tab target '{target}' not mentioned in speech"));
             }
             Ok(())
         }
@@ -403,13 +465,29 @@ fn validate_step(sa: &StreamedAction, low_speech: &str, snap: &UiSnapshot) -> Re
             if target.is_empty() {
                 return Err("empty focus_window target".into());
             }
-            let has_win = snap.open_windows.iter().any(|w| {
+            let matched = snap.open_windows.iter().find(|w| {
                 !is_self_process(&w.process_name)
                     && (w.title.to_ascii_lowercase().contains(&target)
                         || w.process_name.to_ascii_lowercase().contains(&target))
             });
-            if !has_win {
+            let Some(win) = matched else {
                 return Err(format!("focus_window target '{target}' not in open windows"));
+            };
+            let proc_stem = win.process_name.trim_end_matches(".exe");
+            let speech_mentions_browser = low_speech.contains("browser")
+                && buadive_uia::is_browser_process(&win.process_name);
+            let speech_mentions_files = (low_speech.contains("files") || low_speech.contains("explorer"))
+                && proc_stem.eq_ignore_ascii_case("explorer");
+            if !speech_mentions_browser
+                && !speech_mentions_files
+                && lexical_overlap_score(&query_tokens, &target) == 0
+                && lexical_overlap_score(&query_tokens, &win.title) == 0
+                && lexical_overlap_score(&query_tokens, proc_stem) == 0
+            {
+                return Err(format!(
+                    "focus_window target '{target}' (\"{}\") not mentioned in speech",
+                    truncate_str(&win.title, 36)
+                ));
             }
             Ok(())
         }
@@ -755,6 +833,45 @@ mod tests {
 
         let wrong_btn = parse_reflex_ril("«click!e24»").unwrap();
         assert!(validate_reflex_decision(&wrong_btn, "click subscribe", true, &yt).is_err());
+
+        // 4. Regression tests for 2026-12-29 live trace failures (Steps 7, 67, 78, wait_speech!):
+        // Negation ("not hugging face"), dictation ("Write how many, you know."), vague/no-verb
+        // fragments, and incomplete partial tails MUST bypass in 0ms!
+        for bypass_goal in [
+            "My mind keeps have not hugging face.",
+            "Write how many, you know.",
+            "Fo search focus, can you tap somewhere else?",
+            "The repo is going great.",
+            "GitHub is going great.",
+            "Man, you're thinking.",
+        ] {
+            assert!(
+                should_attempt_local_reflex(bypass_goal, true, &yt, 0).is_err(),
+                "expected bypass for '{bypass_goal}'"
+            );
+        }
+        for partial in ["Can you show", "Yeah, click on my first", "Ja, klick auf."] {
+            assert!(
+                should_attempt_local_reflex(partial, false, &yt, 0).is_err(),
+                "expected partial bypass for '{partial}'"
+            );
+        }
+        // Hallucinated focus!"explorer" when user never mentioned explorer/files MUST be rejected!
+        let mut with_explorer = yt.clone();
+        with_explorer.open_windows.push(WindowInfo {
+            title: "webcamtotext - File Explorer".into(),
+            process_name: "explorer.exe".into(),
+            ..Default::default()
+        });
+        let bad_focus = parse_reflex_ril("«focus!\"explorer\"»").unwrap();
+        assert!(
+            validate_reflex_decision(&bad_focus, "can you tap somewhere else?", true, &with_explorer)
+                .is_err()
+        );
+        assert!(
+            validate_reflex_decision(&bad_focus, "focus file explorer", true, &with_explorer)
+                .is_ok()
+        );
     }
 
     #[test]

@@ -725,6 +725,61 @@ pub fn mouse_drag_drop_tracked(
     Ok(())
 }
 
+/// Native Windows multi-item OLE drag-and-drop without touching the clipboard:
+/// clicks the first item, `Ctrl+Click`s each additional item to build a multi-selection
+/// in File Explorer / list views, then drags the full selection into `dst_hwnd` / `(tx, ty)`.
+pub fn mouse_multi_drag_drop_tracked(
+    src_hwnd: isize,
+    points: &[(i32, i32)],
+    dst_hwnd: Option<isize>,
+    tx: i32,
+    ty: i32,
+    cursor: Option<&crate::CursorAnimator>,
+) -> Result<()> {
+    let Some(&(first_x, first_y)) = points.first() else {
+        return Err(anyhow!("drag_drop requires at least one source item"));
+    };
+    if points.len() == 1 {
+        return mouse_drag_drop_tracked(src_hwnd, first_x, first_y, dst_hwnd, tx, ty, cursor);
+    }
+    if src_hwnd != 0 {
+        let _ = focus_window_by_hwnd(src_hwnd);
+        std::thread::sleep(Duration::from_millis(35));
+    }
+    let _batch = BatchCursorScope::enter();
+    {
+        let _guard = SyntheticPointerGuard::enter();
+        // 1. Select first item cleanly
+        send_inputs(&[mouse_abs_input(first_x, first_y, Default::default())])?;
+        if let Some(c) = cursor { c.follow(first_x, first_y); }
+        std::thread::sleep(Duration::from_millis(16));
+        send_inputs(&[
+            mouse_abs_input(first_x, first_y, MOUSEEVENTF_LEFTDOWN),
+            mouse_abs_input(first_x, first_y, MOUSEEVENTF_LEFTUP),
+        ])?;
+        std::thread::sleep(Duration::from_millis(40));
+
+        // 2. Ctrl+Click remaining items with RAII release guard
+        let _ctrl_guard = ModifierReleaseGuard(vec![VK_CONTROL]);
+        track_key_down(VK_CONTROL.0);
+        send_inputs(&[vk_input(VK_CONTROL, false)])?;
+        std::thread::sleep(Duration::from_millis(20));
+        for &(px, py) in &points[1..] {
+            send_inputs(&[mouse_abs_input(px, py, Default::default())])?;
+            if let Some(c) = cursor { c.follow(px, py); }
+            std::thread::sleep(Duration::from_millis(16));
+            send_inputs(&[
+                mouse_abs_input(px, py, MOUSEEVENTF_LEFTDOWN),
+                mouse_abs_input(px, py, MOUSEEVENTF_LEFTUP),
+            ])?;
+            std::thread::sleep(Duration::from_millis(35));
+        }
+    }
+    std::thread::sleep(Duration::from_millis(40));
+    let &(drag_x, drag_y) = points.last().unwrap();
+    mouse_drag_drop_tracked(src_hwnd, drag_x, drag_y, dst_hwnd, tx, ty, cursor)
+}
+
 pub fn draw_paced(
     window: isize,
     strokes: &[Vec<(i32, i32)>],

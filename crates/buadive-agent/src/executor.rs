@@ -13,7 +13,7 @@ use buadive_cursor::{
     AnnotationItem, AppCatalog, BatchCursorScope, ClipboardContent, CursorAnimator, DragOptions,
     EaseCurve, MouseButton, ScreenResolution, ScreenshotScope, WindowAction,
 };
-use buadive_cursor::input::{mouse_drag_drop_tracked, draw_paced};
+use buadive_cursor::input::{mouse_drag_drop_tracked, mouse_multi_drag_drop_tracked, draw_paced};
 use buadive_providers::ChatImage;
 use buadive_uia::{BrowserTab, UiNode, UiSnapshot, UiaChangeSignal, UiaEngine, WindowInfo};
 use serde_json::Value;
@@ -1144,7 +1144,12 @@ impl ToolExecutor {
                         }
                     }
                     if !aborted_by_user {
-                        if clear && node.role == "edit" && !press_enter {
+                        // NEVER use UIA `ValuePattern::SetValue` on Chromium/Electron/browser editors
+                        // (WhatsApp Web Lexical, Slack, Discord, Docs, Gmail) — Chromium returns S_OK
+                        // without firing React/Lexical input events, leaving the box visually blank!
+                        let is_browser_editor = last_snap
+                            .is_some_and(|s| is_chromium_or_browser(&s.window.process_name));
+                        if clear && node.role == "edit" && !press_enter && !is_browser_editor {
                             value_set = self.uia.set_value(&node.id, text).await?.used_pattern;
                         }
                         if !value_set {
@@ -1528,20 +1533,63 @@ impl ToolExecutor {
 
             "drag_drop" => {
                 ensure_foreground_pointer_allowed(cfg.pointer_independent_mode, "drag_drop")?;
-                let from_id = args.get("from_id").or_else(|| args.get("id")).and_then(|v| v.as_str());
-                let from_name = args.get("from_name").or_else(|| args.get("name")).and_then(|v| v.as_str());
-                let from_node = last_snap.and_then(|s| s.find_node(from_id, from_name));
-                let (fx, fy) = if let Some(n) = from_node {
-                    n.center()
-                } else {
-                    let x = args.get("from_x").and_then(|v| v.as_i64()).ok_or_else(|| {
-                        anyhow!("drag_drop requires from_id/from_name or from_x/from_y")
-                    })? as i32;
-                    let y = args.get("from_y").and_then(|v| v.as_i64()).ok_or_else(|| {
-                        anyhow!("drag_drop requires from_id/from_name or from_x/from_y")
-                    })? as i32;
-                    (x, y)
-                };
+                // Support dragging ONE OR MULTIPLE files/items natively without copy/paste!
+                let mut src_points: Vec<(i32, i32)> = Vec::new();
+                let mut src_labels: Vec<String> = Vec::new();
+                if let Some(arr) = args.get("from_ids").and_then(|v| v.as_array()) {
+                    for v in arr {
+                        if let Some(id) = v.as_str() {
+                            if let Some(n) = last_snap.and_then(|s| s.find_node(Some(id), None)) {
+                                src_points.push(n.center());
+                                src_labels.push(short_label(&n.name, 14));
+                            }
+                        }
+                    }
+                }
+                if let Some(arr) = args.get("from_names").and_then(|v| v.as_array()) {
+                    for v in arr {
+                        if let Some(nm) = v.as_str() {
+                            if let Some(n) = last_snap.and_then(|s| s.find_node(None, Some(nm))) {
+                                let pt = n.center();
+                                if !src_points.contains(&pt) {
+                                    src_points.push(pt);
+                                    src_labels.push(short_label(&n.name, 14));
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(arr) = args.get("from_points").and_then(|v| v.as_array()) {
+                    for v in arr {
+                        if let Some(pair) = v.as_array() {
+                            if let (Some(x), Some(y)) = (
+                                pair.first().and_then(|n| n.as_i64()),
+                                pair.get(1).and_then(|n| n.as_i64()),
+                            ) {
+                                src_points.push((x as i32, y as i32));
+                            }
+                        }
+                    }
+                }
+                if src_points.is_empty() {
+                    let from_id = args.get("from_id").or_else(|| args.get("id")).and_then(|v| v.as_str());
+                    let from_name = args.get("from_name").or_else(|| args.get("name")).and_then(|v| v.as_str());
+                    let from_node = last_snap.and_then(|s| s.find_node(from_id, from_name));
+                    let (fx, fy) = if let Some(n) = from_node {
+                        src_labels.push(short_label(&n.name, 16));
+                        n.center()
+                    } else {
+                        let x = args.get("from_x").and_then(|v| v.as_i64()).ok_or_else(|| {
+                            anyhow!("drag_drop requires from_id/from_ids/from_name/from_names or from_x/from_y")
+                        })? as i32;
+                        let y = args.get("from_y").and_then(|v| v.as_i64()).ok_or_else(|| {
+                            anyhow!("drag_drop requires from_id/from_ids/from_name/from_names or from_x/from_y")
+                        })? as i32;
+                        (x, y)
+                    };
+                    src_points.push((fx, fy));
+                }
+                let (fx, fy) = src_points[0];
 
                 let to_window_q = args
                     .get("to_window")
@@ -1559,8 +1607,7 @@ impl ToolExecutor {
                                 && (if is_generic_browser {
                                     is_chromium_or_browser(&w.process_name)
                                 } else {
-                                    w.title.to_ascii_lowercase().contains(q)
-                                        || w.process_name.to_ascii_lowercase().contains(q)
+                                    window_matches_query(w, q)
                                 })
                         })
                         .cloned()
@@ -1600,9 +1647,14 @@ impl ToolExecutor {
                     ));
                 };
 
-                let src_label = from_node
-                    .map(|n| short_label(&n.name, 16))
-                    .unwrap_or_else(|| format!("({fx},{fy})"));
+                let src_label = if src_points.len() > 1 {
+                    format!("{} items", src_points.len())
+                } else {
+                    src_labels
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| format!("({fx},{fy})"))
+                };
                 let dst_label = to_window_q
                     .as_deref()
                     .map(|q| short_label(q, 16))
@@ -1610,11 +1662,19 @@ impl ToolExecutor {
                     .unwrap_or_else(|| format!("({tx},{ty})"));
                 summary = format!("Dropping {} -> {}", src_label, dst_label);
                 cue(Some((fx, fy)), "Dragging to destination", false)?;
-                mouse_drag_drop_tracked(window, fx, fy, dst_hwnd, tx, ty, cursor)?;
-                output = format!(
-                    "Dragged {} from ({},{}) and dropped onto {} at ({},{}).",
-                    src_label, fx, fy, dst_label, tx, ty
-                );
+                if src_points.len() > 1 {
+                    mouse_multi_drag_drop_tracked(window, &src_points, dst_hwnd, tx, ty, cursor)?;
+                    output = format!(
+                        "Multi-selected {} item(s) and dragged them directly onto {} at ({},{}) without copy/paste.",
+                        src_points.len(), dst_label, tx, ty
+                    );
+                } else {
+                    mouse_drag_drop_tracked(window, fx, fy, dst_hwnd, tx, ty, cursor)?;
+                    output = format!(
+                        "Dragged {} from ({},{}) and dropped onto {} at ({},{}).",
+                        src_label, fx, fy, dst_label, tx, ty
+                    );
+                }
                 need_dom_refresh = true;
                 settle_ms = 60;
             }

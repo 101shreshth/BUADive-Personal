@@ -574,8 +574,12 @@ fn instant_nav_hotkey(cmd: &str) -> Option<(&'static str, Value)> {
         "zoom out" | "zoom out a bit" => Some(("hotkey", json!({"keys": key("-")}))),
         "reset zoom" | "actual size" => Some(("hotkey", json!({"keys": key("0")}))),
         "find on page" | "open find" => Some(("hotkey", json!({"keys": key("f")}))),
-        "press enter" | "hit enter" => Some(("hotkey", json!({"keys": "enter"}))),
-        "press escape" | "hit escape" | "deselect" => Some(("hotkey", json!({"keys": "escape"}))),
+        "press enter" | "hit enter" | "click enter" | "press return" | "hit return" => {
+            Some(("hotkey", json!({"keys": "enter"})))
+        }
+        "press escape" | "hit escape" | "click escape" | "deselect" => {
+            Some(("hotkey", json!({"keys": "escape"})))
+        }
         "volume up" | "turn up the volume" | "turn volume up" | "louder" => {
             Some(("hotkey", json!({"keys": "volume_up"})))
         }

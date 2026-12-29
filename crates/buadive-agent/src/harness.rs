@@ -632,6 +632,7 @@ impl AgentHarness {
         let silent = false;
         let mut final_summary = String::new();
         let mut steps_taken = 0usize;
+        let mut task_actions_taken = 0usize;
         let mut committed_prefix = String::new();
 
         let mut cfg = cfg;
@@ -964,6 +965,7 @@ impl AgentHarness {
                     input = old.input;
                     committed_prefix = old.prefix;
                     recent_actions = old.actions;
+                    task_actions_taken = recent_actions.len();
                     last_action_report = old.last_result;
                     needs_visual_verify = old.verify;
                     verify_passes = old.passes;
@@ -993,6 +995,7 @@ impl AgentHarness {
                 } else {
                     log("New active task", &input.text);
                     round = 0;
+                    task_actions_taken = 0;
                     needs_visual_verify = false;
                     verify_passes = 0;
                     committed_prefix.clear();
@@ -1875,6 +1878,7 @@ impl AgentHarness {
                                 &action.summary, &action.output).with_duration(action.duration_ms));
                             recent_actions.push(format!("{}: {}", action.summary, action.output.chars().take(120).collect::<String>()));
                             total_actions_count += 1;
+                            task_actions_taken += 1;
                             if recent_actions.len() > 10 { recent_actions.remove(0); }
                             let retry_panel = tool == "scroll" && !action.observed_effect
                                 && should_retarget_scroll(last_snap.as_ref(), action.new_snapshot.as_ref(),
@@ -2586,7 +2590,7 @@ impl AgentHarness {
                         &input.text,
                         input.is_final,
                         snap,
-                        recent_actions.len(),
+                        task_actions_taken,
                     ) {
                         Err(why) => {
                             self.traces.push_event(
@@ -2719,8 +2723,9 @@ impl AgentHarness {
                                             ),
                                         );
                                         match reply.decision {
-                                            buadive_providers::ReflexDecision::WaitSpeech if !input.is_final => {
-                                                break;
+                                            buadive_providers::ReflexDecision::WaitSpeech => {
+                                                // Never terminate an active run on local `wait_speech!`;
+                                                // fall through cleanly so speech continues uninterrupted.
                                             }
                                             buadive_providers::ReflexDecision::Noop => {
                                                 final_success = true;
@@ -2765,6 +2770,7 @@ impl AgentHarness {
                                                     {
                                                         Ok(exec) => {
                                                             steps_taken += 1;
+                                                            task_actions_taken += 1;
                                                             last_out = exec.summary.clone();
                                                             recent_actions.push(format!("{} -> {}", sa.step.tool, exec.summary));
                                                             if let Some(ns) = exec.new_snapshot {
@@ -2826,7 +2832,6 @@ impl AgentHarness {
                                             buadive_providers::ReflexDecision::Escalate { kind, reason } => {
                                                 tracing::debug!("Local Reflex escalated ({kind:?}): {reason}");
                                             }
-                                            buadive_providers::ReflexDecision::WaitSpeech => {}
                                         }
                                     }
                                 }
@@ -2887,16 +2892,34 @@ impl AgentHarness {
                 turn_prompt = format!("Review only. Goal: {}\nExecuted: {}\n{}\nReturn one JSON object. Do not repeat the drawing.",
                     input.text, last_action_report, auto_shot_note.lines().next().unwrap_or(""));
             }
-            // Adaptive Effort Escalation in Ultra-Fast mode:
-            // Keep instant zero-think Off on clean initial turns, then automatically step up
-            // to Low on retries, errors, stuck repeats, or genuine multi-action tasks (2+ executed
-            // tools) — NEVER on partial speech updates before any tool runs!
+            // Smart Adaptive Effort in Ultra-Fast mode:
+            // Keep instant zero-think `Off` ONLY for short, single-step, unambiguous DOM turns
+            // (0 prior actions in THIS task, <=8 words, no images/dictation/drawing/highlight/games).
+            // Automatically use `Low` on multi-step, visual, dictation, correction, highlight,
+            // drawing, game, or recovery turns so intelligence stays razor-sharp!
+            let needs_smart_reasoning = {
+                let low = input.text.trim().to_ascii_lowercase();
+                let wc = low.split_whitespace().count();
+                wc > 8
+                    || !pending_images.is_empty()
+                    || crate::plan_guard::goal_is_highlight_only(&input.text)
+                    || drawing_request(&input.text)
+                    || drawing_follow_up(&input.text)
+                    || [
+                        "write ", "type ", "say ", "reply ", "send ", "message ", "color ",
+                        "colour ", "chess", "play ", "not ", "no,", "wrong", "instead",
+                        "highlight", "annotate", "screenshot", "snippet", " and ", " then ",
+                    ]
+                    .iter()
+                    .any(|kw| low.contains(kw))
+            };
             let adaptive_effort_bump = cfg.ultra_fast_mode
                 && cfg.reasoning_effort == buadive_core::ReasoningEffort::None
                 && (!recovery_note.is_empty()
                     || repeat_count > 0
                     || parse_failures > 0
-                    || recent_actions.len() >= 2);
+                    || task_actions_taken >= 1
+                    || needs_smart_reasoning);
             let turn_effort = if adaptive_effort_bump {
                 self.traces.push_event(
                     &run_id,
@@ -2905,8 +2928,9 @@ impl AgentHarness {
                         TraceEventKind::LocalDecision,
                         "Adaptive effort → Low",
                         format!(
-                            "Ultra-Fast stepped up Off → Low (actions={}, recovery={}, repeats={}) to preserve accuracy.",
-                            recent_actions.len(),
+                            "Ultra-Fast stepped up Off → Low (task_actions={}, smart={}, recovery={}, repeats={}) to preserve accuracy.",
+                            task_actions_taken,
+                            needs_smart_reasoning,
                             !recovery_note.is_empty(),
                             repeat_count
                         ),
@@ -3048,14 +3072,13 @@ impl AgentHarness {
             let stream_answer = !spoken && cfg.shows_answers_on_screen() && input.is_final && !continuous_mode
                 && !last_snap.as_ref().is_some_and(|s| should_reject_premature_chess_done(s, &input.text));
             let (stream_act_tx, mut stream_act_rx) = mpsc::unbounded_channel::<buadive_providers::StreamedAction>();
+            // CLI providers stream `{"steps":[...]}` directly; BYOK providers support both
+            // NDJSON `{"seq":1,"op":...}` and `{"thought":...,"steps":[...]}` via `StreamingActionParser::new()`.
             let steps_first = matches!(
                 cfg.provider,
                 buadive_core::ProviderKind::Codex
                     | buadive_core::ProviderKind::Claude
                     | buadive_core::ProviderKind::Antigravity
-                    | buadive_core::ProviderKind::OpenAiByok
-                    | buadive_core::ProviderKind::AnthropicByok
-                    | buadive_core::ProviderKind::GeminiByok
             );
             #[cfg(target_os = "linux")]
             let mut preflight = last_snap.as_ref().filter(|s| stream_enabled && steps_first && model_ready
@@ -3431,6 +3454,7 @@ impl AgentHarness {
                                 self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::ToolResult,
                                     format!("Stream · {}", exec.summary), &exec.output).with_duration(exec.duration_ms));
                                 total_actions_count += 1;
+                                task_actions_taken += 1;
                                 observation.note(&exec, &s_act.step.args);
                                 #[cfg(target_os = "linux")]
                                 if !exec.aborted_by_user {
@@ -5294,6 +5318,7 @@ impl AgentHarness {
                                 batch_reports.push(format!("- {}: {}", exec.tool, exec.output));
                                 recent_actions.push(format!("{}: {}", exec.summary, exec.output.chars().take(120).collect::<String>()));
                                 total_actions_count += 1;
+                                task_actions_taken += 1;
                                 if recent_actions.len() > 10 {
                                     recent_actions.remove(0);
                                 }
