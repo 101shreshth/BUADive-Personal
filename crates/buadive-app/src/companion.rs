@@ -1171,7 +1171,7 @@ impl CompanionState {
         // Headless previews exercise real switches without a live profile.
         if save_to_disk && self.deps.is_some() {
             match self.cfg_snapshot.save() {
-                Ok(_) => self.toast = Some("Saved settings".into()),
+                Ok(_) => self.toast = None,
                 Err(e) => self.toast = Some(format!("Save error: {}", e)),
             }
         }
@@ -2296,7 +2296,12 @@ fn build_models_pane(s: &CompanionState, k: &Kit, stack: bool) -> El {
     }
     actions = actions.child(Button::new("Save").variant(ButtonVariant::Contrast)
         .control_size(ControlSize::Large)
-        .on_press(|s: &mut CompanionState| s.commit_config(true))
+        .on_press(|s: &mut CompanionState| {
+            s.commit_config(true);
+            if s.toast.is_none() {
+                s.toast = Some("Saved settings".into());
+            }
+        })
         .build(k).key("btn-save"));
     let header = row().w_full().items_center().justify_between().flex_wrap().gap(8.)
         .child(text("Settings").font(inter_style(25., 590.).lh(32.)).color(text_primary()))
