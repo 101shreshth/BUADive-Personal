@@ -1278,6 +1278,7 @@ fn speech_label(model: SpeechModel) -> &'static str {
         SpeechModel::GigaAm => "Russian + English",
         SpeechModel::Qwen3Asr => "Indonesian + English",
         SpeechModel::WhisperUrdu => "Urdu (Pakistan)",
+        SpeechModel::ParakeetUltra => "Romanian + 24 European",
     }
 }
 
@@ -3196,6 +3197,22 @@ fn voice_settings(s: &CompanionState, k: &Kit, stack: bool, overlays: &mut Vec<E
     let voice_card = section_card("Speech recognition", col().w_full().gap(12.)
             .child(field_label("Choose a language model. Speech is transcribed on this computer."))
             .child(speech_options(s, k, "seg-speech-model", stack))
+            .children((s.speech_model == SpeechModel::ParakeetUltra).then(|| {
+                toggle_row(
+                    "Romanian speech (Română)",
+                    "Write what you say with Romanian letters. Turn off for languages other than Romanian and English.",
+                    s.cfg_snapshot.voice.romanian_speech,
+                    "sw-romanian-speech",
+                    |s: &mut CompanionState| {
+                        s.cfg_snapshot.voice.romanian_speech = !s.cfg_snapshot.voice.romanian_speech;
+                        s.commit_config(true);
+                        if let Some(ref deps) = s.deps {
+                            deps.voice.reload(s.cfg_snapshot.voice.clone());
+                        }
+                    },
+                    k,
+                )
+            }))
             .children((s.speech_model == SpeechModel::Cohere2Nano).then(|| {
                 toggle_row(
                     "Vietnamese speech (Tiếng Việt)",

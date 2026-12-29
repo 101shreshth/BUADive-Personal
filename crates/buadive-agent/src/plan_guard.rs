@@ -341,7 +341,7 @@ pub fn is_safe_early_stream_action(step: &PlannedStep, snap: Option<&UiSnapshot>
         if !matches!(node.role.as_str(), "tab" | "link" | "menu") {
             return false;
         }
-        let low = node.name.trim().to_ascii_lowercase();
+        let low = buadive_core::romanian::fold(node.name.trim());
         const HELD_ACCOUNT_OR_COMMIT: &[&str] = &[
             "sign out",
             "log out",
@@ -359,6 +359,20 @@ pub fn is_safe_early_stream_action(step: &PlannedStep, snap: Option<&UiSnapshot>
             "pay",
             "checkout",
             "disconnect",
+            // Romanian, without diacritics
+            "deconect",
+            "iesi din cont",
+            "schimba contul",
+            "conecteaza",
+            "trimite",
+            "sterge",
+            "elimina",
+            "publica",
+            "posteaza",
+            "confirma",
+            "cumpara",
+            "plateste",
+            "finalizeaza",
         ];
         if HELD_ACCOUNT_OR_COMMIT.iter().any(|kw| low.contains(kw)) || is_consequential_label(&node.name) {
             return false;
