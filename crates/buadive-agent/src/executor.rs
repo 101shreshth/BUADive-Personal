@@ -1099,6 +1099,25 @@ impl ToolExecutor {
                         }
                         output = format!("Sent independent touch at ({cx},{cy}). Verify the result visually.");
                     } else {
+                        // Safety guard (multi-monitor sign-drop protection): block raw `(x, y)`
+                        // coordinate clicks that fall far outside the active window bounds (e.g.
+                        // dropping a minus sign `y=+1085` when active window is on an upper monitor
+                        // at `y=-2171..-61`, which would otherwise click the desktop and select files!).
+                        if let Some(win) = last_snap.map(|s| s.window.rect).filter(|r| !r.is_empty()) {
+                            let margin = 120;
+                            let dropped_y_sign = win.bottom < 0 && cy > 0;
+                            let dropped_x_sign = win.right < 0 && cx > 0;
+                            let way_outside = cx < win.left - margin
+                                || cx > win.right + margin
+                                || cy < win.top - margin
+                                || cy > win.bottom + margin;
+                            if dropped_y_sign || dropped_x_sign || way_outside {
+                                return Err(anyhow!(
+                                    "Blocked off-window click at ({cx},{cy}): active window is [{},{}..{},{}] — check coordinate signs (upper/left monitors use negative coords!) and stay inside WIN bounds!",
+                                    win.left, win.top, win.right, win.bottom
+                                ));
+                            }
+                        }
                         ensure_foreground_pointer_allowed(cfg.pointer_independent_mode, "coordinate click")?;
                         mouse_click(window, cx, cy, right, double)?;
                         output = format!("Sent click to ({},{})", cx, cy);
@@ -1364,7 +1383,8 @@ impl ToolExecutor {
                     .get("direction")
                     .and_then(|v| v.as_str())
                     .unwrap_or("down");
-                let amount = args.get("amount").and_then(|v| v.as_i64()).unwrap_or(6) as i32;
+                let raw_amount = args.get("amount").and_then(|v| v.as_i64()).unwrap_or(3) as i32;
+                let amount = normalize_scroll_ticks(raw_amount);
                 let id = args.get("id").and_then(|v| v.as_str());
                 let name = args.get("name").and_then(|v| v.as_str());
                 let explicit_xy = args
@@ -2934,6 +2954,21 @@ fn short_label(s: &str, max_chars: usize) -> String {
     }
 }
 
+/// Normalizes LLM `scroll.amount` into natural mouse-wheel notches (`1..=8`):
+/// - Models frequently pass pixel distances (`300`, `500`, `650`) instead of notches; convert
+///   values `>= 30` at ~150 px/notch so a 600px request scrolls ~4 notches (~half page) rather
+///   than slamming 100 notches (10+ full pages!).
+/// - Standard notch counts (`1..=29`) clamp cleanly to `1..=8` (~2=little, 3=normal, 6=a lot).
+pub(crate) fn normalize_scroll_ticks(raw: i32) -> i32 {
+    if raw <= 0 {
+        3
+    } else if raw >= 30 {
+        ((raw + 75) / 150).clamp(1, 8)
+    } else {
+        raw.clamp(1, 8)
+    }
+}
+
 fn is_channel(snap: &UiSnapshot) -> bool {
     snap.nodes.iter().any(|n| n.role == "doc" && n.value.as_deref().is_some_and(|url|
         url.starts_with("https://www.youtube.com/@") && url.contains("/videos")))
@@ -3601,12 +3636,22 @@ fn parse_region_scope(args: &Value, last_snap: Option<&UiSnapshot>) -> Option<Sc
     None
 }
 
-fn parse_single_annotation(obj: &Value, last_snap: Option<&UiSnapshot>) -> Option<Vec<AnnotationItem>> {
-    let color = obj.get("color").and_then(|v| v.as_str()).map(|s| s.to_string());
+fn parse_single_annotation(
+    obj: &Value,
+    last_snap: Option<&UiSnapshot>,
+    default_color: Option<&str>,
+    default_label: Option<&str>,
+) -> Option<Vec<AnnotationItem>> {
+    let color = obj
+        .get("color")
+        .and_then(|v| v.as_str())
+        .or(default_color)
+        .map(|s| s.to_string());
     let label = obj
         .get("label")
         .or_else(|| obj.get("text"))
         .and_then(|v| v.as_str())
+        .or(default_label)
         .map(|s| s.to_string());
     let kind = obj
         .get("type")
@@ -3698,6 +3743,28 @@ fn parse_single_annotation(obj: &Value, last_snap: Option<&UiSnapshot>) -> Optio
             color,
         }]),
         _ => {
+            // Also accept `[x1, y1, x2, y2]` under `rect` / `bbox` / `bounds` (common on Gemini models!)
+            if let Some(rect_arr) = obj
+                .get("rect")
+                .or_else(|| obj.get("bbox"))
+                .or_else(|| obj.get("bounds"))
+                .and_then(|v| v.as_array())
+                .filter(|a| a.len() == 4)
+            {
+                let x1 = rect_arr[0].as_i64()? as i32;
+                let y1 = rect_arr[1].as_i64()? as i32;
+                let x2 = rect_arr[2].as_i64()? as i32;
+                let y2 = rect_arr[3].as_i64()? as i32;
+                return Some(vec![AnnotationItem::Box {
+                    x: x1.min(x2),
+                    y: y1.min(y2),
+                    width: (x2 - x1).abs().max(12),
+                    height: (y2 - y1).abs().max(12),
+                    color,
+                    label,
+                    fill_alpha: obj.get("fill_alpha").and_then(|v| v.as_u64()).map(|v| v as u8),
+                }]);
+            }
             let x = obj.get("x")?.as_i64()? as i32;
             let y = obj.get("y")?.as_i64()? as i32;
             let (bx, by, w, h) = match (
@@ -3728,13 +3795,18 @@ fn parse_single_annotation(obj: &Value, last_snap: Option<&UiSnapshot>) -> Optio
 fn parse_annotation_args(args: &Value, last_snap: Option<&UiSnapshot>) -> Result<Vec<AnnotationItem>> {
     let mut out = Vec::new();
     let explicit_coords_used = args.get("id").is_none() && args.get("name").is_none();
+    let top_color = args.get("color").and_then(|v| v.as_str());
+    let top_label = args
+        .get("label")
+        .or_else(|| args.get("text"))
+        .and_then(|v| v.as_str());
     if let Some(items) = args.get("items").and_then(|v| v.as_array()) {
         for item in items {
-            if let Some(parsed) = parse_single_annotation(item, last_snap) {
+            if let Some(parsed) = parse_single_annotation(item, last_snap, top_color, top_label) {
                 out.extend(parsed);
             }
         }
-    } else if let Some(parsed) = parse_single_annotation(args, last_snap) {
+    } else if let Some(parsed) = parse_single_annotation(args, last_snap, None, None) {
         out.extend(parsed);
     }
     if out.is_empty() {
@@ -3755,7 +3827,11 @@ fn parse_annotation_args(args: &Value, last_snap: Option<&UiSnapshot>) -> Result
                     AnnotationItem::Arrow { to_x, to_y, .. } => (*to_x, *to_y),
                     AnnotationItem::Line { points, .. } => points.first().copied().unwrap_or((win.left, win.top)),
                 };
-                if pt.0 < win.left - margin
+                let dropped_y_sign = win.bottom < 0 && pt.1 > 0;
+                let dropped_x_sign = win.right < 0 && pt.0 > 0;
+                if dropped_y_sign
+                    || dropped_x_sign
+                    || pt.0 < win.left - margin
                     || pt.0 > win.right + margin
                     || pt.1 < win.top - margin
                     || pt.1 > win.bottom + margin
@@ -4772,6 +4848,53 @@ fn studio_rail_is_not_a_popup_and_document_center_avoids_chart() {
         assert!(x > 2900 && x < 3072);
     }
     assert!(resolve_scroll_target_detailed(&s,None,None,None,true,None).is_err());
+}
+
+#[test]
+fn scroll_ticks_normalize_pixel_values_and_clamp_overshooting_notches() {
+    assert_eq!(normalize_scroll_ticks(0), 3);
+    assert_eq!(normalize_scroll_ticks(2), 2);
+    assert_eq!(normalize_scroll_ticks(3), 3);
+    assert_eq!(normalize_scroll_ticks(6), 6);
+    assert_eq!(normalize_scroll_ticks(15), 8);
+    // Pixel-style LLM amounts (>= 30) convert smoothly (~150px/notch) instead of scrolling 10 pages!
+    assert_eq!(normalize_scroll_ticks(300), 2);
+    assert_eq!(normalize_scroll_ticks(500), 3);
+    assert_eq!(normalize_scroll_ticks(650), 4);
+    assert_eq!(normalize_scroll_ticks(2000), 8);
+}
+
+#[test]
+fn annotate_screen_parses_rect_arrays_inherits_top_color_and_blocks_wrong_monitor_coords() {
+    let mut upper_win = UiSnapshot::default();
+    upper_win.window.rect = buadive_uia::Rect {
+        left: -381,
+        top: -2171,
+        right: 3481,
+        bottom: -61,
+    };
+
+    // Gemini-style `rect: [x1, y1, x2, y2]` with top-level color inheritance
+    let args = serde_json::json!({
+        "color": "#ffaa00",
+        "items": [{"label": "Releases (6)", "rect": [2210, -960, 2620, -760]}]
+    });
+    let parsed = parse_annotation_args(&args, Some(&upper_win)).unwrap();
+    assert_eq!(parsed.len(), 1);
+    match &parsed[0] {
+        AnnotationItem::Box { x, y, width, height, color, label, .. } => {
+            assert_eq!((*x, *y, *width, *height), (2210, -960, 410, 200));
+            assert_eq!(color.as_deref(), Some("#ffaa00"));
+            assert_eq!(label.as_deref(), Some("Releases (6)"));
+        }
+        other => panic!("expected Box, got {other:?}"),
+    }
+
+    // Wrong-monitor unconverted positive coords on upper monitor MUST be rejected
+    let oob = serde_json::json!({
+        "items": [{"label": "1 star", "x": 608, "y": 55, "width": 61, "height": 17}]
+    });
+    assert!(parse_annotation_args(&oob, Some(&upper_win)).is_err());
 }
 
 #[cfg(target_os = "linux")]

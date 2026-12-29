@@ -94,6 +94,11 @@ pub fn should_attempt_local_reflex(
         return Err("dictation/messaging -> Cloud LLM");
     }
 
+    // Questions asking "how many ..." or "where can i ..." need Cloud LLM reading/vision!
+    if low.contains("how many") || low.contains("where can i") || low.contains("where do i") {
+        return Err("count/location question -> Cloud LLM");
+    }
+
     // Require an explicit imperative reflex verb so statements/fragments ("My mind could",
     // "The repo is going great.", "GitHub is going") bypass in 0.01ms instead of burning 750ms!
     const REFLEX_VERBS: &[&str] = &[
@@ -111,26 +116,17 @@ pub fn should_attempt_local_reflex(
         return Err("no imperative reflex verb -> Cloud LLM");
     }
 
-    // Incomplete non-final partials ending in a dangling determiner/preposition ("Yeah, click on my first",
-    // "Can you show") bypass in 0.01ms instead of wasting ~720ms on `«wait_speech!»`!
+    // Live non-final partials: `local.rs` already handles deterministic <5ms early launches.
+    // Only allow a tiny 0.8B CPU reflex (~850ms) on super-crisp early-launch partials like
+    // `"open reddit and"` or `"scroll down"` — NEVER burn 950ms x 3 on conversational partial
+    // chunks (`"Uh, can you go to this channel's creator store?"`, `"Uh, can you switch a car?"`)!
     if !is_final {
-        let last_clean: String = words
-            .last()
-            .unwrap_or(&"")
-            .chars()
-            .filter(|c| c.is_alphanumeric())
-            .collect();
-        const DANGLING_PARTIAL_TAILS: &[&str] = &[
-            "a", "an", "the", "my", "your", "our", "his", "her", "to", "on", "in", "at",
-            "of", "for", "with", "from", "into", "this", "that", "first", "second", "third",
-            "show", "click", "open", "tap", "go", "switch", "focus",
-        ];
-        if words.len() < 2 || DANGLING_PARTIAL_TAILS.contains(&last_clean.as_str()) {
-            return Err("incomplete partial tail -> wait/Cloud LLM");
-        }
-        // Must already have at least one target/direction token beyond filler + verb!
-        if content_tokens(&low).is_empty() && !["down", "up", "left", "right", "back", "forward"].iter().any(|d| low.contains(d)) {
-            return Err("partial lacks concrete target -> Cloud LLM");
+        let crisp_early_open = (low.starts_with("open ") || low.starts_with("launch "))
+            && words.len() <= 4
+            && words.last().is_some_and(|w| *w == "and");
+        let crisp_early_scroll = low.starts_with("scroll ") && words.len() <= 3;
+        if !crisp_early_open && !crisp_early_scroll {
+            return Err("partial speech -> let local fast-path or Cloud LLM handle");
         }
     }
 
@@ -292,20 +288,20 @@ pub fn validate_reflex_decision(
                 Err("stop! rejected without explicit stop word".into())
             }
         }
-        ReflexDecision::Confirm(sa) => validate_step(sa, &low, snap),
+        ReflexDecision::Confirm(sa) => validate_step(sa, &low, is_final, snap),
         ReflexDecision::Actions { steps, .. } => {
             if steps.is_empty() {
                 return Err("empty reflex action batch".into());
             }
             for sa in steps {
-                validate_step(sa, &low, snap)?;
+                validate_step(sa, &low, is_final, snap)?;
             }
             Ok(())
         }
     }
 }
 
-fn validate_step(sa: &StreamedAction, low_speech: &str, snap: &UiSnapshot) -> Result<(), String> {
+fn validate_step(sa: &StreamedAction, low_speech: &str, is_final: bool, snap: &UiSnapshot) -> Result<(), String> {
     let tool = sa.step.tool.as_str();
     let args = &sa.step.args;
     let query_tokens = content_tokens(low_speech);
@@ -416,6 +412,9 @@ fn validate_step(sa: &StreamedAction, low_speech: &str, snap: &UiSnapshot) -> Re
                 }
             }
             // Host root word must appear in speech (e.g. "youtube" in "youtube.com", "reddit" in "reddit.com").
+            if low_speech.contains(" tab") {
+                return Err(format!("open_url '{url}' rejected when user explicitly asked for a tab"));
+            }
             let host = low_url
                 .trim_start_matches("https://")
                 .trim_start_matches("http://")
@@ -423,6 +422,13 @@ fn validate_step(sa: &StreamedAction, low_speech: &str, snap: &UiSnapshot) -> Re
                 .next()
                 .unwrap_or("")
                 .trim_start_matches("www.");
+            // Reject known wrong-TLD guesses from tiny 0.8B models (e.g. huggingface.com -> huggingface.co)
+            if matches!(
+                host,
+                "huggingface.com" | "claude.com" | "notion.com" | "krillion.com" | "krea.com"
+            ) {
+                return Err(format!("open_url guessed wrong TLD host '{host}'"));
+            }
             let site_key = host.split('.').next().unwrap_or("");
             let compact_speech: String = low_speech.chars().filter(|c| c.is_alphanumeric()).collect();
             if site_key.len() < 2 || !compact_speech.contains(site_key) {
@@ -550,6 +556,9 @@ fn validate_step(sa: &StreamedAction, low_speech: &str, snap: &UiSnapshot) -> Re
             }
         }
         "annotate_screen" => {
+            if !is_final {
+                return Err("annotate_screen rejected on partial speech".into());
+            }
             if !is_highlight_speech(low_speech) {
                 return Err("annotate_screen rejected without highlight/show/point intent".into());
             }
@@ -557,8 +566,16 @@ fn validate_step(sa: &StreamedAction, low_speech: &str, snap: &UiSnapshot) -> Re
                 .get("id")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| "DOM reflex annotate_screen missing element id".to_string())?;
-            if !snap.nodes.iter().any(|n| n.id == id) {
-                return Err(format!("annotate_screen target {id} not in live snapshot"));
+            let node = snap
+                .nodes
+                .iter()
+                .find(|n| n.id == id)
+                .ok_or_else(|| format!("annotate_screen target {id} not in live snapshot"))?;
+            if lexical_overlap_score(&query_tokens, &node.name) == 0 {
+                return Err(format!(
+                    "annotate_screen target {id} (\"{}\") has zero lexical match with speech",
+                    truncate_str(&node.name, 40)
+                ));
             }
             Ok(())
         }
@@ -692,7 +709,7 @@ fn validate_vision_step(
         "hotkey" | "type_text" | "open_url" | "open_app" => {
             // Re-use strict lexical rules on non-coordinate actions.
             let empty_snap = UiSnapshot::default();
-            validate_step(sa, low_speech, &empty_snap)
+            validate_step(sa, low_speech, true, &empty_snap)
         }
         _ => Err(format!("unsupported visual reflex tool '{tool}'")),
     }
@@ -924,5 +941,19 @@ mod tests {
         let blind = UiSnapshot::default();
         assert!(is_uia_blind_window(&blind));
         assert!(!is_uia_blind_window(&yt));
+
+        // Regression tests from live Gemini Helium voice trace (Steps 13, 17, 40-42, 87):
+        // 1. Noisy partial speech and "how many" count queries bypass Local Reflex immediately!
+        assert!(should_attempt_local_reflex("Uh, can you highlight where can I see?", false, &yt, 0).is_err());
+        assert!(should_attempt_local_reflex("Uh, can you go to this channel's Creator Studio?", false, &yt, 0).is_err());
+        assert!(should_attempt_local_reflex("Uh, can you highlight how many forks it has?", true, &yt, 0).is_err());
+        // 2. Partial annotate_screen or zero-overlap annotate_screen ("e24 Notifications" for "where can I see?") MUST be rejected!
+        assert!(validate_reflex_decision(&ann_dom, "highlight notifications", false, &yt).is_err());
+        assert!(validate_reflex_decision(&ann_dom, "highlight where can I see?", true, &yt).is_err());
+        // 3. Wrong-TLD open_url ("huggingface.com") and open_url when user asked for a "tab" MUST be rejected!
+        let bad_hf = parse_reflex_ril("«open!\"https://huggingface.com\"»").unwrap();
+        assert!(validate_reflex_decision(&bad_hf, "open hugging face", true, &yt).is_err());
+        let tab_open = parse_reflex_ril("«open!\"https://huggingface.co\"»").unwrap();
+        assert!(validate_reflex_decision(&tab_open, "open the hugging face tab", true, &yt).is_err());
     }
 }

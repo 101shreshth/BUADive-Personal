@@ -2777,6 +2777,32 @@ impl AgentHarness {
                                                         Ok(exec) => {
                                                             steps_taken += 1;
                                                             task_actions_taken += 1;
+                                                            if is_non_nav_interaction_tool(&sa.step.tool) {
+                                                                non_nav_actions_executed += 1;
+                                                            }
+                                                            if matches!(sa.step.tool.as_str(), "annotate_screen" | "highlight") {
+                                                                annotation_succeeded = true;
+                                                            }
+                                                            self.traces.push_event(
+                                                                &run_id,
+                                                                TraceEvent::new(
+                                                                    step,
+                                                                    TraceEventKind::ToolCall,
+                                                                    format!("Reflex · {}", sa.step.tool),
+                                                                    serde_json::to_string_pretty(&sa.step.args).unwrap_or_default(),
+                                                                )
+                                                                .with_tool(&sa.step.tool, sa.step.args.clone()),
+                                                            );
+                                                            self.traces.push_event(
+                                                                &run_id,
+                                                                TraceEvent::new(
+                                                                    step,
+                                                                    TraceEventKind::ToolResult,
+                                                                    format!("Reflex · {}", exec.summary),
+                                                                    &exec.output,
+                                                                )
+                                                                .with_duration(exec.duration_ms),
+                                                            );
                                                             last_out = exec.summary.clone();
                                                             recent_actions.push(format!("{} -> {}", sa.step.tool, exec.summary));
                                                             if let Some(ns) = exec.new_snapshot {
@@ -3894,10 +3920,7 @@ impl AgentHarness {
                     }
                     // Reject unverified "Highlighted ..." claims when the user asked to highlight/annotate
                     // and `annotate_screen` was NOT actually executed in this task!
-                    let did_annotate = recent_actions.iter().any(|a| {
-                        a.starts_with("annotate_screen") || a.starts_with("highlight")
-                    });
-                    if !did_annotate
+                    if !annotation_succeeded
                         && !reminded_annotate
                         && crate::plan_guard::goal_is_highlight_only(&input.text)
                     {
