@@ -1570,7 +1570,7 @@ fn speech_model_banner(s: &CompanionState, k: &Kit) -> Option<El> {
 }
 
 fn startup_notice(provider: &ProviderKind, (width, height): (f32, f32)) -> El {
-    let compact = height < 400. || width < 340.;
+    let compact = height < 440. || width < 340.;
     let inset = if compact { 10. } else { 18. };
     let title = format!("Starting {} CLI", provider.short_name());
     let mut copy = col().grow(1.).shrink().min_w(0.).gap(2.)
@@ -1585,8 +1585,8 @@ fn startup_notice(provider: &ProviderKind, (width, height): (f32, f32)) -> El {
         .items_center().gap(12.).px(14.).py(if compact { 9. } else { 13. })
         .fill(bg_elevated()).border(1., border_strong()).radius(13.)
         .shadow(5., 18., bg_void().alpha(0.4))
-        .child(row().size(30., 30.).radius(8.).center().fill(bg_hover())
-            .child(icon(&ICON_TERMINAL, 16.).color(accent())))
+        .children((height >= 270.).then(|| row().size(30., 30.).radius(8.).center().fill(bg_hover())
+            .child(icon(&ICON_TERMINAL, 16.).color(accent()))))
         .child(copy)
 }
 
