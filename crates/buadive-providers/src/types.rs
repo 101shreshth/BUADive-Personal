@@ -53,6 +53,8 @@ pub struct TurnRequest {
     pub images: Vec<ChatImage>,
     pub model: String,
     pub effort: ReasoningEffort,
+    /// Only Codex transports read this per-turn override.
+    pub codex_fast: bool,
     /// True on step 1 of a task (starts a fresh session on warm ACP); false reuses the warm task session!
     pub new_session: bool,
 }
@@ -99,6 +101,11 @@ impl ProviderCapabilities {
             },
             ProviderKind::OpenAiByok | ProviderKind::AnthropicByok | ProviderKind::GeminiByok => Self {
                 supports_streaming_actions: true,
+                supports_sidecar_compaction: true,
+                supports_persistent_session: true,
+            },
+            ProviderKind::FreebuffByok => Self {
+                supports_streaming_actions: false,
                 supports_sidecar_compaction: true,
                 supports_persistent_session: true,
             },

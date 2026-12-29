@@ -15,6 +15,7 @@ pub fn clean_provider_env() -> HashMap<String, String> {
         .filter(|(k, _)| {
             let u = k.to_ascii_uppercase();
             !(u == "GEMINI_HOME"
+                || (cfg!(target_os = "linux") && u == "TYPESAFE_API_KEY")
                 || u.starts_with("AGY_ACP_")
                 || u.starts_with("AGY_CLI_FORCE")
                 || u.starts_with("ANTIGRAVITY_")
@@ -74,6 +75,7 @@ pub fn command_for_provider(kind: &ProviderKind) -> &'static str {
         ProviderKind::Pi => "pi",
         ProviderKind::OpenAiByok => "http",
         ProviderKind::AnthropicByok => "http",
+        ProviderKind::FreebuffByok => "node",
         ProviderKind::GeminiByok => "http",
     }
 }
@@ -90,6 +92,7 @@ pub fn login_command_for_provider(kind: &ProviderKind) -> &'static str {
         ProviderKind::Pi => "pi login",
         ProviderKind::OpenAiByok => "Set OpenAI API key in Settings",
         ProviderKind::AnthropicByok => "Set Anthropic API key in Settings",
+        ProviderKind::FreebuffByok => "Set Codebuff API key in Settings",
         ProviderKind::GeminiByok => "Set Gemini API key in Settings",
     }
 }
@@ -104,6 +107,7 @@ pub fn protocol_for_provider(kind: &ProviderKind) -> &'static str {
         ProviderKind::Claude => "claude stream-json",
         ProviderKind::Grok => "grok-session",
         ProviderKind::Pi => "pi-cli",
+        ProviderKind::FreebuffByok => "codebuff-sdk",
         ProviderKind::OpenAiByok | ProviderKind::AnthropicByok | ProviderKind::GeminiByok => {
             "byok-http-sse"
         }
@@ -208,6 +212,7 @@ pub fn fallback_models(kind: &ProviderKind) -> Vec<ModelInfo> {
             ModelInfo { id: "claude-sonnet-5-5".into(), name: "Claude Sonnet 5.5".into(), description: "".into(), supported_efforts: effort_none() },
             ModelInfo { id: "claude-sonnet-4-6".into(), name: "Claude Sonnet 4.6".into(), description: "".into(), supported_efforts: effort_none() },
         ],
+        ProviderKind::FreebuffByok => vec![ModelInfo { id: crate::freebuff::MODEL.into(), name: "Gemini 3.1 Flash Lite".into(), description: "Codebuff API credits".into(), supported_efforts: effort_none() }],
         ProviderKind::GeminiByok => vec![
             ModelInfo { id: "gemini-2.5-flash".into(), name: "Gemini 2.5 Flash".into(), description: "".into(), supported_efforts: effort_none() },
             ModelInfo { id: "gemini-2.5-pro".into(), name: "Gemini 2.5 Pro".into(), description: "".into(), supported_efforts: effort_none() },
@@ -401,12 +406,12 @@ async fn discover_account(kind: ProviderKind, live_discover: bool, id: Option<uu
 
     let signed_in = login.as_ref().map(|v|v.0);
     let (supports_effort, effort_levels) = match kind {
-        ProviderKind::Antigravity => (true, vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()]),
-        ProviderKind::Codex => (true, vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()]),
-        ProviderKind::Claude => (true, vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()]),
-        ProviderKind::Grok => (true, vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()]),
-        ProviderKind::OpenCode | ProviderKind::Pi => (true, vec!["low".into(), "medium".into(), "high".into()]),
-        ProviderKind::OpenAiByok | ProviderKind::GeminiByok => (true, vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()]),
+        ProviderKind::Antigravity => (true, vec!["none".into(), "low".into(), "medium".into(), "high".into(), "xhigh".into()]),
+        ProviderKind::Codex => (true, vec!["none".into(), "low".into(), "medium".into(), "high".into(), "xhigh".into()]),
+        ProviderKind::Claude => (true, vec!["none".into(), "low".into(), "medium".into(), "high".into(), "xhigh".into()]),
+        ProviderKind::Grok => (true, vec!["none".into(), "low".into(), "medium".into(), "high".into(), "xhigh".into()]),
+        ProviderKind::OpenCode | ProviderKind::Pi => (true, vec!["none".into(), "low".into(), "medium".into(), "high".into()]),
+        ProviderKind::OpenAiByok | ProviderKind::GeminiByok => (true, vec!["none".into(), "low".into(), "medium".into(), "high".into(), "xhigh".into()]),
         _ => (false, vec![]),
     };
     let supports_vision = !matches!(kind, ProviderKind::Grok | ProviderKind::Kiro | ProviderKind::Pi);
@@ -622,7 +627,7 @@ pub fn parse_acp_session_models(sess: &Value) -> Vec<ModelInfo> {
     }
 
     let order_efforts = |list: &mut Vec<String>| {
-        const ORDER: &[&str] = &["low", "medium", "high", "xhigh"];
+        const ORDER: &[&str] = &["none", "low", "medium", "high", "xhigh"];
         list.sort_by_key(|e| ORDER.iter().position(|o| *o == e.as_str()).unwrap_or(99));
     };
 
@@ -641,6 +646,7 @@ pub fn parse_acp_session_models(sess: &Value) -> Vec<ModelInfo> {
                 for opt in arr {
                     if let Some(val) = opt.get("value").and_then(|v| v.as_str()) {
                         let mapped = match val.to_ascii_lowercase().as_str() {
+                            "none" | "off" => Some("none"),
                             "low" => Some("low"),
                             "medium" => Some("medium"),
                             "high" => Some("high"),
@@ -770,7 +776,7 @@ async fn probe_codex_models(exe: &Path, id: Option<uuid::Uuid>) -> Result<Option
                         .map(|effs| {
                             effs.iter()
                                 .filter_map(|e| e.get("reasoningEffort").and_then(|s| s.as_str()))
-                                .filter(|s| matches!(*s, "low" | "medium" | "high" | "xhigh"))
+                                .filter(|s| matches!(*s, "none" | "low" | "medium" | "high" | "xhigh"))
                                 .map(|s| s.to_string())
                                 .collect()
                         })
@@ -801,20 +807,18 @@ pub fn spawn_cli_command(exe: &Path, args: &[&str]) -> Command {
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    if ext == "cmd" || ext == "bat" {
+    let mut cmd = if ext == "cmd" || ext == "bat" {
         let mut cmd = Command::new("cmd.exe");
         cmd.arg("/D").arg("/C").arg(exe);
-        for a in args {
-            cmd.arg(a);
-        }
         cmd
     } else {
-        let mut cmd = Command::new(exe);
-        for a in args {
-            cmd.arg(a);
-        }
-        cmd
-    }
+        Command::new(exe)
+    };
+    // Some CLI fallback paths inherit the parent environment directly.
+    #[cfg(target_os = "linux")]
+    cmd.env_remove("TYPESAFE_API_KEY");
+    cmd.args(args);
+    cmd
 }
 
 async fn send_rpc(stdin: &mut tokio::process::ChildStdin, id: u64, method: &str, params: Value) -> Result<(), anyhow::Error> {
@@ -847,6 +851,16 @@ async fn read_rpc_response(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn jev_key_is_excluded_from_explicit_and_inherited_cli_environments() {
+        assert!(!clean_provider_env().contains_key("TYPESAFE_API_KEY"));
+        let cmd = spawn_cli_command(Path::new("claude"), &[]);
+        assert!(cmd.as_std().get_envs().any(|(name, value)| {
+            name == "TYPESAFE_API_KEY" && value.is_none()
+        }));
+    }
+
     #[cfg(not(windows))]
     #[test]
     fn finds_executables_only_and_gives_launchers_a_full_path() {

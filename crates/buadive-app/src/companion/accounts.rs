@@ -25,6 +25,7 @@ impl CompanionState {
         self.anthropic_key_edit = TextEdit::new(&api.anthropic_api_key);
         self.anthropic_url_edit = TextEdit::new(&api.anthropic_base_url);
         self.gemini_key_edit = TextEdit::new(&api.gemini_api_key);
+        self.freebuff_key_edit = TextEdit::new(&api.freebuff_api_key);
         self.gemini_url_edit = TextEdit::new(&api.gemini_base_url);
         self.remove_confirm = false;
         self.signout_confirm = None;
@@ -97,7 +98,7 @@ impl CompanionState {
         if kind.is_byok() {
             self.settings_page = 0;
             self.toast =
-                Some("Set the endpoint, API key and model, then test the connection.".into());
+                Some("Enter the endpoint, access key and model, then test the connection.".into());
         } else {
             self.connection_note =
                 Some("Account added. Select Sign in to connect it in the provider window.".into());
@@ -111,7 +112,7 @@ impl CompanionState {
         };
         if !self.remove_confirm {
             self.remove_confirm = true;
-            self.connection_note = Some("Remove this entry? Sign out first to revoke CLI access. Local CLI files will remain.".into());
+            self.connection_note = Some("Remove this entry? Sign out first to revoke access. Local provider files will remain.".into());
             return;
         }
         if let Some(deps) = &self.deps {
@@ -140,7 +141,7 @@ impl CompanionState {
 
 pub(super) fn controls(s: &CompanionState, p: &ProviderStatus, k: &Kit, prefix: &str) -> El {
     let kind = p.kind.clone();
-    let mut actions = row().gap(6.).items_center();
+    let mut actions = row().gap(6.).items_center().flex_wrap();
     let confirm = s.signout_confirm.as_ref() == Some(&kind);
     let busy = s.connecting.is_some() || s.live_status.running || s.test_running;
     if p.kind.is_byok() || p.signed_in != Some(true) || s.connecting.as_ref() == Some(&kind) {
@@ -209,7 +210,7 @@ pub(super) fn panel(s: &CompanionState, k: &Kit) -> El {
     let busy = s.connecting.is_some() || s.live_status.running || s.test_running;
     let mut body = col().w_full().gap(10.);
     if let Some(selected) = &s.adding_account {
-        let mut drivers = row().flex_wrap().gap(6.);
+        let mut drivers = row().w_full().flex_wrap().gap(6.);
         for kind in ProviderKind::all().iter().filter(|k| supports_accounts(k)) {
             let pk = kind.clone();
             let name = if *kind == ProviderKind::OpenAiByok {
@@ -232,23 +233,24 @@ pub(super) fn panel(s: &CompanionState, k: &Kit) -> El {
         body = body
             .child(drivers)
             .child(field_label(if selected.is_byok() {
-                "Each connection has its own API key, endpoint and model."
+                "Each connection has its own access key, endpoint and model."
             } else {
-                "Sign in separately with the provider CLI. Your default login stays available."
+                "Sign in separately with the provider. Your default login stays available."
             }))
             .child(
                 row()
                     .w_full()
+                    .flex_wrap()
                     .gap(8.)
                     .items_center()
                     .child(
-                        col().grow(1.).min_w(0.).child(
+                        col().grow(1.).min_w(130.).child(
                             TextInput::new(&s.account_name)
                                 .width(None)
                                 .placeholder("Account name")
                                 .on_edit(|s: &mut CompanionState| &mut s.account_name)
-                                .build(k)
-                                .label("Account name"),
+                                .label("Account name")
+                                .build(k),
                         ),
                     )
                     .child(
@@ -271,7 +273,7 @@ pub(super) fn panel(s: &CompanionState, k: &Kit) -> El {
                     ),
             );
     } else {
-        let mut header = row().w_full().items_center().gap(8.).child(
+        let mut header = row().w_full().items_center().flex_wrap().gap(8.).child(
             text(s.cfg_snapshot.model_pill_label())
                 .font(inter_style(14., 600.))
                 .color(text_primary())
@@ -306,7 +308,8 @@ pub(super) fn panel(s: &CompanionState, k: &Kit) -> El {
         }
         body = body.child(
             header.child(
-                Button::new("+ Add provider")
+                Button::new("Add provider")
+                    .icon(&ICON_NEW)
                     .variant(ButtonVariant::Contrast)
                     .disabled(busy)
                     .on_press(|s: &mut CompanionState| {
@@ -328,6 +331,8 @@ pub(super) fn panel(s: &CompanionState, k: &Kit) -> El {
             if s.cfg_snapshot.accounts.iter().any(|a| &a.kind == kind) {
                 body = body.child(
                     row()
+                        .w_full()
+                        .flex_wrap()
                         .items_center()
                         .gap(10.)
                         .child(

@@ -83,12 +83,14 @@ impl WarmByokClient {
             images: Vec::new(),
             model: model.to_string(),
             effort,
+            codex_fast: false,
             new_session: true,
         };
         let empty: Vec<(String, String)> = Vec::new();
         let (raw_text, _) = match kind {
             ProviderKind::OpenAiByok => self.send_openai(byok, &req, &empty, None).await?,
             ProviderKind::AnthropicByok => self.send_anthropic(byok, &req, &empty, None).await?,
+            ProviderKind::FreebuffByok => crate::freebuff::send(byok, &req, &empty).await?,
             ProviderKind::GeminiByok => self.send_gemini(byok, &req, &empty, None).await?,
             _ => return Err(anyhow!("not a BYOK provider")),
         };
@@ -125,6 +127,7 @@ impl WarmByokClient {
                 ProviderKind::AnthropicByok => {
                     self.send_anthropic(byok, req, &history, delta_tx.as_ref()).await
                 }
+                ProviderKind::FreebuffByok => crate::freebuff::send(byok, req, &history).await,
                 ProviderKind::GeminiByok => {
                     self.send_gemini(byok, req, &history, delta_tx.as_ref()).await
                 }
@@ -210,9 +213,15 @@ impl WarmByokClient {
             "stream": true
         });
         if is_openai_reasoning_model(&req.model) {
-            body["reasoning_effort"] = json!(req.effort.as_str());
+            body["reasoning_effort"] = json!(openai_reasoning_effort(&req.model, req.effort));
+            if req.effort == ReasoningEffort::None {
+                body["max_completion_tokens"] = json!(byok_max_output_tokens(&req.prompt));
+            }
         } else {
             body["temperature"] = json!(0.1);
+            if req.effort == ReasoningEffort::None {
+                body["max_tokens"] = json!(byok_max_output_tokens(&req.prompt));
+            }
         }
 
         let resp = self
@@ -269,12 +278,20 @@ impl WarmByokClient {
         messages.push(json!({ "role": "user", "content": content }));
 
         // Mark system prompt with Anthropic ephemeral prompt caching for ~90% TTFT/token savings!
+        let max_tok = if req.effort == ReasoningEffort::None {
+            byok_max_output_tokens(&req.prompt)
+        } else {
+            4096
+        };
         let mut body = json!({
             "model": req.model,
-            "max_tokens": 4096,
+            "max_tokens": max_tok,
             "stream": true,
             "messages": messages
         });
+        if req.effort == ReasoningEffort::None {
+            body["thinking"] = json!({ "type": "disabled" });
+        }
         if !req.system_prompt.is_empty() {
             body["system"] = json!([{
                 "type": "text",
@@ -333,6 +350,10 @@ impl WarmByokClient {
         let mut gen_cfg = json!({ "temperature": 0.1 });
         if let Some(budget) = gemini_thinking_budget(&req.model, req.effort) {
             gen_cfg["thinkingConfig"] = json!({ "thinkingBudget": budget });
+        }
+        if req.effort == ReasoningEffort::None {
+            gen_cfg["maxOutputTokens"] = json!(byok_max_output_tokens(&req.prompt));
+            gen_cfg["responseMimeType"] = json!("application/json");
         }
 
         let mut body = json!({
@@ -626,6 +647,31 @@ fn is_openai_reasoning_model(model: &str) -> bool {
         || m.starts_with("gpt-6")
 }
 
+fn byok_max_output_tokens(prompt: &str) -> u32 {
+    let low = prompt.to_ascii_lowercase();
+    if low.contains("draw_strokes")
+        || low.contains("mspaint")
+        || low.contains("blender")
+        || low.contains("excalidraw")
+        || low.contains("essay")
+        || low.contains("story")
+    {
+        2048
+    } else {
+        512
+    }
+}
+
+fn openai_reasoning_effort(model: &str, effort: ReasoningEffort) -> &'static str {
+    if effort == ReasoningEffort::None {
+        let m = model.trim().to_ascii_lowercase();
+        if m.starts_with("o1") || m.starts_with("o3") || m.starts_with("o4") {
+            return "low";
+        }
+    }
+    effort.as_str()
+}
+
 fn gemini_thinking_budget(model: &str, effort: ReasoningEffort) -> Option<u32> {
     let m = model.trim().to_ascii_lowercase();
     if !(m.contains("2.5") || m.contains("gemini-3") || m.contains("gemini-4")) {
@@ -633,6 +679,7 @@ fn gemini_thinking_budget(model: &str, effort: ReasoningEffort) -> Option<u32> {
     }
     let is_flash = m.contains("flash") || m.contains("lite");
     Some(match effort {
+        ReasoningEffort::None => if is_flash { 0 } else { 128 },
         ReasoningEffort::Low => if is_flash { 0 } else { 256 },
         ReasoningEffort::Medium => 1024,
         ReasoningEffort::High => 4096,
@@ -646,6 +693,15 @@ mod tests {
     use crate::types::ChatImage;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    #[test]
+    fn no_think_mode_maps_cleanly_for_openai_and_gemini() {
+        assert_eq!(openai_reasoning_effort("gpt-5.4-mini", ReasoningEffort::None), "none");
+        assert_eq!(openai_reasoning_effort("gpt-6-luna", ReasoningEffort::None), "none");
+        assert_eq!(openai_reasoning_effort("o3-mini", ReasoningEffort::None), "low");
+        assert_eq!(gemini_thinking_budget("gemini-2.5-flash", ReasoningEffort::None), Some(0));
+        assert_eq!(gemini_thinking_budget("gemini-2.5-pro", ReasoningEffort::None), Some(128));
+    }
 
     async fn spawn_mock_http(
         responses: Vec<(&'static str, String)>,
@@ -735,6 +791,7 @@ mod tests {
                 images: vec![],
                 model: "gpt-5.4-mini".into(),
                 effort: ReasoningEffort::High,
+                codex_fast: false,
                 new_session: true,
             },
         )
@@ -801,6 +858,7 @@ mod tests {
                     images: vec![],
                     model: "gpt-5.4-mini".into(),
                     effort: ReasoningEffort::Low,
+                    codex_fast: false,
                     new_session: true,
                 },
                 None,
@@ -819,6 +877,7 @@ mod tests {
                     images: vec![],
                     model: "gpt-5.4-mini".into(),
                     effort: ReasoningEffort::Low,
+                    codex_fast: false,
                     new_session: false,
                 },
                 None,
@@ -866,6 +925,7 @@ mod tests {
                     }],
                     model: "claude-sonnet-5-6".into(),
                     effort: ReasoningEffort::Low,
+                    codex_fast: false,
                     new_session: true,
                 },
                 None,
@@ -906,6 +966,7 @@ mod tests {
                     images: vec![],
                     model: "gemini-2.5-flash".into(),
                     effort: ReasoningEffort::Low,
+                    codex_fast: false,
                     new_session: true,
                 },
                 None,
@@ -930,6 +991,7 @@ mod tests {
             images: vec![],
             model: "gemini-2.5-flash".into(),
             effort: ReasoningEffort::Low,
+            codex_fast: false,
             new_session: true,
         };
         let config = |base: String| ByokConfig {
@@ -1034,6 +1096,7 @@ mod tests {
                     anthropic_api_key: "test".into(),
                     anthropic_base_url: base.clone(),
                     gemini_api_key: "test".into(),
+                    freebuff_api_key: String::new(),
                     gemini_base_url: base,
                 };
                 let request = TurnRequest {
@@ -1042,6 +1105,7 @@ mod tests {
                     images: vec![],
                     model: "test-model".into(),
                     effort: ReasoningEffort::Low,
+                    codex_fast: false,
                     new_session: true,
                 };
                 let (delta_tx, mut delta_rx) = mpsc::unbounded_channel();
@@ -1119,6 +1183,7 @@ mod tests {
                 anthropic_api_key: secret.into(),
                 anthropic_base_url: base.clone(),
                 gemini_api_key: secret.into(),
+                freebuff_api_key: String::new(),
                 gemini_base_url: base,
             };
             let request = TurnRequest {
@@ -1127,6 +1192,7 @@ mod tests {
                 images: vec![],
                 model: "test-model".into(),
                 effort: ReasoningEffort::Low,
+                codex_fast: false,
                 new_session: true,
             };
 

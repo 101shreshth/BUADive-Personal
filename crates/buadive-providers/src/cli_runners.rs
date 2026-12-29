@@ -1,7 +1,7 @@
 use crate::discovery::{account_env, command_for_provider, resolve_executable, spawn_cli_command};
 use crate::types::{TurnDelta, TurnRequest, TurnResponse};
 use anyhow::{anyhow, Context, Result};
-use buadive_core::{ByokConfig, ProviderKind};
+use buadive_core::{ByokConfig, ProviderKind, ReasoningEffort};
 use base64::Engine;
 use serde_json::{json, Value};
 use std::process::Stdio;
@@ -12,6 +12,7 @@ use tokio::sync::{mpsc, Notify};
 
 #[derive(Debug, Clone, Default)]
 pub struct CliTurnOptions {
+    pub isolated: bool,
     /// For session-capable CLIs like Grok (`--session-id` / `--resume`) and OpenCode (`--session`):
     /// `(session_id, is_resume)`.
     pub resume_session: Option<(String, bool)>,
@@ -80,6 +81,7 @@ pub async fn run_cli_turn_with_opts(
     let mut args: Vec<String> = Vec::new();
     match kind {
         ProviderKind::Codex => {
+            anyhow::ensure!(!opts.isolated, "CLI isolation requires Codex app-server");
             args.extend([
                 "exec".into(),
                 "--skip-git-repo-check".into(),
@@ -89,6 +91,7 @@ pub async fn run_cli_turn_with_opts(
                 "-c".into(),
                 format!("model_reasoning_effort=\"{}\"", req.effort.as_str()),
             ]);
+            append_codex_fast_args(&mut args, req.codex_fast);
             for p in &image_paths {
                 args.push("--image".into());
                 args.push(p.to_string_lossy().to_string());
@@ -100,6 +103,9 @@ pub async fn run_cli_turn_with_opts(
             args.push("-".into());
         }
         ProviderKind::Claude => {
+            if opts.isolated {
+                args.push("--safe-mode".into());
+            }
             args.extend([
                 "-p".into(),
                 "--tools".into(),
@@ -112,7 +118,7 @@ pub async fn run_cli_turn_with_opts(
                 "--verbose".into(),
                 "--include-partial-messages".into(),
                 "--effort".into(),
-                req.effort.as_str().into(),
+                crate::claude_stream::claude_effort_arg(req.effort).into(),
             ]);
             if !req.model.is_empty() && req.model != "default" {
                 args.push("--model".into());
@@ -153,11 +159,13 @@ pub async fn run_cli_turn_with_opts(
                 "--no-memory".into(),
                 "--no-plan".into(),
                 "--no-subagents".into(),
-                "--reasoning-effort".into(),
-                req.effort.as_str().into(),
                 "--prompt-file".into(),
                 prompt_file.to_string_lossy().to_string(),
             ]);
+            if req.effort != ReasoningEffort::None {
+                args.push("--reasoning-effort".into());
+                args.push(req.effort.as_str().into());
+            }
             if let Some((ref sid, resuming)) = opts.resume_session {
                 if resuming {
                     args.push("--resume".into());
@@ -175,11 +183,16 @@ pub async fn run_cli_turn_with_opts(
             }
         }
         ProviderKind::Pi => {
+            let thinking = if req.effort == ReasoningEffort::None {
+                "off"
+            } else {
+                req.effort.as_str()
+            };
             args.extend([
                 "--print".into(),
                 "--no-tools".into(),
                 "--thinking".into(),
-                req.effort.as_str().into(),
+                thinking.into(),
             ]);
             if !req.model.is_empty() && req.model != "default" {
                 args.push("--model".into());
@@ -193,7 +206,11 @@ pub async fn run_cli_turn_with_opts(
     let mut cmd = spawn_cli_command(&exe, &arg_refs);
     cmd.current_dir(&workdir)
         .env_clear()
-        .envs(account_env(kind, account)?)
+        .envs(account_env(kind, account)?);
+    if matches!(kind, ProviderKind::Claude) && req.effort == ReasoningEffort::None {
+        cmd.env("MAX_THINKING_TOKENS", "0");
+    }
+    cmd
         .kill_on_drop(true)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -329,6 +346,7 @@ pub async fn run_byok_turn(
         .build()?;
 
     let raw_text = match kind {
+        ProviderKind::FreebuffByok => crate::freebuff::send(byok, req, &[]).await?.0,
         ProviderKind::OpenAiByok => {
             if byok.openai_api_key.trim().is_empty() {
                 return Err(anyhow!("OpenAI API key is empty — set it in Settings"));
@@ -568,6 +586,10 @@ pub async fn test_byok_connection(
             let body = redact_secret(&resp.text().await.unwrap_or_default(), key);
             Err(anyhow!("HTTP {} · {}", status.as_u16(), body.chars().take(120).collect::<String>()))
         }
+        ProviderKind::FreebuffByok => {
+            crate::freebuff::probe(byok, model).await?;
+            Ok(format!("Connected · {}ms", started.elapsed().as_millis()))
+        }
         ProviderKind::GeminiByok => {
             let key = byok.gemini_api_key.trim();
             if key.is_empty() {
@@ -603,6 +625,12 @@ pub async fn test_byok_connection(
     }
 }
 
+fn append_codex_fast_args(args: &mut Vec<String>, fast: bool) {
+    if fast {
+        args.extend(["-c".into(), r#"service_tier="priority""#.into()]);
+    }
+}
+
 fn build_opencode_run_args(model: &str, resume_session_id: Option<&str>) -> Vec<String> {
     let mut args = vec!["run".into(), "--format".into(), "json".into()];
     if let Some(sid) = resume_session_id.filter(|s| !s.trim().is_empty()) {
@@ -629,6 +657,15 @@ fn extract_opencode_session_id(evt: &Value) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_fallback_only_sets_priority_when_requested() {
+        let mut args = vec!["exec".into()];
+        append_codex_fast_args(&mut args, false);
+        assert_eq!(args, ["exec"]);
+        append_codex_fast_args(&mut args, true);
+        assert_eq!(args, ["exec", "-c", r#"service_tier="priority""#]);
+    }
 
     #[test]
     fn opencode_run_reuses_session_flag_and_extracts_session_id() {

@@ -493,6 +493,119 @@ pub fn guess_first_press(task: &str, snap: &UiSnapshot) -> Option<FirstPressPref
     })
 }
 
+/// Blocks accidental `click` tool calls when the user asked ONLY to highlight/show/point out
+/// an element, explicitly said `"not click"` / `"don't click"`, or asked to highlight a social
+/// counter (e.g. GitHub `"highlight how many stars it has"`) and the model tries to click the
+/// mutating `"Star"` / `"Unstar"` / `"Subscribe"` / `"Like"` button!
+pub fn blocks_click_for_highlight_goal(
+    goal: &str,
+    step: &PlannedStep,
+    snap: Option<&UiSnapshot>,
+) -> Option<String> {
+    if step.tool != "click" {
+        return None;
+    }
+    let low = goal.trim().to_ascii_lowercase().replace('’', "'");
+    let forbids_click = [
+        "not click",
+        "don't click",
+        "do not click",
+        "without clicking",
+        "never click",
+        "no click",
+    ]
+    .iter()
+    .any(|p| low.contains(p));
+    if forbids_click {
+        return Some(
+            "[BLOCKED CLICK]: The user explicitly asked NOT to click. Use `annotate_screen` to highlight the target without clicking it!".into(),
+        );
+    }
+
+    let wants_highlight = [
+        "highlight",
+        "annotate",
+        "point out",
+        "point to",
+        "show me where",
+        "circle the",
+    ]
+    .iter()
+    .any(|p| low.contains(p));
+    if !wants_highlight {
+        return None;
+    }
+
+    let has_explicit_action_verb = [
+        "click ",
+        "press ",
+        "open ",
+        "go to ",
+        "search ",
+        "type ",
+        "select ",
+        "star it",
+        "unstar",
+    ]
+    .iter()
+    .any(|v| low.contains(v));
+    if !has_explicit_action_verb {
+        return Some(
+            "[BLOCKED CLICK ON HIGHLIGHT GOAL]: The user asked ONLY to highlight/show this item — NEVER click it! Call `annotate_screen` (or `screenshot(resolution=\"480p\")` first if the count/text isn't in UIA) instead.".into(),
+        );
+    }
+
+    // Even in a compound goal like "open my recent repo and highlight how many stars it has",
+    // NEVER click a state-mutating Star/Unstar/Subscribe/Follow/Like toggle button unless
+    // the user explicitly asked to click/toggle that social button!
+    let target_name = step
+        .args
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .or_else(|| {
+            let id = step.args.get("id").and_then(|v| v.as_str());
+            snap.and_then(|s| s.find_node(id, None)).map(|n| n.name.clone())
+        })
+        .unwrap_or_default();
+    let tlow = target_name.trim().to_ascii_lowercase();
+    let is_social_toggle = [
+        "unstar",
+        "star ",
+        "starred",
+        "unsubscribe",
+        "subscribe",
+        "unfollow",
+        "follow ",
+        "unlike",
+        "like ",
+    ]
+    .iter()
+    .any(|kw| tlow == kw.trim() || tlow.starts_with(kw) || tlow.contains(&format!(" {kw}")));
+    let asks_to_toggle_social = [
+        "click the star",
+        "click star",
+        "star the",
+        "star it",
+        "unstar",
+        "subscribe to",
+        "unsubscribe",
+        "follow ",
+        "unfollow",
+        "like the",
+        "like this",
+    ]
+    .iter()
+    .any(|p| low.contains(p));
+    if is_social_toggle && !asks_to_toggle_social {
+        return Some(format!(
+            "[BLOCKED SOCIAL TOGGLE CLICK]: Do NOT click \"{}\" when the goal only asks to highlight/show it! Use `annotate_screen` (or `screenshot(resolution=\"480p\")` to read the visible count) instead.",
+            target_name
+        ));
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -637,5 +750,41 @@ mod tests {
             verify_step_postcondition(&dl1, Some(&before), &after_menu, false),
             PlanStepVerdict::Halt { ref reason } if reason.contains("dropdown/menu")
         ));
+    }
+
+    #[test]
+    fn blocks_accidental_click_on_highlight_only_and_social_toggle_goals() {
+        let mut snap = mk_snap(
+            vec![
+                btn("e63", "Unstar AliSharjeell/BUADive", None),
+                btn("e72", "BUADive", None),
+            ],
+            "AliSharjeell/BUADive - Dia",
+        );
+        snap.nodes[1].role = "link".into();
+
+        let click_unstar = PlannedStep {
+            tool: "click".into(),
+            args: json!({"name": "Unstar AliSharjeell/BUADive"}),
+        };
+        let click_unstar_id = PlannedStep {
+            tool: "click".into(),
+            args: json!({"id": "e63"}),
+        };
+        let click_repo = PlannedStep {
+            tool: "click".into(),
+            args: json!({"id": "e72"}),
+        };
+
+        // Pure highlight goal blocks any click
+        assert!(blocks_click_for_highlight_goal("Yeah, highlight how many stars it has.", &click_unstar, Some(&snap)).is_some());
+        // Explicit "not click" blocks any click
+        assert!(blocks_click_for_highlight_goal("I told you to highlight and not click.", &click_unstar_id, Some(&snap)).is_some());
+        // Compound goal still allows clicking the repo link, while blocking clicking Unstar!
+        let compound = "go to my repos and click on my recent repo and highlight how many stars it has";
+        assert!(blocks_click_for_highlight_goal(compound, &click_repo, Some(&snap)).is_none());
+        assert!(blocks_click_for_highlight_goal(compound, &click_unstar, Some(&snap)).is_some());
+        // Explicit request to click the star button is allowed
+        assert!(blocks_click_for_highlight_goal("Can you please click the star button?", &click_unstar_id, Some(&snap)).is_none());
     }
 }

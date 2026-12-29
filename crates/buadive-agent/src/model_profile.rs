@@ -27,7 +27,7 @@ pub struct ModelPromptProfile {
 impl ModelPromptProfile {
     pub fn for_model(provider: &ProviderKind, model: &str, effort: ReasoningEffort) -> Self {
         let m = model.trim().to_ascii_lowercase();
-        let is_low = effort == ReasoningEffort::Low;
+        let is_low = matches!(effort, ReasoningEffort::None | ReasoningEffort::Low);
 
         if m.contains("luna") || (matches!(provider, ProviderKind::Codex | ProviderKind::OpenAiByok) && is_low && (m.contains("mini") || m.contains("nano") || m.contains("gpt-6"))) {
             return Self {

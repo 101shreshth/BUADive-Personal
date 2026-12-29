@@ -11,6 +11,9 @@ mod platform;
 #[cfg(target_os = "macos")]
 #[path = "engine/macos.rs"]
 mod platform;
+#[cfg(target_os = "linux")]
+#[path = "engine/linux.rs"]
+mod platform;
 
 use platform::Backend;
 pub use platform::enumerate_visible_windows;
@@ -309,6 +312,11 @@ impl UiaEngine {
 
     pub async fn snapshot_foreground(&self, max_nodes: usize) -> Result<UiSnapshot> {
         self.capture_foreground(max_nodes, false).await
+    }
+
+    /// Read-only foreground snapshot for background observation rings (never overwrites live `eN` element bindings).
+    pub async fn observe_foreground(&self, max_nodes: usize) -> Result<UiSnapshot> {
+        self.capture_foreground(max_nodes, true).await
     }
 
     // Watcher snapshots must never replace the agent's ID -> element bindings.
@@ -724,9 +732,30 @@ pub fn is_browser_process(process_name: &str) -> bool {
         ]
         .contains(&p.as_str());
     }
+    if cfg!(target_os = "linux") {
+        return matches!(p.trim_end_matches(".exe"),
+            "dia" | "chrome" | "google chrome" | "google-chrome" | "google-chrome-stable"
+            | "com.google.chrome" | "chromium" | "chromium-browser" | "org.chromium.chromium"
+            | "msedge" | "microsoft-edge" | "microsoft-edge-stable" | "arc"
+            | "brave" | "brave-browser" | "brave-browser-stable" | "com.brave.browser"
+            | "firefox" | "firefox-bin" | "firefox-esr" | "org.mozilla.firefox"
+            | "opera" | "vivaldi" | "vivaldi-bin" | "vivaldi-stable"
+            | "zen" | "zen-bin" | "zen-browser" | "app.zen_browser.zen");
+    }
     ["dia", "chrome", "msedge", "arc", "brave", "firefox", "opera", "vivaldi", "zen"]
         .iter()
         .any(|k| p.contains(k))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn desktop_browser_executable_and_app_ids() {
+    for name in ["chromium-browser", "org.chromium.Chromium", "Zen", "app.zen_browser.zen", "google-chrome"] {
+        assert!(is_browser_process(name), "{name}");
+    }
+    for name in ["Obsidian", "Archive Manager", "Chromium WebView", "frozen"] {
+        assert!(!is_browser_process(name), "{name}");
+    }
 }
 
 pub fn score_browser_tab_match(tab_title: &str, queries: &[String]) -> usize {
@@ -819,3 +848,8 @@ mod tests {
         assert!(!is_document_or_download_node(&make_node("btn", "Snooze thread", None)));
     }
 }
+
+#[cfg(target_os = "linux")]
+pub(crate) use platform::SCRIPT;
+#[cfg(target_os = "linux")]
+pub use platform::{desktop_action, foreground_window, manage_window, window_at, window_info};

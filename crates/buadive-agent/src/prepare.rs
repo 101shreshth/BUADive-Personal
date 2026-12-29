@@ -90,6 +90,7 @@ impl SessionPreparer {
             cfg.api(),
             &cfg.model,
             cfg.reasoning_effort,
+            cfg.codex_fast_enabled(),
             ttl,
             validate_reply,
         );

@@ -20,14 +20,20 @@ mod platform;
 #[cfg(target_os = "macos")]
 #[path = "notch/macos.rs"]
 mod platform;
+#[cfg(target_os = "linux")]
+#[path = "notch/linux.rs"]
+mod platform;
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 pub use platform::attach;
+#[cfg(target_os = "linux")]
+pub use platform::control;
 pub use platform::{rebind, registered, release_shortcut, wake};
 use platform::{ensure_timer, escape_down, hide, present, run_notch_window, Window};
 
 /// Sleek, compact MacBook-Pro–style Dynamic Notch dimensions (logical px, DPI-scaled cleanly).
 const IDLE_W: i32 = 166;
+const FLOATING_GAP: f32 = 10.0;
 const IDLE_H: i32 = 26;
 const COMPACT_W: i32 = 342;
 const COMPACT_H: i32 = 36;
@@ -108,6 +114,7 @@ struct NotchRows<'a> {
     network_badge: Option<&'a str>,
     cli_startup: Option<&'a str>,
     speaking: bool,
+    floating: bool,
     compact: bool,
     running: bool,
     listening: bool,
@@ -147,16 +154,14 @@ struct NotchWindowState {
     last_tick: Instant,
     velocity: f32,
     scale: f32,
-    #[cfg(windows)]
-    last_screen_w: i32,
     wave: [f32; 16],
     timer_running: bool,
     stop_flash_until: Option<Instant>,
     /// When the reply last written on the screen was published.
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     caption: Option<Instant>,
     /// How much of an unfinished answer has been sent to the screen.
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     drafted: usize,
 }
 
@@ -206,14 +211,12 @@ pub fn spawn_dynamic_notch(shared: Arc<NotchShared>) -> Result<()> {
         last_tick: Instant::now(),
         velocity: 0.0,
         scale: 1.0,
-        #[cfg(windows)]
-        last_screen_w: 0,
         wave: [0.0; 16],
         timer_running: false,
         stop_flash_until: None,
-        #[cfg(target_os = "macos")]
+        #[cfg(unix)]
         caption: None,
-        #[cfg(target_os = "macos")]
+        #[cfg(unix)]
         drafted: 0,
     });
 
@@ -300,7 +303,7 @@ fn live_status(st: &NotchWindowState) -> LiveStatus {
 }
 
 /// Writes each reply on the screen as it arrives, and clears it when the next task starts.
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 fn update_caption(st: &mut NotchWindowState) {
     let live = st.shared.harness.status();
     let on = st.shared.config.read().shows_answers_on_screen();
@@ -602,7 +605,7 @@ fn tick_notch_animation(hwnd: Window) {
         let dt = st.last_tick.elapsed().as_secs_f32().min(0.05);
         st.last_tick = Instant::now();
         let voice = st.shared.voice.ui_state();
-        #[cfg(target_os = "macos")]
+        #[cfg(unix)]
         update_caption(st);
         let live = live_status(st);
         if live.running
@@ -638,6 +641,9 @@ fn tick_notch_animation(hwnd: Window) {
             detailed_output_fresh
         };
         let compact = is_effective_compact(st, live.running, listening, output_active, cli_booting);
+        #[cfg(target_os = "linux")]
+        let speaking = listening && voice.last_voice_frame.is_some_and(|t| t.elapsed() < Duration::from_millis(250));
+        #[cfg(not(target_os = "linux"))]
         let speaking = listening
             && (!voice.partial_transcript.trim().is_empty()
                 || voice.rms_level > 0.014
@@ -671,6 +677,7 @@ fn tick_notch_animation(hwnd: Window) {
             network_badge: live.offline_retry.as_deref().or(live.network_badge.as_deref()),
             cli_startup: cli_startup.as_deref(),
             speaking,
+            floating: st.shared.config.read().floating_notch,
             compact,
             running: live.running,
             listening,
@@ -781,6 +788,9 @@ fn render_and_present(hwnd: Window) {
         detailed_output_fresh
     };
     let compact = is_effective_compact(st, live.running, listening, output_active, cli_booting);
+    #[cfg(target_os = "linux")]
+    let speaking = listening && voice.last_voice_frame.is_some_and(|t| t.elapsed() < Duration::from_millis(250));
+    #[cfg(not(target_os = "linux"))]
     let speaking = listening
         && (!voice.partial_transcript.trim().is_empty()
             || voice.rms_level > 0.014
@@ -806,6 +816,7 @@ fn render_and_present(hwnd: Window) {
         network_badge: live.offline_retry.as_deref().or(live.network_badge.as_deref()),
         cli_startup: cli_startup.as_deref(),
         speaking,
+        floating: st.shared.config.read().floating_notch,
         compact,
         running: live.running,
         listening,
@@ -825,7 +836,7 @@ fn render_and_present(hwnd: Window) {
         st.font_reg,
         st.font_bold,
     ) {
-        present(hwnd, &frame, st.scale);
+        present(hwnd, &frame, st.scale, rows.floating);
     }
 }
 
@@ -884,6 +895,9 @@ fn resolve_compact_phase<'a>(rows: &'a NotchRows<'a>) -> (CompactPhase, &'a str,
         };
     }
     if rows.speaking {
+        #[cfg(target_os = "linux")]
+        let sub = rows.partial.to_string();
+        #[cfg(not(target_os = "linux"))]
         let sub = if !rows.speech.is_empty() && rows.speech != "Listening…" && rows.speech != "Stopped" {
             rows.speech.to_string()
         } else {
@@ -978,7 +992,7 @@ fn paint_compact_notch(
 
     // Pure borderless obsidian notch — zero glow underneath, zero outline!
     let bottom_r = (13.0 + t * 5.0 + (extra_h / 40.0).min(1.0) * 3.0) * scale;
-    let body = notch_path(w, h, bottom_r)?;
+    let body = notch_path(w, h, bottom_r, rows.floating)?;
     let mut paint = Paint::default();
     paint.set_color(Color::BLACK);
     paint.anti_alias = true;
@@ -1369,7 +1383,7 @@ fn paint_notch(
     let mut frame = Pixmap::new(w as u32, h as u32)?;
 
     // Pure borderless obsidian MacBook notch — ZERO white outline!
-    let body = notch_path(w, h, (13.0 + t * 9.0) * scale)?;
+    let body = notch_path(w, h, (13.0 + t * 9.0) * scale, rows.floating)?;
     let mut paint = Paint::default();
     paint.set_color(Color::BLACK);
     paint.anti_alias = true;
@@ -1708,6 +1722,7 @@ fn compact_notch_prioritizes_cli_startup_speaking_and_active_phases() {
         network_badge: None,
         cli_startup: None,
         speaking: false,
+        floating: false,
         compact: true,
         running: false,
         listening: true,
@@ -1726,11 +1741,18 @@ fn compact_notch_prioritizes_cli_startup_speaking_and_active_phases() {
 
     let speaking = NotchRows {
         speaking: true,
+        #[cfg(not(target_os = "linux"))]
         speech: "open youtube",
+        #[cfg(target_os = "linux")]
+        speech: "earlier request",
+        #[cfg(target_os = "linux")]
+        partial: "open youtube",
         ..base
     };
     let (p, lbl, sub) = resolve_compact_phase(&speaking);
     assert!(p == CompactPhase::Speaking && lbl == "Speaking" && sub == "open youtube");
+    #[cfg(target_os = "linux")]
+    assert!(resolve_compact_phase(&NotchRows { partial: "", ..speaking }).2.is_empty());
 
     let cli_boot = NotchRows {
         cli_startup: Some("Starting agy acp…"),
@@ -1850,7 +1872,26 @@ fn wrap_text_lines(
     out
 }
 
-fn notch_path(w: f32, h: f32, bottom_r: f32) -> Option<tiny_skia::Path> {
+#[test]
+fn floating_notch_rounds_the_top_without_changing_the_default() {
+    for floating in [false, true] {
+        for (w, h, r) in [(166, 26, 13.), (720, 240, 44.)] {
+            let mut frame = Pixmap::new(w, h).unwrap();
+            let path = notch_path(w as f32, h as f32, r, floating).unwrap();
+            frame.fill_path(&path, &Paint::default(), FillRule::Winding, Transform::identity(), None);
+            for x in [0, w - 1] {
+                assert_eq!(frame.pixel(x, 0).unwrap().alpha(), if floating { 0 } else { 255 });
+                assert_eq!(frame.pixel(x, h - 1).unwrap().alpha(), 0);
+            }
+            assert_eq!(frame.pixel(w / 2, 0).unwrap().alpha(), 255);
+        }
+    }
+}
+
+fn notch_path(w: f32, h: f32, bottom_r: f32, floating: bool) -> Option<tiny_skia::Path> {
+    if floating {
+        return rounded_rect(0.0, 0.0, w, h, bottom_r);
+    }
     let r = bottom_r.min(w * 0.45).min(h * 0.85);
     let mut pb = PathBuilder::new();
     pb.move_to(0.0, 0.0);
@@ -1918,6 +1959,7 @@ pub fn preview(path: &str) -> Result<()> {
         network_badge: None,
         cli_startup: None,
         speaking: false,
+        floating: AppConfig::load().floating_notch,
         compact: false,
         running: false,
         listening: true,
@@ -2092,4 +2134,19 @@ pub fn preview(path: &str) -> Result<()> {
     .ok_or_else(|| anyhow!("Could not paint expanded notch"))?
     .save_png(&exp_path)?;
     Ok(())
+}
+
+/// Win32 uses physical pixels in a virtual desktop with a top-left origin.
+#[cfg(any(windows, test))]
+fn panel_origin(bounds: (i32, i32, i32, i32), width: i32, inset: i32) -> (i32, i32) {
+    let (left, top, right, _) = bounds;
+    (left + (right - left - width) / 2, top + inset)
+}
+
+#[test]
+fn panel_tracks_equal_sized_displays_and_preserves_top_inset() {
+    assert_eq!(panel_origin((0, 0, 1920, 1080), 166, 0), (877, 0));
+    assert_eq!(panel_origin((-1920, 0, 0, 1080), 166, 0), (-1043, 0));
+    assert_eq!(panel_origin((0, -1080, 1920, 0), 332, 20), (794, -1060));
+    assert_eq!(panel_origin((1920, 120, 4480, 1560), 738, 15), (2831, 135));
 }
