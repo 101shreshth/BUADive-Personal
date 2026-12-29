@@ -903,8 +903,9 @@ impl AgentHarness {
                                 verify: needs_visual_verify, passes: verify_passes, round,
                                 created_at: task_created_at,
                             });
-                            // Keep at most 1 paused task so multi-deep zombie stacks never resurface!
-                            while pending.len() > 1 {
+                            // Keep at most 2 paused tasks so nested detours resume cleanly while
+                            // 35s TTL + ephemeral/closed-app filters prevent zombie task stacks.
+                            while pending.len() > 2 {
                                 pending.remove(0);
                             }
                         }
