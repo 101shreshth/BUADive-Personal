@@ -36,7 +36,10 @@ impl Layout {
             .gap(12.)
             .clip_rounded(0.);
         let small = self.width < 430.;
-        if self.height >= if self.stack { 188. } else { 146. } {
+        // Leave the lower edge clear for provider notices, including during resize.
+        if self.height < 232. {
+            pane = pane.pb(36.);
+        } else {
             pane = pane.child(
                 text(if s.voice_ui.listening { "Listening…" } else { "What can I do for you?" })
                     .key("home-heading")
@@ -86,7 +89,7 @@ impl Layout {
             }
         }
         let mut pane = pane.child(composer.max_w(736.));
-        if self.compact && self.height > 290. {
+        if self.compact && self.height > 420. {
             pane = pane.child(ultra_shortcut(s, k, "home-ultra-fast").w(164.));
         }
         pane
