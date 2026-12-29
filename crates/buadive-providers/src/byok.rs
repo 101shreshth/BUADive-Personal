@@ -833,6 +833,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn openai_byok_key_is_not_forwarded_on_a_cross_host_redirect() {
+        let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"done\\\":\\\"ok\\\"}\"}}]}\n\ndata: [DONE]\n\n".to_string();
+        let (other, other_srv) = spawn_mock_http(vec![("text/event-stream", sse)]).await;
+        let other_port = other.rsplit(':').next().unwrap().to_string();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let first = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 8192];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let resp = format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://localhost:{other_port}/chat/completions\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            let _ = sock.shutdown().await;
+            req
+        });
+
+        let cfg = ByokConfig {
+            openai_api_key: "sk-test".into(),
+            openai_base_url: base,
+            ..Default::default()
+        };
+        let r = WarmByokClient::new()
+            .send_turn(
+                &ProviderKind::OpenAiByok,
+                &cfg,
+                &TurnRequest {
+                    system_prompt: String::new(),
+                    prompt: "hi".into(),
+                    images: vec![],
+                    model: "openai/gpt-4.1-mini".into(),
+                    effort: ReasoningEffort::Low,
+                    codex_fast: false,
+                    new_session: true,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.raw_text, "{\"done\":\"ok\"}");
+
+        let first_req = first.await.unwrap().to_ascii_lowercase();
+        assert!(first_req.contains("authorization: bearer sk-test"));
+        let redirected = other_srv.await.unwrap().remove(0).to_ascii_lowercase();
+        assert!(redirected.starts_with("post /chat/completions"));
+        assert!(!redirected.contains("authorization"));
+        assert!(!redirected.contains("sk-test"));
+    }
+
+    #[tokio::test]
     async fn openai_byok_streams_sse_and_preserves_multiturn_history() {
         let sse1 = "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"done\\\":\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"\\\"step1\\\"}\"}}]}\n\ndata: [DONE]\n\n".to_string();
         let sse2 = "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"done\\\":\\\"step2\\\"}\"}}]}\n\ndata: [DONE]\n\n".to_string();
