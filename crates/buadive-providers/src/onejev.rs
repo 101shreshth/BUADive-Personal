@@ -599,9 +599,25 @@ impl OneJevClient {
         self.post_ril_completion(port, body, started, Some(target_rect)).await
     }
 
-    /// Pre-warms the shared server so the first voice/reflex/vision turn skips model cold-load.
+    /// Pre-warms the shared server and pins the DOM system prompt into KV cache slot 0
+    /// so the very first voice/reflex turn avoids cold-load and system-prompt prefill latency.
     pub async fn warm_up(&self) -> Result<()> {
-        let _ = self.ensure_running().await?;
+        let (port, _, _) = self.ensure_running().await?;
+        let sys_prefix = format!(
+            "<|im_start|>system\n{}<|im_end|>\n",
+            crate::ril::DIVE_VISION_DOM_SYSTEM
+        );
+        let _ = self
+            .http
+            .post(format!("http://127.0.0.1:{port}/completion"))
+            .json(&json!({
+                "prompt": sys_prefix,
+                "n_predict": 0,
+                "cache_prompt": true,
+                "id_slot": 0
+            }))
+            .send()
+            .await;
         Ok(())
     }
 

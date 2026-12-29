@@ -260,6 +260,7 @@ pub fn winget_package(command: &str) -> Option<&'static str> {
         "agy" => "Google.AntigravityCLI",
         "claude" => "Anthropic.ClaudeCode",
         "opencode" => "Anomaly.OpenCode",
+        "llama-server" => "ggml.llamacpp",
         _ => return None,
     })
 }

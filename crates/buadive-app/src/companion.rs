@@ -836,7 +836,8 @@ impl CompanionState {
         self.reset_session();
         if next {
             let missing_mb = crate::install::ultra_fast_missing_mb();
-            if missing_mb > 0 {
+            let runtime_missing = buadive_providers::discover_dive_vision().server_exe.is_none();
+            if missing_mb > 0 || runtime_missing {
                 self.tab = ActiveTab::Models;
                 self.settings_page = 0;
                 self.menu_open = false;
@@ -882,7 +883,7 @@ impl CompanionState {
         });
     }
 
-    fn install_ultra_fast_packs(&mut self) {
+    fn install_ultra_fast_packs(&mut self, enable_local_models: bool) {
         let (Some(deps), Some(handle)) = (self.deps.clone(), self.app_handle.clone()) else { return };
         if self.ultra_fast_installing.is_some() || self.reflex_installing.is_some() || self.onejev_installing.is_some() {
             return;
@@ -891,11 +892,15 @@ impl CompanionState {
         self.ultra_fast_error = None;
         let warm_reflex = deps.harness.local_reflex.clone();
         deps.runtime.spawn(async move {
-            let result = crate::install::download_ultra_fast_packs(|percent| {
-                handle.update(move |s, _| {
-                    s.ultra_fast_installing = Some(percent);
-                });
-            })
+            let result = async {
+                crate::dependencies::ensure_llama_server().await?;
+                crate::install::download_ultra_fast_packs(|percent| {
+                    handle.update(move |s, _| {
+                        s.ultra_fast_installing = Some(percent);
+                    });
+                })
+                .await
+            }
             .await;
             if result.is_ok() {
                 let _ = warm_reflex.warm_up().await;
@@ -904,8 +909,12 @@ impl CompanionState {
                 s.ultra_fast_installing = None;
                 match result {
                     Ok(_) => {
-                        // The user may have disabled the preset during the download.
-                        s.toast = Some("Local models installed".into());
+                        if enable_local_models {
+                            s.cfg_snapshot.local_reflex_enabled = true;
+                            s.cfg_snapshot.onejev_enabled = true;
+                            s.commit_config(true);
+                        }
+                        s.toast = Some("Dive Vision 0.8B installed and ready".into());
                     }
                     Err(e) => {
                         s.ultra_fast_error = Some(format!("{e:#}"));
@@ -2697,7 +2706,7 @@ fn model_settings(s: &CompanionState, k: &Kit, stack: bool, overlays: &mut Vec<E
                         Button::new("Install Dive Vision")
                             .variant(ButtonVariant::Contrast)
                             .control_size(ControlSize::Small)
-                            .on_press(|s: &mut CompanionState| s.install_ultra_fast_packs())
+                            .on_press(|s: &mut CompanionState| s.install_ultra_fast_packs(true))
                             .build(k)
                             .key("btn-install-dive-vision"),
                     )
@@ -2848,28 +2857,37 @@ fn ultra_fast_card(
             .child(row().w_full().h(4.).radius(2.).fill(bg_hover())
                 .child(el().w_frac(f32::from(progress) / 100.).h_full().radius(2.).fill(accent()))));
     } else if active && !all_ready {
-        let needs_pack = crate::install::ultra_fast_missing_mb() > 0;
+        let missing_mb = crate::install::ultra_fast_missing_mb();
+        let needs_pack = missing_mb > 0;
         let mut info = col().gap(4.).min_w(0.);
         if let Some(error) = &s.ultra_fast_error {
             info = info.child(field_label(error).color(warning_color()).w_full());
+        } else if needs_pack && !runtime_ready {
+            info = info.child(field_label("Install Dive Vision 0.8B and llama.cpp for local processing.").w_full());
         } else if needs_pack {
             info = info.child(field_label("Download Dive Vision 0.8B for local processing.").w_full());
-        }
-        if !runtime_ready {
-            info = info.child(field_label("Install llama.cpp to run local models (winget install ggml.llamacpp).").w_full());
+        } else if !runtime_ready {
+            info = info.child(field_label("Install llama.cpp runtime to run local models.").w_full());
         }
         let mut setup = if stack {
             col().child(info.w_full())
         } else {
             row().items_center().child(info.grow(1.).shrink())
         };
-        if needs_pack {
-            let missing_mb = crate::install::ultra_fast_missing_mb();
-            let label = if s.ultra_fast_error.is_some() { "Retry" } else { "Download" };
-            setup = setup.child(Button::new(&format!("{label} · {missing_mb} MB"))
+        if needs_pack || !runtime_ready {
+            let label = if s.ultra_fast_error.is_some() {
+                if needs_pack { format!("Retry · {missing_mb} MB") } else { "Retry install".into() }
+            } else if needs_pack && !runtime_ready {
+                format!("Install · {missing_mb} MB")
+            } else if needs_pack {
+                format!("Download · {missing_mb} MB")
+            } else {
+                "Install runtime".into()
+            };
+            setup = setup.child(Button::new(&label)
                 .variant(ButtonVariant::Neutral)
                 .disabled(s.reflex_installing.is_some() || s.onejev_installing.is_some())
-                .on_press(|s: &mut CompanionState| s.install_ultra_fast_packs())
+                .on_press(|s: &mut CompanionState| s.install_ultra_fast_packs(false))
                 .build(k).key("btn-install-ultra-fast"));
         }
         card = card.child(setup.key("ultra-fast-setup").w_full().pt(13.).gap(12.)

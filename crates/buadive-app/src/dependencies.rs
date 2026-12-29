@@ -145,6 +145,33 @@ pub async fn speech_runtime() -> Result<()> {
     Ok(())
 }
 
+/// Ensures `llama-server` (`ggml.llamacpp` / Homebrew `llama.cpp`) is installed for local Dive Vision models.
+pub async fn ensure_llama_server() -> Result<()> {
+    if buadive_providers::discover_dive_vision().server_exe.is_some()
+        || buadive_providers::discover_local_reflex().server_exe.is_some()
+    {
+        return Ok(());
+    }
+    #[cfg(windows)]
+    {
+        install_package("ggml.llamacpp").await?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        install_package("--formula llama.cpp").await?;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        anyhow::bail!("Install llama.cpp (`llama-server`) with your system package manager, then retry.");
+    }
+    ensure!(
+        buadive_providers::discover_dive_vision().server_exe.is_some()
+            || resolve_executable("llama-server").is_some(),
+        "llama.cpp installed. Restart BUA Dive to finish loading it."
+    );
+    Ok(())
+}
+
 pub async fn setup(kind: &ProviderKind, installed: bool, id: Option<buadive_core::Uuid>, logout: bool) -> Result<String> {
     ensure!(installed || !logout, "Provider not installed.");
     let command = command_for_provider(kind);
