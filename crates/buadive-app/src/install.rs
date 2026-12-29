@@ -79,21 +79,51 @@ const ONEJEV_FILES: [PinnedFile; 2] = [
     ),
 ];
 
+/// Pinned immutable Hugging Face files for unified 4-mode `Dive-Vision-0.8B`
+/// (domain-imatrix Q4_K_M + mmproj-Q8_0 + RIL GBNF, 620 MiB total — replaces both Reflex & OneJev).
+const DIVE_VISION_FILES: [PinnedFile; 3] = [
+    (
+        buadive_providers::onejev::DIVE_VISION_MODEL_FILE,
+        "https://huggingface.co/alisharjeell/dive-vision-0.8b-gguf/resolve/0356c51e59634c91aa792ef7d08908efd0d90226/dive-vision-0.8b-Q4_K_M.gguf",
+        534_707_392,
+        "611a2180fdbaa3159064e646dae84a4fd08340d4d6acc02d22dea663e78769f7",
+    ),
+    (
+        buadive_providers::onejev::DIVE_VISION_MMPROJ_FILE,
+        "https://huggingface.co/alisharjeell/dive-vision-0.8b-gguf/resolve/0356c51e59634c91aa792ef7d08908efd0d90226/dive-vision-0.8b.mmproj-Q8_0.gguf",
+        115_923_136,
+        "f1d6ceca3b686467071107762003623c2df972adce71f37953eb8f93126006f5",
+    ),
+    (
+        "dive_vision_ril.gbnf",
+        "https://huggingface.co/alisharjeell/dive-vision-0.8b-gguf/resolve/0356c51e59634c91aa792ef7d08908efd0d90226/dive_vision_ril.gbnf",
+        1_336,
+        "01a4677b990a95a840b891a2aaed4a3476f0e0f471175ed41f62880ef9cad5c3",
+    ),
+];
+
+/// Download size of the pinned unified `Dive-Vision-0.8B` pack in MiB (~620 MiB).
+pub fn vision_download_mb() -> u64 {
+    DIVE_VISION_FILES.iter().map(|f| f.2).sum::<u64>() >> 20
+}
+
 /// Download size of the pinned `OneJev-0.8B` Vision + Text GGUF pack in MiB (~751 MiB).
 pub fn onejev_download_mb() -> u64 {
     ONEJEV_FILES.iter().map(|f| f.2).sum::<u64>() >> 20
 }
 
-/// Total missing download size in MiB across both Ultra-Fast local model packs (`Dive-Reflex-0.6B` + `OneJev-0.8B`).
+/// Total missing download size in MiB for Ultra-Fast local models.
+/// Satisfied by either the unified `Dive-Vision-0.8B` pack (620 MiB) or both legacy packs.
 pub fn ultra_fast_missing_mb() -> u64 {
-    let mut bytes = 0u64;
-    if buadive_providers::discover_local_reflex().model_path.is_none() {
-        bytes += REFLEX_FILES.iter().map(|f| f.2).sum::<u64>();
+    if buadive_providers::discover_dive_vision().is_installed() {
+        return 0;
     }
-    if !buadive_providers::discover_onejev().is_installed() {
-        bytes += ONEJEV_FILES.iter().map(|f| f.2).sum::<u64>();
+    if buadive_providers::discover_local_reflex().model_path.is_some()
+        && buadive_providers::discover_onejev().is_installed()
+    {
+        return 0;
     }
-    bytes >> 20
+    vision_download_mb()
 }
 
 async fn download_pinned_set(
@@ -171,38 +201,21 @@ pub async fn download_onejev(progress: impl FnMut(u8)) -> Result<PathBuf> {
     Ok(dir)
 }
 
-/// Downloads any missing Ultra-Fast local model packs (`Dive-Reflex-0.6B` and/or `OneJev-0.8B`)
-/// with one combined 0-100% progress bar and full SHA-256 verification.
-pub async fn download_ultra_fast_packs(mut progress: impl FnMut(u8)) -> Result<()> {
-    let need_reflex = buadive_providers::discover_local_reflex().model_path.is_none();
-    let need_onejev = !buadive_providers::discover_onejev().is_installed();
-    let reflex_bytes: u64 = if need_reflex { REFLEX_FILES.iter().map(|f| f.2).sum() } else { 0 };
-    let onejev_bytes: u64 = if need_onejev { ONEJEV_FILES.iter().map(|f| f.2).sum() } else { 0 };
-    let total = (reflex_bytes + onejev_bytes).max(1);
-    let mut last_pct = 0u8;
+/// One-click SHA-256-verified installer for unified `Dive-Vision-0.8B` (GGUF Q4_K_M + mmproj + GBNF)
+/// into `%LOCALAPPDATA%\BUADive-Computer\vision-pack\`.
+pub async fn download_dive_vision(progress: impl FnMut(u8)) -> Result<PathBuf> {
+    let dir = buadive_providers::vision_pack_dir()
+        .context("Missing local application folder for vision-pack")?;
+    download_pinned_set(&dir, &DIVE_VISION_FILES, progress).await?;
+    Ok(dir)
+}
 
-    if need_reflex {
-        download_reflex(|p| {
-            let scaled = ((reflex_bytes * p as u64 / 100) * 100 / total).min(100) as u8;
-            if scaled != last_pct {
-                progress(scaled);
-                last_pct = scaled;
-            }
-        })
-        .await?;
+/// Downloads the unified `Dive-Vision-0.8B` Ultra-Fast local pack (620 MiB) with SHA-256 verification.
+pub async fn download_ultra_fast_packs(progress: impl FnMut(u8)) -> Result<()> {
+    if ultra_fast_missing_mb() == 0 {
+        return Ok(());
     }
-    if need_onejev {
-        download_onejev(|p| {
-            let done = reflex_bytes + (onejev_bytes * p as u64 / 100);
-            let scaled = ((done * 100) / total).min(100) as u8;
-            if scaled != last_pct {
-                progress(scaled);
-                last_pct = scaled;
-            }
-        })
-        .await?;
-    }
-    progress(100);
+    download_dive_vision(progress).await?;
     Ok(())
 }
 
@@ -393,7 +406,8 @@ fn every_speech_model_has_a_pinned_download() {
     assert_eq!(download_mb(SpeechModel::Qwen3Asr, true), 562);
     assert_eq!(onejev_download_mb(), 751);
     assert_eq!(reflex_download_mb(), 378);
-    for (name, url, size, hash) in ONEJEV_FILES.into_iter().chain(REFLEX_FILES) {
+    assert_eq!(vision_download_mb(), 620);
+    for (name, url, size, hash) in ONEJEV_FILES.into_iter().chain(REFLEX_FILES).chain(DIVE_VISION_FILES) {
         assert!(url.starts_with("https://huggingface.co/") && url.ends_with(name) && !url.contains("/main/"));
         assert!(size > 0 && hash.len() == 64);
     }

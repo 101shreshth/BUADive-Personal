@@ -2627,9 +2627,87 @@ fn model_settings(s: &CompanionState, k: &Kit, stack: bool, overlays: &mut Vec<E
                 k,
             )
         };
-        let local_models = col().w_full().gap(12.)
-            .child(reflex_row)
-            .child(onejev_row);
+        let local_models = if onejev_status.is_unified_vision && onejev_status.is_installed() {
+            let summary = onejev_status.summary();
+            let enabled = s.cfg_snapshot.local_reflex_enabled || s.cfg_snapshot.onejev_enabled;
+            col().w_full().gap(12.).child(toggle_row(
+                "Dive Vision 0.8B (Unified)",
+                &summary,
+                enabled,
+                "sw-dive-vision",
+                |s: &mut CompanionState| {
+                    let next = !(s.cfg_snapshot.local_reflex_enabled || s.cfg_snapshot.onejev_enabled);
+                    s.cfg_snapshot.local_reflex_enabled = next;
+                    s.cfg_snapshot.onejev_enabled = next;
+                    s.commit_config(true);
+                },
+                k,
+            ))
+        } else if reflex_status.model_path.is_none() && !onejev_status.is_installed() {
+            let vision_row = if let Some(p) = s.ultra_fast_installing {
+                row()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap(12.0)
+                    .child(
+                        text(format!("Installing Dive Vision 0.8B · {p}%"))
+                            .font(inter_style(12.5, 500.0).lh(16.0))
+                            .color(text_primary()),
+                    )
+                    .child(
+                        row()
+                            .w(140.0)
+                            .h(5.0)
+                            .radius(2.5)
+                            .fill(bg_hover())
+                            .child(el().w(1.4 * p as f32).h(5.0).radius(2.5).fill(text_primary())),
+                    )
+            } else {
+                let sub = s.ultra_fast_error.clone().unwrap_or_else(|| {
+                    format!(
+                        "Unified offline desktop reflex, voice filter, and visual verifier. Download size is {} MB.",
+                        crate::install::vision_download_mb()
+                    )
+                });
+                row()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap(12.0)
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0)
+                            .gap(2.0)
+                            .child(
+                                text("Dive Vision 0.8B (Unified)")
+                                    .font(inter_style(12.5, 500.0).lh(16.0))
+                                    .color(text_primary()),
+                            )
+                            .child(
+                                text(sub)
+                                    .font(inter_style(11.5, 400.0).lh(15.0))
+                                    .color(text_muted())
+                                    .wrap(),
+                            ),
+                    )
+                    .child(
+                        Button::new("Install Dive Vision")
+                            .variant(ButtonVariant::Contrast)
+                            .control_size(ControlSize::Small)
+                            .on_press(|s: &mut CompanionState| s.install_ultra_fast_packs())
+                            .build(k)
+                            .key("btn-install-dive-vision"),
+                    )
+            };
+            col().w_full().gap(12.).child(vision_row)
+        } else {
+            col().w_full().gap(12.)
+                .child(reflex_row)
+                .child(onejev_row)
+        };
         options = options.child(toggle_row(
                 "Real-time mode",
                 "Skip cursor glide and start actions as the model replies.",
@@ -2770,14 +2848,12 @@ fn ultra_fast_card(
             .child(row().w_full().h(4.).radius(2.).fill(bg_hover())
                 .child(el().w_frac(f32::from(progress) / 100.).h_full().radius(2.).fill(accent()))));
     } else if active && !all_ready {
-        let mut missing = Vec::new();
-        if reflex_status.model_path.is_none() { missing.push("Dive Reflex"); }
-        if !onejev_status.is_installed() { missing.push("OneJev"); }
+        let needs_pack = crate::install::ultra_fast_missing_mb() > 0;
         let mut info = col().gap(4.).min_w(0.);
         if let Some(error) = &s.ultra_fast_error {
             info = info.child(field_label(error).color(warning_color()).w_full());
-        } else if !missing.is_empty() {
-            info = info.child(field_label(&format!("Download {} for local processing.", missing.join(" and "))).w_full());
+        } else if needs_pack {
+            info = info.child(field_label("Download Dive Vision 0.8B for local processing.").w_full());
         }
         if !runtime_ready {
             info = info.child(field_label("Install llama.cpp to run local models (winget install ggml.llamacpp).").w_full());
@@ -2787,7 +2863,7 @@ fn ultra_fast_card(
         } else {
             row().items_center().child(info.grow(1.).shrink())
         };
-        if !missing.is_empty() {
+        if needs_pack {
             let missing_mb = crate::install::ultra_fast_missing_mb();
             let label = if s.ultra_fast_error.is_some() { "Retry" } else { "Download" };
             setup = setup.child(Button::new(&format!("{label} · {missing_mb} MB"))

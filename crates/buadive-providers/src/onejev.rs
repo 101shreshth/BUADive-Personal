@@ -275,7 +275,8 @@ impl OneJevClient {
         let threads = std::thread::available_parallelism()
             .map(|n| (n.get() / 2).clamp(2, 8))
             .unwrap_or(4);
-        let ngl = std::env::var("BUADIVE_LOCAL_NGL").unwrap_or_else(|_| "0".into());
+        let ngl = std::env::var("BUADIVE_LOCAL_NGL").unwrap_or_else(|_| "99".into());
+        let max_img_tokens = if status.is_unified_vision { "384" } else { "1024" };
 
         let mut args = vec![
             "-m".to_string(),
@@ -302,7 +303,7 @@ impl OneJevClient {
             args.push("--image-min-tokens".into());
             args.push("64".into());
             args.push("--image-max-tokens".into());
-            args.push("1024".into());
+            args.push(max_img_tokens.into());
             true
         } else {
             false

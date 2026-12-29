@@ -2570,7 +2570,7 @@ impl AgentHarness {
                                     vision_target_rect = Some(rect);
                                     used_vision_mode = true;
                                     tokio::time::timeout(
-                                        Duration::from_millis(1400),
+                                        Duration::from_millis(2200),
                                         buadive_providers::shared_onejev().infer_vision_ril(
                                             &input.text,
                                             input.is_final,
@@ -2608,7 +2608,7 @@ impl AgentHarness {
                                                 vision_target_rect = Some(rect);
                                                 used_vision_mode = true;
                                                 first = tokio::time::timeout(
-                                                    Duration::from_millis(1400),
+                                                    Duration::from_millis(2200),
                                                     buadive_providers::shared_onejev().infer_vision_ril(
                                                         &input.text,
                                                         input.is_final,
