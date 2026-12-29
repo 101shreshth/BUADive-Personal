@@ -128,10 +128,16 @@ class DiveVisionCollator:
         n_comp = max(1, len(comp_ids))
 
         ids = enc_full["input_ids"][0]
+        mm_types = (
+            enc_full["mm_token_type_ids"][0]
+            if "mm_token_type_ids" in enc_full and enc_full["mm_token_type_ids"] is not None
+            else torch.zeros_like(ids)
+        )
         if ids.shape[0] > self.max_len and pil_imgs is None:
             # Safe middle truncation only on text-only rows (never cut image placeholder tokens!)
             keep_head = self.max_len - n_comp
             ids = torch.cat([ids[:keep_head], ids[-n_comp:]], dim=0)
+            mm_types = torch.zeros_like(ids)
 
         labels = torch.full_like(ids, -100)
         labels[-n_comp:] = ids[-n_comp:]
@@ -140,6 +146,7 @@ class DiveVisionCollator:
             "input_ids": ids,
             "attention_mask": torch.ones_like(ids),
             "labels": labels,
+            "mm_token_type_ids": mm_types,
         }
         if "pixel_values" in enc_full and enc_full["pixel_values"] is not None:
             out["pixel_values"] = enc_full["pixel_values"]
@@ -156,6 +163,7 @@ class DiveVisionCollator:
         input_ids = torch.full((bs, max_l), self.pad_id, dtype=torch.long)
         attention_mask = torch.zeros((bs, max_l), dtype=torch.long)
         labels = torch.full((bs, max_l), -100, dtype=torch.long)
+        mm_token_type_ids = torch.zeros((bs, max_l), dtype=torch.long)
         pv_list = []
         grid_list = []
 
@@ -164,6 +172,7 @@ class DiveVisionCollator:
             input_ids[i, :L] = it["input_ids"]
             attention_mask[i, :L] = it["attention_mask"]
             labels[i, :L] = it["labels"]
+            mm_token_type_ids[i, :L] = it["mm_token_type_ids"]
             if "pixel_values" in it:
                 pv_list.append(it["pixel_values"])
             if "image_grid_thw" in it:
@@ -173,6 +182,7 @@ class DiveVisionCollator:
             "input_ids": input_ids,
             "attention_mask": attention_mask,
             "labels": labels,
+            "mm_token_type_ids": mm_token_type_ids,
         }
         if pv_list:
             collated["pixel_values"] = torch.cat(pv_list, dim=0)
