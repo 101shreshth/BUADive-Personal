@@ -489,6 +489,7 @@ impl CompanionState {
                     short_label: "Antigravity".into(),
                     command: "agy".into(),
                     installed: true,
+                    outdated: None,
                     signed_in: Some(true),
                     account_email: None,
                     executable_path: Some(r"C:\Users\alish\AppData\Local\agy\bin\agy.EXE".into()),
@@ -526,6 +527,7 @@ impl CompanionState {
                     short_label: "Codex".into(),
                     command: "codex".into(),
                     installed: true,
+                    outdated: None,
                     signed_in: Some(true),
                     account_email: None,
                     executable_path: Some(r"C:\Users\alish\AppData\Roaming\npm\codex.cmd".into()),
@@ -549,6 +551,7 @@ impl CompanionState {
                     short_label: "Claude".into(),
                     command: "claude".into(),
                     installed: true,
+                    outdated: None,
                     signed_in: Some(true),
                     account_email: None,
                     executable_path: Some(r"C:\Users\alish\AppData\Roaming\npm\claude.cmd".into()),
@@ -703,15 +706,16 @@ impl CompanionState {
         let engine = deps.harness.providers.for_account(id);
         self.connecting = Some(kind.clone());
         let onboarding = self.setup_page.is_some();
+        let last = self.providers.clone();
         deps.runtime.spawn(async move {
             engine.disconnect(&kind).await;
             let result = crate::dependencies::setup(&kind, installed, id, logout).await;
             engine.disconnect(&kind).await;
-            let list = probe_all_providers(false).await;
+            let list = probe_all_providers(false, &last).await;
             handle.update(move |s, _| {
                 s.connecting = None;
                 s.logging_out = false;
-                s.providers = list;
+                s.set_providers(list);
                 if result.is_ok() && installed { s.reset_session(); }
                 if onboarding && result.is_ok() && s.setup_page.is_some() {
                     if s.providers.iter().any(|p| p.kind == kind && p.installed) {
@@ -1011,8 +1015,14 @@ impl CompanionState {
         self.prewarm_selected_provider();
     }
 
+    fn selected_outdated(&self) -> bool {
+        self.providers.iter().any(|p| p.kind == self.cfg_snapshot.provider && p.outdated.is_some())
+    }
+
+    /// Does nothing while the selected CLI is known to be too old to start.
     fn prewarm_selected_provider(&self) {
         let Some(ref deps) = self.deps else { return };
+        if self.selected_outdated() { return; }
         let providers = deps
             .harness
             .providers
@@ -1186,11 +1196,12 @@ impl CompanionState {
         if live {
             self.toast = Some("Looking for installed providers…".into());
         }
+        let last = self.providers.clone();
         deps.runtime.spawn(async move {
-            let list = probe_all_providers(live).await;
+            let list = probe_all_providers(live, &last).await;
             handle.update(move |s, _| {
                 if version != s.discovery_version { return; }
-                s.providers = list;
+                s.set_providers(list);
                 s.connection_note = None;
                 s.discovering_providers = false;
                 if live {
@@ -1198,6 +1209,43 @@ impl CompanionState {
                 }
             });
         });
+    }
+
+    /// Every full refresh ends here, so prewarming resumes once the selected CLI is confirmed
+    /// supported. Returns whether it did.
+    fn set_providers(&mut self, list: Vec<ProviderStatus>) -> bool {
+        let held = self.selected_outdated();
+        self.providers = list;
+        let resumed = held && !self.selected_outdated();
+        if resumed { self.prewarm_selected_provider(); }
+        resumed
+    }
+
+    fn apply_recheck(&mut self, fresh: ProviderStatus) -> bool {
+        let mut list = self.providers.clone();
+        let Some(old) = list.iter_mut().find(|p| p.kind == fresh.kind) else { return false };
+        if old.installed == fresh.installed && old.outdated == fresh.outdated { return false; }
+        *old = fresh;
+        self.connection_note = None;
+        self.set_providers(list)
+    }
+
+    /// Picks up a CLI the user updated in their own terminal. Also covers one that went missing
+    /// while outdated, since an updater can remove the old copy before adding the new one.
+    fn recheck_outdated(&mut self) {
+        let (Some(deps), Some(handle)) = (self.deps.clone(), self.app_handle.clone()) else { return };
+        if self.connecting.is_some() || self.discovering_providers || self.live_status.running { return; }
+        let version = self.discovery_version;
+        for (kind, known) in self.providers.iter().filter_map(|p| Some((p.kind.clone(), p.outdated.clone()?))) {
+            let handle = handle.clone();
+            deps.runtime.spawn(async move {
+                let fresh = buadive_providers::discover_provider(kind, false, Some(known)).await;
+                handle.update(move |s, _| {
+                    if version != s.discovery_version || s.connecting.is_some() { return; }
+                    s.apply_recheck(fresh);
+                });
+            });
+        }
     }
 
     fn run_deterministic_sandbox(&mut self) {
@@ -1358,17 +1406,20 @@ fn welcome(s: &CompanionState, page: usize, k: &Kit, window: (f32, f32)) -> El {
             for provider in s.providers.iter().filter(|p| matches!(p.kind, ProviderKind::Antigravity | ProviderKind::Codex)) {
                 choices = choices.child(provider_button(s, provider, k, "welcome"));
             }
-            let available = s.providers.iter().any(|p| p.kind == s.cfg_snapshot.provider && p.installed);
+            let selected = s.providers.iter().find(|p| p.kind == s.cfg_snapshot.provider && p.installed);
             center = center.child(logo(84.)).child(heading("You’re in control."))
                 .child(note(&format!("{} toggles the microphone. {} ends the task.", s.cfg_snapshot.hotkeys.toggle_notch,
                     if s.cfg_snapshot.hide_notch { "Esc" } else { "Stop on the notch" })))
                 .child(note("Try saying “Open YouTube” or type a task."))
                 .child(el().h(12.))
                 .child(note(&format!("{}  ·  {}", s.cfg_snapshot.model_pill_label(),
-                    if available { "Provider detected" } else { "Choose one provider to get started" })))
+                    match selected {
+                        Some(p) if p.needs_update().is_some() => "Update needed",
+                        Some(_) => "Provider detected",
+                        None => "Choose one provider to get started",
+                    })))
                 .child(choices)
-                .child(text(s.connection_note.clone().unwrap_or_else(||
-                    format!("{} Sign in with your own account.", crate::dependencies::INSTALL_NOTE).into()))
+                .child(text(s.connection_note.clone().unwrap_or_else(|| welcome_note(&s.providers)))
                     .w(content_width.min(560.)).wrap().align(rune::Align::Center)
                     .font(inter_style(13., 420.).lh(19.)).color(text_muted()))
                 .child(row().w_full().flex_wrap().gap(12.).center()
@@ -1395,6 +1446,21 @@ fn welcome(s: &CompanionState, page: usize, k: &Kit, window: (f32, f32)) -> El {
             .child(Button::new("Skip setup").variant(ButtonVariant::GhostMuted)
                 .on_press(|s: &mut CompanionState| s.finish_setup(false)).build(k).key("intro-skip")))
         .child(center).child(dots)
+}
+
+/// Explains the provider buttons on the welcome screen.
+fn welcome_note(providers: &[ProviderStatus]) -> String {
+    let offered = || providers.iter().filter(|p| matches!(p.kind, ProviderKind::Antigravity | ProviderKind::Codex));
+    let updates: Vec<_> = offered()
+        .filter_map(|p| Some(p.needs_update()?.message(p.kind.short_name())))
+        .collect();
+    if !updates.is_empty() {
+        updates.join("\n")
+    } else if offered().all(|p| p.installed) {
+        "Sign in with your own account.".into()
+    } else {
+        format!("{} Sign in with your own account.", crate::dependencies::INSTALL_NOTE)
+    }
 }
 
 fn build_custom_titlebar(s: &CompanionState) -> El {
@@ -2202,6 +2268,23 @@ fn provider_button(s: &CompanionState, p: &ProviderStatus, k: &Kit, prefix: &str
             .build(k)
             .key(format!("{prefix}-{}", p.id));
     }
+    if let Some(old) = p.needs_update() {
+        let label = if prefix == "welcome" {
+            format!("Copy {} update command", kind.short_name())
+        } else {
+            "Copy update command".to_string()
+        };
+        let command = old.update_command.clone();
+        return Button::new(label)
+            .variant(ButtonVariant::Neutral)
+            .on_press(move |s: &mut CompanionState| {
+                s.copy_text(&command, "update command");
+                // The welcome screen has no toast.
+                s.connection_note = s.toast.as_ref().map(|t| format!("{t}. Run it in a terminal: {command}"));
+            })
+            .build(k)
+            .key(format!("{prefix}-update-{}", p.id));
+    }
     let installed = p.installed;
     let is_signed_in = p.signed_in == Some(true);
     let verb = if s.connecting.as_ref() == Some(&kind) {
@@ -2798,7 +2881,8 @@ fn model_settings(s: &CompanionState, k: &Kit, stack: bool, overlays: &mut Vec<E
             .child(if s.cfg_snapshot.provider.is_byok() {
                 build_byok_config_section(s, k, stack)
             } else if let Some(p) = active_provider {
-                let note = s.connection_note.as_deref().unwrap_or_else(|| {
+                let update = p.needs_update().map(|old| old.message(p.kind.short_name()));
+                let note = s.connection_note.as_deref().or(update.as_deref()).unwrap_or_else(|| {
                     if p.signed_in == Some(true) { p.account_email.as_deref().unwrap_or("Signed in on this computer") }
                     else if p.signed_in == Some(false) { "Sign in to connect your account." }
                     else if p.installed { "Manage access in the provider window." }
@@ -2901,6 +2985,8 @@ fn provider_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
     for p in &s.providers {
         let (status, color) = if p.kind.is_byok() {
             ("Built in", text_muted())
+        } else if p.needs_update().is_some() {
+            ("Outdated", warning_color())
         } else if p.signed_in == Some(true) {
             ("Signed in", success_color())
         } else if p.installed {
@@ -4096,15 +4182,22 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
             ready_deps.runtime.spawn(async move {
                 loop {
                     tokio::time::sleep(Duration::from_secs(15)).await;
+                    let (tx, outdated) = tokio::sync::oneshot::channel();
+                    auth_handle.update(move |s, _| {
+                        s.recheck_outdated();
+                        let _ = tx.send(s.selected_outdated());
+                    });
+                    // Only the recheck above may probe a CLI that is known to be outdated.
+                    if outdated.await.unwrap_or(true) { continue; }
                     let kind = ProviderKind::Antigravity;
                     let cfg = auth_deps.config.read().clone();
                     if cfg.provider != kind || auth_deps.harness.status().running { continue; }
                     let id = cfg.account_id(&kind);
-                    let fresh = buadive_providers::discovery::discover_provider(kind.clone(), false).await;
+                    let fresh = buadive_providers::discovery::discover_provider(kind.clone(), false, None).await;
                     if fresh.signed_in.is_none() { continue; }
                     auth_handle.update(move |s, _| {
                         if s.connecting.is_some() || s.live_status.running || s.cfg_snapshot.provider != kind
-                            || s.cfg_snapshot.account_id(&kind) != id { return; }
+                            || s.cfg_snapshot.account_id(&kind) != id || s.selected_outdated() { return; }
                         let Some(old) = s.providers.iter_mut().find(|p| p.kind == kind) else { return };
                         if old.signed_in == fresh.signed_in && old.account_email == fresh.account_email {return;}
                         *old = fresh;
@@ -4122,16 +4215,17 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
             let probe_handle = ready_handle.clone();
             let probe_deps = Arc::clone(&ready_deps);
             probe_deps.runtime.spawn(async move {
-                let quick = probe_all_providers(false).await;
+                let quick = probe_all_providers(false, &[]).await;
+                let last = quick.clone();
                 probe_handle.update(move |s, _| {
                     if s.discovery_version != 0 { return; }
-                    s.providers = quick;
+                    s.set_providers(quick);
                     s.discovering_providers = false;
                 });
-                let live = probe_all_providers(true).await;
+                let live = probe_all_providers(true, &last).await;
                 probe_handle.update(move |s, _| {
                     if s.discovery_version != 0 { return; }
-                    s.providers = live;
+                    s.set_providers(live);
                 });
             });
 
@@ -4234,6 +4328,26 @@ pub fn render_headless_snap(out_path: &str, tab: ActiveTab, screen: &str) -> any
         "fresh" => {
             state.setup_page = Some(2);
             for p in &mut state.providers {p.installed = false; p.signed_in = None;}
+        }
+        "outdated" | "outdated-model" | "outdated-providers" => {
+            for p in state.providers.iter_mut().filter(|p| p.kind != ProviderKind::Claude) {
+                let (installed, required, update_command) = if p.kind == ProviderKind::Codex {
+                    ("0.1.2504161551", "0.100.0", "npm install -g --prefix /Users/you/.npm-global @openai/codex@latest")
+                } else {
+                    ("1.5.10", "1.5.28", "/Users/you/.gemini/bin/agy update")
+                };
+                p.signed_in = None;
+                p.outdated = Some(buadive_providers::OutdatedCli {
+                    installed: installed.into(), required: required.into(), update_command: update_command.into(),
+                });
+            }
+            if screen == "outdated" {
+                state.setup_page = Some(2);
+            } else {
+                state.tab = ActiveTab::Models;
+                state.settings_page = if screen == "outdated-model" { 0 } else { 3 };
+                state.cfg_snapshot.provider = ProviderKind::Codex;
+            }
         }
         "home" => {
             state.runs.clear();
@@ -4399,6 +4513,45 @@ mod tests {
             state
         })
         .headless_runtime((1140.0, 720.0), rune::Env::new(true, 1.0))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn update_warning_and_prewarming_wait_for_a_supported_version() {
+        use std::os::unix::fs::PermissionsExt;
+        const ROOT: &str = "BUADIVE_RECHECK_TEST";
+        let Some(root) = std::env::var_os(ROOT).map(std::path::PathBuf::from) else {
+            // Use a new process so no other tests inherit the fixture PATH.
+            let root = std::env::temp_dir().join(format!("buadive-recheck-{}", buadive_core::Uuid::new_v4()));
+            std::fs::create_dir(&root).unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "companion::tests::update_warning_and_prewarming_wait_for_a_supported_version"])
+                .env("PATH", format!("{}:/usr/bin:/bin", root.display())).env("HOME", &root).env(ROOT, &root)
+                .status().unwrap();
+            std::fs::remove_dir_all(root).unwrap();
+            assert!(status.success());
+            return;
+        };
+        let (cli, version, calls) = (root.join("codex"), root.join("version"), root.join("calls"));
+        std::fs::write(&cli, format!("#!/bin/sh\necho \"$*\" >> '{}'\ncat '{}'\n", calls.display(), version.display())).unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut state = CompanionState::preview_demo();
+        state.cfg_snapshot.provider = ProviderKind::Codex;
+        // Returns whether prewarming resumed, whether it is blocked, and what the CLI was asked.
+        let mut step = |output: &str| {
+            std::fs::write(&version, output).unwrap();
+            let _ = std::fs::remove_file(&calls);
+            let codex = state.providers.iter().find(|p| p.kind == ProviderKind::Codex).unwrap();
+            let fresh = rt.block_on(buadive_providers::discover_provider(ProviderKind::Codex, false, codex.outdated.clone()));
+            let resumed = state.apply_recheck(fresh);
+            (resumed, state.selected_outdated(), std::fs::read_to_string(&calls).unwrap())
+        };
+        assert_eq!(step("codex-cli 0.99.0"), (false, true, "--version\n".into()));
+        assert_eq!(step("updating"), (false, true, "--version\n".into()));
+        assert_eq!(step("codex-cli 0.180.0"), (true, false, "--version\nlogin status\n".into()));
+        assert_eq!(step("codex-cli 0.180.0"), (false, false, "--version\nlogin status\n".into()));
     }
 
     #[test]

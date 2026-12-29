@@ -1,3 +1,4 @@
+use crate::cli_version::{CliVersion, OutdatedCli, check_version};
 use crate::types::{ModelInfo, ProviderStatus};
 use buadive_core::ProviderKind;
 use serde_json::{json, Value};
@@ -392,18 +393,30 @@ pub async fn login_info(kind: &ProviderKind, path: &Path, id: Option<uuid::Uuid>
     }
 }
 
-pub async fn discover_provider(kind: ProviderKind, live_discover: bool) -> ProviderStatus {
+/// `known` is the last confirmed outdated version. It stands until this check confirms another one,
+/// so a CLI that cannot answer halfway through an update is not taken for a supported one.
+pub async fn discover_provider(kind: ProviderKind, live_discover: bool, known: Option<OutdatedCli>) -> ProviderStatus {
     let id = buadive_core::AppConfig::load().account_id(&kind);
-    discover_account(kind, live_discover, id).await
+    let exe = resolve_executable(command_for_provider(&kind));
+    account_status(kind, exe, live_discover, id, known).await
 }
 
-async fn discover_account(kind: ProviderKind, live_discover: bool, id: Option<uuid::Uuid>) -> ProviderStatus {
+async fn account_status(
+    kind: ProviderKind, exe: Option<PathBuf>, live_discover: bool, id: Option<uuid::Uuid>, known: Option<OutdatedCli>,
+) -> ProviderStatus {
     let command = command_for_provider(&kind);
-    let exe = resolve_executable(command);
     let installed = kind.is_byok() || exe.is_some();
+    let outdated = match &exe {
+        Some(path) => match check_version(&kind, path).await {
+            CliVersion::Supported => None,
+            CliVersion::Outdated(old) => Some(old),
+            CliVersion::Unknown => known,
+        },
+        None => known,
+    };
     let login = match &exe {
-        Some(path) => login_info(&kind, path, id).await,
-        None => None,
+        Some(path) if outdated.is_none() => login_info(&kind, path, id).await,
+        _ => None,
     };
 
     let signed_in = login.as_ref().map(|v|v.0);
@@ -421,7 +434,7 @@ async fn discover_account(kind: ProviderKind, live_discover: bool, id: Option<uu
     let mut models = fallback_models(&kind);
     let mut source = "presets".to_string();
 
-    if live_discover && !kind.is_byok() && signed_in != Some(false) {
+    if live_discover && !kind.is_byok() && outdated.is_none() && signed_in != Some(false) {
         if let Some(ref exe_path) = exe {
             if let Ok(Some(live)) = probe_live_models(&kind, exe_path, id).await {
                 if !live.is_empty() {
@@ -439,6 +452,7 @@ async fn discover_account(kind: ProviderKind, live_discover: bool, id: Option<uu
         command: command.to_string(),
         executable_path: exe.map(|p| p.to_string_lossy().to_string()),
         installed,
+        outdated,
         signed_in,
         account_email: login.and_then(|v|v.1),
         login_command: login_command_for_provider(&kind).to_string(),
@@ -452,13 +466,16 @@ async fn discover_account(kind: ProviderKind, live_discover: bool, id: Option<uu
     }
 }
 
-pub async fn probe_all_providers(live_discover: bool) -> Vec<ProviderStatus> {
+/// `last` is the previous result, or empty on first discovery. See `discover_provider`.
+pub async fn probe_all_providers(live_discover: bool, last: &[ProviderStatus]) -> Vec<ProviderStatus> {
     let cfg = buadive_core::AppConfig::load();
     let mut handles = Vec::new();
     for kind in ProviderKind::all().iter().cloned() {
         let id = cfg.account_id(&kind);
+        let known = last.iter().find(|p| p.kind == kind).and_then(|p| p.outdated.clone());
         handles.push(tokio::spawn(async move {
-            discover_account(kind, live_discover, id).await
+            let exe = resolve_executable(command_for_provider(&kind));
+            account_status(kind, exe, live_discover, id, known).await
         }));
     }
     let mut out = Vec::new();
@@ -860,6 +877,52 @@ mod tests {
         assert!(cmd.as_std().get_envs().any(|(name, value)| {
             name == "TYPESAFE_API_KEY" && value.is_none()
         }));
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn known_outdated_cli_stays_flagged_until_a_supported_version_is_confirmed() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("buadive-recheck-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let (cli, reply, calls) = (root.join("agy"), root.join("reply"), root.join("calls"));
+        std::fs::write(&cli, format!("#!/bin/sh\necho \"$*\" >> '{}'\n. '{}'\n", calls.display(), reply.display())).unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let check = async |reply_with: Option<&str>, known: Option<OutdatedCli>| {
+            let _ = std::fs::remove_file(&calls);
+            if let Some(script) = reply_with { std::fs::write(&reply, script).unwrap(); }
+            let exe = reply_with.map(|_| cli.clone());
+            let status = account_status(ProviderKind::Antigravity, exe, false, None, known).await;
+            (status, std::fs::read_to_string(&calls).unwrap_or_default())
+        };
+
+        // First discovery: nothing is known, so an unreadable version is still allowed to sign in.
+        let (first, asked) = check(Some("echo updating"), None).await;
+        assert!(first.needs_update().is_none());
+        assert_eq!(asked, "--version\nlogin --status\n");
+
+        let (old, asked) = check(Some("echo 1.5.10"), None).await;
+        let known = old.outdated.clone();
+        assert_eq!(old.needs_update().unwrap().installed, "1.5.10");
+        assert_eq!(asked, "--version\n");
+
+        for unreadable in ["echo updating", "exit 1", "echo 1.6.4; exit 1"] {
+            let (status, asked) = check(Some(unreadable), known.clone()).await;
+            assert_eq!(status.needs_update(), known.as_ref(), "{unreadable}");
+            assert_eq!(asked, "--version\n", "{unreadable}");
+        }
+
+        // Removed: shown as missing, but remembered in case it comes back half updated.
+        let (gone, _) = check(None, known.clone()).await;
+        assert!(!gone.installed && gone.needs_update().is_none());
+        let (back, asked) = check(Some("echo updating"), gone.outdated).await;
+        assert!(back.needs_update().is_some());
+        assert_eq!(asked, "--version\n");
+
+        let (new, asked) = check(Some("echo 1.6.4"), back.outdated).await;
+        assert!(new.outdated.is_none());
+        assert_eq!(asked, "--version\nlogin --status\n");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(not(windows))]
