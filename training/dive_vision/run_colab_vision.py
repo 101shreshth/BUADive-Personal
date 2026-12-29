@@ -55,44 +55,49 @@ def main() -> None:
     ckpt_dir = Path("/content/dive_vision_ckpt")
     gguf_dir = Path("/content/dive_vision_gguf")
 
+    import torch
+    vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024**3) if torch.cuda.is_available() else 0
+    is_t4_class = vram_gb < 20
+
     print("=== STEP 1: BUILD 4-MODE MULTIMODAL DATASET ===", flush=True)
     if (data_dir / "train.jsonl").exists() and (data_dir / "val.jsonl").exists() and (data_dir / "imatrix_calib.txt").exists():
         print(f"[colab] Reusing existing dataset in {data_dir}", flush=True)
     else:
-        run([
-            sys.executable, str(WORK / "build_vision_dataset.py"),
-            "--out-dir", str(data_dir),
-            "--n-dom-synth", "10000",
-            "--n-mind2web", "5500",
-            "--n-waveui", "10000",
-            "--n-showui-desktop", "4500",
-            "--n-showui-web", "3500",
-            "--n-stream", "4000",
-            "--n-gh-highlight", "1000",
-            "--n-onejev-voice", "3800",
-            "--n-onejev-visual", "3200",
-        ], cwd=WORK)
+        ds_args = (
+            [
+                "--n-dom-synth", "6500", "--n-mind2web", "4000",
+                "--n-waveui", "6000", "--n-showui-desktop", "3000", "--n-showui-web", "2000",
+                "--n-stream", "2600", "--n-gh-highlight", "800",
+                "--n-onejev-voice", "2600", "--n-onejev-visual", "2200",
+            ]
+            if is_t4_class
+            else [
+                "--n-dom-synth", "10000", "--n-mind2web", "5500",
+                "--n-waveui", "10000", "--n-showui-desktop", "4500", "--n-showui-web", "3500",
+                "--n-stream", "4000", "--n-gh-highlight", "1000",
+                "--n-onejev-voice", "3800", "--n-onejev-visual", "3200",
+            ]
+        )
+        run([sys.executable, str(WORK / "build_vision_dataset.py"), "--out-dir", str(data_dir), *ds_args], cwd=WORK)
 
-    print("=== STEP 2: UNIFIED 4-MODE BF16 SFT (OmniJev/OneJev-0.8B -> Dive-Vision-0.8B) ===", flush=True)
+    print("=== STEP 2: UNIFIED 4-MODE SFT (OmniJev/OneJev-0.8B -> Dive-Vision-0.8B) ===", flush=True)
     os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
-    import torch
-    vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024**3) if torch.cuda.is_available() else 0
     if vram_gb >= 70:
-        bs, ga = "16", "4"
+        bs, ga, epochs = "16", "4", "2.0"
     elif vram_gb >= 38:
-        bs, ga = "8", "8"
+        bs, ga, epochs = "8", "8", "2.0"
     elif vram_gb >= 20:
-        bs, ga = "4", "16"
+        bs, ga, epochs = "4", "16", "2.0"
     else:
-        bs, ga = "2", "32"
-    print(f"[colab] Detected {vram_gb:.1f} GB VRAM -> batch_size={bs}, grad_accum={ga}", flush=True)
+        bs, ga, epochs = "4", "16", "1.5"
+    print(f"[colab] Detected {vram_gb:.1f} GB VRAM -> batch_size={bs}, grad_accum={ga}, epochs={epochs}", flush=True)
 
     train_cmd = [
         sys.executable, str(WORK / "train_dive_vision.py"),
         "--base-model", "OmniJev/OneJev-0.8B",
         "--data-dir", str(data_dir),
         "--out-dir", str(ckpt_dir),
-        "--epochs", "2.0",
+        "--epochs", epochs,
         "--batch-size", bs,
         "--grad-accum", ga,
         "--lr", "3e-5",

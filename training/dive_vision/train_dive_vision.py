@@ -305,7 +305,15 @@ def main() -> None:
 
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     t0 = time.time()
-    print(f"[train_vision] Loading {args.base_model} on {torch.cuda.get_device_name(0)}...", flush=True)
+    gpu_name = torch.cuda.get_device_name(0)
+    cc_major, cc_minor = torch.cuda.get_device_capability(0)
+    use_bf16 = torch.cuda.is_bf16_supported() and cc_major >= 8
+    load_dtype = torch.bfloat16 if use_bf16 else torch.float32
+    autocast_dtype = torch.bfloat16 if use_bf16 else torch.float16
+    print(
+        f"[train_vision] Loading {args.base_model} on {gpu_name} (sm_{cc_major}{cc_minor}, bf16={use_bf16}, fp16={not use_bf16})...",
+        flush=True,
+    )
 
     processor = AutoProcessor.from_pretrained(
         args.base_model,
@@ -317,20 +325,26 @@ def main() -> None:
         processor.tokenizer.pad_token_id = processor.tokenizer.eos_token_id
 
     attn_impl = "sdpa"
-    try:
-        import flash_attn  # noqa: F401
-        attn_impl = "flash_attention_2"
-    except Exception:
-        pass
-    print(f"[train_vision] attn_implementation={attn_impl}, bf16=True", flush=True)
+    if use_bf16:
+        try:
+            import flash_attn  # noqa: F401
+            attn_impl = "flash_attention_2"
+        except Exception:
+            pass
+    print(f"[train_vision] attn_implementation={attn_impl}, load_dtype={load_dtype}", flush=True)
 
     model = AutoModelForImageTextToText.from_pretrained(
         args.base_model,
-        dtype=torch.bfloat16,
+        dtype=load_dtype,
         attn_implementation=attn_impl,
         trust_remote_code=True,
     )
     model.config.use_cache = False
+    if not use_bf16:
+        # T4 (16GB Turing): enable gradient checkpointing + input grads for low-VRAM FP16 SFT
+        model.gradient_checkpointing_enable()
+        if hasattr(model, "enable_input_require_grads"):
+            model.enable_input_require_grads()
 
     if args.freeze_vision:
         frozen, trainable = 0, 0
@@ -363,7 +377,9 @@ def main() -> None:
         lr_scheduler_type="cosine",
         warmup_steps=40,
         weight_decay=0.01,
-        bf16=True,
+        bf16=use_bf16,
+        fp16=not use_bf16,
+        gradient_checkpointing=not use_bf16,
         prediction_loss_only=True,
         remove_unused_columns=False,
         logging_steps=20,
@@ -372,9 +388,9 @@ def main() -> None:
         save_strategy="steps",
         save_steps=400,
         save_total_limit=2,
-        dataloader_num_workers=4,
+        dataloader_num_workers=2,
         report_to="none",
-        optim="adamw_torch_fused",
+        optim="adamw_torch_fused" if use_bf16 else "adafactor",
     )
 
     # Smoke-test 1 mixed batch (text + 1-image + 2-image) before launching full training!
@@ -392,7 +408,7 @@ def main() -> None:
         )
         model.to("cuda")
         probe_cuda = {k: v.to("cuda") for k, v in probe_inputs.items()}
-        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        with torch.amp.autocast("cuda", dtype=autocast_dtype):
             probe_labels = probe_cuda.pop("labels")
             out = model.model(**probe_cuda, use_cache=False)
             h = out.last_hidden_state[:, :-1, :]
@@ -415,9 +431,12 @@ def main() -> None:
     trainer.train()
 
     final_dir = sft_out / "final"
+    # Save clean BF16/FP16 safetensors weights so convert_hf_to_gguf.py runs fast & compact!
+    model.config.use_cache = True
+    if not use_bf16:
+        model.gradient_checkpointing_disable()
     trainer.save_model(str(final_dir))
     processor.save_pretrained(str(final_dir))
-    model.config.use_cache = True
 
     print("[train_vision] Running 4-mode held-out evaluation...", flush=True)
     metrics = evaluate_all_modes(model, processor, val_rows, args.data_dir, max_per_mode=160)
