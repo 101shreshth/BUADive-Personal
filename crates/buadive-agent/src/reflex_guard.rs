@@ -253,6 +253,9 @@ fn validate_step(sa: &StreamedAction, low_speech: &str, snap: &UiSnapshot) -> Re
 
     match tool {
         "click" | "click_element" | "double_click_element" | "right_click_element" | "toggle" | "select" => {
+            if let Some(block_msg) = crate::plan_guard::blocks_click_for_highlight_goal(low_speech, &sa.step, Some(snap)) {
+                return Err(block_msg);
+            }
             // Text-only 0.6B must never invent raw screen coordinates without visual grounding!
             if args.get("x").is_some() || args.get("y").is_some() {
                 return Err(format!("text-only reflex cannot invent raw {tool} coordinates"));
@@ -468,9 +471,171 @@ fn validate_step(sa: &StreamedAction, low_speech: &str, snap: &UiSnapshot) -> Re
                 Err(format!("hotkey('{keys}') rejected without shortcut intent"))
             }
         }
+        "annotate_screen" => {
+            if !is_highlight_speech(low_speech) {
+                return Err("annotate_screen rejected without highlight/show/point intent".into());
+            }
+            let id = args
+                .get("id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "DOM reflex annotate_screen missing element id".to_string())?;
+            if !snap.nodes.iter().any(|n| n.id == id) {
+                return Err(format!("annotate_screen target {id} not in live snapshot"));
+            }
+            Ok(())
+        }
         "app_control" => Ok(()),
         _ => Err(format!("unsupported reflex tool '{tool}'")),
     }
+}
+
+/// True when the foreground window exposes almost no interactive UIA controls (e.g., games,
+/// mobile emulators like BlueStacks/Clash of Clans, Paint canvases, WebGL/custom apps) so
+/// `Dive-Vision-0.8B` Mode B pixel grounding should engage directly on a 360p frame.
+pub fn is_uia_blind_window(snap: &UiSnapshot) -> bool {
+    let interactive_count = snap
+        .nodes
+        .iter()
+        .filter(|n| {
+            n.is_enabled
+                && INTERACTIVE_ROLES.contains(&n.role.as_str())
+                && !n.name.trim().is_empty()
+        })
+        .count();
+    interactive_count <= 2
+}
+
+/// Hard deterministic validation gate for `Dive-Vision-0.8B` Mode B visual pixel grounding.
+/// Permits visually grounded `(x, y)` coordinates strictly within `target_rect` while still
+/// blocking highlight-click violations and ungrounded actions.
+pub fn validate_vision_reflex_decision(
+    decision: &ReflexDecision,
+    speech: &str,
+    is_final: bool,
+    target_rect: (i32, i32, i32, i32),
+) -> Result<(), String> {
+    let low = speech.trim().to_ascii_lowercase();
+    match decision {
+        ReflexDecision::Escalate { .. } | ReflexDecision::FindVisual(_) => Ok(()),
+        ReflexDecision::WaitSpeech => {
+            if is_final {
+                Err("wait_speech rejected on final utterance".into())
+            } else {
+                Ok(())
+            }
+        }
+        ReflexDecision::Done(_) => Err("done! without action escalated to Cloud LLM".into()),
+        ReflexDecision::Noop => {
+            const COURTESY: &[&str] = &[
+                "thanks", "thank you", "thx", "okay", "ok", "cool", "nice", "got it",
+                "never mind", "nevermind", "all good", "that's fine", "leave it",
+            ];
+            if COURTESY.iter().any(|c| low == *c || low.starts_with(&format!("{c} "))) {
+                Ok(())
+            } else {
+                Err("noop! rejected for non-courtesy speech".into())
+            }
+        }
+        ReflexDecision::Stop => {
+            const STOP_WORDS: &[&str] = &[
+                "stop", "cancel", "abort", "halt", "freeze", "رکو", "روک", "بند کرو",
+                "توقف", "стоп", "отмена", "berhenti",
+            ];
+            if STOP_WORDS.iter().any(|w| low.contains(w)) {
+                Ok(())
+            } else {
+                Err("stop! rejected without explicit stop word".into())
+            }
+        }
+        ReflexDecision::Confirm(sa) => validate_vision_step(sa, &low, target_rect),
+        ReflexDecision::Actions { steps, .. } => {
+            if steps.is_empty() {
+                return Err("empty visual reflex action batch".into());
+            }
+            for sa in steps {
+                validate_vision_step(sa, &low, target_rect)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn validate_vision_step(
+    sa: &StreamedAction,
+    low_speech: &str,
+    target_rect: (i32, i32, i32, i32),
+) -> Result<(), String> {
+    let (left, top, right, bottom) = target_rect;
+    let in_rect = |x: i64, y: i64| -> bool {
+        x >= left as i64 && x <= right as i64 && y >= top as i64 && y <= bottom as i64
+    };
+    let tool = sa.step.tool.as_str();
+    let args = &sa.step.args;
+    match tool {
+        "click" => {
+            if let Some(block_msg) = crate::plan_guard::blocks_click_for_highlight_goal(low_speech, &sa.step, None) {
+                return Err(block_msg);
+            }
+            let (Some(x), Some(y)) = (
+                args.get("x").and_then(|v| v.as_i64()),
+                args.get("y").and_then(|v| v.as_i64()),
+            ) else {
+                return Err("visual reflex click missing x,y coordinates".into());
+            };
+            if !in_rect(x, y) {
+                return Err(format!("visual click ({x},{y}) outside target window rect"));
+            }
+            Ok(())
+        }
+        "annotate_screen" => {
+            if !is_highlight_speech(low_speech) {
+                return Err("visual annotate_screen rejected without highlight/show/point intent".into());
+            }
+            let items = args
+                .get("items")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| "visual annotate_screen missing items".to_string())?;
+            if items.is_empty() {
+                return Err("visual annotate_screen empty items".into());
+            }
+            for item in items {
+                let (Some(cx), Some(cy)) = (
+                    item.get("cx").and_then(|v| v.as_i64()),
+                    item.get("cy").and_then(|v| v.as_i64()),
+                ) else {
+                    return Err("visual annotate_screen item missing cx,cy".into());
+                };
+                if !in_rect(cx, cy) {
+                    return Err(format!("visual annotate ({cx},{cy}) outside target window rect"));
+                }
+            }
+            Ok(())
+        }
+        "scroll" => {
+            const SCROLL_WORDS: &[&str] = &[
+                "scroll", "down", "up", "left", "right", "page", "bottom", "top", "more",
+            ];
+            if SCROLL_WORDS.iter().any(|w| low_speech.contains(w)) {
+                Ok(())
+            } else {
+                Err("visual scroll rejected without scroll intent".into())
+            }
+        }
+        "hotkey" | "type_text" | "open_url" | "open_app" => {
+            // Re-use strict lexical rules on non-coordinate actions.
+            let empty_snap = UiSnapshot::default();
+            validate_step(sa, low_speech, &empty_snap)
+        }
+        _ => Err(format!("unsupported visual reflex tool '{tool}'")),
+    }
+}
+
+fn is_highlight_speech(low: &str) -> bool {
+    const WORDS: &[&str] = &[
+        "highlight", "annotate", "point", "circle", "box", "mark", "show me", "where is",
+        "where are", "stars", "indicate",
+    ];
+    WORDS.iter().any(|w| low.contains(w))
 }
 
 fn has_typing_verb(low: &str) -> bool {
@@ -620,5 +785,36 @@ mod tests {
 
         let search = parse_reflex_ril("«click!e20>type!\"mrbeast\">key!return»").unwrap();
         assert!(validate_reflex_decision(&search, "search mrbeast", true, &yt).is_ok());
+    }
+
+    #[test]
+    fn validates_dive_vision_annotate_and_blocks_highlight_clicks() {
+        use buadive_providers::scale_normalized_vision_decision;
+
+        let yt = youtube_snap();
+        // DOM mode: annotate!e24 allowed for highlight goal; click!e24 BLOCKED for highlight goal!
+        let ann_dom = parse_reflex_ril("«annotate!e24»").unwrap();
+        assert!(validate_reflex_decision(&ann_dom, "highlight notifications", true, &yt).is_ok());
+        let click_dom = parse_reflex_ril("«click!e24»").unwrap();
+        assert!(validate_reflex_decision(&click_dom, "highlight notifications", true, &yt).is_err());
+
+        // Vision mode (0..1000 -> desktop rect): inside rect passes, outside rect rejected, highlight click blocked!
+        let rect = (100, 50, 1100, 850);
+        let mut vis_click = parse_reflex_ril("«click!500,500»").unwrap();
+        scale_normalized_vision_decision(&mut vis_click, rect);
+        assert!(validate_vision_reflex_decision(&vis_click, "click play button", true, rect).is_ok());
+        assert!(validate_vision_reflex_decision(&vis_click, "highlight the star count", true, rect).is_err());
+
+        let mut vis_ann = parse_reflex_ril("«annotate!740,195»").unwrap();
+        scale_normalized_vision_decision(&mut vis_ann, rect);
+        assert!(validate_vision_reflex_decision(&vis_ann, "highlight how many stars it has", true, rect).is_ok());
+
+        let oob_click = parse_reflex_ril("«click!5,5»").unwrap();
+        assert!(validate_vision_reflex_decision(&oob_click, "click button", true, rect).is_err());
+
+        // UIA-blind detection on empty canvas/game window vs rich browser window.
+        let blind = UiSnapshot::default();
+        assert!(is_uia_blind_window(&blind));
+        assert!(!is_uia_blind_window(&yt));
     }
 }

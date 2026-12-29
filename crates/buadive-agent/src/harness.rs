@@ -2548,26 +2548,107 @@ impl AgentHarness {
                             );
                         }
                         Ok(()) => {
-                            let dom_compact = crate::reflex_guard::build_reflex_dom(snap, &input.text, 16);
-                            let reflex_res = tokio::time::timeout(
-                                Duration::from_millis(900),
-                                self.local_reflex.infer(&input.text, input.is_final, &recent_actions, &dom_compact),
-                            )
-                            .await;
+                            let unified_vision_ready = buadive_providers::discover_dive_vision().has_vision();
+                            let uia_blind = crate::reflex_guard::is_uia_blind_window(snap);
+                            let mut vision_target_rect: Option<(i32, i32, i32, i32)> = None;
+                            let mut used_vision_mode = false;
+
+                            let reflex_res = if unified_vision_ready && uia_blind {
+                                // Mode B (`Dive-Vision-0.8B` local eyes): UIA-blind window (game/emulator/canvas)
+                                // -> capture one fast 360p frame and ground `click!x,y` / `annotate!x,y` locally!
+                                if let Ok(shot) = buadive_cursor::capture_screenshot(
+                                    buadive_cursor::ScreenResolution::P360,
+                                    buadive_cursor::ScreenshotScope::Window,
+                                    &[],
+                                ) {
+                                    let rect = (
+                                        shot.orig_left,
+                                        shot.orig_top,
+                                        shot.orig_left + shot.orig_width,
+                                        shot.orig_top + shot.orig_height,
+                                    );
+                                    vision_target_rect = Some(rect);
+                                    used_vision_mode = true;
+                                    tokio::time::timeout(
+                                        Duration::from_millis(1400),
+                                        buadive_providers::shared_onejev().infer_vision_ril(
+                                            &input.text,
+                                            input.is_final,
+                                            &shot.base64_data,
+                                            rect,
+                                        ),
+                                    )
+                                    .await
+                                } else {
+                                    Ok(Err(anyhow::anyhow!("window screenshot unavailable")))
+                                }
+                            } else {
+                                let dom_compact = crate::reflex_guard::build_reflex_dom(snap, &input.text, 16);
+                                let mut first = tokio::time::timeout(
+                                    Duration::from_millis(900),
+                                    self.local_reflex.infer(&input.text, input.is_final, &recent_actions, &dom_compact),
+                                )
+                                .await;
+                                // If Mode A DOM Reflex asks for visual grounding (`find!"..."`) and unified
+                                // `Dive-Vision-0.8B` is installed, resolve it immediately via Mode B locally!
+                                if unified_vision_ready {
+                                    if let Ok(Ok(ref r)) = first {
+                                        if matches!(r.decision, buadive_providers::ReflexDecision::FindVisual(_)) {
+                                            if let Ok(shot) = buadive_cursor::capture_screenshot(
+                                                buadive_cursor::ScreenResolution::P360,
+                                                buadive_cursor::ScreenshotScope::Window,
+                                                &[],
+                                            ) {
+                                                let rect = (
+                                                    shot.orig_left,
+                                                    shot.orig_top,
+                                                    shot.orig_left + shot.orig_width,
+                                                    shot.orig_top + shot.orig_height,
+                                                );
+                                                vision_target_rect = Some(rect);
+                                                used_vision_mode = true;
+                                                first = tokio::time::timeout(
+                                                    Duration::from_millis(1400),
+                                                    buadive_providers::shared_onejev().infer_vision_ril(
+                                                        &input.text,
+                                                        input.is_final,
+                                                        &shot.base64_data,
+                                                        rect,
+                                                    ),
+                                                )
+                                                .await;
+                                            }
+                                        }
+                                    }
+                                }
+                                first
+                            };
+
                             match reflex_res {
                                 Ok(Ok(reply)) => {
-                                    if let Err(reject_reason) = crate::reflex_guard::validate_reflex_decision(
-                                        &reply.decision,
-                                        &input.text,
-                                        input.is_final,
-                                        snap,
-                                    ) {
+                                    let validation = if let Some(rect) = vision_target_rect {
+                                        crate::reflex_guard::validate_vision_reflex_decision(
+                                            &reply.decision,
+                                            &input.text,
+                                            input.is_final,
+                                            rect,
+                                        )
+                                    } else {
+                                        crate::reflex_guard::validate_reflex_decision(
+                                            &reply.decision,
+                                            &input.text,
+                                            input.is_final,
+                                            snap,
+                                        )
+                                    };
+                                    let label = if used_vision_mode { "Local Dive-Vision" } else { "Local Reflex" };
+                                    if let Err(reject_reason) = validation {
                                         self.traces.push_event(
                                             &run_id,
                                             TraceEvent::new(
                                                 step,
                                                 TraceEventKind::LocalDecision,
-                                                format!("Local Reflex rejected ({} ms) -> Cloud LLM", reply.elapsed_ms),
+                                                format!("{label} rejected ({} ms) -> Cloud LLM", reply.elapsed_ms),
                                                 format!("{} | reason: {reject_reason}", reply.raw_ril),
                                             ),
                                         );
@@ -2581,7 +2662,7 @@ impl AgentHarness {
                                             TraceEvent::new(
                                                 step,
                                                 TraceEventKind::LocalDecision,
-                                                format!("Local Reflex ({} ms)", reply.elapsed_ms),
+                                                format!("{label} ({} ms)", reply.elapsed_ms),
                                                 reply.raw_ril.clone(),
                                             ),
                                         );
