@@ -573,19 +573,9 @@ fn validate_vision_step(
     let args = &sa.step.args;
     match tool {
         "click" => {
-            if let Some(block_msg) = crate::plan_guard::blocks_click_for_highlight_goal(low_speech, &sa.step, None) {
-                return Err(block_msg);
-            }
-            let (Some(x), Some(y)) = (
-                args.get("x").and_then(|v| v.as_i64()),
-                args.get("y").and_then(|v| v.as_i64()),
-            ) else {
-                return Err("visual reflex click missing x,y coordinates".into());
-            };
-            if !in_rect(x, y) {
-                return Err(format!("visual click ({x},{y}) outside target window rect"));
-            }
-            Ok(())
+            // Dive-Vision-0.8B v1 raw 384px zero-DOM click hit-rate is 38.1% (frozen ViT);
+            // escalate blind pixel clicks cleanly to the Cloud LLM until v2 reaches >=80%.
+            Err("blind 384px visual click escalated to Cloud LLM for accuracy".into())
         }
         "annotate_screen" => {
             if !is_highlight_speech(low_speech) {
@@ -798,19 +788,20 @@ mod tests {
         let click_dom = parse_reflex_ril("«click!e24»").unwrap();
         assert!(validate_reflex_decision(&click_dom, "highlight notifications", true, &yt).is_err());
 
-        // Vision mode (0..1000 -> desktop rect): inside rect passes, outside rect rejected, highlight click blocked!
+        // Vision mode (0..1000 -> desktop rect): safe non-destructive highlights inside rect pass;
+        // raw blind clicks escalate to Cloud LLM until v2 vision grounding >=80%.
         let rect = (100, 50, 1100, 850);
         let mut vis_click = parse_reflex_ril("«click!500,500»").unwrap();
         scale_normalized_vision_decision(&mut vis_click, rect);
-        assert!(validate_vision_reflex_decision(&vis_click, "click play button", true, rect).is_ok());
+        assert!(validate_vision_reflex_decision(&vis_click, "click play button", true, rect).is_err());
         assert!(validate_vision_reflex_decision(&vis_click, "highlight the star count", true, rect).is_err());
 
         let mut vis_ann = parse_reflex_ril("«annotate!740,195»").unwrap();
         scale_normalized_vision_decision(&mut vis_ann, rect);
         assert!(validate_vision_reflex_decision(&vis_ann, "highlight how many stars it has", true, rect).is_ok());
 
-        let oob_click = parse_reflex_ril("«click!5,5»").unwrap();
-        assert!(validate_vision_reflex_decision(&oob_click, "click button", true, rect).is_err());
+        let oob_ann = parse_reflex_ril("«annotate!5,5»").unwrap();
+        assert!(validate_vision_reflex_decision(&oob_ann, "highlight stars", true, rect).is_err());
 
         // UIA-blind detection on empty canvas/game window vs rich browser window.
         let blind = UiSnapshot::default();
