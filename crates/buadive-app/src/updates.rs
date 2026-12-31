@@ -325,6 +325,9 @@ fn cleanup_previous_exes(install_dir: &Path) {
 }
 
 pub async fn check() -> Result<String> {
+    if cfg!(windows) {
+        return Ok("Personal build · Update from your private repository.".into());
+    }
     static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _guard = LOCK.lock().await;
     if let Some(p) = PENDING.lock().as_ref() {

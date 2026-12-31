@@ -32,10 +32,10 @@ pub use platform::{rebind, registered, release_shortcut, wake};
 use platform::{ensure_timer, escape_down, hide, present, run_notch_window, Window};
 
 /// Sleek, compact MacBook-Pro–style Dynamic Notch dimensions (logical px, DPI-scaled cleanly).
-const IDLE_W: i32 = 166;
+const IDLE_W: i32 = 86;
 const FLOATING_GAP: f32 = 10.0;
-const IDLE_H: i32 = 26;
-const COMPACT_W: i32 = 342;
+const IDLE_H: i32 = 24;
+const COMPACT_W: i32 = 268;
 const COMPACT_H: i32 = 36;
 const COMPACT_OUT_PAD_TOP: f32 = 8.0;
 const COMPACT_OUT_LINE_H: f32 = 16.0;
@@ -158,10 +158,8 @@ struct NotchWindowState {
     timer_running: bool,
     stop_flash_until: Option<Instant>,
     /// When the reply last written on the screen was published.
-    #[cfg(unix)]
     caption: Option<Instant>,
     /// How much of an unfinished answer has been sent to the screen.
-    #[cfg(unix)]
     drafted: usize,
 }
 
@@ -214,9 +212,7 @@ pub fn spawn_dynamic_notch(shared: Arc<NotchShared>) -> Result<()> {
         wave: [0.0; 16],
         timer_running: false,
         stop_flash_until: None,
-        #[cfg(unix)]
         caption: None,
-        #[cfg(unix)]
         drafted: 0,
     });
 
@@ -303,7 +299,6 @@ fn live_status(st: &NotchWindowState) -> LiveStatus {
 }
 
 /// Writes each reply on the screen as it arrives, and clears it when the next task starts.
-#[cfg(unix)]
 fn update_caption(st: &mut NotchWindowState) {
     let live = st.shared.harness.status();
     let on = st.shared.config.read().shows_answers_on_screen();
@@ -605,7 +600,6 @@ fn tick_notch_animation(hwnd: Window) {
         let dt = st.last_tick.elapsed().as_secs_f32().min(0.05);
         st.last_tick = Instant::now();
         let voice = st.shared.voice.ui_state();
-        #[cfg(unix)]
         update_caption(st);
         let live = live_status(st);
         if live.running
@@ -990,13 +984,16 @@ fn paint_compact_notch(
     let h = (lh * scale).round().max(1.0);
     let mut frame = Pixmap::new(w as u32, h as u32)?;
 
-    // Pure borderless obsidian notch — zero glow underneath, zero outline!
+    // A fine inset rim keeps the silhouette visible on dark workspaces.
     let bottom_r = (13.0 + t * 5.0 + (extra_h / 40.0).min(1.0) * 3.0) * scale;
     let body = notch_path(w, h, bottom_r, rows.floating)?;
     let mut paint = Paint::default();
-    paint.set_color(Color::BLACK);
+    paint.set_color_rgba8(14, 19, 29, 250);
     paint.anti_alias = true;
     frame.fill_path(&body, &paint, FillRule::Winding, Transform::identity(), None);
+    paint.set_color_rgba8(167, 201, 242, 74);
+    frame.stroke_path(&body, &paint, &Stroke { width: 1.6 * scale, ..Stroke::default() },
+                      Transform::identity(), None);
 
     let transform = Transform::from_scale(scale, scale);
     let cy = base_h * 0.5;
@@ -1027,20 +1024,19 @@ fn paint_compact_notch(
     );
 
     if t <= 0.68 {
-        // Idle collapsed pill monochrome resting wave
-        let bars = 16usize;
-        let wave_x0 = (IDLE_W as f32 * 0.5 - 12.0) * (1.0 - t) + 40.0 * t;
+        // A fixed seven-bar mark at rest, then audio levels during expansion.
+        let bars = 7usize;
+        let wave_x0 = 38.0 + 2.0 * t;
         for i in 0..bars {
             let u = i as f32 / (bars - 1) as f32;
-            let a = wave[i];
+            let a = wave[i * 15 / (bars - 1)];
             let ease_w = (u * std::f32::consts::PI).sin();
             let active_amp = if rows.listening { a } else { a * 0.25 };
-            let height = 2.2 + t * (2.0 + active_amp * 10.5) * ease_w;
-            let bx = wave_x0 + i as f32 * 2.8;
+            let height = [3., 6., 10., 5., 12., 8., 4.][i] + t * active_amp * 10.5 * ease_w;
+            let bx = wave_x0 + i as f32 * 4.8;
             let by = cy - height * 0.5;
-            let level = (108.0 + t * 78.0) as u8;
-            paint.set_color(Color::from_rgba8(level, level, level, 240));
-            if let Some(bar) = rounded_rect(bx, by, 1.5, height, 0.75) {
+            paint.set_color_rgba8((83. + 86. * u) as u8, (225. - 65. * u) as u8, 255, 242);
+            if let Some(bar) = rounded_rect(bx, by, 2.4, height, 1.2) {
                 frame.fill_path(&bar, &paint, FillRule::Winding, transform, None);
             }
         }
@@ -1362,7 +1358,7 @@ fn paint_notch(
     regular: Option<&Font>,
     bold: Option<&Font>,
 ) -> Option<Pixmap> {
-    if rows.compact {
+    if rows.compact || t == 0.0 {
         return paint_compact_notch(
             t,
             extra_h,
@@ -2018,6 +2014,11 @@ pub fn preview(path: &str) -> Result<()> {
 
     // Render sleek monotone Compact Notch previews (including expandable/hideable output drawer!)
     let stem = path.trim_end_matches(".png");
+    paint_notch(0., 0., 2., &levels,
+        &NotchRows { compact: true, floating: true, listening: false, ..rows },
+        None, None, false, false, false, regular, bold)
+        .ok_or_else(|| anyhow!("Could not paint the resting pill"))?
+        .save_png(format!("{stem}-idle.png"))?;
     let compact_samples = [
         (
             "compact-speaking",

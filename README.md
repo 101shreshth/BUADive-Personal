@@ -1,3 +1,27 @@
+# BUA Dive Personal for Windows
+
+This private version starts from BUA Dive v5.0.0. Launch **BUA Dive Personal** from Start. Quit the original from its tray menu first so both copies don't compete for the same shortcuts.
+
+- Press **Alt+Shift+Space** to speak. **Esc** dismisses a reply or stops an active task.
+- The floating pill shrinks to 86 × 24 logical pixels when idle. Replies appear over a quiet part of the screen. Longer replies continue in **Timeline**. Turn off **Settings → Controls → Answers on screen** to use the pill for replies.
+- Say **Open ChatGPT** or **Open Claude** to use the installed Windows app. Say **Open Claude in Chrome** or give a URL for the website.
+- Personal settings live in `%APPDATA%\BUADive-Personal`. Both editions use the installed local speech models. This build skips automatic updates from upstream.
+
+## Maintaining this copy
+
+`main` holds the tested version, `development` is for changes, `experimental` is for trials and `upstream` preserves the starting point. Keep profile data and binaries out of Git.
+
+Use the project's pinned Rust toolchain and a matching Windows linker. Build with `cargo build --release --locked -p buadive-app`. To install, copy the resulting `buadive.exe` to a file named `BUA-Dive-Setup.exe` and run that copy after quitting Personal. The original project's downloads below install the original edition.
+
+These optional checks display a sample reply and bring the two installed apps to the foreground.
+
+```powershell
+cargo test --locked -p buadive-cursor --lib live_windows_reply_lifecycle -- --ignored --test-threads=1
+cargo test --locked -p buadive-agent --lib live_windows_assistant_apps -- --ignored --test-threads=1
+```
+
+---
+
 <div align="center">
 
 <img src="assets/cursor.png" width="60" alt="">

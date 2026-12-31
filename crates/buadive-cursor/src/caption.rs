@@ -1,6 +1,8 @@
 //! Answers written straight onto the screen, without a panel behind them.
 use crate::placement::{CELL, NOTCH, ScreenMap};
-use crate::panel::{escape_down, main_scale, monitor_at, Panel};
+use crate::panel::{escape_down, Panel};
+#[cfg(unix)]
+use crate::panel::{main_scale, monitor_at};
 use crate::screenshot::capture_without;
 use crate::typography::{draw_outlined, inter, measure_text};
 use fontdue::Font;
@@ -13,9 +15,9 @@ const SIZE: f32 = 18.;
 const LINE: f32 = 25.;
 /// Column widths to try. Narrow ones fit beside a page.
 const WIDTHS: [f32; 3] = [400., 320., 250.];
-const MAX_LINES: usize = 20;
+const MAX_LINES: usize = if cfg!(windows) { 8 } else { 20 };
 /// Lines set aside while the length of an answer is still unknown, if there is space for them.
-const ROOMS: [usize; 2] = [9, 4];
+const ROOMS: [usize; 2] = [8, 4];
 const EDGE: f32 = 6.;
 const FADE: f32 = 0.25;
 /// Pause between words.
@@ -166,6 +168,7 @@ impl Shown {
     }
 }
 
+#[cfg(unix)]
 fn screen() -> (i32, i32, i32, i32) {
     monitor_at(0, 0).unwrap_or((0, 0, 1280, 720))
 }
@@ -177,8 +180,29 @@ fn continues(old: &[String], new: &[String]) -> bool {
         && new[before.len()].strip_prefix(last.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
 }
 
+// Placement uses logical pixels. Keep each reply on the monitor where it
+// started even when the mouse moves onto a different display while reading.
+#[cfg(windows)]
+thread_local! {
+    static DISPLAY: std::cell::RefCell<crate::MonitorBinding> =
+        std::cell::RefCell::new(crate::MonitorBinding::from_physical_point(0, 0));
+}
+
+#[cfg(windows)]
+fn main_scale() -> f32 {
+    DISPLAY.with(|d| d.borrow().scale.clamp(1., 3.))
+}
+
+#[cfg(windows)]
+fn screen() -> (i32, i32, i32, i32) {
+    DISPLAY.with(|d| d.borrow().monitor_rect)
+}
+
 fn run(rx: mpsc::Receiver<Message>) {
-    let Ok(panel) = Panel::new("", TITLE) else { return };
+    let Ok(panel) = Panel::new("BUADiveAnswerOverlay", TITLE) else {
+        tracing::warn!("Unable to create reply overlay");
+        return;
+    };
     let mut visible = false;
     let hide = |visible: &mut bool| {
         panel.set_visible(false);
@@ -189,6 +213,8 @@ fn run(rx: mpsc::Receiver<Message>) {
     let mut dismissed = false;
     let mut opacity = 0.;
     loop {
+        #[cfg(windows)]
+        crate::panel::pump_messages();
         let busy = shown.as_ref().is_some_and(|s| {
             opacity < 1. || s.words < s.total() || s.end.is_none_or(|end| Instant::now() + Duration::from_millis(300) > end)
         });
@@ -213,6 +239,10 @@ fn run(rx: mpsc::Receiver<Message>) {
                     Some(s) if s.stay.is_none() => s.update(text, stay),
                     _ => {
                         hide(&mut visible);
+                        #[cfg(windows)]
+                        if let Some((x, y)) = crate::cursor_pos() {
+                            DISPLAY.with(|d| *d.borrow_mut() = crate::MonitorBinding::from_physical_point(x, y));
+                        }
                         shown = Shown::new(text, stay);
                         opacity = 0.;
                     }
@@ -241,7 +271,15 @@ fn run(rx: mpsc::Receiver<Message>) {
         let next = (s.since.elapsed().as_secs_f32() / FADE).min(left / FADE).clamp(0.02, 1.);
         if next != opacity || wrote {
             opacity = next;
+            #[cfg(unix)]
             panel.present_scaled(s.spot.x, s.spot.y, &s.pixmap, s.pixmap.width() as f32 / size(s.spot.width, 1).0, opacity);
+            #[cfg(windows)]
+            {
+                let (left, top, _, _) = screen();
+                let scale = main_scale();
+                panel.present(left + (s.spot.x as f32 * scale).round() as i32,
+                              top + (s.spot.y as f32 * scale).round() as i32, &s.pixmap, opacity);
+            }
             if !visible {
                 panel.set_visible(true);
                 visible = true;
@@ -254,8 +292,12 @@ fn run(rx: mpsc::Receiver<Message>) {
 /// Text already at `current` stays there unless it covers something and another place is clearly better.
 fn place(text: &str, arriving: bool, current: Option<(Spot, usize)>) -> Option<(Spot, usize)> {
     let (left, top, right, bottom) = screen();
+    let bounds = (left, top, right - left, bottom - top);
+    #[cfg(windows)]
+    let (left, top, right, bottom) = (0, 0, (bounds.2 as f32 / main_scale()) as i32,
+                                             (bounds.3 as f32 / main_scale()) as i32);
     let (cols, rows) = ((right - left) / CELL, (bottom - top) / CELL);
-    let map = capture_without(Some(TITLE), (left, top, right - left, bottom - top), cols, rows)
+    let map = capture_without(Some(TITLE), bounds, cols, rows)
         .ok()
         .and_then(|bgra| ScreenMap::new(&bgra, cols as usize, rows as usize));
     let Some(map) = map else {
@@ -269,6 +311,10 @@ fn place(text: &str, arriving: bool, current: Option<(Spot, usize)>) -> Option<(
     };
     pick(&map, text, arriving, current.map(|(s, room)| (Spot { x: s.x - left, y: s.y - top, ..s }, room)))
         .map(|(s, room)| (Spot { x: s.x + left, y: s.y + top, ..s }, room))
+        .or_else(|| {
+            let room = wrap(text, inter(true), WIDTHS[2]).len();
+            (room > 0).then_some((Spot { x: left + 16, y: top + 48, width: WIDTHS[2], light: false, busy: true }, room))
+        })
 }
 
 fn pick(map: &ScreenMap, text: &str, arriving: bool, current: Option<(Spot, usize)>) -> Option<(Spot, usize)> {
@@ -295,7 +341,7 @@ fn pick(map: &ScreenMap, text: &str, arriving: bool, current: Option<(Spot, usiz
             let lines = wrap(text, inter(true), width).len();
             if lines == 0 { return None; }
             // An answer still arriving keeps some space for its next lines.
-            let room = if lines > *spare { lines + if arriving { 2 } else { 0 } } else { *spare };
+            let room = (if lines > *spare { lines + if arriving { 2 } else { 0 } } else { *spare }).min(MAX_LINES);
             let (w, h) = cells(width, room);
             if let Some(area) = map.best(w, h) && best.as_ref().is_none_or(|b| area.beats(&b.2)) {
                 best = Some((width, room, area));
@@ -421,7 +467,9 @@ fn wrap(text: &str, font: Option<&Font>, width: f32) -> Vec<String> {
     if lines.len() > MAX_LINES {
         lines.truncate(MAX_LINES);
         if let Some(last) = lines.last_mut() {
-            *last = format!("{}…", crate::typography::fit(last, SIZE, font, width - SIZE).trim_end_matches('…'));
+            *last = if cfg!(windows) { "More in Timeline…".to_string() } else {
+                format!("{}…", crate::typography::fit(last, SIZE, font, width - SIZE).trim_end_matches('…'))
+            };
         }
     }
     lines
@@ -438,4 +486,36 @@ fn answers_wrap_within_the_width_and_long_ones_end_with_an_ellipsis() {
     assert!(long.iter().all(|l| measure_text(l, SIZE, font) <= 400.));
     assert!(wrap("  ", font, 400.).is_empty());
     assert!(reading_time("42") >= Duration::from_secs(8));
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "Shows a temporary, local-only caption on the interactive desktop"]
+fn live_windows_reply_lifecycle() {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, GetWindowLongW, IsWindowVisible, GWL_EXSTYLE, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT
+    };
+    use windows::core::w;
+    let visible = || unsafe {
+        let h = FindWindowW(w!("BUADiveAnswerOverlay"), w!("BUA Dive Answer")).ok()?;
+        IsWindowVisible(h).as_bool().then_some(h)
+    };
+    let wait_for = |wanted: bool| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while visible().is_some() != wanted && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        assert_eq!(visible().is_some(), wanted);
+    };
+    stream_caption("BUA Dive Personal is ");
+    wait_for(true);
+    let style = unsafe { GetWindowLongW(visible().unwrap(), GWL_EXSTYLE) } as u32;
+    assert_ne!(style & WS_EX_TRANSPARENT.0, 0);
+    assert_ne!(style & WS_EX_NOACTIVATE.0, 0);
+    show_caption("BUA Dive Personal is ready. This is a display test.", Duration::from_secs(2));
+    wait_for(false);
+    show_caption("Testing dismissal", Duration::from_secs(8));
+    wait_for(true);
+    clear_caption();
+    wait_for(false);
 }

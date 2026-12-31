@@ -1749,7 +1749,7 @@ fn build_sidebar(s: &CompanionState, k: &Kit, blurred: bool) -> El {
     let brand = row().key("sidebar-brand").w_full().h(72.).px(20.).gap(9.)
         .window_drag().items_center()
         .child(crate::art::sidebar_mark(34.))
-        .child(text("BUA Dive").font(inter_style(18., 620.).lh(24.)).color(text_primary()))
+        .child(text("Dive Personal").font(inter_style(17., 620.).lh(24.)).color(text_primary()))
         .child(pill_badge(APP_SHORT_VERSION, text_muted()));
 
     let model = row().key("sidebar-model").w_full().h(56.).px(11.).gap(8.)
@@ -2452,6 +2452,9 @@ fn build_models_pane(s: &CompanionState, k: &Kit, stack: bool) -> El {
                     .build(k).key("review-setup")),
             2 => control_settings(s, k, stack),
             3 => provider_settings(s, k, stack),
+            4 if cfg!(windows) => section_card("Personal build", col().w_full().gap(12.)
+                .child(field_label("This version is managed in your private Git repository."))
+                .child(field_label("Automatic updates from the original release are off."))),
             4 => {
                 let ready = crate::updates::ready();
                 let busy = s.live_status.running || s.voice_ui.listening || s.test_running || s.connecting.is_some() || s.installing.is_some() || s.onejev_installing.is_some() || s.reflex_installing.is_some() || s.ultra_fast_installing.is_some();
@@ -3320,9 +3323,9 @@ fn control_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
                 },
                 k,
             ))
-            .children(cfg!(unix).then(|| toggle_row(
+            .child(toggle_row(
                 "Answers on screen",
-                "Write replies on a blank part of the screen instead of in the notch, and skip confirmations of things you can see. Esc hides a reply.",
+                "Show click-through replies in open space. Esc dismisses a reply. Read longer answers in Timeline.",
                 s.cfg_snapshot.answers_on_screen,
                 "sw-answers-on-screen",
                 |s: &mut CompanionState| {
@@ -3331,7 +3334,7 @@ fn control_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
                     crate::notch::wake();
                 },
                 k,
-            )))
+            ))
             .child(toggle_row(
                 &format!("Close to {TRAY}"),
                 &format!("Closing the window hides it to the {TRAY} while keeping the Dynamic Notch and shortcuts active."),
@@ -4145,7 +4148,7 @@ fn apply_window_icon_from_exe() {
         WM_SETICON,
     };
     unsafe {
-        let hwnd = FindWindowW(PCWSTR::null(), w!("BUA Dive")).unwrap_or_default();
+        let hwnd = FindWindowW(PCWSTR::null(), w!("BUA Dive Personal")).unwrap_or_default();
         if hwnd.0.is_null() {
             return;
         }
@@ -4173,7 +4176,7 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
         fonts: FONTS,
         families: FAMILIES,
         ..AppSpec::new(
-            "BUA Dive",
+            if cfg!(windows) { "BUA Dive Personal" } else { "BUA Dive" },
             (1140.0, 720.0),
             CompanionState::preview_demo,
             view,
@@ -4227,13 +4230,15 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
                     }
                 });
             }
-            let updates = ready_handle.clone();
-            ready_deps.runtime.spawn(async move {
-                loop {
-                    updates.update(|s, _| s.check_updates());
-                    tokio::time::sleep(Duration::from_secs(6 * 60 * 60)).await;
-                }
-            });
+            if !cfg!(windows) {
+                let updates = ready_handle.clone();
+                ready_deps.runtime.spawn(async move {
+                    loop {
+                        updates.update(|s, _| s.check_updates());
+                        tokio::time::sleep(Duration::from_secs(6 * 60 * 60)).await;
+                    }
+                });
+            }
             // Reconcile external CLI sign-ins as well as browser callbacks after the login terminal exits.
             let auth_handle = ready_handle.clone();
             let auth_deps = Arc::clone(&ready_deps);

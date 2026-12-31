@@ -709,7 +709,7 @@ pub struct AppConfig {
     /// Keep the notch off screen. Shortcuts, the tray icon and Esc keep working.
     #[serde(default)]
     pub hide_notch: bool,
-    /// Write replies on a blank part of the screen instead of in the notch (macOS)
+    /// Write replies on a quiet part of the screen instead of in the notch.
     #[serde(default)]
     pub answers_on_screen: bool,
     /// Closing the companion window hides it to the system tray and keeps the Dynamic Notch & hotkeys active
@@ -773,9 +773,9 @@ impl Default for AppConfig {
             readiness_ttl_secs: default_readiness_ttl_secs(),
             network_health_monitoring: true,
             notch_mode: NotchMode::Compact,
-            floating_notch: false,
+            floating_notch: cfg!(windows),
             hide_notch: false,
-            answers_on_screen: false,
+            answers_on_screen: cfg!(windows),
             close_to_tray: true,
             launch_at_startup: false,
             excluded_apps: default_excluded_apps(),
@@ -828,7 +828,7 @@ impl AppConfig {
     }
 
     pub fn shows_answers_on_screen(&self) -> bool {
-        cfg!(unix) && self.answers_on_screen
+        self.answers_on_screen
     }
 
     /// Sends no request to check the model before a local command, and none for a sentence that is
@@ -905,7 +905,8 @@ impl AppConfig {
     }
 
     pub fn config_path() -> PathBuf {
-        crate::paths::config_root().join("BUADive-Computer").join("config.json")
+        let folder = if cfg!(windows) { "BUADive-Personal" } else { "BUADive-Computer" };
+        crate::paths::config_root().join(folder).join("config.json")
     }
 
     pub fn load() -> Self {

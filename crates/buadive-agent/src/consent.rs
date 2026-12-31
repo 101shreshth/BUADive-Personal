@@ -137,6 +137,7 @@ fn is_sensitive_path(raw: &str) -> bool {
     let norm = raw.trim().trim_matches('"').replace('\\', "/").to_ascii_lowercase();
     [
         "buadive-computer/config.json",
+        "buadive-personal/config.json",
         "/.ssh/",
         "/.aws/",
         "/.gnupg/",
@@ -441,6 +442,7 @@ mod tests {
             ("open_app", json!({"app": "powershell.exe", "args": "-c whoami"})),
             ("open_app", json!({"app": "cmd"})),
             ("read_file", json!({"path": r"C:\Users\alice\AppData\Roaming\BUADive-Computer\config.json"})),
+            ("read_file", json!({"path": r"BUADive-Personal\config.json"})),
             ("read_file", json!({"path": "~/.ssh/id_ed25519"})),
             ("read_file", json!({"path": "/etc/passwd"})),
             ("clipboard_read", json!({})),

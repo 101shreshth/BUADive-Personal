@@ -19,7 +19,7 @@ pub fn installed_path() -> Result<PathBuf> {
     Ok(
         PathBuf::from(std::env::var_os("LOCALAPPDATA").context("Missing LocalAppData")?)
             .join("Programs")
-            .join("BUA Dive")
+            .join("BUA Dive Personal")
             .join("buadive.exe"),
     )
 }
@@ -90,7 +90,7 @@ pub fn launch_app(target: &Path) -> Result<()> {
 pub fn setup(source: &Path, launch: bool) -> Result<()> {
     let target = installed_path()?;
     let shortcut = PathBuf::from(std::env::var_os("APPDATA").context("Missing AppData")?)
-        .join(r"Microsoft\Windows\Start Menu\Programs\BUA Dive.lnk");
+        .join(r"Microsoft\Windows\Start Menu\Programs\BUA Dive Personal.lnk");
     copy_app(source, &target, &shortcut)?;
     if launch {
         launch_app(&target)?;
