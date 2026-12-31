@@ -1402,7 +1402,7 @@ fn welcome(s: &CompanionState, page: usize, k: &Kit, window: (f32, f32)) -> El {
             let fade = ((t - 0.84) / 0.52).clamp(0., 1.);
             center = center.child(crate::art::light(content_width.min(600.), light))
                 .child(crate::art::signature(write))
-                .child(text("BUA Dive").font(inter_style(if small { 42. } else { 54. }, 610.).lh(62.)).color(text_primary()).opacity(fade))
+                .child(text("Hell Dive").font(inter_style(if small { 42. } else { 54. }, 610.).lh(62.)).color(text_primary()).opacity(fade))
                 .child(note("Speak or type a task. You can step in at any time.").opacity(fade))
                 .child(el().h(16.))
                 .child(next("Get started", "intro-go", 1));
@@ -1445,7 +1445,7 @@ fn welcome(s: &CompanionState, page: usize, k: &Kit, window: (f32, f32)) -> El {
                 .child(row().w_full().flex_wrap().gap(12.).center()
                     .child(Button::new("Choose model").variant(ButtonVariant::Neutral).control_size(ControlSize::Large)
                         .on_press(|s: &mut CompanionState| s.finish_setup(true)).build(k).key("choose-model"))
-                    .child(Button::new("Open BUA Dive").variant(ButtonVariant::Contrast).control_size(ControlSize::Large)
+                    .child(Button::new("Open Hell Dive").variant(ButtonVariant::Contrast).control_size(ControlSize::Large)
                         .on_press(|s: &mut CompanionState| s.finish_setup(false)).build(k).key("finish")));
         }
     }
@@ -1749,7 +1749,7 @@ fn build_sidebar(s: &CompanionState, k: &Kit, blurred: bool) -> El {
     let brand = row().key("sidebar-brand").w_full().h(72.).px(20.).gap(9.)
         .window_drag().items_center()
         .child(crate::art::sidebar_mark(34.))
-        .child(text("Dive Personal").font(inter_style(17., 620.).lh(24.)).color(text_primary()))
+        .child(text("Hell Dive").font(inter_style(17., 620.).lh(24.)).color(text_primary()))
         .child(pill_badge(APP_SHORT_VERSION, text_muted()));
 
     let model = row().key("sidebar-model").w_full().h(56.).px(11.).gap(8.)
@@ -2461,7 +2461,7 @@ fn build_models_pane(s: &CompanionState, k: &Kit, stack: bool) -> El {
                 section_card("App updates", col().w_full().gap(16.)
                     .child(row().w_full().items_center().gap(12.)
                         .child(crate::art::sidebar_mark(30.))
-                        .child(text("BUA Dive").font(inter_style(16., 560.)).color(text_primary()))
+                        .child(text("Hell Dive").font(inter_style(16., 560.)).color(text_primary()))
                         .child(pill_badge(concat!("Version ", env!("CARGO_PKG_VERSION")), text_muted())))
                     .child(field_label(if s.checking { "Checking GitHub…" } else { &s.update_status }))
                     .child(field_label(if ready && busy { "Finish your task and turn off the microphone to restart." }
@@ -3160,12 +3160,38 @@ fn voice_settings(s: &CompanionState, k: &Kit, stack: bool, overlays: &mut Vec<E
             }))
             .children((s.speech_model == SpeechModel::Cohere2Nano).then(|| {
                 toggle_row(
+                    "English speech",
+                    "Use English for Cohere recognition. Turn off to detect languages automatically.",
+                    s.cfg_snapshot.voice.cohere_english,
+                    "sw-cohere-english",
+                    |s: &mut CompanionState| {
+                        s.cfg_snapshot.voice.cohere_english = !s.cfg_snapshot.voice.cohere_english;
+                        if s.cfg_snapshot.voice.cohere_english { s.cfg_snapshot.voice.cohere_vietnamese = false; }
+                        s.commit_config(true);
+                        if let Some(ref deps) = s.deps { deps.voice.reload(s.cfg_snapshot.voice.clone()); }
+                    }, k,
+                )
+            }))
+            .child(toggle_row(
+                "GPU acceleration",
+                "Use Vulkan for local transcription. The first command may take longer while the GPU warms up.",
+                s.cfg_snapshot.voice.use_vulkan,
+                "sw-voice-vulkan",
+                |s: &mut CompanionState| {
+                    s.cfg_snapshot.voice.use_vulkan = !s.cfg_snapshot.voice.use_vulkan;
+                    s.commit_config(true);
+                    if let Some(ref deps) = s.deps { deps.voice.reload(s.cfg_snapshot.voice.clone()); }
+                }, k,
+            ))
+            .children((s.speech_model == SpeechModel::Cohere2Nano).then(|| {
+                toggle_row(
                     "Vietnamese speech (Tiếng Việt)",
                     "Use Vietnamese for speech recognition. Turn off to detect the language automatically.",
                     s.cfg_snapshot.voice.cohere_vietnamese,
                     "sw-cohere-vietnamese",
                     |s: &mut CompanionState| {
                         s.cfg_snapshot.voice.cohere_vietnamese = !s.cfg_snapshot.voice.cohere_vietnamese;
+                        if s.cfg_snapshot.voice.cohere_vietnamese { s.cfg_snapshot.voice.cohere_english = false; }
                         s.commit_config(true);
                         if let Some(ref deps) = s.deps {
                             deps.voice.reload(s.cfg_snapshot.voice.clone());
@@ -3325,7 +3351,7 @@ fn control_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
             ))
             .child(toggle_row(
                 "Answers on screen",
-                "Show click-through replies in open space. Esc dismisses a reply. Read longer answers in Timeline.",
+                "Hell Dive finds a clear spot for each reply. Esc dismisses it. Read longer answers in Timeline.",
                 s.cfg_snapshot.answers_on_screen,
                 "sw-answers-on-screen",
                 |s: &mut CompanionState| {
@@ -3335,6 +3361,17 @@ fn control_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
                 },
                 k,
             ))
+            .children(cfg!(windows).then(|| {
+                col().w_full().gap(6.)
+                    .child(text("Drag the pill to move it. Shift-drag the pill to pin replies anywhere. Shift-right-click to restore automatic placement.")
+                        .font(inter_style(12., 440.).lh(17.)).color(text_muted()).wrap())
+                    .child(Button::new("Reset positions").variant(ButtonVariant::Neutral)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut CompanionState| {
+                            #[cfg(windows)]
+                            if s.deps.is_some() { crate::notch::reset_positions(); }
+                        }).build(k).key("reset-overlay-positions"))
+            }))
             .child(toggle_row(
                 &format!("Close to {TRAY}"),
                 &format!("Closing the window hides it to the {TRAY} while keeping the Dynamic Notch and shortcuts active."),
@@ -4148,7 +4185,7 @@ fn apply_window_icon_from_exe() {
         WM_SETICON,
     };
     unsafe {
-        let hwnd = FindWindowW(PCWSTR::null(), w!("BUA Dive Personal")).unwrap_or_default();
+        let hwnd = FindWindowW(PCWSTR::null(), w!("Hell Dive")).unwrap_or_default();
         if hwnd.0.is_null() {
             return;
         }
@@ -4176,7 +4213,7 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
         fonts: FONTS,
         families: FAMILIES,
         ..AppSpec::new(
-            if cfg!(windows) { "BUA Dive Personal" } else { "BUA Dive" },
+            if cfg!(windows) { "Hell Dive" } else { "BUA Dive" },
             (1140.0, 720.0),
             CompanionState::preview_demo,
             view,

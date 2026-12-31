@@ -273,6 +273,8 @@ pub struct VoiceConfig {
     /// Pin the source language for Cohere Transcribe 2. Other backends ignore this.
     #[serde(default)]
     pub cohere_vietnamese: bool,
+    #[serde(default)]
+    pub cohere_english: bool,
     /// Write what Parakeet Ultra hears with Romanian letters. It picks an alphabet by itself, even Cyrillic.
     #[serde(default)]
     pub romanian_speech: bool,
@@ -367,6 +369,7 @@ impl Default for VoiceConfig {
             transcribe_dll_path,
             stt_model_path,
             cohere_vietnamese: false,
+            cohere_english: false,
             romanian_speech: false,
             vad_model_path,
             steer_word_stride: 3,

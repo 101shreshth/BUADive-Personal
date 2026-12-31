@@ -38,7 +38,7 @@ use std::time::Duration;
 #[command(
     name = "buadive",
     version,
-    about = "BUA Dive: Ultra-fast pure-Rust computer-use agent"
+    about = "Hell Dive: Ultra-fast pure-Rust computer-use agent"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -852,7 +852,7 @@ async fn run_cli_task(
     };
 
     println!(
-        "=== BUA Dive Run ===\nProvider: {} | Model: {} ({})\nGoal: {}\n",
+        "=== Hell Dive Run ===\nProvider: {} | Model: {} ({})\nGoal: {}\n",
         cfg.provider.display_name(),
         cfg.model,
         cfg.reasoning_effort.label(),
@@ -1142,7 +1142,7 @@ async fn run_test_suite(
         );
     }
 
-    println!("\n=== BUA Dive Test Suite Report ({}) ===", cfg.model);
+    println!("\n=== Hell Dive Test Suite Report ({}) ===", cfg.model);
     let mut all_ok = true;
     for r in &results {
         if !r.passed {

@@ -32,6 +32,7 @@ impl Area {
 pub struct ScreenMap {
     cols: usize,
     rows: usize,
+    pub(crate) avoid: Option<(i32, i32, i32, i32)>,
     /// Totals above and left of each sample, so any area costs four lookups.
     detail: Vec<i64>,
     luma: Vec<i64>,
@@ -62,7 +63,7 @@ impl ScreenMap {
                 luma[at] = luma[at - stride] + light;
             }
         }
-        Some(Self { cols, rows, detail, luma })
+        Some(Self { cols, rows, detail, luma, avoid: None })
     }
 
     fn sum(&self, of: &[i64], x: usize, y: usize, w: usize, h: usize) -> i64 {
@@ -77,7 +78,11 @@ impl ScreenMap {
         }
         let (left, top) = (x.saturating_sub(PAD), y.saturating_sub(PAD));
         let (right, bottom) = ((x + w + PAD).min(self.cols), (y + h + PAD).min(self.rows));
-        Some(Area { x, y, covered: self.sum(&self.detail, left, top, right - left, bottom - top) })
+        let overlaps = self.avoid.is_some_and(|(l, t, r, b)| {
+            (left as i32) < r && (top as i32) < b && (right as i32) > l && (bottom as i32) > t
+        });
+        let covered = if overlaps { i64::MAX / 4 } else { self.sum(&self.detail, left, top, right - left, bottom - top) };
+        Some(Area { x, y, covered })
     }
 
     /// The position covering the least, preferring the upper middle between equally good ones.
@@ -117,6 +122,15 @@ mod tests {
             }
         }
         ScreenMap::new(&bgra, COLS, ROWS).unwrap()
+    }
+
+    #[test]
+    fn auto_placement_leaves_a_moved_pill_clear() {
+        let mut map = screen(20, 0, |_, _| false);
+        map.avoid = Some((154, 84, 246, 131));
+        let area = map.best(100, 40).unwrap();
+        assert!(area.is_blank());
+        assert!(area.y >= 131 || area.x + 100 <= 154 || area.x >= 246);
     }
 
     #[test]

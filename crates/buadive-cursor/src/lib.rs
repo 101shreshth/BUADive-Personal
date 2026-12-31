@@ -18,6 +18,8 @@ pub mod typography;
 pub use annotate::{clear_screen_annotations, show_screen_annotations, AnnotationItem};
 pub use apps::{AppCatalog, FileEntry, InstalledApp};
 pub use caption::{clear_caption, reading_time, show_caption, stream_caption};
+#[cfg(windows)]
+pub use caption::{preview_reply, position_replies, work_area};
 pub use clipboard::{
     clipboard_read, clipboard_write_files, clipboard_write_image_file, clipboard_write_image_rgba,
     clipboard_write_text, ClipboardContent,

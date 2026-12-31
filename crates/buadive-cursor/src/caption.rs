@@ -10,7 +10,7 @@ use std::sync::{OnceLock, mpsc};
 use std::time::{Duration, Instant};
 use tiny_skia::Pixmap;
 
-const TITLE: &str = "BUA Dive Answer";
+const TITLE: &str = "Hell Dive Answer";
 const SIZE: f32 = 18.;
 const LINE: f32 = 25.;
 /// Column widths to try. Narrow ones fit beside a page.
@@ -28,6 +28,8 @@ enum Message {
     Part(String),
     /// A whole answer, and how long it stays once written out.
     Whole(String, Duration),
+    #[cfg(windows)]
+    Position(Option<(i32, i32)>),
     Clear,
 }
 
@@ -186,6 +188,58 @@ fn continues(old: &[String], new: &[String]) -> bool {
 thread_local! {
     static DISPLAY: std::cell::RefCell<crate::MonitorBinding> =
         std::cell::RefCell::new(crate::MonitorBinding::from_physical_point(0, 0));
+    static PIN: std::cell::Cell<Option<(i32,i32)>> = const { std::cell::Cell::new(None) };
+    static PREVIEW: std::cell::RefCell<Option<Panel>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(windows)]
+pub fn position_replies(pin: Option<(i32, i32)>) {
+    send(Message::Position(pin));
+}
+
+#[cfg(windows)]
+pub fn work_area(display: &crate::MonitorBinding) -> (i32, i32, i32, i32) {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITORINFO};
+    let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    if unsafe { GetMonitorInfoW(HMONITOR(display.monitor_id as *mut _), &mut info) }.as_bool() {
+        let r = info.rcWork;
+        (r.left, r.top, r.right, r.bottom)
+    } else {
+        display.monitor_rect
+    }
+}
+
+#[cfg(windows)]
+fn pinned_spot((x, y): (i32, i32), room: usize) -> Spot {
+    let (l, t, _, _) = screen();
+    let (left, top, right, bottom) = DISPLAY.with(|d| work_area(&d.borrow()));
+    let scale = main_scale();
+    let width = WIDTHS[0].min(((right - left) as f32 / scale - 2. * EDGE).max(1.));
+    let (w, h) = size(width, room);
+    let origin = |v: i32, start: i32, end: i32, len: f32, base: i32| {
+        let max = (end - (len * scale).ceil() as i32).max(start);
+        ((v.clamp(start, max) - base) as f32 / scale).round() as i32
+    };
+    Spot { x: origin(x, left, right, w, l), y: origin(y, top, bottom, h, t),
+           width, light: false, busy: true }
+}
+
+/// The preview runs on the pill thread so dragging never interrupts a spoken reply.
+#[cfg(windows)]
+pub fn preview_reply(point: Option<(i32, i32)>) {
+    PREVIEW.with_borrow_mut(|slot| {
+        let Some((x, y)) = point else { *slot = None; return };
+        if slot.is_none() { *slot = Panel::new("HellDiveReplyPreview", "Hell Dive placement").ok(); }
+        let Some(panel) = slot else { return };
+        DISPLAY.with(|d| *d.borrow_mut() = crate::MonitorBinding::from_physical_point(x, y));
+        let spot = pinned_spot((x, y), 1);
+        let Some(mut frame) = blank(spot.width, 1) else { return };
+        draw(&mut frame, &["Replies will appear here".to_owned()], 0..4, spot);
+        let (left, top, _, _) = screen();
+        panel.present(left + (spot.x as f32 * main_scale()).round() as i32,
+                      top + (spot.y as f32 * main_scale()).round() as i32, &frame, 1.);
+        panel.set_visible(true);
+    });
 }
 
 #[cfg(windows)]
@@ -223,6 +277,23 @@ fn run(rx: mpsc::Receiver<Message>) {
             // The last word may be cut in half.
             Ok(Message::Part(text)) => (text.rfind(char::is_whitespace).map(|end| text[..end].to_owned()), None),
             Ok(Message::Whole(text, stay)) => (Some(text), Some(stay)),
+            #[cfg(windows)]
+            Ok(Message::Position(pin)) => {
+                PIN.set(pin);
+                if let Some(mut s) = shown.take() {
+                    if let Some((x, y)) = pin.or_else(crate::cursor_pos) {
+                        DISPLAY.with(|d| *d.borrow_mut() = crate::MonitorBinding::from_physical_point(x, y));
+                    }
+                    if let Some((spot, room)) = place(&s.text, s.stay.is_none(), None) {
+                        (s.spot, s.room) = (spot, room);
+                        s.lines = wrap(&s.text, inter(true), spot.width);
+                        s.redraw();
+                        opacity = 0.;
+                    }
+                    shown = Some(s);
+                }
+                (None, None)
+            }
             Ok(Message::Clear) => {
                 if shown.take().is_some() { hide(&mut visible); }
                 dismissed = false;
@@ -240,7 +311,7 @@ fn run(rx: mpsc::Receiver<Message>) {
                     _ => {
                         hide(&mut visible);
                         #[cfg(windows)]
-                        if let Some((x, y)) = crate::cursor_pos() {
+                        if let Some((x, y)) = PIN.get().or_else(crate::cursor_pos) {
                             DISPLAY.with(|d| *d.borrow_mut() = crate::MonitorBinding::from_physical_point(x, y));
                         }
                         shown = Shown::new(text, stay);
@@ -291,6 +362,11 @@ fn run(rx: mpsc::Receiver<Message>) {
 /// Where the text goes and how many lines there is room for: a blank area, or the least busy one.
 /// Text already at `current` stays there unless it covers something and another place is clearly better.
 fn place(text: &str, arriving: bool, current: Option<(Spot, usize)>) -> Option<(Spot, usize)> {
+    #[cfg(windows)]
+    if let Some(pin) = PIN.get() {
+        let room = wrap(text, inter(true), pinned_spot(pin, 1).width).len();
+        return (room > 0).then(|| (pinned_spot(pin, room), room));
+    }
     let (left, top, right, bottom) = screen();
     let bounds = (left, top, right - left, bottom - top);
     #[cfg(windows)]
@@ -308,6 +384,23 @@ fn place(text: &str, arriving: bool, current: Option<(Spot, usize)>) -> Option<(
             let (x, y) = (left + (right - left - w as i32) / 2, top + ((bottom - top - h as i32) / 3).max(NOTCH));
             (room > 0).then_some((Spot { x, y, width: WIDTHS[0], light: false, busy: true }, room))
         });
+    };
+    // The pill is excluded from screen captures, so mark its live bounds explicitly.
+    #[cfg(windows)]
+    let map = {
+        use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowRect, IsWindowVisible};
+        use windows::core::w;
+        let mut map = map;
+        let mut r = windows::Win32::Foundation::RECT::default();
+        unsafe {
+            if let Ok(hwnd) = FindWindowW(w!("BUADiveDynamicNotchClass"), w!("Hell Dive Pill"))
+                && IsWindowVisible(hwnd).as_bool() && GetWindowRect(hwnd, &mut r).is_ok() {
+                let cell = |v: i32| (v as f32 / main_scale() / CELL as f32).round() as i32;
+                map.avoid = Some((cell(r.left - bounds.0), cell(r.top - bounds.1),
+                                  cell(r.right - bounds.0), cell(r.bottom - bounds.1)));
+            }
+        }
+        map
     };
     pick(&map, text, arriving, current.map(|(s, room)| (Spot { x: s.x - left, y: s.y - top, ..s }, room)))
         .map(|(s, room)| (Spot { x: s.x + left, y: s.y + top, ..s }, room))
@@ -497,7 +590,7 @@ fn live_windows_reply_lifecycle() {
     };
     use windows::core::w;
     let visible = || unsafe {
-        let h = FindWindowW(w!("BUADiveAnswerOverlay"), w!("BUA Dive Answer")).ok()?;
+        let h = FindWindowW(w!("BUADiveAnswerOverlay"), w!("Hell Dive Answer")).ok()?;
         IsWindowVisible(h).as_bool().then_some(h)
     };
     let wait_for = |wanted: bool| {
@@ -507,15 +600,23 @@ fn live_windows_reply_lifecycle() {
         }
         assert_eq!(visible().is_some(), wanted);
     };
-    stream_caption("BUA Dive Personal is ");
+    stream_caption("Hell Dive is ");
     wait_for(true);
     let style = unsafe { GetWindowLongW(visible().unwrap(), GWL_EXSTYLE) } as u32;
     assert_ne!(style & WS_EX_TRANSPARENT.0, 0);
     assert_ne!(style & WS_EX_NOACTIVATE.0, 0);
-    show_caption("BUA Dive Personal is ready. This is a display test.", Duration::from_secs(2));
+    show_caption("Hell Dive is ready. This is a display test.", Duration::from_secs(2));
     wait_for(false);
+    let display = crate::MonitorBinding::from_physical_point(0, 0);
+    let (left, top, _, _) = work_area(&display);
+    let pin = (left + 60, top + 110);
+    position_replies(Some(pin));
     show_caption("Testing dismissal", Duration::from_secs(8));
     wait_for(true);
+    let mut rect = windows::Win32::Foundation::RECT::default();
+    unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowRect(visible().unwrap(), &mut rect).unwrap(); }
+    assert!(rect.left.abs_diff(pin.0) <= 2 && rect.top.abs_diff(pin.1) <= 2, "{rect:?}");
     clear_caption();
+    position_replies(None);
     wait_for(false);
 }

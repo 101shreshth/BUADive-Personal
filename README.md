@@ -1,8 +1,10 @@
-# BUA Dive Personal for Windows
+# Hell Dive for Windows
 
-This private version starts from BUA Dive v5.0.0. Launch **BUA Dive Personal** from Start. Quit the original from its tray menu first so both copies don't compete for the same shortcuts.
+This private version starts from BUA Dive v5.0.0. Launch **Hell Dive** from Start. Quit the original from its tray menu first so both copies don't compete for the same shortcuts.
 
 - Press **Alt+Shift+Space** to speak. **Esc** dismisses a reply or stops an active task.
+- Drag the pill to move it. By default Hell Dive chooses a clear place for each answer. **Shift-drag the pill** to pin replies where you want them. **Shift-right-click** the pill or use **Settings → Controls → Reset positions** to restore automatic placement.
+- **Settings → Voice** has independent controls for GPU acceleration and English recognition with Cohere. The first GPU run can take longer while shaders compile.
 - The floating pill shrinks to 86 × 24 logical pixels when idle. Replies appear over a quiet part of the screen. Longer replies continue in **Timeline**. Turn off **Settings → Controls → Answers on screen** to use the pill for replies.
 - Say **Open ChatGPT** or **Open Claude** to use the installed Windows app. Say **Open Claude in Chrome** or give a URL for the website.
 - Personal settings live in `%APPDATA%\BUADive-Personal`. Both editions use the installed local speech models. This build skips automatic updates from upstream.
@@ -11,7 +13,7 @@ This private version starts from BUA Dive v5.0.0. Launch **BUA Dive Personal** f
 
 `main` holds the tested version, `development` is for changes, `experimental` is for trials and `upstream` preserves the starting point. Keep profile data and binaries out of Git.
 
-Use the project's pinned Rust toolchain and a matching Windows linker. Build with `cargo build --release --locked -p buadive-app`. To install, copy the resulting `buadive.exe` to a file named `BUA-Dive-Setup.exe` and run that copy after quitting Personal. The original project's downloads below install the original edition.
+Use the project's pinned Rust toolchain and a matching Windows linker. Build with `cargo build --release --locked -p buadive-app`. To install, copy the resulting `buadive.exe` to a file named `BUA-Dive-Setup.exe` and run that copy after quitting Hell Dive. The original project's downloads below install the original edition.
 
 These optional checks display a sample reply and bring the two installed apps to the foreground.
 

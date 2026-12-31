@@ -29,6 +29,8 @@ pub use platform::attach;
 #[cfg(target_os = "linux")]
 pub use platform::control;
 pub use platform::{rebind, registered, release_shortcut, wake};
+#[cfg(windows)]
+pub use platform::reset_positions;
 use platform::{ensure_timer, escape_down, hide, present, run_notch_window, Window};
 
 /// Sleek, compact MacBook-Pro–style Dynamic Notch dimensions (logical px, DPI-scaled cleanly).

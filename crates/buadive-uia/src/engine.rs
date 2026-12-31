@@ -797,7 +797,7 @@ pub fn score_browser_tab_match(tab_title: &str, queries: &[String]) -> usize {
 }
 
 pub fn is_self_process(process_name: &str) -> bool {
-    matches!(process_name.trim().to_ascii_lowercase().as_str(), "buadive.exe" | "buadive" | "bua dive")
+    matches!(process_name.trim().to_ascii_lowercase().as_str(), "buadive.exe" | "buadive" | "bua dive" | "hell dive.exe" | "hell dive")
 }
 
 /// Returns true for any window belonging to BUA Dive itself (`buadive.exe`, companion window,
@@ -813,6 +813,7 @@ pub fn is_self_window(info: &WindowInfo) -> bool {
             | "buadive"
             | "buadive cursor"
             | "buadive dynamic notch"
+            | "hell dive" | "hell dive pill" | "hell dive answer"
             | "buadive annotations"
             | "buadive screen annotations"
             | "buadive dive lens"

@@ -8,6 +8,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
+    ReleaseCapture, SetCapture, VK_SHIFT, VK_LBUTTON,
     GetAsyncKeyState, RegisterHotKey, TrackMouseEvent, UnregisterHotKey, HOT_KEY_MODIFIERS,
     MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE, VK_SPACE,
 };
@@ -36,6 +37,8 @@ const HOTKEY_LENS_ID: i32 = 0xBD03;
 const TIMER_ANIM_ID: usize = 1;
 const TIMER_KEEPALIVE_ID: usize = 2;
 const TIMER_POINTER_ID: usize = 3;
+const TIMER_DRAG: usize = 4;
+const RESET_POSITIONS: u32 = WM_APP + 21;
 const TRAY_ICON_ID: u32 = 0xBD02;
 const WM_TRAY_ICON: u32 = WM_APP + 17;
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
@@ -79,9 +82,137 @@ pub fn wake() {
 // the animation state lock, so it must not acquire that lock again.
 thread_local! {
     static DISPLAY: std::cell::Cell<Option<(i32, i32, i32, i32)>> = const { std::cell::Cell::new(None) };
+    static PINS: std::cell::Cell<Pins> = std::cell::Cell::new(Pins::default());
+    static DRAG: std::cell::Cell<Option<Drag>> = const { std::cell::Cell::new(None) };
+}
+
+// The pill thread is the only writer. Keep positions independent of the companion's
+// settings snapshot so a subsequent model or voice change cannot undo a drag.
+#[derive(Default, Clone, Copy, serde::Serialize, serde::Deserialize, Debug, PartialEq)]
+struct Pins {
+    pill: Option<(i32, i32)>, // horizontal centre and top in physical screen pixels
+    reply: Option<(i32, i32)>,
+}
+
+fn positions_path() -> std::path::PathBuf {
+    AppConfig::config_path().with_file_name("positions.json")
+}
+
+fn save_positions() {
+    if let Ok(data) = serde_json::to_vec(&PINS.get())
+        && let Err(e) = std::fs::write(positions_path(), data) {
+        tracing::warn!("Could not save overlay positions: {e}");
+    }
+}
+
+pub fn reset_positions() {
+    let raw = NOTCH_HWND.load(Ordering::Acquire);
+    if raw != 0 {
+        unsafe { let _ = PostMessageW(HWND(raw as *mut _), RESET_POSITIONS, WPARAM(0), LPARAM(0)); }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Drag {
+    start: (i32, i32),
+    offset: (i32, i32),
+    click: (i32, i32),
+    original: Pins,
+    reply: bool,
+    moved: bool,
+}
+
+fn refresh_position(hwnd: HWND) {
+    let display = pointer_display();
+    if let Some(st) = state_slot().lock().as_mut() {
+        update_display(st, &display);
+    }
+    render_and_present(hwnd);
+}
+
+fn start_drag(hwnd: HWND, click: (i32, i32)) {
+    use windows::Win32::{Foundation::RECT, UI::WindowsAndMessaging::GetWindowRect};
+    let mut r = RECT::default();
+    let mut p = POINT::default();
+    unsafe {
+        if GetWindowRect(hwnd, &mut r).is_err() || GetCursorPos(&mut p).is_err() { return; }
+        let reply = GetAsyncKeyState(VK_SHIFT.0 as i32) < 0;
+        let button = state_slot().lock().as_ref().is_some_and(|st| st.expanded
+            && matches!(hit_test_expanded(st, click.0, click.1), NotchHit::Stop | NotchHit::HideOutput));
+        if button {
+            handle_notch_click(hwnd, click.0, click.1);
+            return;
+        }
+        DRAG.set(Some(Drag {
+            start: (p.x, p.y), offset: (r.left + (r.right - r.left) / 2 - p.x, r.top - p.y),
+            click, original: PINS.get(), reply, moved: false,
+        }));
+        let _ = SetCapture(hwnd);
+        // A non-activating window can lose mouse messages outside its bounds.
+        let _ = SetTimer(hwnd, TIMER_DRAG, 16, None);
+    }
+}
+
+fn track_drag(hwnd: HWND, released: bool, cancel: bool) {
+    let Some(mut drag) = DRAG.get() else { return };
+    let mut p = POINT::default();
+    let cancel = cancel || escape_down() || unsafe { GetCursorPos(&mut p).is_err() };
+    let released = released || unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) >= 0 };
+    if !cancel && (drag.moved || p.x.abs_diff(drag.start.0).max(p.y.abs_diff(drag.start.1)) >= 5) {
+        drag.moved = true;
+        DRAG.set(Some(drag));
+        let mut pins = PINS.get();
+        if drag.reply {
+            if pins.reply != Some((p.x, p.y)) {
+                pins.reply = Some((p.x, p.y));
+                PINS.set(pins);
+                buadive_cursor::preview_reply(pins.reply);
+            }
+        } else {
+            let centre = (p.x + drag.offset.0, p.y + drag.offset.1);
+            if pins.pill != Some(centre) {
+                pins.pill = Some(centre);
+                PINS.set(pins);
+                refresh_position(hwnd);
+            }
+        }
+    }
+    if !cancel && !released { return; }
+    DRAG.set(None);
+    unsafe {
+        let _ = KillTimer(hwnd, TIMER_DRAG);
+        let _ = ReleaseCapture();
+    }
+    if drag.reply { buadive_cursor::preview_reply(None); }
+    if cancel {
+        PINS.set(drag.original);
+        refresh_position(hwnd);
+    } else if drag.moved {
+        save_positions();
+        if drag.reply { buadive_cursor::position_replies(PINS.get().reply); }
+    } else if !drag.reply {
+        handle_notch_click(hwnd, drag.click.0, drag.click.1);
+    }
+}
+
+fn pinned_origin((x, y): (i32, i32), (l, t, r, b): (i32, i32, i32, i32), w: i32, h: i32) -> (i32, i32) {
+    (x.saturating_sub(w / 2).clamp(l, (r - w).max(l)), y.clamp(t, (b - h).max(t)))
+}
+
+#[test]
+fn pinned_pill_stays_visible_as_it_expands_or_a_monitor_disappears() {
+    let work = (-1920, 0, 0, 1040);
+    assert_eq!(pinned_origin((-50, 980), work, 400, 125), (-400, 915));
+    assert_eq!(pinned_origin((-920, 330), work, 100, 30), (-970, 330));
+    assert_eq!(pinned_origin((-920, 330), (0, 0, 1920, 1040), 100, 30), (0, 330));
+    let pins = Pins { pill: Some((-300, 999)), reply: Some((24, 45)) };
+    assert_eq!(serde_json::from_slice::<Pins>(&serde_json::to_vec(&pins).unwrap()).unwrap(), pins);
 }
 
 fn pointer_display() -> buadive_cursor::MonitorBinding {
+    if let Some((x, y)) = PINS.get().pill {
+        return buadive_cursor::MonitorBinding::from_physical_point(x, y);
+    }
     let (x, y) = if buadive_cursor::input::is_synthetic_pointer_active() {
         DISPLAY.get().map(|(left, top, _, _)| (left, top))
     } else {
@@ -112,7 +243,7 @@ fn sync_pointer_timer(hwnd: HWND) {
 }
 
 fn check_pointer(hwnd: HWND) {
-    if buadive_cursor::input::is_synthetic_pointer_active() {
+    if PINS.get().pill.is_some() || DRAG.get().is_some() || buadive_cursor::input::is_synthetic_pointer_active() {
         return;
     }
     let Some((x, y)) = buadive_cursor::cursor_pos() else { return };
@@ -127,6 +258,11 @@ fn check_pointer(hwnd: HWND) {
 }
 
 pub(super) fn run_notch_window(shared: Arc<NotchShared>) -> Result<()> {
+    if let Ok(data) = std::fs::read(positions_path())
+        && let Ok(pins) = serde_json::from_slice::<Pins>(&data) {
+        PINS.set(pins);
+        if pins.reply.is_some() { buadive_cursor::position_replies(pins.reply); }
+    }
     let display = pointer_display();
     let (init_x, top) = panel_origin(display.monitor_rect, IDLE_W, 0);
 
@@ -145,7 +281,7 @@ pub(super) fn run_notch_window(shared: Arc<NotchShared>) -> Result<()> {
         let hwnd = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             class_name,
-            w!("BUADive Dynamic Notch"),
+            w!("Hell Dive Pill"),
             WS_POPUP,
             init_x,
             top,
@@ -236,7 +372,7 @@ fn add_tray_icon(hwnd: HWND) {
             .unwrap_or_default(),
             ..Default::default()
         };
-        let tip = "BUA Dive Personal · Click to toggle the mic · Right-click to open or quit";
+        let tip = "Hell Dive · Click to toggle the mic · Right-click to open or quit";
         for (dst, src) in nid.szTip.iter_mut().zip(tip.encode_utf16()) {
             *dst = src;
         }
@@ -257,9 +393,9 @@ fn pick_tray_command(hwnd: HWND) -> Option<TrayCommand> {
         let Ok(menu) = CreatePopupMenu() else {
             return Some(TrayCommand::Open);
         };
-        let _ = AppendMenuW(menu, MF_STRING, TrayCommand::Open.id(), w!("Open BUA Dive"));
+        let _ = AppendMenuW(menu, MF_STRING, TrayCommand::Open.id(), w!("Open Hell Dive"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(menu, MF_STRING, TrayCommand::Quit.id(), w!("Quit BUA Dive"));
+        let _ = AppendMenuW(menu, MF_STRING, TrayCommand::Quit.id(), w!("Quit Hell Dive"));
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
         // Windows only dismisses a tray menu on an outside click if its owner is in the foreground.
@@ -408,11 +544,31 @@ unsafe extern "system" fn notch_wnd_proc(
         WM_LBUTTONDOWN => {
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-            handle_notch_click(hwnd, x, y);
+            start_drag(hwnd, (x, y));
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            track_drag(hwnd, true, false);
+            LRESULT(0)
+        }
+        windows::Win32::UI::WindowsAndMessaging::WM_CAPTURECHANGED => {
+            track_drag(hwnd, false, true);
+            LRESULT(0)
+        }
+        RESET_POSITIONS => {
+            track_drag(hwnd, false, true);
+            PINS.set(Pins::default());
+            save_positions();
+            buadive_cursor::position_replies(None);
+            refresh_position(hwnd);
             LRESULT(0)
         }
         WM_RBUTTONUP => {
-            toggle_notch_mode(hwnd);
+            if unsafe { GetAsyncKeyState(VK_SHIFT.0 as i32) < 0 } {
+                reset_positions();
+            } else {
+                toggle_notch_mode(hwnd);
+            }
             LRESULT(0)
         }
         WM_NCHITTEST => LRESULT(HTCLIENT as isize),
@@ -442,7 +598,9 @@ unsafe extern "system" fn notch_wnd_proc(
             LRESULT(0)
         }
         WM_TIMER => {
-            if wparam.0 == TIMER_ANIM_ID {
+            if wparam.0 == TIMER_DRAG {
+                track_drag(hwnd, false, false);
+            } else if wparam.0 == TIMER_ANIM_ID {
                 tick_notch_animation(hwnd);
             } else if wparam.0 == TIMER_POINTER_ID {
                 check_pointer(hwnd);
@@ -585,7 +743,10 @@ fn present_layered(hwnd: HWND, screen_x: i32, screen_y: i32, pixmap: &Pixmap, fl
         let old = SelectObject(mem_dc, hbmp);
         let mut dst_pt = POINT { x: screen_x, y: screen_y };
         // Only floating panels need to clear a top-docked taskbar.
-        if floating {
+        if let Some(pin) = PINS.get().pill {
+            let work = buadive_cursor::work_area(&pointer_display());
+            (dst_pt.x, dst_pt.y) = pinned_origin(pin, work, w, h);
+        } else if floating {
             use windows::Win32::Graphics::Gdi::{
                 GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
             };
