@@ -99,6 +99,10 @@ fn index_start_apps_uwp(catalog: &AppCatalog) {
 
 pub(super) fn alias(query: &str) -> Option<&'static str> {
     match query {
+        // Registered Windows application IDs also work before the async Store
+        // index completes. Never resolve "Claude" to the CLI on PATH.
+        "chatgpt" | "chat gpt" => Some(r"shell:AppsFolder\OpenAI.Codex_2p2nqsd0c76g0!App"),
+        "claude" => Some(r"shell:AppsFolder\Claude_pzs8sxrjxfjjc!Claude"),
         "calc" | "calculator" => Some("calc.exe"),
         "notepad" => Some("notepad.exe"),
         "explorer" | "file explorer" | "files" => Some("explorer.exe"),

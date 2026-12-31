@@ -641,8 +641,7 @@ impl ToolExecutor {
                     self.uia.list_windows().await.ok().and_then(|wins| {
                         wins.into_iter().find(|w| {
                             !w.title.is_empty()
-                                && (w.title.to_ascii_lowercase().contains(&app_low)
-                                    || w.process_name.to_ascii_lowercase().contains(&app_low))
+                                && matches_app_window(&app_low, &w.title, &w.process_name)
                         })
                     })
                 } else {
@@ -670,8 +669,7 @@ impl ToolExecutor {
                             if let Ok(wins) = self.uia.list_windows().await {
                                 if let Some(launched) = wins.into_iter().find(|w| {
                                     !w.title.is_empty()
-                                        && (w.title.to_ascii_lowercase().contains(&app_low)
-                                            || w.process_name.to_ascii_lowercase().contains(&app_low))
+                                        && matches_app_window(&app_low, &w.title, &w.process_name)
                                 }) {
                                     let _ = manage_window_hwnd(launched.hwnd, WindowAction::Focus);
                                     tokio::time::sleep(Duration::from_millis(settle_after_ms)).await;
@@ -3152,7 +3150,30 @@ fn channel_loading(snap: &UiSnapshot) -> bool {
     is_channel(snap) && first_video(snap).is_none()
 }
 
+fn matches_app_window(app: &str, title: &str, process: &str) -> bool {
+    let process = process.to_ascii_lowercase();
+    #[cfg(windows)]
+    match app {
+        "chatgpt" | "chat gpt" => return process.trim_end_matches(".exe") == "chatgpt",
+        "claude" => return process.trim_end_matches(".exe") == "claude",
+        _ => {}
+    }
+    title.to_ascii_lowercase().contains(app) || process.contains(app)
+}
+
+#[cfg(windows)]
+#[test]
+fn assistant_window_does_not_reuse_a_browser_tab() {
+    assert!(!matches_app_window("claude", "Claude - Google Chrome", "chrome.exe"));
+    assert!(!matches_app_window("chatgpt", "ChatGPT", "msedge.exe"));
+    assert!(matches_app_window("chatgpt", "A conversation", "ChatGPT.exe"));
+    assert!(!matches_app_window("chatgpt", "ChatGPT", "codex.exe"));
+    assert!(matches_app_window("claude", "A conversation", "Claude.exe"));
+}
+
 fn is_reuse_window_app(app_low: &str) -> bool {
+    #[cfg(windows)]
+    if matches!(app_low, "chatgpt" | "chat gpt" | "claude") { return true; }
     [
         "blender", "spotify", "discord", "slack", "obsidian", "notion", "figma", "dia", "chrome",
         "edge", "msedge", "firefox", "brave", "arc", "teams", "steam", "obs",
@@ -3174,7 +3195,7 @@ fn is_self_target_query(q: &str) -> bool {
         .chars()
         .filter(|c| c.is_ascii_alphanumeric())
         .collect();
-    matches!(compact.as_str(), "buadive" | "buadiveexe" | "buadivecomputer")
+    matches!(compact.as_str(), "buadive" | "buadiveexe" | "buadivecomputer" | "buadivepersonal")
 }
 
 /// Returns a site-matching query when `open_url` targets a root app/site homepage that should

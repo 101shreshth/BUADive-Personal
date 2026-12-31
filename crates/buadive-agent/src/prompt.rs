@@ -230,6 +230,10 @@ pub fn core_system_prompt() -> &'static str {
 pub fn lazy_app_addendum(proc_name: &str, win_title: &str, goal: &str) -> String {
     let hay = format!("{} {} {}", proc_name, win_title, goal).to_ascii_lowercase();
     let mut parts: Vec<&'static str> = Vec::new();
+    #[cfg(windows)]
+    if ["chatgpt", "chat gpt", "claude"].iter().any(|name| hay.contains(name)) {
+        parts.push("Prefer the installed ChatGPT and Claude desktop apps via open_app for new tasks. Respect explicit browser, tab, website or URL requests and work already in progress in the requested tab. Claude Code is separate.");
+    }
     if hay.contains("mspaint") || hay.contains("ms paint") || hay.contains("paint") {
         parts.push(ADDENDUM_PAINT);
     }

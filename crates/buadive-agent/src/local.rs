@@ -164,7 +164,7 @@ fn is_self_app_alias(name: &str) -> bool {
         .chars()
         .filter(|c| c.is_ascii_alphanumeric())
         .collect();
-    matches!(compact.as_str(), "buadive" | "buadiveexe" | "buadivecomputer")
+    matches!(compact.as_str(), "buadive" | "buadiveexe" | "buadivecomputer" | "buadivepersonal")
 }
 
 /// Instant target-return / tab-switch resolver for `"go back to whatsapp"`, `"return to youtube"`,
@@ -320,6 +320,82 @@ fn switch_target_action(
     Some(("switch_tab", Value::Object(payload)))
 }
 
+/// Resolve these two desktop assistants before the generic web shortcuts. Wait
+/// for the voice suffix so "open Claude ... in Chrome" does not launch both.
+#[cfg(windows)]
+fn assistant_target(cmd: &str) -> Option<(&'static str, Value)> {
+    let target = ["open ", "start ", "launch ", "go to ", "return to ", "go back to ",
+                  "switch back to ", "switch to ", "bring back ", "back to ", "focus "]
+        .iter().find_map(|p| cmd.strip_prefix(p)).unwrap_or(cmd);
+    let target = target.strip_prefix("the ").or_else(|| target.strip_prefix("my ")).unwrap_or(target);
+    let target = target.strip_suffix(" please").unwrap_or(target);
+    let (target, dest) = [" in chrome", " in google chrome", " on chrome", " in my browser",
+        " on my browser", " in browser", " on browser", " in the browser", " on the browser",
+        " in edge", " in firefox", " website", " web", " tab", " page", " desktop app",
+        " desktop", " app", " window"].iter()
+        .find_map(|s| target.strip_suffix(s).map(|n| (n, *s))).unwrap_or((target, ""));
+    let (app, url) = match target {
+        "chatgpt" | "chat gpt" => ("ChatGPT", "https://chatgpt.com/"),
+        "claude" => ("Claude", "https://claude.ai/"),
+        _ => return None,
+    };
+    Some(match dest {
+        "" | " desktop app" | " desktop" | " app" | " window" => ("open_app", json!({"app":app})),
+        " in chrome" | " in google chrome" | " on chrome" => ("open_app", json!({"app":"chrome","args":url})),
+        " in edge" => ("open_app", json!({"app":"edge","args":url})),
+        " in firefox" => ("open_app", json!({"app":"firefox","args":url})),
+        _ => ("open_url", json!({"url":url})),
+    })
+}
+
+#[cfg(windows)]
+#[test]
+fn assistant_launch_keeps_browser_overrides_and_waits_for_voice() {
+    for (cmd, app) in [("Claude", "Claude"), ("Open Chat GPT.", "ChatGPT"),
+        ("Switch to the Claude desktop app", "Claude"), ("Go back to ChatGPT", "ChatGPT")] {
+        assert_eq!(launch(cmd), Some(("open_app", json!({"app":app}))));
+    }
+    assert_eq!(launch_with_catalog_state("open Claude", false, None), None);
+    assert_eq!(launch("Open Claude in Chrome"), Some(("open_app", json!({"app":"chrome","args":"https://claude.ai/"}))));
+    assert_eq!(launch("Open ChatGPT in my browser").unwrap().0, "open_url");
+    assert_eq!(launch("Open https://claude.ai/chat/AbC").unwrap().1["url"], "https://claude.ai/chat/AbC");
+    assert!(assistant_target("open claude code").is_none());
+    assert!(assistant_target("open chatgpt and send a message").is_none());
+    let event = buadive_core::SteerEvent::text_final("Open Claude and start a new chat", 7);
+    let action = early_launch(&event, None).unwrap();
+    assert_eq!(action.tool, "open_app");
+    assert_eq!(action.args["app"], "Claude");
+    assert!(action.has_trailing_clause);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+#[ignore = "brings the installed Claude and ChatGPT desktop apps to the foreground"]
+async fn live_windows_assistant_apps() {
+    let apps = AppCatalog::new_indexed();
+    let uia = buadive_uia::UiaEngine::start().unwrap();
+    for name in ["Claude", "ChatGPT"] {
+        let goal = format!("Open {name}");
+        let event = buadive_core::SteerEvent::text_final(&goal, 2);
+        let action = early_launch(&event, Some(&apps)).unwrap();
+        assert_eq!(action.tool, "open_app");
+        assert_eq!(action.args, json!({"app": name}));
+        assert!(!action.has_trailing_clause);
+        apps.launch_app(name, None).unwrap();
+        let start = std::time::Instant::now();
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            if let Ok(window) = uia.foreground_window_info().await {
+                let process = window.process_name.to_ascii_lowercase();
+                if process.trim_end_matches(".exe").eq_ignore_ascii_case(name) {
+                    break;
+                }
+            }
+            assert!(start.elapsed().as_secs() < 10, "{name} did not receive focus");
+        }
+    }
+}
+
 pub fn launch_with_catalog_state(
     goal: &str,
     is_final: bool,
@@ -338,6 +414,10 @@ pub fn launch_with_catalog_state(
     }
 
     let cmd = command(goal);
+    #[cfg(windows)]
+    if let Some(action) = assistant_target(&cmd) {
+        return is_final.then_some(action);
+    }
     #[cfg(target_os = "linux")]
     if let Some(args) = desktop_command(&cmd) {
         return is_final.then_some(("window_control", args));

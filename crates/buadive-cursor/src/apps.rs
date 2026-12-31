@@ -121,6 +121,11 @@ impl AppCatalog {
         // Friendly aliases
         let alias = platform::alias(&q.to_ascii_lowercase());
         if let Some(target) = alias {
+            #[cfg(windows)]
+            if matches!(q.to_ascii_lowercase().as_str(), "chatgpt" | "chat gpt" | "claude") {
+                shell_execute(target, args).with_context(|| format!("Couldn't open {q} Desktop. Try opening it in your browser."))?;
+                return Ok(format!("Launched {q} Desktop"));
+            }
             if shell_execute(target, args).is_ok() {
                 return Ok(format!("Launched '{}' via {}", q, target));
             }
@@ -288,7 +293,7 @@ pub(crate) fn home() -> PathBuf {
 fn is_self_app_name(name: &str) -> bool {
     let low = name.trim().to_ascii_lowercase();
     let compact: String = low.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
-    compact == "buadive" || compact == "buadiveexe" || compact == "buadivecomputer"
+    matches!(compact.as_str(), "buadive" | "buadiveexe" | "buadivecomputer" | "buadivepersonal")
 }
 
 fn collect_files(
