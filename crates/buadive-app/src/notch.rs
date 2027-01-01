@@ -986,16 +986,13 @@ fn paint_compact_notch(
     let h = (lh * scale).round().max(1.0);
     let mut frame = Pixmap::new(w as u32, h as u32)?;
 
-    // A fine inset rim keeps the silhouette visible on dark workspaces.
+    // Fill once. A centred stroke at the edge of a layered window gets clipped.
     let bottom_r = (13.0 + t * 5.0 + (extra_h / 40.0).min(1.0) * 3.0) * scale;
     let body = notch_path(w, h, bottom_r, rows.floating)?;
     let mut paint = Paint::default();
-    paint.set_color_rgba8(24, 21, 28, 252);
+    paint.set_color_rgba8(18, 17, 22, 253);
     paint.anti_alias = true;
     frame.fill_path(&body, &paint, FillRule::Winding, Transform::identity(), None);
-    paint.set_color_rgba8(255, 146, 100, 105);
-    frame.stroke_path(&body, &paint, &Stroke { width: 1.6 * scale, ..Stroke::default() },
-                      Transform::identity(), None);
 
     let transform = Transform::from_scale(scale, scale);
     let cy = base_h * 0.5;
@@ -1380,15 +1377,12 @@ fn paint_notch(
     let h = (lh * scale).round().max(1.0);
     let mut frame = Pixmap::new(w as u32, h as u32)?;
 
-    // Keep the same surface and rim when the detailed view expands.
+    // Fill once. A centred stroke at the edge of a layered window gets clipped.
     let body = notch_path(w, h, (13.0 + t * 9.0) * scale, rows.floating)?;
     let mut paint = Paint::default();
-    paint.set_color_rgba8(24, 21, 28, 252);
+    paint.set_color_rgba8(18, 17, 22, 253);
     paint.anti_alias = true;
     frame.fill_path(&body, &paint, FillRule::Winding, Transform::identity(), None);
-    paint.set_color_rgba8(255, 146, 100, 105);
-    frame.stroke_path(&body, &paint, &Stroke { width: 1.6 * scale, ..Stroke::default() },
-                      Transform::identity(), None);
 
     let transform = Transform::from_scale(scale, scale);
 
@@ -1928,16 +1922,18 @@ fn notch_path(w: f32, h: f32, bottom_r: f32, floating: bool) -> Option<tiny_skia
 
 fn rounded_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Path> {
     let r = r.min(w * 0.5).min(h * 0.5);
+    // Cubic quarter-circles keep the ends circular at fractional display scales.
+    let d = r * (1. - 0.552_284_8);
     let mut pb = PathBuilder::new();
     pb.move_to(x + r, y);
     pb.line_to(x + w - r, y);
-    pb.quad_to(x + w, y, x + w, y + r);
+    pb.cubic_to(x + w - d, y, x + w, y + d, x + w, y + r);
     pb.line_to(x + w, y + h - r);
-    pb.quad_to(x + w, y + h, x + w - r, y + h);
+    pb.cubic_to(x + w, y + h - d, x + w - d, y + h, x + w - r, y + h);
     pb.line_to(x + r, y + h);
-    pb.quad_to(x, y + h, x, y + h - r);
+    pb.cubic_to(x + d, y + h, x, y + h - d, x, y + h - r);
     pb.line_to(x, y + r);
-    pb.quad_to(x, y, x + r, y);
+    pb.cubic_to(x, y + d, x + d, y, x + r, y);
     pb.close();
     pb.finish()
 }

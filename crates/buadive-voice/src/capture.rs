@@ -1083,6 +1083,10 @@ fn run_continuous_listening(
                         hub.request_cancel();
                     } else if echo || !spk.should_accept_for_capture() {
                         tracing::debug!("Ignored utterance (echo={} speaker={:?})", echo, spk);
+                    } else if !steerer.has_started() && speech_epoch == hub.cancel_epoch()
+                        && hub.route_saved_command(&chosen_raw)
+                    {
+                        // Handle locally after speaker and echo checks, before agent dispatch.
                     } else if let Some(commands) = buadive_core::app_command::parse(&chosen_raw)
                         .filter(|_| !steerer.has_started())
                     {

@@ -124,6 +124,9 @@ impl IncrementalWordSteerer {
         if trimmed.is_empty() {
             return (SteerDecision::None, SteerSignal::Speech);
         }
+        if !self.has_started && buadive_core::saved_task::pending(trimmed) {
+            return (SteerDecision::None, SteerSignal::Speech);
+        }
         let signal = classify_speech_signal(trimmed);
         match signal {
             SteerSignal::Stop => {
@@ -248,7 +251,8 @@ impl IncrementalWordSteerer {
             return SteerDecision::None;
         }
         // "Hide the notch" is for the app, not the agent. Wait until it is clear which one is meant.
-        if !self.has_started && buadive_core::app_command::may_become(trimmed) {
+        if !self.has_started && (buadive_core::saved_task::pending(trimmed)
+            || buadive_core::app_command::may_become(trimmed)) {
             return SteerDecision::None;
         }
         let all_words: Vec<String> = trimmed.split_whitespace().map(|s| s.to_string()).collect();

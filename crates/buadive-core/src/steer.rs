@@ -420,6 +420,7 @@ impl SteerEvent {
 pub struct SteeringHub {
     tx: broadcast::Sender<SteerEvent>,
     app_tx: broadcast::Sender<AppCommand>,
+    saved_tx: broadcast::Sender<crate::saved_task::Command>,
     cancel_flag: Arc<AtomicBool>,
     cancel_epoch: Arc<AtomicU64>,
     intent_generation: Arc<AtomicU64>,
@@ -446,6 +447,7 @@ impl SteeringHub {
         Self {
             tx,
             app_tx,
+            saved_tx: broadcast::channel(16).0,
             cancel_flag: Arc::new(AtomicBool::new(false)),
             cancel_epoch: Arc::new(AtomicU64::new(0)),
             intent_generation: Arc::new(AtomicU64::new(0)),
@@ -472,6 +474,17 @@ impl SteeringHub {
             event
         };
         let _ = self.tx.send(event);
+    }
+
+    pub fn saved_commands(&self) -> broadcast::Receiver<crate::saved_task::Command> {
+        self.saved_tx.subscribe()
+    }
+
+    pub fn route_saved_command(&self, raw: &str) -> bool {
+        let Some(command) = crate::saved_task::parse(raw) else { return false };
+        // Never send a recognised save request to a provider, even during startup.
+        let _ = self.saved_tx.send(command);
+        true
     }
 
     /// Commands for BUA Dive itself. They never start, steer or cancel a task.

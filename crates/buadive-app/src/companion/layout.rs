@@ -185,6 +185,14 @@ pub fn navigation(s: &CompanionState) -> El {
         )
         .child(
             item(
+                "mobile-tasks",
+                "Tasks",
+                !s.menu_open && s.tab == ActiveTab::Tasks,
+            )
+            .on_press(|s: &mut CompanionState| s.open_tasks()),
+        )
+        .child(
+            item(
                 "mobile-settings",
                 "Settings",
                 !s.menu_open && s.tab == ActiveTab::Models,

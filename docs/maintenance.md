@@ -1,0 +1,78 @@
+# Hell Dive on Windows
+
+[Overview and voice commands](../README.md) · [Benchmarks](benchmarks.md) · [Upstream project](https://github.com/AliSharjeell/BUADive)
+
+## Build and install
+
+Use a Windows x64 desktop session. Install [Git](https://git-scm.com/downloads/win) and [Rust through rustup](https://rustup.rs/). For the default MSVC toolchain, install Visual Studio Build Tools with Desktop development with C++ and a Windows SDK. A matching MinGW-w64 linker also works with the GNU toolchain. The project pins Rust in [rust-toolchain.toml](../rust-toolchain.toml) and dependencies in [Cargo.lock](../Cargo.lock). The first build needs internet access and can take several minutes.
+
+Run in PowerShell from a folder where you keep projects.
+
+```powershell
+git clone https://github.com/101shreshth/BUADive-Personal.git
+Set-Location BUADive-Personal
+cargo build --locked --release -p buadive-app
+if ($LASTEXITCODE) { throw "Build failed" }
+.\target\release\buadive.exe gui
+```
+
+If you set `CARGO_TARGET_DIR`, substitute that directory for `target` throughout. To add a local spoken name, set `$env:HELL_DIVE_NAMES = 'My Assistant|MyAssistant'` before building. This optional prefix applies to saved-task commands. It is compiled into that executable and does not activate the microphone. Omit it when distributing a build.
+
+To install for your Windows account, quit all copies from the notification area first. Run these commands in the same checkout. The setup filename is inherited from BUADive. Only use the file you just built.
+
+```powershell
+Copy-Item -LiteralPath .\target\release\buadive.exe -Destination .\target\release\BUA-Dive-Setup.exe
+& .\target\release\BUA-Dive-Setup.exe
+```
+
+This installs `%LOCALAPPDATA%\Programs\Hell Dive\Hell Dive.exe`, adds a Start menu shortcut and launches Hell Dive. The original app uses a separate directory. Avoid running both copies at once. macOS and Linux remain upstream reference platforms for this fork.
+
+## Privacy and troubleshooting
+
+- **Providers** — Choose a provider and sign in through its own app or CLI. Review provider permissions and quota. Local transcription still sends the resulting task to your selected provider when it needs the agent. Keep the desktop free of sensitive material during automation.
+- **Local data** — The Windows profile is `%APPDATA%\BUADive-Personal`. It contains settings in `config.json` and, after your first save, instructions in `saved-tasks.json`. These are readable files. Avoid storing credentials in tasks. Some voice assets are shared with BUADive. Back up the profile privately before upgrading. Exit the app before restoring files.
+- **Saved tasks** — Use a specific instruction that makes sense outside the conversation. “Remember this” stores the latest request and derives a name from the first few words. “Remember this as Morning review” sets a name. To reuse an older request, open that timeline entry and click **Save task**. This captures the request, excluding screenshots and the action log. If a name was misheard, open **Saved tasks** and edit it. If loading fails, the app keeps the unreadable file intact. Restore a known-good backup.
+- **Voice** — Enable Windows microphone access, choose the correct device, and install a local speech model. If GPU initialisation fails, disable acceleration and retry on CPU. English and Vietnamese are explicit Cohere language options. Use Auto for multilingual recognition.
+- **Pill or replies off screen** — Use **Settings → Controls → Reset positions**. If a shortcut fails, quit duplicate apps and check the configured hotkey. If a desktop assistant is missing, install its Windows app or ask for the browser explicitly.
+- **Trouble reports** — Open an issue on [this fork](https://github.com/101shreshth/BUADive-Personal/issues). Include the commit, Windows version, model and minimal steps with invented data. Remove API keys, local filenames, account information, screen contents and conversation history.
+
+## Updating and removing Hell Dive
+
+For a normal update, back up the installed executable and profile. From a clean checkout, run `git switch main` and `git pull --ff-only origin main`, repeat the build and checks below, quit Hell Dive, then repeat setup. To roll back, quit the app and restore the previous executable. Windows automatic installation of the original BUADive release is disabled.
+
+To remove this build, disable launch at sign-in in Controls, quit from the tray and remove the Hell Dive installation directory and the Hell Dive Start menu shortcut. Keep the profile if you want your saved tasks later. Removing the profile erases local settings and tasks. Leave shared voice assets in place if you still use BUADive.
+
+## Reviewing BUADive updates
+
+The `upstream` branch preserves the original v5.0.0 base. The `upstream` remote points to the original project. The optional script requires Git with `merge-tree --write-tree` support, PowerShell and a signed-in GitHub CLI. On a fresh clone, add the remote once.
+
+```powershell
+git remote add upstream https://github.com/AliSharjeell/BUADive.git
+.\scripts\check-personal-upstream.ps1
+```
+
+The script fetches the latest stable tag into a separate tracking reference. It compares that release to local `main`, reports overlapping files and previews the merge without changing the checkout. It never installs software or schedules itself.
+
+| Result | Next step |
+| --- | --- |
+| Current | The latest stable tag is already an ancestor of main. |
+| Review | Inspect the diff for changed behaviour, permissions and dependencies. |
+| Overlap | Review files changed on both sides even when Git can combine the lines. |
+| Conflicts | Reconcile each conflict in an isolated branch before testing. |
+
+Review each release before merging or installing. Preserve the separate profile, saved commands, native opening of desktop apps, visual identity, voice controls, GPU support, movable overlays and disabled upstream installer. Inspect changes to build scripts and dependencies before running them. Never publish a build with personal aliases or example data taken from a real user.
+
+## Testing and contributions
+
+Start from an up-to-date branch, keep patches focused and include a regression test. Run the commands below in a clean checkout. Native smoke tests open a temporary Windows test window. Screenshots use demo data.
+
+```powershell
+cargo test --locked -p buadive-app -p buadive-core -p buadive-voice --lib --bins -- saved_task app_command:: steerer:: companion:: notch:: app_control::
+cargo test --locked -p buadive-cursor --lib -- caption:: placement:: typography::
+cargo build --locked --release -p buadive-app
+.\target\release\buadive.exe test-suite --mode native
+.\target\release\buadive.exe snap --tab tasks --out target\tasks.png
+.\target\release\buadive.exe snap --tab notch --out target\pill.png
+```
+
+Check both a narrow and a wide window, draft preservation, voice command routing, cancellation and app launch behaviour. Test with a temporary profile before changing data formats. Review the staged diff for credentials, private paths and generated files. The original [MIT licence](../LICENSE) applies.

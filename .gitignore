@@ -6,6 +6,12 @@
 Thumbs.db
 .env
 config.local.json
+saved-tasks.json
+saved-tasks.*.tmp
+BUADive-Personal/
+*.jsonl
+*.exe
+*.wav
 artifacts/
 __pycache__/
 *.pyc

@@ -1,5 +1,6 @@
 mod accounts;
 mod layout;
+mod tasks;
 use buadive_agent::{
     run_sandbox_deterministic_tests, run_test_case, AgentHarness, LiveStatus, TestCaseResult,
     TestMode,
@@ -155,6 +156,7 @@ fn logo(size: f32) -> El {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveTab {
     Timeline,
+    Tasks,
     Models,
     Tests,
 }
@@ -196,6 +198,7 @@ pub struct CompanionState {
     tab: ActiveTab,
     menu_open: bool,
     goal_edit: TextEdit,
+    tasks: tasks::Library,
     custom_test_edit: TextEdit,
     model_edit: TextEdit,
     hotkey_edit: TextEdit,
@@ -275,6 +278,7 @@ impl CompanionState {
             menu_open: false,
             fresh_session: false,
             goal_edit: TextEdit::new(""),
+            tasks: tasks::Library::default(),
             custom_test_edit: TextEdit::new("Open Calculator and compute 57 * 8"),
             model_edit: TextEdit::new(&cfg.model),
             hotkey_edit: TextEdit::new(&cfg.hotkeys.toggle_notch),
@@ -420,6 +424,7 @@ impl CompanionState {
             menu_open: false,
             fresh_session: false,
             goal_edit: TextEdit::new(""),
+            tasks: tasks::Library::default(),
             custom_test_edit: TextEdit::new("Open Calculator and compute 57 * 8"),
             model_edit: TextEdit::new(&cfg.model),
             hotkey_edit: TextEdit::new(&cfg.hotkeys.toggle_notch),
@@ -675,6 +680,13 @@ impl CompanionState {
     fn submit_goal(&mut self) {
         let raw = self.goal_edit.text.trim();
         if raw.is_empty() { return; }
+        if let Some(command) = buadive_core::saved_task::parse(raw).filter(|_| !self.text_steerer.has_started()) {
+            self.text_steerer.reset();
+            self.text_session = buadive_voice::next_session();
+            self.goal_edit = TextEdit::new("");
+            self.task_command(command);
+            return;
+        }
         if let Some(commands) = buadive_core::app_command::parse(raw).filter(|_| !self.text_steerer.has_started()) {
             if let Some(deps) = &self.deps {
                 deps.hub.send_app_commands(&commands);
@@ -1711,6 +1723,7 @@ pub fn view(s: &CompanionState, cx: &mut Cx<CompanionState>) -> El {
                     .child(input)
             }
         }
+        ActiveTab::Tasks => tasks::pane(s, &k, layout.stack),
         ActiveTab::Models => build_models_pane(s, &k, layout.stack),
         ActiveTab::Tests => build_tests_pane(s, &k),
     }).children(notice);
@@ -1776,6 +1789,7 @@ fn build_sidebar(s: &CompanionState, k: &Kit, blurred: bool) -> El {
             .on_press(move |s: &mut CompanionState| {
                 { s.menu_open = false; }
                 if tab == ActiveTab::Timeline { s.fresh_session = false; }
+                if tab == ActiveTab::Tasks { s.open_tasks(); }
                 s.tab = tab;
             })
             .child(icon(ic, 17.0).color(if active { accent() } else { text_muted() }))
@@ -1808,6 +1822,7 @@ fn build_sidebar(s: &CompanionState, k: &Kit, blurred: bool) -> El {
         .gap(3.)
         .child(new_session.mb(6.))
         .child(nav_item("Timeline", &ICON_TIMELINE, ActiveTab::Timeline, "nav-timeline"))
+        .child(nav_item("Saved tasks", &tasks::BOOKMARK, ActiveTab::Tasks, "nav-tasks"))
         .child(nav_item("Settings", &ICON_MODELS, ActiveTab::Models, "nav-models"));
 
     let mut runs_list = col().w_full().gap(4.);
@@ -2123,7 +2138,10 @@ fn build_timeline_pane(s: &CompanionState, k: &Kit, stack: bool) -> El {
             .child(text(state).font(inter_style(13., 500.)).color(run_color(run.success)))
             .child(text(format!("·  {shown_model}{duration}")).truncate().grow(1.).shrink().min_w(0.)
                 .font(inter_style(13., 430.)).color(text_dim())));
+    let saved_goal = run.goal.clone();
     let actions = row().gap(5.).items_center().flex_wrap()
+        .child(Button::new("Save task").icon(&tasks::BOOKMARK).variant(ButtonVariant::Neutral)
+            .on_press(move |s: &mut CompanionState| s.save_from_timeline(&saved_goal)).build(k).key("save-from-run"))
         .child(Button::new(if s.details {"Summary"} else {"Details"})
             .variant(ButtonVariant::Neutral).on_press(|s: &mut CompanionState| s.details = !s.details).build(k).key("details"))
         .child(Button::new("Copy run").help("Copy run as Markdown").icon(&ICON_COPY).variant(ButtonVariant::GhostMuted)
@@ -2454,9 +2472,9 @@ fn build_models_pane(s: &CompanionState, k: &Kit, stack: bool) -> El {
                     .build(k).key("review-setup")),
             2 => control_settings(s, k, stack),
             3 => provider_settings(s, k, stack),
-            4 if cfg!(windows) => section_card("Personal build", col().w_full().gap(12.)
-                .child(field_label("This version is managed in your private Git repository."))
-                .child(field_label("Automatic updates from the original release are off."))),
+            4 if cfg!(windows) => section_card("Hell Dive updates", col().w_full().gap(12.)
+                .child(field_label("This personal build uses reviewed BUADive source updates."))
+                .child(field_label("The original installer is disabled to protect your custom features and settings."))),
             4 => {
                 let ready = crate::updates::ready();
                 let busy = s.live_status.running || s.voice_ui.listening || s.test_running || s.connecting.is_some() || s.installing.is_some() || s.onejev_installing.is_some() || s.reflex_installing.is_some() || s.ultra_fast_installing.is_some();
@@ -4297,6 +4315,23 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
                     });
                 }
             });
+            // Voice requests use a separate channel. Ordinary commands never open the library.
+            let mut saved = ready_deps.hub.saved_commands();
+            let saved_handle = ready_handle.clone();
+            ready_deps.runtime.spawn(async move {
+                loop {
+                    match saved.recv().await {
+                        Ok(command) => saved_handle.update(move |s, _| {
+                            s.task_command(command);
+                            if s.tab == ActiveTab::Tasks {
+                                if let Some(d) = &s.deps { d.open_companion_signal.store(true, Ordering::SeqCst); }
+                            }
+                        }),
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    }
+                }
+            });
             // 1. Initial fast CLI probe + automatic background live model discovery
             let probe_handle = ready_handle.clone();
             let probe_deps = Arc::clone(&ready_deps);
@@ -4404,6 +4439,13 @@ pub fn render_headless_snap(out_path: &str, tab: ActiveTab, screen: &str) -> any
     let mut state = CompanionState::preview_demo();
     state.tab = tab;
     match screen {
+        "tasks" | "task-editor" => {
+            state.live_status.running = false;
+            state.voice_ui.listening = false;
+            state.tasks.sample();
+            state.open_tasks();
+            if screen == "task-editor" { state.save_from_timeline("Open my calendar and summarise today’s meetings."); }
+        }
         "welcome" => state.setup_page = Some(0),
         "setup" => {state.setup_page = Some(1); state.voice_ui.ready = false; state.voice_ui.listening = false;}
         "ready" => state.setup_page = Some(2),
