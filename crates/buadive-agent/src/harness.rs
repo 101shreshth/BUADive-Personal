@@ -288,6 +288,11 @@ impl AgentHarness {
         snap
     }
 
+    /// The companion polls this flag even when the task history contains long replies.
+    pub fn is_running(&self) -> bool {
+        self.live_status.read().running
+    }
+
     pub fn status(&self) -> LiveStatus {
         self.live_status.read().clone()
     }

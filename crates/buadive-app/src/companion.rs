@@ -122,20 +122,20 @@ static ICON_EXTERNAL: Icon = Icon {
 };
 
 // Companion palette. The overlay owns its own colours and text metrics.
-fn bg_void() -> Color { Color::srgb(0x000000) }
-fn bg_sidebar() -> Color { Color::srgb(0x050506) }
-fn bg_surface() -> Color { Color::srgb(0x09090B) }
-fn bg_elevated() -> Color { Color::srgb(0x111113) }
-fn bg_hover() -> Color { Color::srgb(0x1C1C1F) }
-fn bg_code() -> Color { Color::srgb(0x040405) }
-fn border_subtle() -> Color { Color::srgb(0x1D1D20) }
-fn border_strong() -> Color { Color::srgb(0x303034) }
-fn text_primary() -> Color { Color::srgb(0xF4F4F5) }
-fn text_muted() -> Color { Color::srgb(0xB8B8C0) }
-fn text_dim() -> Color { Color::srgb(0x94949D) }
-fn accent() -> Color { Color::srgb(0xE4E4E7) }
-fn success_color() -> Color { Color::srgb(0x81D7BC) }
-fn warning_color() -> Color { Color::srgb(0xF3AB9E) }
+fn bg_void() -> Color { Color::srgb(0x0C0C10) }
+fn bg_sidebar() -> Color { Color::srgb(0x121116) }
+fn bg_surface() -> Color { Color::srgb(0x16151B) }
+fn bg_elevated() -> Color { Color::srgb(0x201E25) }
+fn bg_hover() -> Color { Color::srgb(0x2C2931) }
+fn bg_code() -> Color { Color::srgb(0x100F14) }
+fn border_subtle() -> Color { Color::srgb(0x2A282F) }
+fn border_strong() -> Color { Color::srgb(0x413C44) }
+fn text_primary() -> Color { Color::srgb(0xFFF8F3) }
+fn text_muted() -> Color { Color::srgb(0xC8C1C6) }
+fn text_dim() -> Color { Color::srgb(0xA9A2AA) }
+fn accent() -> Color { Color::srgb(0xFF9264) }
+fn success_color() -> Color { Color::srgb(0x71DDB7) }
+fn warning_color() -> Color { Color::srgb(0xFF8584) }
 
 fn run_color(success: Option<bool>) -> Color {
     match success {
@@ -704,7 +704,7 @@ impl CompanionState {
 
     fn connect_provider(&mut self, kind: ProviderKind, installed: bool, logout: bool) {
         let (Some(deps), Some(handle)) = (self.deps.clone(), self.app_handle.clone()) else { return };
-        if self.connecting.is_some() || deps.harness.status().running { return; }
+        if self.connecting.is_some() || deps.harness.is_running() { return; }
         if logout && self.signout_confirm.as_ref() != Some(&kind) {
             self.signout_confirm = Some(kind.clone());
             self.connection_note = Some(if self.cfg_snapshot.account(&kind).is_none() {
@@ -768,7 +768,7 @@ impl CompanionState {
 
     fn restart_for_update(&mut self) {
         if let (Some(deps), Some(app)) = (&self.deps, &self.app_handle) {
-            if deps.harness.status().running || deps.voice.is_listening() || self.test_running || self.connecting.is_some() || self.installing.is_some() {
+            if deps.harness.is_running() || deps.voice.is_listening() || self.test_running || self.connecting.is_some() || self.installing.is_some() {
                 tracing::info!("restart_for_update skipped: busy");
                 return;
             }
@@ -1066,7 +1066,7 @@ impl CompanionState {
         }
         if let Some(ref deps) = self.deps {
             let listening = deps.voice.toggle_listening();
-            if cfg!(target_os = "linux") && listening && !deps.harness.status().running {
+            if cfg!(target_os = "linux") && listening && !deps.harness.is_running() {
                 deps.hub.send(SteerEvent::prepare_session(""));
             }
             crate::notch::wake();
@@ -1327,11 +1327,11 @@ fn companion_kit() -> Kit {
     k.c.layer_01 = bg_surface();
     k.c.layer_02 = bg_elevated();
     k.c.layer_03 = bg_hover();
-    k.c.layer_04 = Color::srgb(0x262629);
+    k.c.layer_04 = Color::srgb(0x35313B);
     k.c.bg_button_neutral = bg_elevated();
     k.c.bg_contrast = accent();
-    k.c.text_contrast = Color::srgb(0x0A0A0A);
-    k.c.icon_contrast = Color::srgb(0x0A0A0A);
+    k.c.text_contrast = Color::srgb(0x25100C);
+    k.c.icon_contrast = Color::srgb(0x25100C);
     k.c.border_muted = border_subtle();
     k.c.border_base = border_subtle();
     k.c.border_strong = border_strong();
@@ -1728,7 +1728,7 @@ fn ultra_fast_switch(s: &CompanionState, k: &Kit, key: &'static str) -> El {
         .key(key)
         .label("Ultra-fast mode")
         .hide_label()
-        .track_on_color(Color::srgb(0x96969E))
+        .track_on_color(accent())
         .on_toggle(CompanionState::toggle_ultra_fast)
         .build(k)
 }
@@ -1748,12 +1748,12 @@ fn ultra_shortcut(s: &CompanionState, k: &Kit, key: &'static str) -> El {
 fn build_sidebar(s: &CompanionState, k: &Kit, blurred: bool) -> El {
     let brand = row().key("sidebar-brand").w_full().h(72.).px(20.).gap(9.)
         .window_drag().items_center()
-        .child(crate::art::sidebar_mark(34.))
-        .child(text("Hell Dive").font(inter_style(17., 620.).lh(24.)).color(text_primary()))
-        .child(pill_badge(APP_SHORT_VERSION, text_muted()));
+        .child(crate::art::sidebar_mark(30.))
+        .child(text("Hell Dive").font(inter_style(20., 680.).lh(24.)).color(text_primary()))
+        .child(pill_badge(APP_SHORT_VERSION, text_dim()));
 
     let model = row().key("sidebar-model").w_full().h(56.).px(11.).gap(8.)
-        .items_center().radius(10.).hover(bg_hover()).role("button").label("Change model")
+        .items_center().radius(12.).fill(bg_elevated()).border(1., border_subtle()).hover(bg_hover()).role("button").label("Change model")
         .on_press(|s: &mut CompanionState| {
             s.menu_open = false;
             s.tab = ActiveTab::Models;
@@ -1771,14 +1771,14 @@ fn build_sidebar(s: &CompanionState, k: &Kit, blurred: bool) -> El {
         row()
             .key(key).role("button").label(label)
             .w_full().h(37.).px(12.).gap(10.).items_center().radius(9.)
-            .fill(if active { text_primary().alpha(0.08) } else { Color::TRANSPARENT })
+            .fill(if active { accent().alpha(0.11) } else { Color::TRANSPARENT })
             .hover(text_primary().alpha(0.11))
             .on_press(move |s: &mut CompanionState| {
                 { s.menu_open = false; }
                 if tab == ActiveTab::Timeline { s.fresh_session = false; }
                 s.tab = tab;
             })
-            .child(icon(ic, 17.0).color(if active { text_primary() } else { text_muted() }))
+            .child(icon(ic, 17.0).color(if active { accent() } else { text_muted() }))
             .child(
                 text(label)
                     .font(inter_style(14., if active { 560. } else { 450. }).lh(19.))
@@ -1788,7 +1788,7 @@ fn build_sidebar(s: &CompanionState, k: &Kit, blurred: bool) -> El {
 
     let new_session = row().key("new-session-btn").role("button").label("New session")
         .w_full().h(38.).px(12.).gap(10.).radius(10.).items_center()
-        .fill(accent().alpha(0.045)).border(1., border_strong()).hover(accent().alpha(0.11))
+        .gradient(Color::srgb(0xFFAA70), Color::srgb(0xFF8157)).hover(Color::srgb(0xFFB081))
         .on_press(|s: &mut CompanionState| {
             s.menu_open = false;
             s.tab = ActiveTab::Timeline;
@@ -1799,8 +1799,8 @@ fn build_sidebar(s: &CompanionState, k: &Kit, blurred: bool) -> El {
             s.details = false;
             s.toast = Some("Next command starts a new session. Saved memory stays available.".into());
         })
-        .child(icon(&ICON_NEW, 17.).color(accent()))
-        .child(text("New session").font(inter_style(14., 560.)).color(accent()));
+        .child(icon(&ICON_NEW, 17.).color(k.c.icon_contrast))
+        .child(text("New session").font(inter_style(14., 600.)).color(k.c.text_contrast));
 
     let nav = col()
         .w_full()
@@ -1880,7 +1880,7 @@ fn build_sidebar(s: &CompanionState, k: &Kit, blurred: bool) -> El {
             }
         })
         .child(icon(&ICON_FEEDBACK, 15.5).color(text_muted()))
-        .child(text("Feedback / Complaints").truncate().font(inter_style(12.5, 500.).lh(16.)).color(text_muted()))
+        .child(text("Send feedback").truncate().font(inter_style(12.5, 500.).lh(16.)).color(text_muted()))
         .child(el().grow(1.))
         .child(icon(&ICON_EXTERNAL, 13.).color(text_dim()));
 
@@ -1910,8 +1910,8 @@ fn build_sidebar(s: &CompanionState, k: &Kit, blurred: bool) -> El {
         .border_sides([0., 1., 0., 0.], text_primary().alpha(0.075))
         .child(brand)
         .child(nav)
-        .child(text("Recent activity").px(23.).pt(24.).pb(9.)
-            .font(inter_style(12.5, 520.).lh(17.)).color(text_dim()))
+        .child(text("RECENT ACTIVITY").px(23.).pt(25.).pb(10.)
+            .font(inter_style(10.5, 640.).lh(17.)).color(text_dim()))
         .child(
             runs_list
                 .px(12.)
@@ -1934,7 +1934,7 @@ fn composer(s: &CompanionState, k: &Kit, stack: bool) -> El {
     let input = TextInput::new(&s.goal_edit)
         .width(None)
         .height(38.).plain().text_style(inter_style(15., 440.).lh(22.))
-        .placeholder(if s.live_status.running { "Add a correction…" } else { "Describe a task…" })
+        .placeholder(if s.live_status.running { "Add a correction…" } else { "Tell Hell Dive what to do…" })
         .on_edit(|s: &mut CompanionState| &mut s.goal_edit)
         .on_change(|s: &mut CompanionState, _| s.handle_goal_changed())
         .on_submit(|s: &mut CompanionState, _| s.submit_goal())
@@ -2090,8 +2090,8 @@ fn composer(s: &CompanionState, k: &Kit, stack: bool) -> El {
         top_row = col().w_full().gap(8.).child(input).child(top_row);
     }
     let frame = top_row.key("composer-frame").pl(16.).pr(9.).py(9.)
-        .fill(bg_elevated()).radius(28.)
-        .border(1., if s.goal_edit.focused { accent().alpha(0.8) } else { border_strong() });
+        .fill(bg_elevated()).radius(19.).shadow(6., 18., Color::srgb(0x050407).alpha(0.25))
+        .border(1., if s.goal_edit.focused || s.voice_ui.listening { accent() } else { Color::srgb(0x504046) });
     panel.child(frame)
 }
 
@@ -2116,7 +2116,7 @@ fn build_timeline_pane(s: &CompanionState, k: &Kit, stack: bool) -> El {
     let inset = if stack { 16. } else { 32. };
     let duration = run.total_ms.map(|ms| format!("  ·  {:.2} s", ms as f64 / 1000.)).unwrap_or_default();
     let description = col().grow(1.).shrink().min_w(0.).gap(9.)
-        .child(text(run.goal.clone()).font(inter_style(24., 590.).lh(30.)).color(text_primary())
+        .child(text(run.goal.clone()).font(inter_style(24., 630.).lh(30.)).color(text_primary())
             .truncate().help(run.goal.clone()))
         .child(row().w_full().gap(8.).items_center()
             .child(el().size(7., 7.).radius(4.).fill(run_color(run.success)))
@@ -2165,15 +2165,17 @@ fn build_timeline_pane(s: &CompanionState, k: &Kit, stack: bool) -> El {
             let mut title = row().w_full().items_center().gap(10.)
                 .child(text(label).font(inter_style(13., 530.).lh(18.)).color(tone));
             if let Some(ms) = ev.duration_ms {
-                title = title.child(text(format!("{ms} ms")).font(inter_style(12., 420.)).color(text_dim()));
+                title = title.child(el().grow(1.)).child(text(format!("{ms} ms")).font(inter_style(12., 420.)).color(text_dim()));
             }
             let marker = col().w(14.).items_center().gap(5.).pt(3.)
                 .child(el().size(12., 12.).radius(6.).fill(tone.alpha(0.13)).center()
                     .child(el().size(6., 6.).radius(3.).fill(tone)))
                 .child(el().w(1.).grow(1.).fill(border_strong()));
             feed = feed.child(row().key(format!("event-{}", ev.id)).w_full()
-                .gap(14.).items_stretch().child(marker)
-                .child(col().grow(1.).shrink().min_w(0.).gap(5.).pb(23.)
+                .gap(12.).items_stretch().child(marker)
+                .child(col().grow(1.).shrink().min_w(0.).gap(6.).mb(12.).px(16.).py(13.).radius(12.)
+                    .fill(if idx + 1 == run.events.len() { tone.alpha(0.085) } else { bg_surface() })
+                    .border(1., if idx + 1 == run.events.len() { tone.alpha(0.24) } else { border_subtle() })
                     .child(title)
                     .child(text(body.to_owned()).w_full().wrap()
                         .font(inter_style(15., 420.).lh(22.)).color(text_primary()))));
@@ -2424,12 +2426,12 @@ fn build_models_pane(s: &CompanionState, k: &Kit, stack: bool) -> El {
         .on_press(|s: &mut CompanionState| {
             s.commit_config(true);
             if s.toast.is_none() {
-                s.toast = Some("Saved settings".into());
+                s.toast = Some("Settings saved".into());
             }
         })
         .build(k).key("btn-save"));
     let header = row().w_full().items_center().justify_between().flex_wrap().gap(8.)
-        .child(text("Settings").font(inter_style(25., 590.).lh(32.)).color(text_primary()))
+        .child(text("Settings").font(inter_style(27., 640.).lh(32.)).color(text_primary()))
         .child(actions);
 
     let mut tabs = row().key("settings-section").w_full().flex_wrap().gap(if stack { 2. } else { 10. })
@@ -3124,7 +3126,7 @@ fn voice_settings(s: &CompanionState, k: &Kit, stack: bool, overlays: &mut Vec<E
             .map(|m| SelectOption::new(m.file_name(), format!("{} · Retired", m.display_name()))),
     )
     .label("Legacy models")
-    .placeholder("Legacy models (Moonshine Medium · Retired)")
+    .placeholder("More models · Moonshine Medium")
     .current(s.speech_model.is_legacy().then(|| s.speech_model.file_name()))
     .appearance(SelectAppearance::Field)
     .fill()
@@ -3139,7 +3141,7 @@ fn voice_settings(s: &CompanionState, k: &Kit, stack: bool, overlays: &mut Vec<E
     })
     .build(k, overlays);
     let voice_card = section_card("Speech recognition", col().w_full().gap(12.)
-            .child(field_label("Cohere Transcribe 2 Nano is the main model. Speech is transcribed locally on this computer."))
+            .child(field_label("Speech is transcribed locally on this computer."))
             .child(speech_options(s, k, "seg-speech-model", stack))
             .child(legacy_speech)
             .children((s.speech_model == SpeechModel::ParakeetUltra).then(|| {
@@ -3159,22 +3161,22 @@ fn voice_settings(s: &CompanionState, k: &Kit, stack: bool, overlays: &mut Vec<E
                 )
             }))
             .children((s.speech_model == SpeechModel::Cohere2Nano).then(|| {
-                toggle_row(
-                    "English speech",
-                    "Use English for Cohere recognition. Turn off to detect languages automatically.",
-                    s.cfg_snapshot.voice.cohere_english,
-                    "sw-cohere-english",
-                    |s: &mut CompanionState| {
-                        s.cfg_snapshot.voice.cohere_english = !s.cfg_snapshot.voice.cohere_english;
-                        if s.cfg_snapshot.voice.cohere_english { s.cfg_snapshot.voice.cohere_vietnamese = false; }
-                        s.commit_config(true);
-                        if let Some(ref deps) = s.deps { deps.voice.reload(s.cfg_snapshot.voice.clone()); }
-                    }, k,
-                )
+                let voice = &s.cfg_snapshot.voice;
+                let language = if voice.cohere_vietnamese { 2 } else if voice.cohere_english { 1 } else { 0 };
+                row().w_full().gap(8.).items_center().flex_wrap().justify_between()
+                    .child(text("Spoken language").font(inter_style(14., 540.)).color(text_primary()))
+                    .child(SegmentedControl::new(&["Auto", "English", "Tiếng Việt"], Some(language))
+                        .key("seg-cohere-language").fit()
+                        .on_pick(|s: &mut CompanionState, idx: usize, _| {
+                            s.cfg_snapshot.voice.cohere_english = idx == 1;
+                            s.cfg_snapshot.voice.cohere_vietnamese = idx == 2;
+                            s.commit_config(true);
+                            if let Some(ref deps) = s.deps { deps.voice.reload(s.cfg_snapshot.voice.clone()); }
+                        }).build(k))
             }))
             .child(toggle_row(
                 "GPU acceleration",
-                "Use Vulkan for local transcription. The first command may take longer while the GPU warms up.",
+                "Use the graphics card for transcription. The first command may take longer while it warms up.",
                 s.cfg_snapshot.voice.use_vulkan,
                 "sw-voice-vulkan",
                 |s: &mut CompanionState| {
@@ -3183,23 +3185,6 @@ fn voice_settings(s: &CompanionState, k: &Kit, stack: bool, overlays: &mut Vec<E
                     if let Some(ref deps) = s.deps { deps.voice.reload(s.cfg_snapshot.voice.clone()); }
                 }, k,
             ))
-            .children((s.speech_model == SpeechModel::Cohere2Nano).then(|| {
-                toggle_row(
-                    "Vietnamese speech (Tiếng Việt)",
-                    "Use Vietnamese for speech recognition. Turn off to detect the language automatically.",
-                    s.cfg_snapshot.voice.cohere_vietnamese,
-                    "sw-cohere-vietnamese",
-                    |s: &mut CompanionState| {
-                        s.cfg_snapshot.voice.cohere_vietnamese = !s.cfg_snapshot.voice.cohere_vietnamese;
-                        if s.cfg_snapshot.voice.cohere_vietnamese { s.cfg_snapshot.voice.cohere_english = false; }
-                        s.commit_config(true);
-                        if let Some(ref deps) = s.deps {
-                            deps.voice.reload(s.cfg_snapshot.voice.clone());
-                        }
-                    },
-                    k,
-                )
-            }))
             .child(toggle_row(
                 "Listen on startup",
                 "The shortcut toggles listening. Stop cancels the task.",
@@ -3849,7 +3834,9 @@ fn build_tests_pane(s: &CompanionState, k: &Kit) -> El {
 fn section_card(title: &str, content: El) -> El {
     col().w_full().gap(13.).px(19.).py(18.).radius(14.)
         .fill(bg_surface()).border(1., border_subtle())
-        .child(text(title.to_owned()).font(inter_style(16., 570.).lh(22.)).color(text_primary()))
+        .child(row().w_full().items_center().gap(9.)
+            .child(el().size(3., 15.).radius(1.5).fill(accent()))
+            .child(text(title.to_owned()).font(inter_style(16., 600.).lh(22.)).color(text_primary())))
         .child(content)
 }
 
@@ -3882,7 +3869,7 @@ fn toggle_row(
             .child(text(subtitle.to_owned()).w_full().wrap()
                 .font(inter_style(12.5, 420.).lh(18.)).color(text_dim())))
         .child(Switch::new(checked).key(key).label(title).hide_label()
-            .track_on_color(Color::srgb(0x96969E)).on_toggle(on_toggle).build(k))
+            .track_on_color(accent()).on_toggle(on_toggle).build(k))
 }
 
 fn truncate(s: &str, max: usize) -> String {
@@ -4173,8 +4160,7 @@ fn handle_close_request(s: &mut CompanionState, _tx: &mut Tx) -> CloseResponse {
     }
 }
 
-/// Applies the executable's embedded BUA PNG icon (`buadive.ico` resource #1) to our Win32 window
-/// so the Windows taskbar and Alt-Tab switcher show the crisp BUA Dive logo instead of a generic exe icon.
+/// Use the embedded multi-resolution Hell Dive icon for the taskbar and Alt-Tab.
 #[cfg(windows)]
 fn apply_window_icon_from_exe() {
     use windows::core::{w, PCWSTR};
@@ -4291,7 +4277,7 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
                     if outdated.await.unwrap_or(true) { continue; }
                     let kind = ProviderKind::Antigravity;
                     let cfg = auth_deps.config.read().clone();
-                    if cfg.provider != kind || auth_deps.harness.status().running { continue; }
+                    if cfg.provider != kind || auth_deps.harness.is_running() { continue; }
                     let id = cfg.account_id(&kind);
                     let fresh = buadive_providers::discovery::discover_provider(kind.clone(), false, None).await;
                     if fresh.signed_in.is_none() { continue; }
@@ -4349,7 +4335,6 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
                 let mut was_active = false;
                 let mut was_running = false;
                 let mut voice_state = None;
-                #[cfg(target_os = "linux")]
                 let mut last_meter = (0u8, String::new(), false, false);
                 let mut notch_hidden = pulse_deps.config.read().hide_notch;
                 loop {
@@ -4358,7 +4343,7 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
                         pulse_handle.quit();
                         break;
                     }
-                    let running = pulse_deps.harness.status().running;
+                    let running = pulse_deps.harness.is_running();
                     let listening = pulse_deps.voice.is_listening();
                     let open_req = pulse_deps
                         .open_companion_signal
@@ -4376,7 +4361,6 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
                     if std::mem::replace(&mut notch_hidden, hidden) != hidden {
                         pulse_handle.update(move |s, _| s.cfg_snapshot.hide_notch = hidden);
                     }
-                    #[cfg(target_os = "linux")]
                     let needs_pulse = {
                         // Don't rebuild the companion for silent microphone frames.
                         let meter = ((layout::level(&pulse_voice) * 10.) as u8,
@@ -4385,8 +4369,6 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
                         last_meter = meter;
                         running || was_running || (changed && (listening || was_active))
                     };
-                    #[cfg(not(target_os = "linux"))]
-                    let needs_pulse = running || listening || was_active;
                     if needs_pulse || open_req || voice_changed {
                         let pulse_deps_status = pulse_deps.harness.status();
                         pulse_handle.update(move |s, _| {
@@ -4774,6 +4756,23 @@ mod tests {
         assert!(rt.find("details").is_some());
         rt.click("details");
         assert!(rt.state.details);
+    }
+
+    #[test]
+    fn home_examples_prepare_commands_and_protect_drafts() {
+        let mut state = CompanionState::preview_demo();
+        state.runs.clear();
+        state.live_status.running = false;
+        state.voice_ui.listening = false;
+        let mut rt = preview_runtime(state, (1140., 720.), 1.);
+        rt.frame(0.);
+        rt.click("example-screen");
+        assert_eq!(rt.state.goal_edit.text, "Summarise what’s on my screen");
+        assert!(!rt.state.live_status.running);
+        rt.state.goal_edit = TextEdit::new("My draft");
+        rt.frame(0.1);
+        rt.click("example-claude");
+        assert_eq!(rt.state.goal_edit.text, "My draft");
     }
 
     #[test]

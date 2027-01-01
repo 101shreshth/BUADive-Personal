@@ -65,7 +65,9 @@ impl SileroVad {
         let env = ensure_ort_env(model_path)?;
         let session = Session::builder(&env)
             .map_err(|e| anyhow!("Session::builder: {e}"))?
-            .with_intra_threads(2)
+            // A 32 ms mono frame is small enough for one thread. Avoid a spinning
+            // second ONNX worker while the microphone waits between frames.
+            .with_intra_threads(1)
             .map_err(|e| anyhow!("with_intra_threads: {e}"))?
             .with_inter_threads(1)
             .map_err(|e| anyhow!("with_inter_threads: {e}"))?

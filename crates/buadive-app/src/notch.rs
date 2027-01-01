@@ -171,7 +171,7 @@ fn state_slot() -> &'static Arc<parking_lot::Mutex<Option<NotchWindowState>>> {
     NOTCH_STATE.get_or_init(|| Arc::new(parking_lot::Mutex::new(None)))
 }
 
-fn bua_logo_pixmap() -> &'static Pixmap {
+fn dive_mark_pixmap() -> &'static Pixmap {
     static LOGO: OnceLock<Pixmap> = OnceLock::new();
     LOGO.get_or_init(|| {
         let raw = include_bytes!(concat!(env!("OUT_DIR"), "/logo.rgba"));
@@ -301,8 +301,7 @@ fn live_status(st: &NotchWindowState) -> LiveStatus {
 }
 
 /// Writes each reply on the screen as it arrives, and clears it when the next task starts.
-fn update_caption(st: &mut NotchWindowState) {
-    let live = st.shared.harness.status();
+fn update_caption(st: &mut NotchWindowState, live: &LiveStatus) {
     let on = st.shared.config.read().shows_answers_on_screen();
     let draft = live.draft_text.trim();
     if on && !draft.is_empty() {
@@ -602,8 +601,9 @@ fn tick_notch_animation(hwnd: Window) {
         let dt = st.last_tick.elapsed().as_secs_f32().min(0.05);
         st.last_tick = Instant::now();
         let voice = st.shared.voice.ui_state();
-        update_caption(st);
-        let live = live_status(st);
+        let mut live = st.shared.harness.status();
+        update_caption(st, &live);
+        if st.shared.config.read().shows_answers_on_screen() { live.output_updated_at = None; }
         if live.running
             && !buadive_cursor::is_synthetic_escape_active()
             && escape_down()
@@ -945,8 +945,8 @@ fn arc_path(cx: f32, cy: f32, r: f32, start_rad: f32, sweep_rad: f32, segments: 
 
 fn draw_mic(frame: &mut Pixmap, x: f32, y: f32, scale: f32, alpha: u8, on: bool) {
     let mut paint = Paint::default();
-    let shade = if on { 222 } else { 155 };
-    paint.set_color(Color::from_rgba8(shade, shade, shade, alpha));
+    paint.set_color(if on { Color::from_rgba8(255, 164, 101, alpha) }
+                    else { Color::from_rgba8(175, 164, 174, alpha) });
     let tr = Transform::from_scale(scale, scale);
     if let Some(body) = rounded_rect(x - 2.3, y - 7., 4.6, 8.5, 2.3) {
         frame.fill_path(&body, &paint, FillRule::Winding, tr, None);
@@ -990,10 +990,10 @@ fn paint_compact_notch(
     let bottom_r = (13.0 + t * 5.0 + (extra_h / 40.0).min(1.0) * 3.0) * scale;
     let body = notch_path(w, h, bottom_r, rows.floating)?;
     let mut paint = Paint::default();
-    paint.set_color_rgba8(14, 19, 29, 250);
+    paint.set_color_rgba8(24, 21, 28, 252);
     paint.anti_alias = true;
     frame.fill_path(&body, &paint, FillRule::Winding, Transform::identity(), None);
-    paint.set_color_rgba8(167, 201, 242, 74);
+    paint.set_color_rgba8(255, 146, 100, 105);
     frame.stroke_path(&body, &paint, &Stroke { width: 1.6 * scale, ..Stroke::default() },
                       Transform::identity(), None);
 
@@ -1002,14 +1002,14 @@ fn paint_compact_notch(
     let (phase, primary_label, sub_label) = resolve_compact_phase(rows);
     let sec = rows.seconds;
 
-    // Crisp BUA logo on left — zero glow or ring behind logo!
-    let logo_size = (15.0 + t * 3.0) * scale;
+    // Transparent mark in the compact pill.
+    let logo_size = (16.0 + t * 3.0) * scale;
     let logo_cx = 20.0 + t * 2.0;
     let logo_scale = logo_size / 256.0;
     frame.draw_pixmap(
         0,
         0,
-        bua_logo_pixmap().as_ref(),
+        dive_mark_pixmap().as_ref(),
         &PixmapPaint {
             quality: FilterQuality::Bicubic,
             ..Default::default()
@@ -1037,7 +1037,7 @@ fn paint_compact_notch(
             let height = [3., 6., 10., 5., 12., 8., 4.][i] + t * active_amp * 10.5 * ease_w;
             let bx = wave_x0 + i as f32 * 4.8;
             let by = cy - height * 0.5;
-            paint.set_color_rgba8((83. + 86. * u) as u8, (225. - 65. * u) as u8, 255, 242);
+            paint.set_color_rgba8(255, (97. + 96. * u) as u8, (74. + 24. * u) as u8, 249);
             if let Some(bar) = rounded_rect(bx, by, 2.4, height, 1.2) {
                 frame.fill_path(&bar, &paint, FillRule::Winding, transform, None);
             }
@@ -1087,7 +1087,7 @@ fn paint_compact_notch(
                 let bx = gx0 + 2.0 + i as f32 * 3.6;
                 let by = cy - bh * 0.5;
                 let shade = (165.0 + 88.0 * (level * bell).clamp(0.0, 1.0)) as u8;
-                paint.set_color(Color::from_rgba8(shade, shade, shade, alpha));
+                paint.set_color(Color::from_rgba8(255, shade.saturating_sub(55), 85, alpha));
                 if let Some(bar) = rounded_rect(bx, by, 1.9, bh, 0.95) {
                     frame.fill_path(&bar, &paint, FillRule::Winding, transform, None);
                 }
@@ -1099,13 +1099,13 @@ fn paint_compact_notch(
             let ring_r = ease(EaseOutCubic, 3.0, 8.6, p);
             let ring_a = (ease(EaseOutCubic, 190.0, 0.0, p) * alpha_f) as u8;
             if ring_a > 4 {
-                paint.set_color(Color::from_rgba8(228, 228, 232, ring_a));
+                paint.set_color(Color::from_rgba8(255, 128, 72, ring_a));
                 if let Some(ring) = PathBuilder::from_circle(gcx, cy, ring_r) {
                     frame.stroke_path(&ring, &paint, &round_stroke(1.2), transform, None);
                 }
             }
             let core_r = ease(EaseInOutQuad, 2.3, 3.0, kf_ping_pong(sec * 0.65));
-            paint.set_color(Color::from_rgba8(244, 244, 246, alpha));
+            paint.set_color(Color::from_rgba8(255, 165, 99, alpha));
             if let Some(core) = PathBuilder::from_circle(gcx, cy, core_r) {
                 frame.fill_path(&core, &paint, FillRule::Winding, transform, None);
             }
@@ -1118,7 +1118,7 @@ fn paint_compact_notch(
                 let dy = ease(EaseInOutQuart, 1.2, -1.6, p);
                 let shade = ease(EaseInOutQuart, 108.0, 248.0, p) as u8;
                 let ox = gcx - 7.5 + i as f32 * 7.5;
-                paint.set_color(Color::from_rgba8(shade, shade, shade, alpha));
+                paint.set_color(Color::from_rgba8(255, shade.saturating_sub(55), 85, alpha));
                 if let Some(dot) = PathBuilder::from_circle(ox, cy + dy, r) {
                     frame.fill_path(&dot, &paint, FillRule::Winding, transform, None);
                 }
@@ -1144,7 +1144,7 @@ fn paint_compact_notch(
                 let shade = ease(EaseInOutCubic, 74.0, 248.0, p) as u8;
                 let shift = ease(EaseInOutCubic, -0.8, 1.2, p);
                 let cx = gx0 + 5.5 + i as f32 * 6.8 + shift;
-                paint.set_color(Color::from_rgba8(shade, shade, shade, alpha));
+                paint.set_color(Color::from_rgba8(255, shade.saturating_sub(55), 85, alpha));
                 let mut pb = PathBuilder::new();
                 pb.move_to(cx - 2.2, cy - 3.8);
                 pb.line_to(cx + 1.8, cy);
@@ -1172,7 +1172,7 @@ fn paint_compact_notch(
                 let bh = 4.2 + i as f32 * 3.0;
                 let p = kf_ping_pong(sec * 0.9 - i as f32 * 0.18);
                 let shade = ease(EaseInOutQuad, 92.0, 238.0, p) as u8;
-                paint.set_color(Color::from_rgba8(shade, shade, shade, alpha));
+                paint.set_color(Color::from_rgba8(255, shade.saturating_sub(55), 85, alpha));
                 if let Some(bar) = rounded_rect(gx0 + 6.5 + i as f32 * 4.8, cy + 5.2 - bh, 2.6, bh, 1.1) {
                     frame.fill_path(&bar, &paint, FillRule::Winding, transform, None);
                 }
@@ -1184,7 +1184,7 @@ fn paint_compact_notch(
             if let Some(c) = PathBuilder::from_circle(gcx, cy, 7.0) {
                 frame.fill_path(&c, &paint, FillRule::Winding, transform, None);
             }
-            paint.set_color(Color::from_rgba8(244, 244, 246, alpha));
+            paint.set_color(Color::from_rgba8(255, 165, 99, alpha));
             let mut pb = PathBuilder::new();
             pb.move_to(gcx - 3.1, cy + 0.1);
             pb.line_to(gcx - 0.8, cy + 2.5);
@@ -1204,9 +1204,9 @@ fn paint_compact_notch(
             let circle_color = if stop_flashing {
                 Color::from_rgba8(240, 240, 244, alpha)
             } else if hovered_stop {
-                Color::from_rgba8(62, 62, 68, alpha)
+                Color::from_rgba8(132, 51, 50, alpha)
             } else {
-                Color::from_rgba8(32, 32, 36, alpha)
+                Color::from_rgba8(76, 37, 43, alpha)
             };
             paint.set_color(circle_color);
             frame.fill_path(&circle, &paint, FillRule::Winding, transform, None);
@@ -1214,7 +1214,7 @@ fn paint_compact_notch(
         let sq_color = if stop_flashing {
             Color::from_rgba8(16, 16, 18, alpha)
         } else if hovered_stop || stop_active {
-            Color::from_rgba8(250, 250, 252, alpha)
+            Color::from_rgba8(255, 179, 163, alpha)
         } else {
             Color::from_rgba8(212, 212, 218, alpha)
         };
@@ -1380,17 +1380,20 @@ fn paint_notch(
     let h = (lh * scale).round().max(1.0);
     let mut frame = Pixmap::new(w as u32, h as u32)?;
 
-    // Pure borderless obsidian MacBook notch — ZERO white outline!
+    // Keep the same surface and rim when the detailed view expands.
     let body = notch_path(w, h, (13.0 + t * 9.0) * scale, rows.floating)?;
     let mut paint = Paint::default();
-    paint.set_color(Color::BLACK);
+    paint.set_color_rgba8(24, 21, 28, 252);
     paint.anti_alias = true;
     frame.fill_path(&body, &paint, FillRule::Winding, Transform::identity(), None);
+    paint.set_color_rgba8(255, 146, 100, 105);
+    frame.stroke_path(&body, &paint, &Stroke { width: 1.6 * scale, ..Stroke::default() },
+                      Transform::identity(), None);
 
     let transform = Transform::from_scale(scale, scale);
 
-    // Crisp BUA PNG logo on the left (present in both idle pill and Row 1 of expanded notch!)
-    let logo_size = (15.0 + t * 3.0) * scale;
+    // Use the same mark in the expanded header.
+    let logo_size = (16.0 + t * 3.0) * scale;
     let logo_x = (14.0 + t * 1.0) * scale;
     let logo_y = ((IDLE_H as f32 * 0.5) * (1.0 - t) + (ROW1_Y0 + ROW1_H * 0.5) * t) * scale
         - logo_size * 0.5;
@@ -1398,7 +1401,7 @@ fn paint_notch(
     frame.draw_pixmap(
         0,
         0,
-        bua_logo_pixmap().as_ref(),
+        dive_mark_pixmap().as_ref(),
         &PixmapPaint {
             quality: FilterQuality::Bicubic,
             ..Default::default()
@@ -1407,7 +1410,7 @@ fn paint_notch(
         None,
     );
 
-    // Monochrome level meter.
+    // Warm level meter.
     let bars = 16usize;
     let wave_x0 = (IDLE_W as f32 * 0.5 - 12.0) * (1.0 - t) + 40.0 * t;
     let wave_cy = (IDLE_H as f32 * 0.5) * (1.0 - t) + (ROW1_Y0 + ROW1_H * 0.5) * t;
@@ -1420,7 +1423,7 @@ fn paint_notch(
         let bx = wave_x0 + i as f32 * (2.8 + t * 0.35);
         let by = wave_cy - height * 0.5;
         let level = (101. + t * (67. + 72. * active_amp.min(1.))) as u8;
-        paint.set_color(Color::from_rgba8(level, level, level, 245));
+        paint.set_color(Color::from_rgba8(255, level, 98, 245));
         let bar = rounded_rect(bx, by, 1.5, height, 0.75)?;
         frame.fill_path(&bar, &paint, FillRule::Winding, transform, None);
     }
@@ -1459,9 +1462,9 @@ fn paint_notch(
             let circle_color = if stop_flashing {
                 Color::from_rgba8(240, 240, 244, alpha)
             } else if hovered_stop {
-                Color::from_rgba8(62, 62, 68, alpha)
+                Color::from_rgba8(132, 51, 50, alpha)
             } else {
-                Color::from_rgba8(32, 32, 36, alpha)
+                Color::from_rgba8(76, 37, 43, alpha)
             };
             paint.set_color(circle_color);
             frame.fill_path(&circle, &paint, FillRule::Winding, transform, None);
@@ -1469,7 +1472,7 @@ fn paint_notch(
         let sq_color = if stop_flashing {
             Color::from_rgba8(16, 16, 18, alpha)
         } else {
-            Color::from_rgba8(250, 250, 252, alpha)
+            Color::from_rgba8(255, 179, 163, alpha)
         };
         paint.set_color(sq_color);
         if let Some(sq) = rounded_rect(stop_cx - 3.6, stop_cy - 3.6, 7.2, 7.2, 1.8) {
@@ -1510,7 +1513,7 @@ fn paint_notch(
     let badge_w = 34. + buadive_cursor::typography::measure_text(phase, 11. * scale, face) / scale;
     let badge_x = if stop_active { lw - 43. - badge_w } else { lw - 14. - badge_w };
     if !phase.is_empty() {
-        paint.set_color(Color::from_rgba8(239, 239, 241, alpha));
+        paint.set_color(Color::from_rgba8(255, 166, 109, alpha));
         let badge = rounded_rect(badge_x, 9.5, badge_w, 21., 7.)?;
         frame.fill_path(&badge, &paint, FillRule::Winding, transform, None);
         // One restrained progress glyph, with a different cadence for action and thought.
@@ -1566,7 +1569,7 @@ fn paint_notch(
         let active = r_idx == active_row;
         if active {
             let rail = rounded_rect(9., cy - 5., 2., 10., 1.)?;
-            paint.set_color(Color::from_rgba8(222, 222, 226, alpha));
+            paint.set_color(Color::from_rgba8(255, 146, 100, alpha));
             frame.fill_path(&rail, &paint, FillRule::Winding, transform, None);
         }
 
@@ -1580,7 +1583,7 @@ fn paint_notch(
                 tag_size,
                 (17.0 * scale) as i32,
                 ((cy + 3.6) * scale) as i32,
-                scale_rgb(if active { (239, 239, 241) } else { (148, 148, 154) }, alpha_f),
+                scale_rgb(if active { (255, 166, 109) } else { (182, 170, 178) }, alpha_f),
             );
         }
 

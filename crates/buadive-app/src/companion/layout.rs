@@ -40,16 +40,22 @@ impl Layout {
         if self.height < 232. {
             pane = pane.pb(36.);
         } else {
+            if self.height >= 465. && !s.live_status.running {
+                let width = self.width.min(700.).min(self.height * 0.94);
+                pane = pane.child(crate::art::light(width, 1.).key("home-mark"));
+            }
             pane = pane.child(
-                text(if s.voice_ui.listening { "Listening…" } else { "What can I do for you?" })
+                text(if s.live_status.running { "Working…" } else if s.voice_ui.listening { "Listening…" } else { "Ready to dive?" })
                     .key("home-heading")
-                    .font(inter_style(if small { 23. } else { 31. }, 560.))
+                    .font(inter_style(if small { 26. } else { 35. }, 620.))
                     .color(text_primary())
                     .truncate(),
             );
             if self.height > 275. {
                 let shortcut = &s.cfg_snapshot.hotkeys.toggle_notch;
-                let tip = if s.voice_ui.listening {
+                let tip = if s.live_status.running {
+                    "Add a correction below or press Esc to stop".to_owned()
+                } else if s.voice_ui.listening {
                     "Speak naturally or type below".to_owned()
                 } else if small {
                     format!("{shortcut} to speak")
@@ -77,7 +83,7 @@ impl Layout {
                             el().size(4., 4.)
                                 .radius(2.)
                                 .fill(Color::srgb(
-                                    [0xAE91EF, 0xD39DDC, 0xFFC391, 0xAFD5C7, 0x7FE3D4][i],
+                                    [0xFF655C, 0xFF804E, 0xFFAF61, 0xFF9954, 0xFF7951][i],
                                 ))
                                 .scale(0.65 + 0.65 * amplitude)
                                 .scale_motion(rune::Spring::new(0.16, 0.)),
@@ -89,6 +95,31 @@ impl Layout {
             }
         }
         let mut pane = pane.child(composer.max_w(736.));
+        if self.height >= 470. && self.width >= 340. && !s.live_status.running && !s.voice_ui.listening {
+            let mut examples = row().key("task-examples").gap(8.).items_center();
+            const EXAMPLES: [(&str, &str, &Icon, &str); 3] = [
+                ("example-claude", "Open Claude", &ICON_EXTERNAL, "Open Claude"),
+                ("example-screen", "Summarise screen", &ICON_TIMELINE, "Summarise what’s on my screen"),
+                ("example-folder", "Show downloads", &ICON_NEXT, "Open my Downloads folder"),
+            ];
+            for (key, label, glyph, prompt) in EXAMPLES.into_iter().take(if self.width < 540. { 2 } else { 3 }) {
+                examples = examples.child(row().key(key).role("button").label(label)
+                    .help("Put this example in the command box. Press Run to start.")
+                    .px(if small { 9. } else { 13. }).h(34.).gap(7.).items_center()
+                    .radius(17.).border(1., border_subtle()).fill(bg_surface()).hover(bg_hover())
+                    .on_press(move |s: &mut CompanionState| {
+                        if !s.goal_edit.text.trim().is_empty() && !EXAMPLES.iter().any(|e| e.3 == s.goal_edit.text) {
+                            s.toast = Some("Clear the current draft to try an example.".into());
+                            return;
+                        }
+                        s.goal_edit = TextEdit::new(prompt);
+                        s.toast = None;
+                    })
+                    .child(icon(glyph, 14.).color(accent()))
+                    .child(text(label).font(inter_style(if small { 12. } else { 13. }, 480.)).color(text_muted())));
+            }
+            pane = pane.child(examples);
+        }
         if self.compact && self.height > 420. {
             pane = pane.child(ultra_shortcut(s, k, "home-ultra-fast").w(164.));
         }
@@ -97,7 +128,6 @@ impl Layout {
 }
 
 // Quantization suppresses background noise and unnecessary visual updates.
-#[cfg(target_os = "linux")]
 pub fn level(voice: &VoiceUiState) -> f32 {
     let peak = voice
         .waveform

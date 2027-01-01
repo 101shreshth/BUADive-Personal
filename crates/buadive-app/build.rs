@@ -1,11 +1,17 @@
 use std::path::PathBuf;
+mod identity;
 
 fn main() {
-    let source = "../../assets/logo.png";
-    println!("cargo:rerun-if-changed={source}");
+    println!("cargo:rerun-if-changed=identity.rs");
+    println!("cargo:rerun-if-changed=build.rs");
     let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
-    let logo = image::open(source).unwrap().thumbnail(256, 256).into_rgba8();
-    std::fs::write(out.join("logo.rgba"), logo.as_raw()).unwrap();
+    let logo = identity::emblem(true);
+    let mark = identity::emblem(false);
+    identity::scaled(&logo, 256).save(out.join("hell-dive.png")).unwrap();
+    let mark = identity::scaled(&mark, 256);
+    std::fs::write(out.join("logo.rgba"), mark.as_raw()).unwrap();
+    mark.save(out.join("mark.png")).unwrap();
+    identity::horizon(&mark).save_png(out.join("horizon.png")).unwrap();
     #[cfg(windows)]
     windows_resources(&logo, &out);
 }
@@ -13,7 +19,11 @@ fn main() {
 #[cfg(windows)]
 fn windows_resources(logo: &image::RgbaImage, out: &std::path::Path) {
     let ico = out.join("buadive.ico");
-    logo.save(&ico).unwrap();
+    use image::codecs::ico::{IcoEncoder, IcoFrame};
+    let frames: Vec<_> = [16, 20, 24, 32, 40, 48, 64, 96, 128, 256].into_iter()
+        .map(|n| IcoFrame::as_png(identity::scaled(logo, n).as_raw(), n, n,
+                                   image::ExtendedColorType::Rgba8).unwrap()).collect();
+    IcoEncoder::new(std::fs::File::create(&ico).unwrap()).encode_images(&frames).unwrap();
     winresource::WindowsResource::new()
         .set_icon(ico.to_str().unwrap())
         .set("ProductName", "Hell Dive")

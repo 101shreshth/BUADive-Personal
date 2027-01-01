@@ -392,6 +392,15 @@ pub fn fit(text: &str, px: f32, font: Option<&Font>, limit: f32) -> String {
     text.into()
 }
 
+// Reuse letter masks across animation frames and across all the passes of an
+// outlined caption. Each drawing thread has a small, bounded working set.
+type GlyphKey = (usize, usize, char, u32);
+type Glyph = (fontdue::Metrics, Vec<u8>);
+type Glyphs = std::collections::HashMap<GlyphKey, Glyph>;
+thread_local! {
+    static GLYPHS: std::cell::RefCell<Glyphs> = std::cell::RefCell::new(Glyphs::new());
+}
+
 pub fn draw_text(
     pixmap: &mut Pixmap,
     font: &Font,
@@ -401,6 +410,12 @@ pub fn draw_text(
     baseline_y: i32,
     rgb: (u8, u8, u8),
 ) {
+    GLYPHS.with_borrow_mut(|cache| draw_line(pixmap, font, text, px, start_x, baseline_y, rgb, cache));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_line(pixmap: &mut Pixmap, font: &Font, text: &str, px: f32, start_x: i32,
+             baseline_y: i32, rgb: (u8, u8, u8), cache: &mut Glyphs) {
     let w = pixmap.width() as i32;
     let h = pixmap.height() as i32;
     let data = pixmap.data_mut();
@@ -409,7 +424,15 @@ pub fn draw_text(
 
     for ch in visual.chars() {
         let (face, fallback) = face_for(font, ch);
-        let (metrics, bitmap) = face.rasterize(ch, px);
+        let uncached;
+        let (metrics, bitmap) = if px <= 56. {
+            let key = (face.file_hash(), face as *const Font as usize, ch, px.to_bits());
+            if cache.len() >= 512 && !cache.contains_key(&key) { cache.clear(); }
+            &*cache.entry(key).or_insert_with(|| face.rasterize(ch, px))
+        } else {
+            uncached = face.rasterize(ch, px);
+            &uncached
+        };
         let gx0 = pen_x.round() as i32 + metrics.xmin;
         let gy0 = baseline_y - metrics.height as i32 - metrics.ymin;
 
@@ -447,6 +470,40 @@ pub fn draw_text(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_overlay_matches_the_first_frame_and_bounds_memory() {
+        let mut cache = Glyphs::new();
+        let mut paint = |px, bold| {
+            let mut frame = Pixmap::new(740, 50).unwrap();
+            draw_line(&mut frame, inter(bold).unwrap(), "Listening · Open the Downloads folder",
+                px, 2, 38, (253, 148, 90), &mut cache);
+            frame
+        };
+        let first = paint(18., false);
+        assert_eq!(first.data(), paint(18., false).data());
+        assert_ne!(first.data(), paint(18., true).data());
+        for i in 0..40 { paint(12. + i as f32 * 0.5, true); }
+        assert!(!cache.is_empty() && cache.len() <= 512);
+    }
+
+    #[test]
+    #[ignore = "local rendering benchmark"]
+    fn measure_overlay_text() {
+        let font = inter(false).unwrap();
+        let mut frame = Pixmap::new(740, 50).unwrap();
+        let mut cache = Glyphs::new();
+        let text = "Checking the selected window and reading the current task.";
+        for warm in [false, true, true, false] {
+            let started = std::time::Instant::now();
+            for _ in 0..1000 {
+                if !warm { cache.clear(); }
+                draw_line(&mut frame, font, text, 18., 0, 32, (254, 244, 235), &mut cache);
+                std::hint::black_box(frame.data());
+            }
+            println!("warm={warm}, 1000 lines in {:?}", started.elapsed());
+        }
+    }
 
     #[test]
     fn bundled_faces_and_tracked_truncation() {
