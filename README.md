@@ -2,6 +2,8 @@
 
 [BUADive](https://github.com/AliSharjeell/BUADive) is a desktop assistant by [Ali Sharjeel](https://github.com/AliSharjeell) and contributors that lets you speak or type instructions to an AI that can see and operate your computer. **Hell Dive** builds on [BUADive v5.0.0](https://github.com/AliSharjeell/BUADive/releases/tag/v5.0.0) for Windows. It adds reusable voice and text tasks, a smaller movable pill, on-screen replies you can pin anywhere, and shortcuts that open the ChatGPT and Claude desktop apps. It also gives the app a new look and icon, simplifies language and GPU controls, reduces repeated work when drawing text and processing audio, and keeps its settings and updates separate from the original.
 
+**[Download Hell Dive for Windows x64](https://github.com/101shreshth/Hell-Dive/releases/latest/download/Hell-Dive-Setup.exe)** · [Release notes](https://github.com/101shreshth/Hell-Dive/releases/latest) · [SHA-256](https://github.com/101shreshth/Hell-Dive/releases/latest/download/Hell-Dive-Setup.exe.sha256)
+
 [Get started](#get-started) · [Saved tasks](#saved-tasks) · [Controls](#controls) · [Benchmarks](docs/benchmarks.md) · [Build and update](docs/maintenance.md)
 
 ![Hell Dive Saved tasks with two example commands](assets/hell-dive-tasks.png)
@@ -10,19 +12,12 @@
 
 ## Get started
 
-This repository distributes source code. The Windows installer on the original project's releases page installs BUADive. To build Hell Dive, install Git, Rust through rustup and a matching Windows C++ linker. See the [Windows build guide](docs/maintenance.md) for prerequisites, setup, updates and removal.
-
-```powershell
-git clone https://github.com/101shreshth/BUADive-Personal.git
-Set-Location BUADive-Personal
-cargo build --release --locked -p buadive-app
-.\target\release\buadive.exe gui
-```
-
-1. Quit any other copy of BUADive from its tray menu so both apps do not compete for shortcuts.
+1. Quit any running copy of BUADive or Hell Dive from its tray menu. [Download Hell-Dive-Setup.exe](https://github.com/101shreshth/Hell-Dive/releases/latest/download/Hell-Dive-Setup.exe) and double-click it. It installs for your Windows account, creates a Start menu shortcut and opens Hell Dive. You do not need Git or Rust.
 2. Open **Settings → Providers**, connect a provider such as Claude Code or Codex and sign in through that provider. Choose your model and effort under **Model**. Your existing usage limits and charges apply.
 3. For speech, choose your microphone and install a local model under **Settings → Voice**. For Cohere, start with **Auto** and enable GPU acceleration if your computer supports Vulkan. The first request may take longer while the GPU warms up.
 4. Try **Open my Downloads folder**. Use **Esc** to stop an active task.
+
+The installer is unsigned. Windows may display an unknown publisher warning. [Verify the download](docs/maintenance.md#install-the-windows-release) or [build from source](docs/maintenance.md#build-from-source).
 
 ## Saved tasks
 

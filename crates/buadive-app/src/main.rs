@@ -41,6 +41,10 @@ use std::time::Duration;
     about = "Hell Dive: Ultra-fast pure-Rust computer-use agent"
 )]
 struct Cli {
+    /// Install without opening the app (Windows setup executable only).
+    #[cfg(windows)]
+    #[arg(long)]
+    no_launch: bool,
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -181,7 +185,7 @@ enum Commands {
         #[arg(long)]
         out: String,
     },
-    /// Sign a built Windows installer offline with your Ed25519 key to produce `BUA-Dive-Setup.exe.sig`
+    /// Sign a built Windows installer offline with your Ed25519 key to produce `Hell-Dive-Setup.exe.sig`
     SignRelease {
         /// Path to the offline PKCS#8 Ed25519 private key file
         #[arg(long)]
@@ -189,7 +193,7 @@ enum Commands {
         /// Exact GitHub release tag (e.g. `v3.0.0`)
         #[arg(long)]
         tag: String,
-        /// Path to the built installer (`target/release/BUA-Dive-Setup.exe`)
+        /// Path to the built installer (`target/release/Hell-Dive-Setup.exe`)
         #[arg(long)]
         file: String,
         /// Optional output path for the `.sig` file (defaults to `<file>.sig`)
@@ -226,11 +230,15 @@ fn main() -> Result<()> {
     if cli.command.is_none() {
         let path = std::env::current_exe()?;
         if package::is_setup(&path) {
-            let result = package::setup(&path, true);
-            if let Err(e) = &result { package::report_error(e); }
+            let result = package::setup(&path, !cli.no_launch);
+            if !cli.no_launch {
+                if let Err(e) = &result { package::report_error(e); }
+            }
             return result;
         }
     }
+    #[cfg(windows)]
+    anyhow::ensure!(!cli.no_launch, "--no-launch requires the Windows setup executable");
     #[cfg(windows)]
     if matches!(&cli.command, None | Some(Commands::Gui { .. })) {
         // Explorer creates a private console for console-subsystem executables.

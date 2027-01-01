@@ -13,7 +13,7 @@ use windows::{
     },
     core::{HSTRING, Interface},
 };
-pub const ASSET: &str = "BUA-Dive-Setup.exe";
+pub const ASSET: &str = "Hell-Dive-Setup.exe";
 
 pub fn installed_path() -> Result<PathBuf> {
     Ok(
@@ -52,6 +52,10 @@ fn copy_app(source: &Path, target: &Path, shortcut: &Path) -> Result<()> {
     let folder = target.parent().context("Missing installation folder")?;
     fs::create_dir_all(folder).context("Could not create the installation directory")?;
     fs::create_dir_all(shortcut.parent().context("Missing Start menu")?).context("Could not create the Start menu directory")?;
+    fs::write(folder.join("LICENSE.txt"), include_bytes!("../../../../LICENSE"))
+        .context("Could not install the Hell Dive licence")?;
+    fs::write(folder.join("Inter-LICENSE.txt"), include_bytes!("../../../../assets/fonts/Inter-LICENSE.txt"))
+        .context("Could not install the font licence")?;
     let temp = target.with_extension(format!("{}.tmp", std::process::id()));
     fs::copy(source, &temp).context("Could not copy the application into the installation directory")?;
     if let Err(err) = rename_with_retry(&temp, target) {
@@ -100,7 +104,15 @@ pub fn setup(source: &Path, launch: bool) -> Result<()> {
 
 pub fn is_setup(path: &Path) -> bool {
     path.file_name().and_then(|f| f.to_str()).is_some_and(|s| {
-        s.eq_ignore_ascii_case(ASSET) || s.to_ascii_lowercase().starts_with("bua-dive-setup (")
+        // A second download in a browser commonly gets a numbered suffix.
+        let lower = s.to_ascii_lowercase();
+        ["hell-dive-setup", "bua-dive-setup"].iter().any(|stem| {
+            let Some(suffix) = lower.strip_prefix(stem).and_then(|v| v.strip_suffix(".exe")) else {
+                return false;
+            };
+            suffix.is_empty() || suffix.strip_prefix(" (").and_then(|v| v.strip_suffix(')'))
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        })
     })
 }
 
@@ -117,6 +129,16 @@ pub fn report_error(error: &anyhow::Error) {
 }
 
 #[test]
+fn recognises_setup_downloads_only() {
+    for name in [ASSET, "Hell-Dive-Setup (1).exe", "hell-dive-setup (42).EXE", "BUA-Dive-Setup.exe"] {
+        assert!(is_setup(Path::new(name)), "{name}");
+    }
+    for name in ["Hell Dive.exe", "buadive.exe", "Hell-Dive-Setup ().exe", "Hell-Dive-Setup (2).exe.bak"] {
+        assert!(!is_setup(Path::new(name)), "{name}");
+    }
+}
+
+#[test]
 fn install_and_replace_in_isolated_profile() -> Result<()> {
     let folder = std::env::temp_dir().join(format!("bua-package-{}", std::process::id()));
     fs::create_dir(&folder)?;
@@ -128,6 +150,8 @@ fn install_and_replace_in_isolated_profile() -> Result<()> {
         copy_app(&source, &target, &link)?;
         assert_eq!(fs::read(&target)?, data);
         assert!(link.metadata()?.len() > 0);
+        assert!(folder.join("app/LICENSE.txt").is_file());
+        assert!(folder.join("app/Inter-LICENSE.txt").is_file());
     }
     fs::remove_dir_all(folder)?;
     Ok(())
