@@ -1,0 +1,9 @@
+pair,app,model,effort,launch_order,native_passed_of_3,steps,agent_ms,agent_result
+1,Hell Dive,claude-sonnet-5-6,low,1,0,1,4634,pass
+1,BUADive,claude-sonnet-5-6,low,2,0,1,4659,pass
+2,Hell Dive,claude-sonnet-5-6,low,2,0,1,4571,pass
+2,BUADive,claude-sonnet-5-6,low,1,0,1,4970,pass
+3,Hell Dive,claude-sonnet-5-6,low,1,1,1,4823,pass
+3,BUADive,claude-sonnet-5-6,low,2,0,2,7537,pass
+4,Hell Dive,claude-sonnet-5-6,low,2,1,2,7726,pass
+4,BUADive,claude-sonnet-5-6,low,1,0,1,4541,pass

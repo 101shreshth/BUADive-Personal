@@ -1,6 +1,7 @@
 mod accounts;
 mod layout;
 mod tasks;
+mod guidance;
 use buadive_agent::{
     run_sandbox_deterministic_tests, run_test_case, AgentHarness, LiveStatus, TestCaseResult,
     TestMode,
@@ -235,6 +236,7 @@ pub struct CompanionState {
     model_picker: SelectState,
     microphone_picker: SelectState,
     legacy_speech_picker: SelectState,
+    show_all_speech: bool,
     update_status: String,
     checking: bool,
     connecting: Option<ProviderKind>,
@@ -310,6 +312,7 @@ impl CompanionState {
             model_picker: SelectState::new(),
             microphone_picker: SelectState::new(),
             legacy_speech_picker: SelectState::new(),
+            show_all_speech: false,
             update_status: "Automatic updates enabled".into(),
             checking: false,
             connecting: None,
@@ -456,6 +459,7 @@ impl CompanionState {
             model_picker: SelectState::new(),
             microphone_picker: SelectState::new(),
             legacy_speech_picker: SelectState::new(),
+            show_all_speech: false,
             update_status: "Automatic updates enabled".into(),
             checking: false,
             connecting: None,
@@ -795,11 +799,29 @@ impl CompanionState {
     fn choose_speech_model(&mut self, model: SpeechModel) {
         if self.installing.is_some() || model == self.speech_model { return; }
         self.speech_model = model;
+        if model == SpeechModel::WhisperUrdu {
+            self.cfg_snapshot.voice.whisper_hinglish = true;
+        }
         self.setup_error = None;
         let path = model.installed_path();
         self.speech_installed = path.is_some();
         if let Some(path) = path {
             self.cfg_snapshot.voice.stt_model_path = path;
+            self.activate_speech_model("active");
+        }
+    }
+
+    fn choose_roman_voice(&mut self, mixed: bool) {
+        if self.installing.is_some() { return; }
+        let model = if mixed { SpeechModel::WhisperUrdu } else { SpeechModel::Cohere2Nano };
+        let voice = &mut self.cfg_snapshot.voice;
+        voice.cohere_english = true;
+        voice.cohere_vietnamese = false;
+        voice.whisper_hinglish = true;
+        self.show_all_speech = false;
+        if self.speech_model != model {
+            self.choose_speech_model(model);
+        } else if self.speech_installed {
             self.activate_speech_model("active");
         }
     }
@@ -1041,6 +1063,7 @@ impl CompanionState {
     }
 
     fn select_effort(&mut self, effort: ReasoningEffort) {
+        self.cfg_snapshot.auto_effort = false;
         self.cfg_snapshot.reasoning_effort = effort;
         self.commit_config(true);
         self.prewarm_selected_provider();
@@ -1372,7 +1395,7 @@ fn speech_help(model: SpeechModel) -> &'static str {
         SpeechModel::Cohere2Nano => "Recommended main model · 14 languages, runs locally",
         SpeechModel::GigaAm => "Russian + English, runs locally",
         SpeechModel::Qwen3Asr => "Indonesian + English, runs locally",
-        SpeechModel::WhisperUrdu => "Urdu (Pakistan), runs locally",
+        SpeechModel::WhisperUrdu => "Roman Hindi with English words. Check mixed speech before acting.",
         SpeechModel::ParakeetUltra => "Romanian + 24 European languages, runs locally",
         SpeechModel::Moonshine => "Legacy English model (retired — Cohere 2 Nano recommended)",
     }
@@ -2130,6 +2153,8 @@ fn build_timeline_pane(s: &CompanionState, k: &Kit, stack: bool) -> El {
     };
     let inset = if stack { 16. } else { 32. };
     let duration = run.total_ms.map(|ms| format!("  ·  {:.2} s", ms as f64 / 1000.)).unwrap_or_default();
+    let shown_model = if run.reasoning_effort.is_empty() { shown_model }
+        else { format!("{shown_model} · {}", run.reasoning_effort) };
     let description = col().grow(1.).shrink().min_w(0.).gap(9.)
         .child(text(run.goal.clone()).font(inter_style(24., 630.).lh(30.)).color(text_primary())
             .truncate().help(run.goal.clone()))
@@ -2589,7 +2614,18 @@ fn model_settings(s: &CompanionState, k: &Kit, stack: bool, overlays: &mut Vec<E
         .build(k, overlays);
 
     let models = Select::options("model-picker", provider_models.iter()
-        .map(|m| SelectOption::new(m.id.clone(), m.name.clone())))
+        .map(|m| {
+            let cfg = &s.cfg_snapshot;
+            let reference = if cfg.uses_auto_effort() {
+                ReasoningEffort::Medium
+            } else if cfg.reasoning_effort == ReasoningEffort::None && cfg.provider != ProviderKind::Claude {
+                ReasoningEffort::Low
+            } else {
+                cfg.reasoning_effort
+            };
+            let stat = guidance::compact(&cfg.provider, &m.id, reference);
+            SelectOption::new(m.id.clone(), format!("{} · {stat}", m.name))
+        }))
         .label("Model").placeholder("Custom model").current(Some(&s.cfg_snapshot.model))
         .appearance(SelectAppearance::Field).fill().match_trigger_width().control_size(ControlSize::Large)
         .open_state(&s.model_picker, |s: &mut CompanionState| &mut s.model_picker)
@@ -2922,18 +2958,22 @@ fn model_settings(s: &CompanionState, k: &Kit, stack: bool, overlays: &mut Vec<E
                         let choices = supported_efforts.clone();
                         col()
                             .gap(4.0)
-                            .child(field_label("Reasoning effort"))
+                            .child(field_label(if s.cfg_snapshot.uses_auto_effort() {
+                                "Manual effort · choose to leave Auto"
+                            } else { "Reasoning effort" }))
                             .child(if stack {
                                 let mut buttons = row().key("seg-effort").w_full().gap(5.).flex_wrap();
                                 for (idx, &effort) in choices.iter().enumerate() {
                                     buttons = buttons.child(Button::new(effort.label())
-                                        .variant(if idx == effort_idx { ButtonVariant::Contrast } else { ButtonVariant::Neutral })
+                                        .variant(if !s.cfg_snapshot.uses_auto_effort() && idx == effort_idx {
+                                            ButtonVariant::Contrast
+                                        } else { ButtonVariant::Neutral })
                                         .on_press(move |s: &mut CompanionState| s.select_effort(effort))
                                         .build(k).key(format!("effort-{idx}")));
                                 }
                                 buttons
                             } else {
-                                SegmentedControl::new(&effort_labels, Some(effort_idx))
+                                SegmentedControl::new(&effort_labels, (!s.cfg_snapshot.uses_auto_effort()).then_some(effort_idx))
                                     .key("seg-effort").fit()
                                     .on_pick(move |s: &mut CompanionState, idx: usize, _| {
                                         if let Some(&effort) = choices.get(idx) { s.select_effort(effort); }
@@ -2943,6 +2983,7 @@ fn model_settings(s: &CompanionState, k: &Kit, stack: bool, overlays: &mut Vec<E
                         el()
                     }),
             )
+            .child(guidance::panel(s, k, &supported_efforts))
             .child(if s.cfg_snapshot.provider.is_byok() {
                 build_byok_config_section(s, k, stack)
             } else if let Some(p) = active_provider {
@@ -3158,10 +3199,29 @@ fn voice_settings(s: &CompanionState, k: &Kit, stack: bool, overlays: &mut Vec<E
         s.choose_speech_model(picked);
     })
     .build(k, overlays);
+    let v = &s.cfg_snapshot.voice;
+    let english = s.speech_model == SpeechModel::Cohere2Nano && v.cohere_english && !v.cohere_vietnamese;
+    let mixed = s.speech_model == SpeechModel::WhisperUrdu && v.whisper_hinglish;
+    let advanced = s.show_all_speech || !(english || mixed);
     let voice_card = section_card("Speech recognition", col().w_full().gap(12.)
             .child(field_label("Speech is transcribed locally on this computer."))
-            .child(speech_options(s, k, "seg-speech-model", stack))
-            .child(legacy_speech)
+            .child(row().w_full().gap(6.).flex_wrap()
+                .child(Button::new("English only")
+                    .variant(if english { ButtonVariant::Contrast } else { ButtonVariant::Neutral })
+                    .on_press(|s: &mut CompanionState| s.choose_roman_voice(false))
+                    .build(k).key("voice-english"))
+                .child(Button::new("Roman Hinglish")
+                    .variant(if mixed { ButtonVariant::Contrast } else { ButtonVariant::Neutral })
+                    .on_press(|s: &mut CompanionState| s.choose_roman_voice(true))
+                    .build(k).key("voice-hinglish"))
+                .children((english || mixed).then(|| Button::new(if advanced { "Hide models" } else { "More models" })
+                    .variant(ButtonVariant::GhostMuted)
+                    .on_press(|s: &mut CompanionState| s.show_all_speech = !s.show_all_speech)
+                    .build(k).key("voice-more"))))
+            .children(english.then(|| field_label("Cohere Transcribe 2 Nano · English recognition only.")))
+            .children(mixed.then(|| field_label("Whisper Small · Experimental. Hindi and English in Roman letters only. Check mixed commands for mistakes.")))
+            .children(advanced.then(|| speech_options(s, k, "seg-speech-model", stack)))
+            .children(advanced.then_some(legacy_speech))
             .children((s.speech_model == SpeechModel::ParakeetUltra).then(|| {
                 toggle_row(
                     "Romanian speech (Română)",
@@ -3178,12 +3238,24 @@ fn voice_settings(s: &CompanionState, k: &Kit, stack: bool, overlays: &mut Vec<E
                     k,
                 )
             }))
-            .children((s.speech_model == SpeechModel::Cohere2Nano).then(|| {
+            .children((advanced && s.speech_model == SpeechModel::WhisperUrdu).then(|| {
+                col().w_full().gap(7.)
+                    .child(field_label("Spoken language"))
+                    .child(SegmentedControl::new(&["Urdu", "Roman Hinglish"], Some(usize::from(s.cfg_snapshot.voice.whisper_hinglish)))
+                        .key("seg-whisper-language").fit()
+                        .on_pick(|s: &mut CompanionState, idx: usize, _| {
+                            s.cfg_snapshot.voice.whisper_hinglish = idx == 1;
+                            s.commit_config(true);
+                            if let Some(d) = &s.deps { d.voice.reload(s.cfg_snapshot.voice.clone()); }
+                        }).build(k))
+
+            }))
+            .children((advanced && s.speech_model == SpeechModel::Cohere2Nano).then(|| {
                 let voice = &s.cfg_snapshot.voice;
                 let language = if voice.cohere_vietnamese { 2 } else if voice.cohere_english { 1 } else { 0 };
                 row().w_full().gap(8.).items_center().flex_wrap().justify_between()
                     .child(text("Spoken language").font(inter_style(14., 540.)).color(text_primary()))
-                    .child(SegmentedControl::new(&["Auto", "English", "Tiếng Việt"], Some(language))
+                    .child(SegmentedControl::new(&["Auto", "English only", "Tiếng Việt"], Some(language))
                         .key("seg-cohere-language").fit()
                         .on_pick(|s: &mut CompanionState, idx: usize, _| {
                             s.cfg_snapshot.voice.cohere_english = idx == 1;
@@ -4546,6 +4618,23 @@ pub fn render_headless_snap(out_path: &str, tab: ActiveTab, screen: &str) -> any
             state.cfg_snapshot.provider = ProviderKind::OpenAiByok;
             state.cfg_snapshot.model = "gpt-5.4-mini".into();
             state.model_edit = TextEdit::new("gpt-5.4-mini");
+        }
+        "auto-effort" => {
+            state.tab = ActiveTab::Models;
+            state.cfg_snapshot.provider = ProviderKind::Claude;
+            if let Some(provider) = state.providers.iter_mut().find(|p| p.kind == ProviderKind::Claude) {
+                provider.models = fallback_models(&ProviderKind::Claude);
+            }
+            state.cfg_snapshot.model = "claude-sonnet-5-6".into();
+            state.model_edit = TextEdit::new(&state.cfg_snapshot.model);
+            state.cfg_snapshot.auto_effort = true;
+            state.cfg_snapshot.ultra_fast_mode = false;
+        }
+        "hinglish" => {
+            state.tab = ActiveTab::Models;
+            state.settings_page = 1;
+            state.speech_model = SpeechModel::WhisperUrdu;
+            state.cfg_snapshot.voice.whisper_hinglish = true;
         }
         "voice" => { state.tab = ActiveTab::Models; state.settings_page = 1; }
         _ => {}

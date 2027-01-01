@@ -2,6 +2,79 @@ use buadive_core::{AppConfig, ProviderKind};
 use buadive_providers::{ProviderEngine, TurnRequest};
 use std::time::Instant;
 
+fn planning_fixture() -> (&'static str, &'static str) {
+    let sys = r#"You plan actions for a Windows UI Automation renderer. Output one JSON object only. No external tools or shell. Batch independent actions in order:
+{"thought":"short plan","steps":[{"tool":"click","args":{"id":"e1"}}]}
+Available tools: type_text {id,text,clear,press_enter}, click {id}, toggle {id}, done {summary}."#;
+    let prompt = r#"GOAL: Type 'BUADive' into the edit box, click Submit Query, toggle Enable Turbo, and click Increment Counter, then call done.
+UI:
+e2 edit "" @(180,95) [val]
+e3 btn "Submit Query" @(350,95) [inv]
+e4 check "Enable Turbo" (unchecked) @(120,145) [tog]
+e5 btn "Increment Counter" @(310,145) [inv]"#;
+    (sys, prompt)
+}
+
+/// Explicit, synthetic subscription benchmark. Does not use the desktop or saved tasks.
+#[tokio::test]
+#[ignore = "Uses signed-in provider quota for a fixed series of planning prompts"]
+async fn effort_switch_latency() -> anyhow::Result<()> {
+    use buadive_core::ReasoningEffort::{Low, Medium, High, XHigh};
+    let cfg = AppConfig::load();
+    let engine = ProviderEngine::new().with_cli_isolation(true);
+    let (sys, prompt) = planning_fixture();
+    let mut failed = 0;
+    for (provider, model) in [
+        (ProviderKind::Antigravity, "gemini-helium"),
+        (ProviderKind::Antigravity, "gemini-4-hydrogen"),
+        (ProviderKind::Claude, "claude-sonnet-5-6"),
+        (ProviderKind::Codex, "gpt-6.1-terra"),
+    ] {
+        if std::env::var("DIVE_BENCH_PROVIDER").is_ok_and(|p| p != provider.id()) { continue; }
+        let google = provider == ProviderKind::Antigravity;
+        let levels = if google { vec![Low, Medium, High, XHigh] }
+            else { vec![Low, Low, Medium, Medium, Low, Low, Medium, Medium, Low] };
+        let mut previous = None;
+        for effort in levels {
+            let mode = match previous {
+                None => "first",
+                Some(e) if e == effort => "repeat",
+                Some(_) => "switch",
+            };
+            let req = TurnRequest {
+                system_prompt: sys.into(), prompt: prompt.into(), images: vec![], model: model.into(),
+                effort, codex_fast: false, new_session: previous.is_none(),
+            };
+            let start = Instant::now();
+            let response = tokio::time::timeout(std::time::Duration::from_secs(50),
+                engine.send_turn(&provider, cfg.api(), &req, None)).await;
+            let ms = start.elapsed().as_millis();
+            let valid = match response {
+                Ok(Ok(r)) => {
+                    let text = r.raw_text.trim().trim_start_matches("```json").trim_end_matches("```").trim();
+                    serde_json::from_str::<serde_json::Value>(text).ok().is_some_and(|v| {
+                        let steps = &v["steps"];
+                        ["type_text","click","toggle","click","done"].iter().enumerate()
+                            .all(|(i,t)| steps[i]["tool"] == *t)
+                            && ["e2","e3","e4","e5"].iter().enumerate()
+                                .all(|(i,id)| steps[i]["args"]["id"] == *id)
+                            && steps[0]["args"]["text"] == "BUADive"
+                    })
+                },
+                Ok(Err(err)) => { eprintln!("Provider failure: {err}"); false },
+                Err(_) => { eprintln!("Timeout"); false },
+            };
+            println!("PAIR,{model},{},{mode},{ms},{valid}", effort.as_str());
+            if !valid { failed += 1; }
+            previous = Some(effort);
+        }
+        engine.disconnect(&provider).await;
+    }
+    engine.shutdown_all().await;
+    anyhow::ensure!(failed == 0, "{failed} invalid responses");
+    Ok(())
+}
+
 /// Separate service latency from desktop inspection and tool execution.
 #[tokio::test]
 #[ignore = "Uses one real request on the selected subscription"]
@@ -51,15 +124,7 @@ async fn warm_model_shootout() -> anyhow::Result<()> {
     use buadive_core::ReasoningEffort;
     let cfg = AppConfig::load();
     let engine = ProviderEngine::new();
-    let sys = r#"You plan actions for a Windows UI Automation renderer. Output one JSON object only. No external tools or shell. Batch independent actions in order:
-{"thought":"short plan","steps":[{"tool":"click","args":{"id":"e1"}}]}
-Available tools: type_text {id,text,clear,press_enter}, click {id}, toggle {id}, done {summary}."#;
-    let prompt = r#"GOAL: Type 'BUADive' into the edit box, click Submit Query, toggle Enable Turbo, and click Increment Counter, then call done.
-UI:
-e2 edit "" @(180,95) [val]
-e3 btn "Submit Query" @(350,95) [inv]
-e4 check "Enable Turbo" (unchecked) @(120,145) [tog]
-e5 btn "Increment Counter" @(310,145) [inv]"#;
+    let (sys, prompt) = planning_fixture();
 
     let targets: &[(ProviderKind, &str)] = &[
         (ProviderKind::OpenCode, "opencode/deepseek-v4.1-flash-free"),

@@ -341,6 +341,12 @@ impl AgentHarness {
     ) -> Result<AgentRunOutcome> {
         let started = Instant::now();
         input.text = input.text.trim().to_string();
+        // Work on this run's copy only. Keep the saved model and manual effort unchanged.
+        let mut cfg = cfg;
+        let automatic = cfg.uses_auto_effort();
+        if automatic && input.is_final {
+            cfg.reasoning_effort = crate::effort::choose(&input.text);
+        }
         {
             let mut status = self.live_status.write();
             anyhow::ensure!(!status.running, "Another task is already active");
@@ -643,7 +649,6 @@ impl AgentHarness {
         let mut task_actions_taken = 0usize;
         let mut committed_prefix = String::new();
 
-        let mut cfg = cfg;
         if cfg.realtime_mode {
             cfg.cursor_glide_ms = 0;
         }
@@ -662,7 +667,7 @@ impl AgentHarness {
             "{}:{}:{}:{account:?}",
             cfg.provider.id(),
             cfg.model,
-            cfg.reasoning_effort.as_str()
+            if automatic { "auto" } else { cfg.reasoning_effort.as_str() }
         );
         let model_label = cfg.model_pill_label();
         // Roll over the underlying ACP LLM context every 10 turns (or on model switch) so turn #92
@@ -1044,6 +1049,14 @@ impl AgentHarness {
                 if self.hub.is_cancelled() { continue; }
             }
             round += 1;
+            // A final transcript or a correction may arrive after the first partial.
+            if automatic && input.is_final {
+                let effort = crate::effort::choose(&input.text);
+                if cfg.reasoning_effort != effort {
+                    cfg.reasoning_effort = effort;
+                    self.traces.update_model_info(&run_id, cfg.provider.id(), &cfg.model, effort.as_str());
+                }
+            }
             let continuous_mode = is_continuous_until_stop_goal(&input.text);
             if !continuous_mode && cfg.max_steps > 0 && round > cfg.max_steps {
                 break;
@@ -2978,6 +2991,14 @@ impl AgentHarness {
             } else {
                 cfg.reasoning_effort
             };
+            let turn_effort = if automatic && input.is_final {
+                crate::effort::choose(&input.text)
+            } else { turn_effort };
+            if automatic {
+                self.traces.update_model_info(&run_id, cfg.provider.id(), &cfg.model, turn_effort.as_str());
+                self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::LocalDecision,
+                    "Auto effort", format!("{} · {}", cfg.model, turn_effort.label())));
+            }
             let native_form = pending_images.is_empty() && last_snap.as_ref().is_some_and(|snap| {
                     let goal = input.text.to_ascii_lowercase();
                     !snap.nodes.iter().any(|n| n.role == "doc")
@@ -3064,6 +3085,12 @@ impl AgentHarness {
                 turn_prompt.push('\n');
                 turn_prompt.push_str(&lazy_addendum);
                 turn_prompt.push('\n');
+            }
+            if matches!(input.source, SteerSource::VoiceFinal | SteerSource::VoicePartial)
+                && cfg.voice.whisper_hinglish
+                && buadive_core::SpeechModel::from_path(&cfg.voice.stt_model_path) == buadive_core::SpeechModel::WhisperUrdu
+            {
+                turn_prompt.push_str("\nVoice input may be Roman Hindi mixed with English. Use only English or Roman Hinglish in replies. Ask for clarification if the transcription is unclear.\n");
             }
             let req = TurnRequest {
                 system_prompt: if native_form {

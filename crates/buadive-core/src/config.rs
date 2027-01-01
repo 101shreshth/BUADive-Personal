@@ -275,6 +275,9 @@ pub struct VoiceConfig {
     pub cohere_vietnamese: bool,
     #[serde(default)]
     pub cohere_english: bool,
+    /// Whisper Small can also decode mixed Hindi and English with a fixed Hindi source.
+    #[serde(default)]
+    pub whisper_hinglish: bool,
     /// Write what Parakeet Ultra hears with Romanian letters. It picks an alphabet by itself, even Cyrillic.
     #[serde(default)]
     pub romanian_speech: bool,
@@ -370,6 +373,7 @@ impl Default for VoiceConfig {
             stt_model_path,
             cohere_vietnamese: false,
             cohere_english: false,
+            whisper_hinglish: false,
             romanian_speech: false,
             vad_model_path,
             steer_word_stride: 3,
@@ -457,7 +461,7 @@ impl SpeechModel {
             Self::Moonshine => "English",
             Self::GigaAm => "Russian + English",
             Self::Qwen3Asr => "Indonesian + English",
-            Self::WhisperUrdu => "Urdu",
+            Self::WhisperUrdu => "Urdu or Hinglish",
             Self::ParakeetUltra => "Romanian + 24 languages",
         }
     }
@@ -468,7 +472,7 @@ impl SpeechModel {
             Self::Moonshine => "Moonshine Medium (English)",
             Self::GigaAm => "GigaAM v4 (Russian + English)",
             Self::Qwen3Asr => "Qwen3-ASR (Indonesian + English)",
-            Self::WhisperUrdu => "Whisper Small (Urdu)",
+            Self::WhisperUrdu => "Whisper Small (Hinglish / Urdu)",
             Self::ParakeetUltra => "Parakeet Ultra (Romanian + 24 languages)",
         }
     }
@@ -479,7 +483,7 @@ impl SpeechModel {
             Self::Moonshine => "Moonshine (EN)",
             Self::GigaAm => "GigaAM (RU+EN)",
             Self::Qwen3Asr => "Qwen3 (ID+EN)",
-            Self::WhisperUrdu => "Urdu (PK)",
+            Self::WhisperUrdu => "Whisper (HI / UR)",
             Self::ParakeetUltra => "Parakeet (25 lang)",
         }
     }
@@ -659,6 +663,9 @@ pub struct AppConfig {
     pub provider: ProviderKind,
     pub model: String,
     pub reasoning_effort: ReasoningEffort,
+    /// Opt in to local effort selection while keeping the model fixed.
+    #[serde(default)]
+    pub auto_effort: bool,
     /// Request priority processing for Codex tasks. Otherwise inherit the CLI setting.
     #[serde(default)]
     pub codex_fast: bool,
@@ -757,6 +764,7 @@ impl Default for AppConfig {
             provider: ProviderKind::Antigravity,
             model: "gemini-helium".to_string(),
             reasoning_effort: ReasoningEffort::Low,
+            auto_effort: false,
             codex_fast: false,
             cli_isolation: false,
             ultra_fast_mode: false,
@@ -805,6 +813,7 @@ impl AppConfig {
     /// Toggles the master Ultra-Fast preset across all low-latency settings at once.
     pub fn set_ultra_fast_mode(&mut self, enabled: bool) {
         self.ultra_fast_mode = enabled;
+        if enabled { self.auto_effort = false; }
         if enabled {
             self.reasoning_effort = ReasoningEffort::None;
             self.realtime_mode = true;
@@ -840,8 +849,23 @@ impl AppConfig {
         self.provider == ProviderKind::GeminiByok && self.api().gemini_free_key
     }
 
+    pub fn supports_auto_effort(&self) -> bool {
+        match self.provider {
+            ProviderKind::Codex => self.model.starts_with("gpt-6") || self.model == "gpt-5.6-luna",
+            ProviderKind::Claude => self.model.starts_with("claude-"),
+            ProviderKind::Antigravity => matches!(self.model.as_str(),
+                "gemini-helium" | "gemini-4-hydrogen" | "gemini-4-neon" | "gemini-4-carbon"),
+            _ => false,
+        }
+    }
+
+    pub fn uses_auto_effort(&self) -> bool {
+        self.auto_effort && !self.ultra_fast_mode && self.supports_auto_effort()
+    }
+
     /// The model that takes over single turns of complex or stuck tasks. Empty when there is none.
     pub fn strong_model(&self) -> &str {
+        if self.uses_auto_effort() { return ""; }
         let chosen = self.stuck_escalation_model.trim();
         if chosen.is_empty() && self.saves_model_requests() && self.model.contains("flash-lite") {
             "gemini-helium"
@@ -1074,7 +1098,9 @@ impl AppConfig {
     /// Row 1 under BUA Dive in sidebar: model name + reasoning effort (e.g. "Gemini Helium · Low").
     pub fn model_effort_label(&self) -> String {
         let model_name = self.model_display_name();
-        if self.model.contains("orchestrator") || self.provider.is_byok() {
+        if self.uses_auto_effort() {
+            format!("{model_name} · Auto")
+        } else if self.model.contains("orchestrator") || self.provider.is_byok() {
             model_name
         } else {
             format!("{} · {}", model_name, self.reasoning_effort.label())

@@ -1,10 +1,10 @@
 # Hell Dive for Windows
 
-[BUADive](https://github.com/AliSharjeell/BUADive) is a desktop assistant by [Ali Sharjeel](https://github.com/AliSharjeell) and contributors that lets you speak or type instructions to an AI that can see and operate your computer. **Hell Dive** builds on [BUADive v5.0.0](https://github.com/AliSharjeell/BUADive/releases/tag/v5.0.0) for Windows. It adds reusable voice and text tasks, a smaller movable pill, on-screen replies you can pin anywhere, and shortcuts that open the ChatGPT and Claude desktop apps. It also gives the app a new look and icon, simplifies language and GPU controls, reduces repeated work when drawing text and processing audio, and keeps its settings and updates separate from the original.
+[BUADive](https://github.com/AliSharjeell/BUADive) is a desktop assistant by [Ali Sharjeel](https://github.com/AliSharjeell) and contributors that lets you speak or type instructions to an AI that can see and operate your computer. **Hell Dive** builds on [BUADive v5.0.0](https://github.com/AliSharjeell/BUADive/releases/tag/v5.0.0) for Windows. It adds reusable voice and text tasks, a smaller movable pill, on-screen replies you can pin anywhere, and shortcuts that open the ChatGPT and Claude desktop apps. It shows model timings and can adjust reasoning effort while keeping your model fixed. You can choose English-only speech or experimental Roman Hinglish. It also adds a new look and icon, easier GPU controls, faster text and audio processing, separate settings and independent updates.
 
 **[Download Hell Dive for Windows x64](https://github.com/101shreshth/Hell-Dive/releases/latest/download/Hell-Dive-Setup.exe)** · [Release notes](https://github.com/101shreshth/Hell-Dive/releases/latest) · [SHA-256](https://github.com/101shreshth/Hell-Dive/releases/latest/download/Hell-Dive-Setup.exe.sha256)
 
-[Get started](#get-started) · [Saved tasks](#saved-tasks) · [Controls](#controls) · [Benchmarks](docs/benchmarks.md) · [Build and update](docs/maintenance.md)
+[Get started](#get-started) · [Saved tasks](#saved-tasks) · [Controls](#controls) · [Model and effort guide](docs/model-guide.md) · [Benchmarks](docs/benchmarks.md) · [Build and update](docs/maintenance.md)
 
 ![Hell Dive Saved tasks with two example commands](assets/hell-dive-tasks.png)
 
@@ -13,8 +13,8 @@
 ## Get started
 
 1. Quit any running copy of BUADive or Hell Dive from its tray menu. [Download Hell-Dive-Setup.exe](https://github.com/101shreshth/Hell-Dive/releases/latest/download/Hell-Dive-Setup.exe) and double-click it. It installs for your Windows account, creates a Start menu shortcut and opens Hell Dive. You do not need Git or Rust.
-2. Open **Settings → Providers**, connect a provider such as Claude Code or Codex and sign in through that provider. Choose your model and effort under **Model**. Your existing usage limits and charges apply.
-3. For speech, choose your microphone and install a local model under **Settings → Voice**. For Cohere, start with **Auto** and enable GPU acceleration if your computer supports Vulkan. The first request may take longer while the GPU warms up.
+2. Open **Settings → Providers**, connect a provider such as Claude Code or Codex and sign in through that provider. Choose your model and effort under **Model**. Optional **Auto effort** uses Low for simple commands, Medium for routine work and High for complex requests. Switching effort can be slower on Claude Code. Your existing usage limits and charges apply.
+3. For speech, choose your microphone and install a local model under **Settings → Voice**. **English only** uses Cohere Transcribe 2 Nano. **Roman Hinglish** uses Whisper Small and writes mixed Hindi and English in Roman letters. Check the transcript before relying on mixed commands. For other languages, choose **More models**. The first request may take longer while the GPU warms up.
 4. Try **Open my Downloads folder**. Use **Esc** to stop an active task.
 
 The installer is unsigned. Windows may display an unknown publisher warning. [Verify the download](docs/maintenance.md#install-the-windows-release) or [build from source](docs/maintenance.md#build-from-source).

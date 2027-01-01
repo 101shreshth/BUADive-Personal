@@ -193,6 +193,14 @@ impl SttModelFamily {
             | Self::GigaAm | Self::Qwen3Asr | Self::WhisperUrdu)
     }
 
+    fn source(self, vietnamese: bool, english: bool, hinglish: bool) -> Option<&'static CStr> {
+        if self == Self::WhisperUrdu && hinglish {
+            Some(c"hi")
+        } else {
+            self.language(vietnamese, english)
+        }
+    }
+
     /// Moonshine is English-only and GigaAM detects its two languages itself. Both reject a language tag.
     /// Cohere 2 detects its 14 languages when there is none, and Parakeet Ultra always detects its 25.
     /// Qwen3 accepts one, but with "id" it translates some English speech into Indonesian.
@@ -434,6 +442,7 @@ pub struct TranscribeEngine {
     model_family: SttModelFamily,
     cohere_vietnamese: bool,
     cohere_english: bool,
+    whisper_hinglish: bool,
     romanian_speech: bool,
     model_label: String,
     fn_status_string: FnStatusString,
@@ -468,6 +477,10 @@ impl TranscribeEngine {
         )?;
         engine.cohere_vietnamese = cfg.cohere_vietnamese;
         engine.cohere_english = cfg.cohere_english;
+        engine.whisper_hinglish = cfg.whisper_hinglish;
+        if engine.model_family == SttModelFamily::WhisperUrdu && cfg.whisper_hinglish {
+            engine.model_label = "Whisper Small (Hindi + English)".into();
+        }
         engine.romanian_speech = cfg.romanian_speech;
         Ok(engine)
     }
@@ -586,6 +599,7 @@ impl TranscribeEngine {
                 model_family,
                 cohere_vietnamese: false,
                 cohere_english: false,
+                whisper_hinglish: false,
                 romanian_speech: false,
                 model_label,
                 fn_status_string,
@@ -611,6 +625,10 @@ impl TranscribeEngine {
 
     pub fn version(&self) -> &str {
         &self.version
+    }
+
+    fn source_language(&self) -> Option<&'static CStr> {
+        self.model_family.source(self.cohere_vietnamese, self.cohere_english, self.whisper_hinglish)
     }
 
     pub fn model_label(&self) -> &str {
@@ -643,7 +661,7 @@ impl TranscribeEngine {
         unsafe {
             let mut run_params = std::mem::zeroed::<TranscribeRunParams>();
             (self.fn_run_params_init)(&mut run_params);
-            if let Some(language) = self.model_family.language(self.cohere_vietnamese, self.cohere_english) {
+            if let Some(language) = self.source_language() {
                 run_params.language = language.as_ptr();
             }
             let rc = fn_run(
@@ -666,7 +684,17 @@ impl TranscribeEngine {
             if self.romanian_speech && self.model_family == SttModelFamily::ParakeetUltra {
                 return Ok(buadive_core::romanian::spelled(text.trim()));
             }
-            Ok(text.trim().to_string())
+            Ok(self.transcript(text.trim()))
+        }
+    }
+
+    fn transcript(&self, text: &str) -> String {
+        if (self.model_family == SttModelFamily::WhisperUrdu && self.whisper_hinglish)
+            || (self.model_family == SttModelFamily::CohereTranscribe2 && self.cohere_english && !self.cohere_vietnamese)
+        {
+            crate::hinglish::roman(text)
+        } else {
+            text.to_owned()
         }
     }
 
@@ -682,7 +710,7 @@ impl TranscribeEngine {
         unsafe {
             let mut run_params = std::mem::zeroed::<TranscribeRunParams>();
             (self.fn_run_params_init)(&mut run_params);
-            if let Some(language) = self.model_family.language(self.cohere_vietnamese, self.cohere_english) {
+            if let Some(language) = self.source_language() {
                 run_params.language = language.as_ptr();
             }
 
@@ -926,7 +954,7 @@ impl TranscribeEngine {
                     .trim()
                     .to_string()
             };
-            Ok(text)
+            Ok(if text.is_ascii() { text } else { self.transcript(&text) })
         }
     }
 }
@@ -1029,6 +1057,15 @@ mod tests {
         // A pause inside a sentence stays.
         window.append_frame(&[0.1; 512], true);
         assert_eq!(window.speech_len(SttModelFamily::ParakeetUltra), 29_536);
+    }
+
+    #[test]
+    fn language_locks_stay_with_the_selected_engine() {
+        use SttModelFamily::{WhisperUrdu, CohereTranscribe2};
+        assert_eq!(WhisperUrdu.source(false, true, true), Some(c"hi"));
+        assert_eq!(WhisperUrdu.source(true, false, false), Some(c"ur"));
+        assert_eq!(CohereTranscribe2.source(false, true, true), Some(c"en"));
+        assert_eq!(CohereTranscribe2.source(false, false, true), None);
     }
 
     #[test]

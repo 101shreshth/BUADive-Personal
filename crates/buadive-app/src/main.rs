@@ -802,6 +802,7 @@ async fn run_cli_task(
         cfg.model = m;
     }
     if let Some(e) = effort.and_then(|s| ReasoningEffort::from_str_loose(&s)) {
+        cfg.auto_effort = false;
         cfg.reasoning_effort = e;
     }
     if no_cursor {
@@ -1110,6 +1111,7 @@ async fn run_test_suite(
         cfg.model = m;
     }
     if let Some(e) = effort.and_then(|s| ReasoningEffort::from_str_loose(&s)) {
+        cfg.auto_effort = false;
         cfg.reasoning_effort = e;
     }
     let hub = SteeringHub::new();

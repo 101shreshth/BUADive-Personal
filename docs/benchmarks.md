@@ -1,5 +1,7 @@
 # Hell Dive benchmark results
 
+**[See the 17-model comparison, effort switching, speech checks and head-to-head results](model-guide.md)**. The earlier six-model run below includes full desktop timings and supplies the first 36 planning trials of the expanded comparison.
+
 Measured on one Windows x64 PC on 1 January 2027. [All individual timings](benchmarks.csv) · [Original BUADive model guide](../MODELS.md)
 
 ## Six models at two effort levels
